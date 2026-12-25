@@ -1,0 +1,49 @@
+//! `DeepSeek-V4.1-Flash` GGUF model crate: configuration, whole-shard
+//! `MAP_PRIVATE` zero-copy weight binding, NVMe `IQ4_NL` Engram streaming,
+//! authoritative `encoding.py` prompt formatting & `reasoning_effort` parser,
+//! demand-paged KV/Indexer/SWA prefix snapshots, and 40-layer GPU runtime.
+//!
+//! `unsafe` is strictly isolated inside [`mmap`]; every other module enforces
+//! `#![forbid(unsafe_code)]`.
+
+pub mod cache;
+pub mod config;
+pub mod encoding;
+pub mod engram;
+pub(crate) mod mmap;
+pub mod model;
+pub mod weights;
+
+pub use cache::{
+    CompressedSourceSnapshot, CompressedSourceState, DeepSeekV4CacheError, DeepSeekV4FlashState,
+    DeepSeekV4PrefixSnapshot, DEFAULT_SWA_CHUNK_HEADROOM,
+};
+pub use config::{
+    DeepSeekV4ConfigError, DeepSeekV4EngramConfig, DeepSeekV4FlashConfig, DeepSeekV4IndexerConfig,
+    DeepSeekV4MhcConfig, DeepSeekV4MoeConfig, DeepSeekV4RopeConfig, ARCHITECTURE, DEFAULT_CAND_PIN,
+    DEFAULT_DSPARK_TAP_LAYERS, DEFAULT_MHC_EPS, DEFAULT_MHC_SINKHORN_ITERS, DEFAULT_MHC_STREAMS,
+    DEFAULT_RMS_EPS, DEFAULT_SWIGLU_CLAMP, EXPERT_GATING_SQRTSOFTPLUS,
+};
+pub use encoding::{
+    encode_chat_prompt, parse_reasoning_effort, parse_reasoning_effort_json,
+    resolve_reasoning_effort, ChatMessage, ChatRole, ChatToolCall, ChatToolFunction,
+    EncodePromptOptions, EncodedPrompt, EncodingError, ReasoningEffort, ToolDefinition,
+    ASSISTANT_TOKEN, BOS_TOKEN, DEFAULT_REASONING_EFFORT, DSML_TOKEN, EOS_TOKEN, INVOKE_CLOSE,
+    INVOKE_OPEN_PREFIX, MAX_REASONING_EFFORT, MIN_REASONING_EFFORT, PARAM_CLOSE, PARAM_OPEN_PREFIX,
+    REASONING_EFFORT_ALIASES, THINK_END_TOKEN, THINK_START_TOKEN, TOOL_CALLS_CLOSE,
+    TOOL_CALLS_OPEN, TOOL_RESULT_CLOSE, TOOL_RESULT_OPEN, USER_TOKEN,
+};
+pub use engram::{
+    EngramBatchStats, EngramPrefetchTicket, EngramStoreError, ExternalEngramTensor,
+    NvmeIq4NlEngramStore, DEFAULT_ENGRAM_CACHE_BYTES, DEFAULT_ENGRAM_PREAD_THREADS,
+};
+pub use mmap::MmapError;
+pub use model::{
+    required_deepseek_v4_flash_kernels, DeepSeekV4FlashModel, DeepSeekV4ForwardOutput,
+    DeepSeekV4LogitMode, DeepSeekV4ModelError, DeepSeekV4OpenOptions, DEFAULT_MAX_BATCH_TOKENS,
+    DEFAULT_PREFILL_CHUNK_TOKENS,
+};
+pub use weights::{
+    DeepSeekV4FlashWeights, DeepSeekV4LayerWeights, DeepSeekV4WeightsError, DenseLinearWeight,
+    EngramLayerWeights, IndexerSourceLayerWeights, KvSourceLayerWeights, RoutedExpertWeight,
+};

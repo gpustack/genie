@@ -266,7 +266,7 @@ Wave parallelism summary: `T0`/`T1`/`T2` run in parallel (Wave 0); `T3`/`T4`/`T5
       Acceptance: Classifies every new GGML/DSA/mHC/Engram kernel under its true `KernelFamily` (`!= KernelFamily::Other`) with unit tests; registers deterministic GPU verification suites and `--negative-control` perturbation checks in `tools/verify` covering aligned/tail shapes, `% 4 == 2` row strides, `> 4 GiB` offsets, `ClampedSwiGlu(10.0)` bounds, and `-0.0f`/`+0.0f` DSA radix keys; all existing `make verify` suites stay green.
       Verify: `make build metallib && cargo test -p metal --lib attribution && make verify && make verify negative-control`
 
-- [ ] **T7 · `crates/models/deepseek_v4_flash`: Weights, NVMe `IQ4_NL` Engram, 40-Layer Runtime & `encoding.py` Parity**
+- [x] **T7 · `crates/models/deepseek_v4_flash`: Weights, NVMe `IQ4_NL` Engram, 40-Layer Runtime & `encoding.py` Parity**
       Blocked by: T1, T2, T3, T4, T5
       Owns: `Cargo.toml`, `crates/models/deepseek_v4_flash/**`
       Gate: review

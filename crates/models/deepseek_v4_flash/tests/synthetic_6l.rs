@@ -1,0 +1,1141 @@
+#![forbid(unsafe_code)]
+#![cfg(feature = "device-tests")]
+
+//! Synthetic 6-layer multi-shard GGUF v3 GPU integration suite for
+//! `deepseek_v4_flash`.
+//!
+//! Exercises:
+//! - 2-shard backbone GGUF (`IQ1_M` & `IQ2_XXS` routed MoE, `Q8_0` & `Q5_K` dense
+//!   projections, `F32` norms/routers/sinks) + auto-discovered standalone PLE-only
+//!   `Engram-IQ4_NL.gguf` (`24` heads/layer, `144 B/row`, `6144` concat width).
+//! - All 6 layer roles:
+//!   - `L0, L1`: `ratio = 0` SWA-only (`L1` 24-head `IQ4_NL` NVMe Engram)
+//!   - `L2`: `ratio = 2` KV + indexer source (with `attn_compressor_gate`)
+//!   - `L3`: `ratio = 2` shared KV/index consumer
+//!   - `L4`: `ratio = 1` KV + `L20`-style Level-1 two-level DSA candidate source
+//!     (`cand_pin = +1e30f`, `L4` Engram) + DSpark hidden-state tap
+//!   - `L5`: `ratio = 1` Level-2 candidate consumer + `exp_probs_b_vl.bias` + DSpark tap
+//! - Parity across `pos = 0..140` (`127 -> 128 -> 129 -> 130` SWA/compressed-KV
+//!   boundary, `pos % 2 == 1` & `pos % 8 == 3` tails), prefix snapshot capture &
+//!   restore (`pos = 13` and `pos = 131`), multi-sequence `forward_batch`
+//!   (`c = 1..=4`), hidden-state taps, and `IQ4_NL` Clock-LRU + async prefetch.
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use blocks::engram::RawEngramRowSource;
+use blocks::gguf::{GgmlType, GGUF_MAGIC, GGUF_VERSION_3, PLE_TENSOR_NAME};
+use deepseek_v4_flash::{
+    DeepSeekV4FlashConfig, DeepSeekV4FlashModel, DeepSeekV4LogitMode, DeepSeekV4OpenOptions,
+    DeepSeekV4PrefixSnapshot,
+};
+
+// ---------------------------------------------------------------------------
+// Deterministic PRNG & Minimal GGUF v3 Writer
+// ---------------------------------------------------------------------------
+
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed | 1)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        self.0
+    }
+
+    fn next_f32(&mut self, scale: f32) -> f32 {
+        let unit = ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32);
+        (unit * 2.0 - 1.0) * scale
+    }
+}
+
+fn f32_to_f16_bits(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let abs = bits & 0x7FFF_FFFF;
+    if abs > 0x7F80_0000 {
+        return sign | 0x7E00;
+    }
+    if abs >= 0x477F_F000 {
+        return sign | 0x7C00;
+    }
+    if abs < 0x3880_0000 {
+        return sign;
+    }
+    let exp16 = (((abs >> 23) as i32) - 112) as u32;
+    let mant23 = abs & 0x007F_FFFF;
+    let rem = mant23 & 0x1FFF;
+    let mut out = (exp16 << 10) | (mant23 >> 13);
+    if rem > 0x1000 || (rem == 0x1000 && (out & 1) != 0) {
+        out += 1;
+    }
+    sign | (out as u16)
+}
+
+enum KvVal {
+    U16(u16),
+    U32(u32),
+    I32(i32),
+    F32(f32),
+    Bool(bool),
+    Str(String),
+    ArrU32(Vec<u32>),
+    ArrI32(Vec<i32>),
+    ArrU64(Vec<u64>),
+    ArrStr(Vec<String>),
+}
+
+fn write_gguf_str(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn write_kv(buf: &mut Vec<u8>, key: &str, val: &KvVal) {
+    write_gguf_str(buf, key);
+    match val {
+        KvVal::U16(v) => {
+            buf.extend_from_slice(&2u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        KvVal::U32(v) => {
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        KvVal::I32(v) => {
+            buf.extend_from_slice(&5u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        KvVal::F32(v) => {
+            buf.extend_from_slice(&6u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        KvVal::Bool(v) => {
+            buf.extend_from_slice(&7u32.to_le_bytes());
+            buf.push(u8::from(*v));
+        }
+        KvVal::Str(s) => {
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            write_gguf_str(buf, s);
+        }
+        KvVal::ArrU32(v) => {
+            buf.extend_from_slice(&9u32.to_le_bytes());
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            for x in v {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        KvVal::ArrI32(v) => {
+            buf.extend_from_slice(&9u32.to_le_bytes());
+            buf.extend_from_slice(&5u32.to_le_bytes());
+            buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            for x in v {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        KvVal::ArrU64(v) => {
+            buf.extend_from_slice(&9u32.to_le_bytes());
+            buf.extend_from_slice(&10u32.to_le_bytes());
+            buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            for x in v {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        KvVal::ArrStr(v) => {
+            buf.extend_from_slice(&9u32.to_le_bytes());
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            for s in v {
+                write_gguf_str(buf, s);
+            }
+        }
+    }
+}
+
+struct TensorEntry {
+    name: String,
+    dims: Vec<u64>,
+    ggml_type: GgmlType,
+    data: Vec<u8>,
+}
+
+fn write_gguf_file(path: &Path, kvs: &[(&str, KvVal)], tensors: &[TensorEntry]) {
+    let alignment: usize = 32;
+    let mut header = Vec::new();
+    header.extend_from_slice(&GGUF_MAGIC);
+    header.extend_from_slice(&GGUF_VERSION_3.to_le_bytes());
+    header.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    header.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+    for (k, v) in kvs {
+        write_kv(&mut header, k, v);
+    }
+
+    let mut rel_offset = 0usize;
+    let mut offsets = Vec::with_capacity(tensors.len());
+    for t in tensors {
+        let aligned = rel_offset.div_ceil(alignment) * alignment;
+        offsets.push(aligned);
+        rel_offset = aligned + t.data.len();
+    }
+
+    for (t, &off) in tensors.iter().zip(offsets.iter()) {
+        write_gguf_str(&mut header, &t.name);
+        header.extend_from_slice(&(t.dims.len() as u32).to_le_bytes());
+        for &d in &t.dims {
+            header.extend_from_slice(&d.to_le_bytes());
+        }
+        header.extend_from_slice(&t.ggml_type.as_u32().to_le_bytes());
+        header.extend_from_slice(&(off as u64).to_le_bytes());
+    }
+
+    let data_start = header.len().div_ceil(alignment) * alignment;
+    header.resize(data_start, 0);
+
+    let mut file = File::create(path).expect("create synthetic GGUF");
+    file.write_all(&header).expect("write GGUF header");
+    let mut cursor = 0usize;
+    for (t, &off) in tensors.iter().zip(offsets.iter()) {
+        if off > cursor {
+            file.write_all(&vec![0u8; off - cursor]).unwrap();
+            cursor = off;
+        }
+        file.write_all(&t.data).unwrap();
+        cursor += t.data.len();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic Weight Payload Generators (Valid GGML Block Formats)
+// ---------------------------------------------------------------------------
+
+fn gen_f32(rng: &mut Rng, count: usize, scale: f32, bias: f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(count * 4);
+    for _ in 0..count {
+        out.extend_from_slice(&(rng.next_f32(scale) + bias).to_le_bytes());
+    }
+    out
+}
+
+fn gen_q8_0(rng: &mut Rng, rows: usize, cols: usize, scale: f32) -> Vec<u8> {
+    assert_eq!(cols % 32, 0);
+    let nblk = rows * (cols / 32);
+    let mut out = Vec::with_capacity(nblk * 34);
+    let d_bits = f32_to_f16_bits(scale / 64.0).to_le_bytes();
+    for _ in 0..nblk {
+        out.extend_from_slice(&d_bits);
+        for _ in 0..32 {
+            let q = ((rng.next_u64() & 0x7F) as i8).wrapping_sub(64);
+            out.push(q as u8);
+        }
+    }
+    out
+}
+
+fn gen_q5_k(rng: &mut Rng, rows: usize, cols: usize, scale: f32) -> Vec<u8> {
+    assert_eq!(cols % 256, 0);
+    let nblk = rows * (cols / 256);
+    let mut out = Vec::with_capacity(nblk * 176);
+    let d_bits = f32_to_f16_bits(scale / 32.0).to_le_bytes();
+    let dmin_bits = f32_to_f16_bits(scale / 64.0).to_le_bytes();
+    for _ in 0..nblk {
+        out.extend_from_slice(&d_bits);
+        out.extend_from_slice(&dmin_bits);
+        // 12 B packed scales (small valid 6-bit values)
+        for _ in 0..12 {
+            out.push(((rng.next_u64() & 0x07) + 1) as u8);
+        }
+        // 32 B qh + 128 B qs
+        for _ in 0..160 {
+            out.push((rng.next_u64() & 0xFF) as u8);
+        }
+    }
+    out
+}
+
+fn gen_iq1_m(rng: &mut Rng, experts: usize, rows: usize, cols: usize, scale: f32) -> Vec<u8> {
+    assert_eq!(cols % 256, 0);
+    let nblk = experts * rows * (cols / 256);
+    let mut out = Vec::with_capacity(nblk * 56);
+    let d_bits = f32_to_f16_bits(scale);
+    let sc0 = ((d_bits & 0x000F) << 12) | 0x0249;
+    let sc1 = ((d_bits & 0x00F0) << 8) | 0x0249;
+    let sc2 = ((d_bits & 0x0F00) << 4) | 0x0249;
+    let sc3 = (d_bits & 0xF000) | 0x0249;
+    for _ in 0..nblk {
+        // 32 B qs + 16 B qh
+        for _ in 0..48 {
+            out.push((rng.next_u64() & 0xFF) as u8);
+        }
+        // 8 B scales with nibble-encoded FP16 `d`
+        out.extend_from_slice(&sc0.to_le_bytes());
+        out.extend_from_slice(&sc1.to_le_bytes());
+        out.extend_from_slice(&sc2.to_le_bytes());
+        out.extend_from_slice(&sc3.to_le_bytes());
+    }
+    out
+}
+
+fn gen_iq2_xxs(rng: &mut Rng, experts: usize, rows: usize, cols: usize, scale: f32) -> Vec<u8> {
+    assert_eq!(cols % 256, 0);
+    let nblk = experts * rows * (cols / 256);
+    let mut out = Vec::with_capacity(nblk * 66);
+    let d_bits = f32_to_f16_bits(scale).to_le_bytes();
+    for _ in 0..nblk {
+        out.extend_from_slice(&d_bits);
+        for _ in 0..64 {
+            out.push((rng.next_u64() & 0xFF) as u8);
+        }
+    }
+    out
+}
+
+fn gen_iq4_nl(rng: &mut Rng, rows: usize, cols: usize, scale: f32) -> Vec<u8> {
+    assert_eq!(cols % 32, 0);
+    let nblk = rows * (cols / 32);
+    let mut out = Vec::with_capacity(nblk * 18);
+    let d_bits = f32_to_f16_bits(scale / 64.0).to_le_bytes();
+    for _ in 0..nblk {
+        out.extend_from_slice(&d_bits);
+        for _ in 0..16 {
+            out.push((rng.next_u64() & 0xFF) as u8);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic 6-Layer Fixture Builder
+// ---------------------------------------------------------------------------
+
+struct TempModelDir {
+    dir: PathBuf,
+}
+
+impl TempModelDir {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "genie-dsv41-synth-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp model dir");
+        Self { dir }
+    }
+}
+
+impl Drop for TempModelDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn build_synthetic_6l_fixture(dir: &Path) -> PathBuf {
+    let mut rng = Rng::new(0xD504_1214);
+
+    let vocab = 64usize;
+    let hidden = 256usize;
+    let num_layers = 6usize;
+    let n_head = 8usize;
+    let head_dim = 64usize;
+    let rotary_dim = 32usize;
+    let q_rank = 256usize;
+    let swa = 128usize;
+    let o_groups = 4usize;
+    let o_rank = 64usize;
+    let group_in = (n_head * head_dim) / o_groups; // 128
+    let idx_nh = 4usize;
+    let idx_hd = 32usize;
+    let idx_top_k = 16usize;
+    let cand_src = 4i32;
+    let cand_topk_blocks = 8usize;
+    let cand_bs = 8usize;
+    let hc_mult = 4usize;
+    let hc_dim = hc_mult * hidden; // 1024
+    let hc_mix_dim = 24usize;
+    let n_exp = 8usize;
+    let n_exp_used = 2usize;
+    let exp_ff = 256usize;
+    let ple_layers: Vec<u32> = vec![1, 4];
+    let ple_ngram = 4usize;
+    let ple_heads_per_ngram = 8usize;
+    let ple_n_heads = (ple_ngram - 1) * ple_heads_per_ngram; // 24
+    let ple_head_dim = 256usize; // 144 B/row IQ4_NL
+
+    // Deterministic prime moduli for 48 Engram heads (2 layers x 24 heads)
+    let small_primes: [u64; 24] = [
+        17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107,
+        109, 113,
+    ];
+    let mut head_offsets = Vec::with_capacity(48);
+    let mut head_vocab_sizes = Vec::with_capacity(48);
+    let mut total_ple_rows = 0u64;
+    for _ in 0..2 {
+        for &p in &small_primes {
+            head_offsets.push(total_ple_rows);
+            head_vocab_sizes.push(p);
+            total_ple_rows += p;
+        }
+    }
+    let layer_multipliers: Vec<u64> = vec![
+        101, 211, 307, 401, // L1
+        503, 601, 701, 809, // L4
+    ];
+    let token_map: Vec<i32> = (0..vocab as i32).collect();
+
+    let mut shard1_tensors = Vec::new();
+    let mut shard2_tensors = Vec::new();
+
+    // Root tensors in shard 1
+    shard1_tensors.push(TensorEntry {
+        name: "token_embd.weight".to_owned(),
+        dims: vec![hidden as u64, vocab as u64],
+        ggml_type: GgmlType::Q8_0,
+        data: gen_q8_0(&mut rng, vocab, hidden, 0.25),
+    });
+    shard1_tensors.push(TensorEntry {
+        name: "output_norm.weight".to_owned(),
+        dims: vec![hidden as u64],
+        ggml_type: GgmlType::F32,
+        data: gen_f32(&mut rng, hidden, 0.05, 1.0),
+    });
+    shard1_tensors.push(TensorEntry {
+        name: "output.weight".to_owned(),
+        dims: vec![hidden as u64, vocab as u64],
+        ggml_type: GgmlType::Q5_K,
+        data: gen_q5_k(&mut rng, vocab, hidden, 0.15),
+    });
+
+    let compress_ratios: [u32; 6] = [0, 0, 2, 2, 1, 1];
+    let kv_sources: [u32; 2] = [2, 4];
+    let idx_sources: [u32; 3] = [2, 4, 5];
+
+    for (i, &ratio) in compress_ratios.iter().enumerate() {
+        let dst = if i < 3 {
+            &mut shard1_tensors
+        } else {
+            &mut shard2_tensors
+        };
+
+        dst.push(TensorEntry {
+            name: format!("blk.{i}.hc_attn_fn.weight"),
+            dims: vec![hc_dim as u64, hc_mix_dim as u64],
+            ggml_type: GgmlType::Q8_0,
+            data: gen_q8_0(&mut rng, hc_mix_dim, hc_dim, 0.08),
+        });
+        dst.push(TensorEntry {
+            name: format!("blk.{i}.hc_attn_base.weight"),
+            dims: vec![hc_mix_dim as u64],
+            ggml_type: GgmlType::F32,
+            data: gen_f32(&mut rng, hc_mix_dim, 0.1, 0.0),
+        });
+        dst.push(TensorEntry {
+            name: format!("blk.{i}.hc_attn_scale.weight"),
+            dims: vec![3],
+            ggml_type: GgmlType::F32,
+            data: gen_f32(&mut rng, 3, 0.05, 0.1),
+        });
+        dst.push(TensorEntry {
+            name: format!("blk.{i}.hc_ffn_fn.weight"),
+            dims: vec![hc_dim as u64, hc_mix_dim as u64],
+            ggml_type: GgmlType::Q8_0,
+            data: gen_q8_0(&mut rng, hc_mix_dim, hc_dim, 0.08),
+        });
+        dst.push(TensorEntry {
+            name: format!("blk.{i}.hc_ffn_base.weight"),
+            dims: vec![hc_mix_dim as u64],
+            ggml_type: GgmlType::F32,
+            data: gen_f32(&mut rng, hc_mix_dim, 0.1, 0.0),
+        });
+        dst.push(TensorEntry {
+            name: format!("blk.{i}.hc_ffn_scale.weight"),
+            dims: vec![3],
+            ggml_type: GgmlType::F32,
+            data: gen_f32(&mut rng, 3, 0.05, 0.1),
+        });
+
+        dst.push(TensorEntry {
+            name: format!("blk.{i}.attn_norm.weight"),
+            dims: vec![hidden as u64],
+            ggml_type: GgmlType::F32,
+            data: gen_f32(&mut rng, hidden, 0.05, 1.0),
+        });
+        dst.push(TensorEntry {
+            name: format!("blk.{i}.attn_sinks.weight"),
+            dims: vec![n_head as u64],
+            ggml_type: GgmlType::F32,
+            data: gen_f32(&mut rng, n_head, 0.2, 0.0),
+        });
+        dst.push(TensorEntry {
+            name: format!("blk.{i}.attn_q_a.weight"),
+            dims: vec![hidden as u64, q_rank as u64],
+            ggml_type: GgmlType::Q5_K,
+            data: gen_q5_k(&mut rng, q_rank, hidden, 0.12),
+        });
+        dst.push(TensorEntry {
+            name: format!("blk.{i}.attn_q_a_norm.weight"),
+            dims: vec![q_rank as u64],
+            ggml_type: GgmlType::F32,
+            data: gen_f32(&mut rng, q_rank, 0.05, 1.0),
+        });
+        dst.push(TensorEntry {
+            name: format!("blk.{i}.attn_q_b.weight"),
+            dims: vec![q_rank as u64, (n_head * head_dim) as u64],
+            ggml_type: GgmlType::Q8_0,
+            data: gen_q8_0(&mut rng, n_head * head_dim, q_rank, 0.12),
+        });
+        dst.push(TensorEntry {
+            name: format!("blk.{i}.attn_kv.weight"),
+            dims: vec![hidden as u64, head_dim as u64],
+            ggml_type: GgmlType::Q8_0,
+            data: gen_q8_0(&mut rng, head_dim, hidden, 0.12),
+        });
+        // Exact T0 name: `attn_kv_a_norm.weight`
+        dst.push(TensorEntry {
+            name: format!("blk.{i}.attn_kv_a_norm.weight"),
+            dims: vec![head_dim as u64],
+            ggml_type: GgmlType::F32,
+            data: gen_f32(&mut rng, head_dim, 0.05, 1.0),
+        });
+        dst.push(TensorEntry {
+            name: format!("blk.{i}.attn_output_a.weight"),
+            dims: vec![group_in as u64, (o_groups * o_rank) as u64],
+            ggml_type: GgmlType::Q8_0,
+            data: gen_q8_0(&mut rng, o_groups * o_rank, group_in, 0.12),
+        });
+        dst.push(TensorEntry {
+            name: format!("blk.{i}.attn_output_b.weight"),
+            dims: vec![(o_groups * o_rank) as u64, hidden as u64],
+            ggml_type: GgmlType::Q5_K,
+            data: gen_q5_k(&mut rng, hidden, o_groups * o_rank, 0.12),
+        });
+
+        if kv_sources.contains(&(i as u32)) {
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.attn_compressor_kv.weight"),
+                dims: vec![hidden as u64, head_dim as u64],
+                ggml_type: GgmlType::Q8_0,
+                data: gen_q8_0(&mut rng, head_dim, hidden, 0.12),
+            });
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.attn_compressor_norm.weight"),
+                dims: vec![head_dim as u64],
+                ggml_type: GgmlType::F32,
+                data: gen_f32(&mut rng, head_dim, 0.05, 1.0),
+            });
+            // Present ONLY on ratio > 1 (`L2`); absent on `L4` (`ratio == 1`)!
+            if ratio > 1 {
+                dst.push(TensorEntry {
+                    name: format!("blk.{i}.attn_compressor_gate.weight"),
+                    dims: vec![hidden as u64, head_dim as u64],
+                    ggml_type: GgmlType::Q8_0,
+                    data: gen_q8_0(&mut rng, head_dim, hidden, 0.12),
+                });
+            }
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.indexer.attn_k.weight"),
+                dims: vec![head_dim as u64, idx_hd as u64],
+                ggml_type: GgmlType::Q8_0,
+                data: gen_q8_0(&mut rng, idx_hd, head_dim, 0.12),
+            });
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.indexer.k_norm.weight"),
+                dims: vec![idx_hd as u64],
+                ggml_type: GgmlType::F32,
+                data: gen_f32(&mut rng, idx_hd, 0.05, 1.0),
+            });
+        }
+
+        if idx_sources.contains(&(i as u32)) {
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.indexer.attn_q_b.weight"),
+                dims: vec![q_rank as u64, (idx_nh * idx_hd) as u64],
+                ggml_type: GgmlType::Q8_0,
+                data: gen_q8_0(&mut rng, idx_nh * idx_hd, q_rank, 0.12),
+            });
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.indexer.proj.weight"),
+                dims: vec![hidden as u64, idx_nh as u64],
+                ggml_type: GgmlType::F32,
+                data: gen_f32(&mut rng, idx_nh * hidden, 0.15, 0.0),
+            });
+        }
+
+        if ple_layers.contains(&(i as u32)) {
+            let concat_w = ple_n_heads * ple_head_dim; // 6144
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.engram_kv.weight"),
+                dims: vec![concat_w as u64, ((hc_mult + 1) * hidden) as u64],
+                ggml_type: GgmlType::Q8_0,
+                data: gen_q8_0(&mut rng, (hc_mult + 1) * hidden, concat_w, 0.04),
+            });
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.engram_gate.weight"),
+                dims: vec![hidden as u64, hc_mult as u64],
+                ggml_type: GgmlType::F32,
+                data: gen_f32(&mut rng, hc_mult * hidden, 0.1, 1.0),
+            });
+        }
+
+        dst.push(TensorEntry {
+            name: format!("blk.{i}.ffn_norm.weight"),
+            dims: vec![hidden as u64],
+            ggml_type: GgmlType::F32,
+            data: gen_f32(&mut rng, hidden, 0.05, 1.0),
+        });
+        dst.push(TensorEntry {
+            name: format!("blk.{i}.ffn_gate_inp.weight"),
+            dims: vec![hidden as u64, n_exp as u64],
+            ggml_type: GgmlType::F32,
+            data: gen_f32(&mut rng, n_exp * hidden, 0.15, 0.0),
+        });
+        // Exact T0 name: `exp_probs_b.bias`
+        dst.push(TensorEntry {
+            name: format!("blk.{i}.exp_probs_b.bias"),
+            dims: vec![n_exp as u64],
+            ggml_type: GgmlType::F32,
+            data: gen_f32(&mut rng, n_exp, 0.05, 0.0),
+        });
+        if i == 5 {
+            // Optional vision router bias parsed & retained for v2a!
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.exp_probs_b_vl.bias"),
+                dims: vec![n_exp as u64],
+                ggml_type: GgmlType::F32,
+                data: gen_f32(&mut rng, n_exp, 0.05, 0.0),
+            });
+        }
+
+        // Mix IQ1_M (even layers) and IQ2_XXS (odd layers) routed MoE weights!
+        if i % 2 == 0 {
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.ffn_gate_exps.weight"),
+                dims: vec![hidden as u64, exp_ff as u64, n_exp as u64],
+                ggml_type: GgmlType::Iq1M,
+                data: gen_iq1_m(&mut rng, n_exp, exp_ff, hidden, 0.02),
+            });
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.ffn_up_exps.weight"),
+                dims: vec![hidden as u64, exp_ff as u64, n_exp as u64],
+                ggml_type: GgmlType::Iq1M,
+                data: gen_iq1_m(&mut rng, n_exp, exp_ff, hidden, 0.02),
+            });
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.ffn_down_exps.weight"),
+                dims: vec![exp_ff as u64, hidden as u64, n_exp as u64],
+                ggml_type: GgmlType::Iq1M,
+                data: gen_iq1_m(&mut rng, n_exp, hidden, exp_ff, 0.02),
+            });
+        } else {
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.ffn_gate_exps.weight"),
+                dims: vec![hidden as u64, exp_ff as u64, n_exp as u64],
+                ggml_type: GgmlType::Iq2Xxs,
+                data: gen_iq2_xxs(&mut rng, n_exp, exp_ff, hidden, 0.02),
+            });
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.ffn_up_exps.weight"),
+                dims: vec![hidden as u64, exp_ff as u64, n_exp as u64],
+                ggml_type: GgmlType::Iq2Xxs,
+                data: gen_iq2_xxs(&mut rng, n_exp, exp_ff, hidden, 0.02),
+            });
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.ffn_down_exps.weight"),
+                dims: vec![exp_ff as u64, hidden as u64, n_exp as u64],
+                ggml_type: GgmlType::Iq2Xxs,
+                data: gen_iq2_xxs(&mut rng, n_exp, hidden, exp_ff, 0.02),
+            });
+        }
+
+        dst.push(TensorEntry {
+            name: format!("blk.{i}.ffn_gate_shexp.weight"),
+            dims: vec![hidden as u64, exp_ff as u64],
+            ggml_type: GgmlType::Q8_0,
+            data: gen_q8_0(&mut rng, exp_ff, hidden, 0.1),
+        });
+        dst.push(TensorEntry {
+            name: format!("blk.{i}.ffn_up_shexp.weight"),
+            dims: vec![hidden as u64, exp_ff as u64],
+            ggml_type: GgmlType::Q8_0,
+            data: gen_q8_0(&mut rng, exp_ff, hidden, 0.1),
+        });
+        dst.push(TensorEntry {
+            name: format!("blk.{i}.ffn_down_shexp.weight"),
+            dims: vec![exp_ff as u64, hidden as u64],
+            ggml_type: GgmlType::Q5_K,
+            data: gen_q5_k(&mut rng, hidden, exp_ff, 0.1),
+        });
+    }
+
+    let total_backbone_tensors = (shard1_tensors.len() + shard2_tensors.len()) as i32;
+
+    // Minimal valid GPT-2 BPE vocabulary (64 tokens)
+    let mut vocab_tokens = Vec::with_capacity(vocab);
+    let mut token_types = Vec::with_capacity(vocab);
+    vocab_tokens.push("<｜begin▁of▁sentence｜>".to_owned());
+    token_types.push(3i32); // CONTROL
+    vocab_tokens.push("<｜end▁of▁sentence｜>".to_owned());
+    token_types.push(3i32);
+    for t in 2..vocab {
+        vocab_tokens.push(format!("tok_{t}"));
+        token_types.push(1i32); // NORMAL
+    }
+
+    let shard1_kvs = vec![
+        ("general.architecture", KvVal::Str("deepseek41".to_owned())),
+        ("general.alignment", KvVal::U32(32)),
+        ("split.no", KvVal::U16(0)),
+        ("split.count", KvVal::U16(2)),
+        ("split.tensors.count", KvVal::I32(total_backbone_tensors)),
+        ("deepseek41.context_length", KvVal::U32(512)),
+        ("deepseek41.embedding_length", KvVal::U32(hidden as u32)),
+        ("deepseek41.block_count", KvVal::U32(num_layers as u32)),
+        ("deepseek41.feed_forward_length", KvVal::U32(0)),
+        ("deepseek41.attention.head_count", KvVal::U32(n_head as u32)),
+        ("deepseek41.attention.head_count_kv", KvVal::U32(1)),
+        (
+            "deepseek41.attention.key_length",
+            KvVal::U32(head_dim as u32),
+        ),
+        (
+            "deepseek41.attention.value_length",
+            KvVal::U32(head_dim as u32),
+        ),
+        (
+            "deepseek41.attention.layer_norm_rms_epsilon",
+            KvVal::F32(1e-20),
+        ),
+        (
+            "deepseek41.attention.q_lora_rank",
+            KvVal::U32(q_rank as u32),
+        ),
+        (
+            "deepseek41.attention.sliding_window",
+            KvVal::U32(swa as u32),
+        ),
+        (
+            "deepseek41.attention.output_group_count",
+            KvVal::U32(o_groups as u32),
+        ),
+        (
+            "deepseek41.attention.output_lora_rank",
+            KvVal::U32(o_rank as u32),
+        ),
+        (
+            "deepseek41.attention.compress_ratios",
+            KvVal::ArrU32(compress_ratios.to_vec()),
+        ),
+        (
+            "deepseek41.attention.compress_rope_freq_base",
+            KvVal::F32(100_000.0),
+        ),
+        (
+            "deepseek41.attention.kv_source_layers",
+            KvVal::ArrU32(kv_sources.to_vec()),
+        ),
+        (
+            "deepseek41.attention.indexer.head_count",
+            KvVal::U32(idx_nh as u32),
+        ),
+        (
+            "deepseek41.attention.indexer.key_length",
+            KvVal::U32(idx_hd as u32),
+        ),
+        (
+            "deepseek41.attention.indexer.top_k",
+            KvVal::U32(idx_top_k as u32),
+        ),
+        (
+            "deepseek41.attention.indexer.source_layers",
+            KvVal::ArrU32(idx_sources.to_vec()),
+        ),
+        (
+            "deepseek41.attention.indexer.candidate_source_layer",
+            KvVal::I32(cand_src),
+        ),
+        (
+            "deepseek41.attention.indexer.candidate_top_k_blocks",
+            KvVal::U32(cand_topk_blocks as u32),
+        ),
+        (
+            "deepseek41.attention.indexer.candidate_block_size",
+            KvVal::U32(cand_bs as u32),
+        ),
+        (
+            "deepseek41.hyper_connection.count",
+            KvVal::U32(hc_mult as u32),
+        ),
+        (
+            "deepseek41.hyper_connection.sinkhorn_iterations",
+            KvVal::U32(20),
+        ),
+        ("deepseek41.hyper_connection.epsilon", KvVal::F32(1e-6)),
+        ("deepseek41.hash_layer_count", KvVal::U32(0)),
+        ("deepseek41.expert_count", KvVal::U32(n_exp as u32)),
+        (
+            "deepseek41.expert_used_count",
+            KvVal::U32(n_exp_used as u32),
+        ),
+        (
+            "deepseek41.expert_feed_forward_length",
+            KvVal::U32(exp_ff as u32),
+        ),
+        ("deepseek41.expert_shared_count", KvVal::U32(1)),
+        ("deepseek41.expert_gating_func", KvVal::U32(4)),
+        ("deepseek41.expert_weights_norm", KvVal::Bool(true)),
+        ("deepseek41.expert_weights_scale", KvVal::F32(1.5)),
+        ("deepseek41.expert_group_count", KvVal::U32(2)),
+        ("deepseek41.expert_group_used_count", KvVal::U32(1)),
+        ("deepseek41.swiglu_clamp_exp", KvVal::F32(10.0)),
+        ("deepseek41.swiglu_clamp_shexp", KvVal::F32(10.0)),
+        (
+            "deepseek41.rope.dimension_count",
+            KvVal::U32(rotary_dim as u32),
+        ),
+        ("deepseek41.rope.freq_base", KvVal::F32(10_000.0)),
+        (
+            "deepseek41.rope.scaling.type",
+            KvVal::Str("yarn".to_owned()),
+        ),
+        ("deepseek41.rope.scaling.factor", KvVal::F32(4.0)),
+        (
+            "deepseek41.rope.scaling.original_context_length",
+            KvVal::U32(128),
+        ),
+        ("deepseek41.rope.scaling.finetuned", KvVal::Bool(true)),
+        ("deepseek41.rope.scaling.yarn_ext_factor", KvVal::F32(1.0)),
+        ("deepseek41.rope.scaling.yarn_attn_factor", KvVal::F32(1.0)),
+        ("deepseek41.rope.scaling.yarn_beta_fast", KvVal::F32(32.0)),
+        ("deepseek41.rope.scaling.yarn_beta_slow", KvVal::F32(1.0)),
+        ("deepseek41.ple.layers", KvVal::ArrU32(ple_layers)),
+        ("deepseek41.ple.ngram_size", KvVal::U32(ple_ngram as u32)),
+        (
+            "deepseek41.ple.heads_per_ngram",
+            KvVal::U32(ple_heads_per_ngram as u32),
+        ),
+        (
+            "deepseek41.embedding_length_per_layer_input",
+            KvVal::U32(ple_head_dim as u32),
+        ),
+        (
+            "deepseek41.ple.layer_multipliers",
+            KvVal::ArrU64(layer_multipliers),
+        ),
+        ("deepseek41.ple.head_offsets", KvVal::ArrU64(head_offsets)),
+        (
+            "deepseek41.ple.head_vocab_sizes",
+            KvVal::ArrU64(head_vocab_sizes),
+        ),
+        ("deepseek41.engram.pad_token_id", KvVal::U32(0)),
+        ("deepseek41.engram.token_map", KvVal::ArrI32(token_map)),
+        ("tokenizer.ggml.model", KvVal::Str("gpt2".to_owned())),
+        ("tokenizer.ggml.pre", KvVal::Str("deepseek-v3".to_owned())),
+        ("tokenizer.ggml.tokens", KvVal::ArrStr(vocab_tokens)),
+        ("tokenizer.ggml.merges", KvVal::ArrStr(Vec::new())),
+        ("tokenizer.ggml.token_type", KvVal::ArrI32(token_types)),
+        ("tokenizer.ggml.bos_token_id", KvVal::U32(0)),
+        ("tokenizer.ggml.eos_token_id", KvVal::U32(1)),
+        ("tokenizer.ggml.add_bos_token", KvVal::Bool(true)),
+        ("tokenizer.ggml.add_eos_token", KvVal::Bool(false)),
+    ];
+
+    let shard2_kvs = vec![
+        ("general.alignment", KvVal::U32(32)),
+        ("split.no", KvVal::U16(1)),
+        ("split.count", KvVal::U16(2)),
+        ("split.tensors.count", KvVal::I32(total_backbone_tensors)),
+    ];
+
+    let shard1_path = dir.join("dsv41-synth-00001-of-00002.gguf");
+    let shard2_path = dir.join("dsv41-synth-00002-of-00002.gguf");
+    let ple_path = dir.join("Engram-IQ4_NL.gguf");
+
+    write_gguf_file(&shard1_path, &shard1_kvs, &shard1_tensors);
+    write_gguf_file(&shard2_path, &shard2_kvs, &shard2_tensors);
+
+    // Standalone PLE-only Engram-IQ4_NL.gguf shard (`144 B/row` IQ4_NL)
+    let ple_tensor = TensorEntry {
+        name: PLE_TENSOR_NAME.to_owned(),
+        dims: vec![ple_head_dim as u64, total_ple_rows],
+        ggml_type: GgmlType::Iq4Nl,
+        data: gen_iq4_nl(&mut rng, total_ple_rows as usize, ple_head_dim, 0.2),
+    };
+    let ple_kvs = vec![("general.alignment", KvVal::U32(32))];
+    write_gguf_file(&ple_path, &ple_kvs, &[ple_tensor]);
+
+    shard1_path
+}
+
+fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        assert!(
+            x.is_finite() && y.is_finite(),
+            "non-finite logit {x} vs {y}"
+        );
+        let xf = f64::from(x);
+        let yf = f64::from(y);
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    if na == 0.0 || nb == 0.0 {
+        return 0.0;
+    }
+    dot / (na.sqrt() * nb.sqrt())
+}
+
+fn argmax(logits: &[f32]) -> usize {
+    logits
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+#[test]
+fn synthetic_6l_full_parity_snapshots_batching_taps_and_engram() {
+    let tmp = TempModelDir::new("full");
+    let shard1 = build_synthetic_6l_fixture(&tmp.dir);
+
+    let model = DeepSeekV4FlashModel::open(
+        &shard1,
+        DeepSeekV4OpenOptions {
+            engram_cache_bytes: 512 * 1024, // 512 KiB bounded cache
+            engram_pread_threads: 16,
+            tap_layers: vec![4, 5],
+            max_batch_tokens: 128,
+            ..Default::default()
+        },
+    )
+    .expect("open synthetic 6L DeepSeek-V4.1-Flash GGUF");
+
+    // Verify metadata, external Engram separation, bias_vl retention, and budget helpers.
+    assert_eq!(model.config().num_layers, 6);
+    assert_eq!(model.weights().shard_buffers.len(), 2);
+    assert!(model.weights().backbone_weight_bytes > 0);
+    assert!(model.weights().engram_nvme_bytes > 0);
+    assert!(model.weights().layers[5].exp_probs_b_vl.is_some());
+    assert!(model.weights().layers[0].exp_probs_b_vl.is_none());
+    assert!(model.weights().layers[2]
+        .kv_source
+        .as_ref()
+        .unwrap()
+        .attn_compressor_gate
+        .is_some());
+    assert!(model.weights().layers[4]
+        .kv_source
+        .as_ref()
+        .unwrap()
+        .attn_compressor_gate
+        .is_none());
+    assert!(DeepSeekV4FlashConfig::session_state_bytes(model.config(), 512, 128) > 0);
+
+    let store = model.engram_store().expect("external IQ4_NL Engram store");
+    assert_eq!(store.pread_worker_count(), 16);
+    assert_eq!(store.table_count(), 2);
+    assert_eq!(store.row_bytes(0).unwrap(), 144);
+    let mut raw_row = vec![0u8; 144];
+    store.read_row_raw(0, 0, &mut raw_row).unwrap();
+
+    // Deterministic 140-token prompt crossing pos=127->128->129->130 SWA boundary
+    // plus pos % 2 == 1 and pos % 8 == 3 tails!
+    let tokens: Vec<u32> = (0..140).map(|i| ((i * 13 + 7) % 62 + 2) as u32).collect();
+
+    // -----------------------------------------------------------------------
+    // 1. M = 1 token-by-token reference across pos = 0..140
+    // -----------------------------------------------------------------------
+    let mut ref_state = model.new_state(512).unwrap();
+    assert!(ref_state.is_demand_paged());
+    let mut ref_logits_per_pos: Vec<Vec<f32>> = Vec::with_capacity(tokens.len());
+    let mut ref_taps_l4: Vec<f32> = Vec::new();
+    let mut ref_taps_l5: Vec<f32> = Vec::new();
+    let mut snap_at_13: Option<DeepSeekV4PrefixSnapshot> = None;
+    let mut snap_at_131: Option<DeepSeekV4PrefixSnapshot> = None;
+
+    for (pos, &tok) in tokens.iter().enumerate() {
+        let out = model.decode_step(&mut ref_state, tok).unwrap();
+        assert_eq!(out.logit_rows, 1);
+        assert_eq!(out.logits.len(), model.config().vocab_size);
+        ref_logits_per_pos.push(out.logits);
+        ref_taps_l4.extend_from_slice(&out.hidden_taps[&4]);
+        ref_taps_l5.extend_from_slice(&out.hidden_taps[&5]);
+        if pos + 1 == 13 {
+            assert_eq!(ref_state.seq_len(), 13);
+            assert_eq!(ref_state.partial_candidate_block_fill(), 5); // 13 % 8 == 5
+            snap_at_13 = Some(model.capture_prefix_snapshot(&ref_state).unwrap());
+        }
+        if pos + 1 == 131 {
+            assert_eq!(ref_state.seq_len(), 131);
+            assert_eq!(ref_state.partial_candidate_block_fill(), 3); // 131 % 8 == 3
+            snap_at_131 = Some(model.capture_prefix_snapshot(&ref_state).unwrap());
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. Chunked prefill parity (chunk_size = 7, 16, 64) vs M = 1 across 0..140
+    // -----------------------------------------------------------------------
+    for &chunk_size in &[7usize, 16, 64] {
+        let mut st = model.new_state(512).unwrap();
+        let out = model
+            .prefill(&mut st, &tokens, chunk_size, DeepSeekV4LogitMode::AllTokens)
+            .unwrap();
+        assert_eq!(out.logit_rows, tokens.len());
+        let vocab = model.config().vocab_size;
+        for pos in 0..tokens.len() {
+            let got = &out.logits[pos * vocab..(pos + 1) * vocab];
+            let expected = &ref_logits_per_pos[pos];
+            let cos = cosine_similarity(got, expected);
+            assert!(
+                cos >= 0.9999,
+                "chunk_size={chunk_size} pos={pos}: cos_sim={cos} < 0.9999"
+            );
+            assert_eq!(
+                argmax(got),
+                argmax(expected),
+                "chunk_size={chunk_size} pos={pos}: greedy token mismatch"
+            );
+        }
+        // Verify DSpark hidden-state tap parity (`0.25 * sum_s x`) on [4, 5]!
+        let cos_l4 = cosine_similarity(&out.hidden_taps[&4], &ref_taps_l4);
+        let cos_l5 = cosine_similarity(&out.hidden_taps[&5], &ref_taps_l5);
+        assert!(cos_l4 >= 0.9999, "L4 tap cos_sim={cos_l4} < 0.9999");
+        assert!(cos_l5 >= 0.9999, "L5 tap cos_sim={cos_l5} < 0.9999");
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Prefix snapshot capture/restore + binary codec round-trip at pos=13 & pos=131
+    // -----------------------------------------------------------------------
+    for (cut, snap_opt) in [(13usize, snap_at_13), (131usize, snap_at_131)] {
+        let snap = snap_opt.expect("snapshot captured");
+        let encoded = snap.to_bytes();
+        let decoded = DeepSeekV4PrefixSnapshot::from_bytes(&encoded).expect("decode snapshot");
+        assert_eq!(decoded, snap);
+
+        let mut restored = model.new_state(512).unwrap();
+        model
+            .restore_prefix_snapshot(&mut restored, &decoded)
+            .unwrap();
+        assert_eq!(restored.seq_len(), cut);
+
+        // Continue decoding remaining tokens and verify 100.0% greedy & logit parity!
+        for pos in cut..tokens.len() {
+            let out = model.decode_step(&mut restored, tokens[pos]).unwrap();
+            let expected = &ref_logits_per_pos[pos];
+            let cos = cosine_similarity(&out.logits, expected);
+            assert!(
+                cos >= 0.99999,
+                "snapshot cut={cut} pos={pos}: cos_sim={cos} < 0.99999"
+            );
+            assert_eq!(
+                argmax(&out.logits),
+                argmax(expected),
+                "snapshot cut={cut} pos={pos}: greedy token mismatch"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. Multi-sequence batched step parity (`c = 4` concurrent lanes vs `c = 1`)
+    // -----------------------------------------------------------------------
+    let mut lane_states = [
+        model.new_state(512).unwrap(),
+        model.new_state(512).unwrap(),
+        model.new_state(512).unwrap(),
+        model.new_state(512).unwrap(),
+    ];
+    let lane_prefixes: [usize; 4] = [1, 13, 65, 131];
+    for (st, &pref) in lane_states.iter_mut().zip(lane_prefixes.iter()) {
+        model
+            .prefill(
+                st,
+                &tokens[..pref],
+                32,
+                DeepSeekV4LogitMode::LastTokenPerLane,
+            )
+            .unwrap();
+    }
+    let next_toks: [[u32; 1]; 4] = [[tokens[1]], [tokens[13]], [tokens[65]], [tokens[131]]];
+    let [s0, s1, s2, s3] = &mut lane_states;
+    let mut batch_lanes: [(&mut _, &[u32]); 4] = [
+        (s0, &next_toks[0]),
+        (s1, &next_toks[1]),
+        (s2, &next_toks[2]),
+        (s3, &next_toks[3]),
+    ];
+    let batch_out = model
+        .forward_batch(&mut batch_lanes, DeepSeekV4LogitMode::LastTokenPerLane)
+        .unwrap();
+    for (idx, &pref) in lane_prefixes.iter().enumerate() {
+        let expected = &ref_logits_per_pos[pref];
+        let cos = cosine_similarity(&batch_out[idx].logits, expected);
+        assert!(
+            cos >= 0.9999,
+            "batch c=4 lane={idx} pos={pref}: cos_sim={cos} < 0.9999"
+        );
+        assert_eq!(
+            argmax(&batch_out[idx].logits),
+            argmax(expected),
+            "batch c=4 lane={idx} pos={pref}: greedy mismatch"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. External IQ4_NL Engram Clock-LRU hit/miss/eviction/shrink + async prefetch parity
+    // -----------------------------------------------------------------------
+    store.clear_cache();
+    let ticket = model
+        .prefetch_engram_tokens(&tokens[..16], &[])
+        .expect("prefetch ticket");
+    let pre_stats = ticket.wait().expect("prefetch complete");
+    assert!(pre_stats.unique_disk_reads > 0);
+
+    let mut st_warm = model.new_state(512).unwrap();
+    let warm_out = model
+        .prefill(
+            &mut st_warm,
+            &tokens[..16],
+            16,
+            DeepSeekV4LogitMode::LastTokenPerLane,
+        )
+        .unwrap();
+    // All 16 tokens were prefetched into Clock-LRU -> zero misses!
+    assert_eq!(warm_out.engram_stats.misses, 0);
+    assert!(warm_out.engram_stats.hits > 0);
+    assert!(cosine_similarity(&warm_out.logits, &ref_logits_per_pos[15]) >= 0.9999);
+
+    // Shrink cache aggressively under simulated UMA pressure and verify exact forward parity!
+    let freed = model.shrink_engram_cache_to_bytes(4096);
+    assert!(
+        freed > 0,
+        "expected shrink_engram_cache_to_bytes to free bytes"
+    );
+    let stats_after = model.engram_cache_stats().unwrap();
+    assert!(stats_after.capacity <= 4096 / blocks::engram::raw_engram_cache_slot_bytes(144));
+
+    let mut st_shrunk = model.new_state(512).unwrap();
+    let shrunk_out = model
+        .prefill(
+            &mut st_shrunk,
+            &tokens[..16],
+            16,
+            DeepSeekV4LogitMode::LastTokenPerLane,
+        )
+        .unwrap();
+    assert!(shrunk_out.engram_stats.misses > 0);
+    assert!(cosine_similarity(&shrunk_out.logits, &ref_logits_per_pos[15]) >= 0.9999);
+    assert_eq!(argmax(&shrunk_out.logits), argmax(&ref_logits_per_pos[15]));
+}
