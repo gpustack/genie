@@ -4095,7 +4095,7 @@ pub(crate) fn load_mistral_large5_with_pressure_and_options(
                             mistral_large5::DEFAULT_PLANNER_SCRATCH_RESERVE_BYTES as usize,
                         );
                         let non_expert_bytes = weights_probe
-                            .estimate_non_expert_trunk_bytes(&ml5_cfg)
+                            .estimate_non_expert_trunk_bytes()
                             .saturating_add(extra_scratch_bytes);
                         let routed_expert_bytes = weights_probe
                             .build_expert_disk_index(&ml5_cfg)

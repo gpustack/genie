@@ -377,6 +377,10 @@ pub struct ModelProfile {
     pub moe_shared_staging_bytes: u64,
     pub bundled_speculator_bytes: u64,
     pub bundled_speculator_label: Option<String>,
+    /// True when `bundled_speculator_bytes` / `bundled_speculator_label`
+    /// describe built-in native MTP weights (already inside top-level shards)
+    /// rather than an external bundled drafter directory.
+    pub bundled_speculator_is_native_mtp: bool,
     /// Optional built-in native MTP fallback bytes/label when a dual-speculator
     /// checkpoint carries BOTH `mtp.*` weights and a bundled external drafter
     /// (`speculator/`). On hosts where the bundled drafter cannot stay 100%
@@ -546,6 +550,7 @@ impl ModelProfile {
                 detect_local_bundled_speculator(model_dir)
             };
         let mut bundled_spec_download_bytes = bundled_spec_bytes;
+        let mut bundled_spec_is_native_mtp = false;
         let mut native_mtp_fallback_bytes = 0u64;
         let mut native_mtp_fallback_label = None;
 
@@ -738,7 +743,7 @@ impl ModelProfile {
                                 true,
                             ) as u64;
                         let extra_scratch = scratch_bytes.saturating_sub(SCRATCH_RESERVE_BYTES);
-                        let non_expert = (weights.estimate_non_expert_trunk_bytes(&cfg) as u64)
+                        let non_expert = (weights.estimate_non_expert_trunk_bytes() as u64)
                             .saturating_add(extra_scratch);
                         if let Ok(index) = weights.build_expert_disk_index(&cfg) {
                             let routed_trunk = index.total_trunk_expert_bytes() as u64;
@@ -787,6 +792,7 @@ impl ModelProfile {
                                 bundled_spec_download_bytes = 0;
                                 bundled_spec_bytes = mtp_total;
                                 bundled_spec_label = Some(mtp_lbl);
+                                bundled_spec_is_native_mtp = true;
                             }
                         }
                     }
@@ -831,6 +837,7 @@ impl ModelProfile {
             moe_shared_staging_bytes,
             bundled_spec_bytes,
             bundled_spec_label,
+            bundled_spec_is_native_mtp,
             native_mtp_fallback_bytes,
             native_mtp_fallback_label,
             total_download_bytes,
@@ -914,6 +921,7 @@ impl ModelProfile {
             } else {
                 detect_remote_bundled_speculator(meta, &parsed, arch)
             };
+        let mut bundled_spec_is_native_mtp = false;
         let mut native_mtp_fallback_bytes = 0u64;
         let mut native_mtp_fallback_label = None;
 
@@ -1117,6 +1125,7 @@ impl ModelProfile {
                         if bundled_spec_bytes == 0 {
                             bundled_spec_bytes = mtp_bytes;
                             bundled_spec_label = Some(mtp_lbl);
+                            bundled_spec_is_native_mtp = true;
                         } else {
                             native_mtp_fallback_bytes = mtp_bytes;
                             native_mtp_fallback_label = Some(mtp_lbl);
@@ -1138,16 +1147,11 @@ impl ModelProfile {
         let total_download_bytes = top_safetensors
             .saturating_add(joint_head_weight_bytes)
             .saturating_add(engram_safetensors)
-            .saturating_add(
-                if bundled_spec_label
-                    .as_deref()
-                    .is_some_and(|l| l.starts_with("native mtp"))
-                {
-                    0
-                } else {
-                    bundled_spec_bytes
-                },
-            );
+            .saturating_add(if bundled_spec_is_native_mtp {
+                0
+            } else {
+                bundled_spec_bytes
+            });
 
         build_profile_from_config(
             format!("hf:{}", meta.spec),
@@ -1168,6 +1172,7 @@ impl ModelProfile {
             moe_shared_staging_bytes,
             bundled_spec_bytes,
             bundled_spec_label,
+            bundled_spec_is_native_mtp,
             native_mtp_fallback_bytes,
             native_mtp_fallback_label,
             total_download_bytes,
@@ -1250,6 +1255,7 @@ impl ModelProfile {
             moe_shared_staging_bytes: 0,
             bundled_speculator_bytes: 0,
             bundled_speculator_label: None,
+            bundled_speculator_is_native_mtp: false,
             native_mtp_fallback_bytes: 0,
             native_mtp_fallback_label: None,
             total_download_bytes: backbone_bytes.saturating_add(engram_nvme_bytes),
@@ -1704,10 +1710,7 @@ pub fn plan_runtime(
         && !constraints.speculative_disabled
         && constraints.external_drafter_bytes == 0
         && !model.is_remote
-        && !model
-            .bundled_speculator_label
-            .as_deref()
-            .is_some_and(|l| l.starts_with("native mtp"))
+        && !model.bundled_speculator_is_native_mtp
     {
         discover_local_bundled_speculator(Path::new(&model.source_label)).map(|f| f.dir)
     } else {
@@ -1799,7 +1802,7 @@ pub fn plan_runtime(
                 } else {
                     None
                 };
-                let is_mtp = lbl.as_deref().is_some_and(|l| l.starts_with("native mtp"));
+                let is_mtp = lbl.is_some() && model.bundled_speculator_is_native_mtp;
                 (candidate_bytes, lbl, is_mtp)
             }
         };
@@ -3618,6 +3621,7 @@ fn build_profile_from_config(
     moe_shared_staging_bytes: u64,
     bundled_speculator_bytes: u64,
     bundled_speculator_label: Option<String>,
+    bundled_speculator_is_native_mtp: bool,
     native_mtp_fallback_bytes: u64,
     native_mtp_fallback_label: Option<String>,
     total_download_bytes: u64,
@@ -3680,6 +3684,7 @@ fn build_profile_from_config(
                 moe_shared_staging_bytes,
                 bundled_speculator_bytes,
                 bundled_speculator_label,
+                bundled_speculator_is_native_mtp: false,
                 native_mtp_fallback_bytes: 0,
                 native_mtp_fallback_label: None,
                 total_download_bytes,
@@ -3728,6 +3733,7 @@ fn build_profile_from_config(
                 moe_shared_staging_bytes,
                 bundled_speculator_bytes,
                 bundled_speculator_label,
+                bundled_speculator_is_native_mtp: false,
                 native_mtp_fallback_bytes: 0,
                 native_mtp_fallback_label: None,
                 total_download_bytes,
@@ -3766,6 +3772,7 @@ fn build_profile_from_config(
                 moe_shared_staging_bytes,
                 bundled_speculator_bytes,
                 bundled_speculator_label,
+                bundled_speculator_is_native_mtp: false,
                 native_mtp_fallback_bytes: 0,
                 native_mtp_fallback_label: None,
                 total_download_bytes,
@@ -3835,6 +3842,7 @@ fn build_profile_from_config(
                 moe_shared_staging_bytes,
                 bundled_speculator_bytes,
                 bundled_speculator_label,
+                bundled_speculator_is_native_mtp: false,
                 native_mtp_fallback_bytes: 0,
                 native_mtp_fallback_label: None,
                 total_download_bytes,
@@ -3889,6 +3897,7 @@ fn build_profile_from_config(
                 moe_shared_staging_bytes: 0,
                 bundled_speculator_bytes,
                 bundled_speculator_label,
+                bundled_speculator_is_native_mtp: false,
                 native_mtp_fallback_bytes: 0,
                 native_mtp_fallback_label: None,
                 total_download_bytes,
@@ -3937,6 +3946,7 @@ fn build_profile_from_config(
                 moe_shared_staging_bytes,
                 bundled_speculator_bytes,
                 bundled_speculator_label,
+                bundled_speculator_is_native_mtp: false,
                 native_mtp_fallback_bytes: 0,
                 native_mtp_fallback_label: None,
                 total_download_bytes,
@@ -3987,6 +3997,7 @@ fn build_profile_from_config(
                 moe_shared_staging_bytes: 0,
                 bundled_speculator_bytes,
                 bundled_speculator_label,
+                bundled_speculator_is_native_mtp: false,
                 native_mtp_fallback_bytes: 0,
                 native_mtp_fallback_label: None,
                 total_download_bytes,
@@ -4027,6 +4038,7 @@ fn build_profile_from_config(
                 moe_shared_staging_bytes: 0,
                 bundled_speculator_bytes: 0,
                 bundled_speculator_label: None,
+                bundled_speculator_is_native_mtp: false,
                 native_mtp_fallback_bytes: 0,
                 native_mtp_fallback_label: None,
                 total_download_bytes,
@@ -4081,6 +4093,7 @@ fn build_profile_from_config(
                 moe_shared_staging_bytes,
                 bundled_speculator_bytes,
                 bundled_speculator_label,
+                bundled_speculator_is_native_mtp,
                 native_mtp_fallback_bytes,
                 native_mtp_fallback_label,
                 total_download_bytes,
@@ -5517,6 +5530,7 @@ pub(crate) mod tests {
             moe_shared_staging_bytes: 0,
             bundled_speculator_bytes: 750 * MIB,
             bundled_speculator_label: Some("speculator/".to_string()),
+            bundled_speculator_is_native_mtp: false,
             native_mtp_fallback_bytes: 0,
             native_mtp_fallback_label: None,
             total_download_bytes: (resident_gib + 11) * GIB + 750 * MIB,
@@ -5554,6 +5568,7 @@ pub(crate) mod tests {
             moe_shared_staging_bytes: 0,
             bundled_speculator_bytes: 0,
             bundled_speculator_label: None,
+            bundled_speculator_is_native_mtp: false,
             native_mtp_fallback_bytes: 0,
             native_mtp_fallback_label: None,
             total_download_bytes: 15 * GIB,
@@ -6847,6 +6862,7 @@ pub(crate) mod tests {
             },
             bundled_speculator_label: (bundled_speculator_bytes > 0 && kind != ModelKind::Decision)
                 .then(|| "speculator/".to_string()),
+            bundled_speculator_is_native_mtp: false,
             native_mtp_fallback_bytes: 0,
             native_mtp_fallback_label: None,
             total_download_bytes: non_expert_with_head
@@ -9456,6 +9472,7 @@ pub(crate) mod tests {
             moe_shared_staging_bytes: 0,
             bundled_speculator_bytes: 0,
             bundled_speculator_label: None,
+            bundled_speculator_is_native_mtp: false,
             native_mtp_fallback_bytes: 0,
             native_mtp_fallback_label: None,
             total_download_bytes: non_expert_bytes + routed_expert_bytes + 110_600_000_000,

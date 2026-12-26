@@ -4424,6 +4424,7 @@ mod tests {
             moe_shared_staging_bytes: 0,
             bundled_speculator_bytes: 750 * MIB,
             bundled_speculator_label: Some("speculator/".to_string()),
+            bundled_speculator_is_native_mtp: false,
             native_mtp_fallback_bytes: 0,
             native_mtp_fallback_label: None,
             total_download_bytes: 31 * GIB,

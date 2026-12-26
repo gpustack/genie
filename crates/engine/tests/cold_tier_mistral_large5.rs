@@ -7,7 +7,7 @@
 //!    chunked page storage (`< ColdTier::DEFAULT_QUEUE_BYTES = 64 MiB` per record)
 //!    alongside active Native 3-token MTP (`mtp.layers.0` 9th MQA/DSA + `pending_hidden`),
 //! 3. `--no-prefix-cache-cold` (`cold_dir: None`) zero-disk verification and
-//!    corrupt-CRC32C fail-open verification (both `.ml5c` chunks and `.pay` manifests),
+//!    corrupt-CRC32C fail-open verification on `.ml5c` chunks,
 //! 4. Dual-speculator parity (baseline vs Native 3-token MTP vs synthetic DFlash2
 //!    `block_readout` with mixed sliding + full-attention NoPE layer) across `c = 1` and `c = 2`,
 //! 5. Lazy Pixtral vision (`0 B` UMA during text-only runs, `> 0 B` after image request).
@@ -1244,7 +1244,9 @@ fn hot_eviction_cold_restore_restart_and_chunked_mtp_payload() {
         // 2. Run unrelated prompt_b -> evicts prompt_a from hot RAM.
         let _ = run_greedy_prompt(&eng1, &prompt_b, 4);
 
-        // 3. Re-run prompt_a -> restores from SSD ColdTier (including MTP state) with 100% parity!
+        // 3. Re-run prompt_a -> verifies cached prefix restore (hot or cold tier,
+        // including MTP state) with 100% parity; the fresh-process restart step
+        // below guarantees an SSD ColdTier restore from an empty hot tier.
         let (got_a2, out_a2) = run_greedy_prompt(&eng1, &prompt_a, 8);
         assert_eq!(
             got_a2, ref_a,
@@ -1370,6 +1372,14 @@ fn no_prefix_cache_cold_zero_disk_and_corrupt_crc_fail_open() {
         disabled_files.is_empty(),
         "--no-prefix-cache-cold must write 0 files on disk, found {}",
         disabled_files.len()
+    );
+    let mut model_dir_files = Vec::new();
+    collect_files_recursive(&model_dir.path, &mut model_dir_files);
+    assert!(
+        !model_dir_files
+            .iter()
+            .any(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("ml5c" | "pay"))),
+        "--no-prefix-cache-cold must not write .ml5c/.pay files under model_dir"
     );
 
     // B. Corrupt `.ml5c` chunk CRC32C -> fails open cleanly as a cache miss with 100% parity!

@@ -248,9 +248,9 @@ impl ThinkingBoundary {
     /// normalized `reasoning_effort` (`"low"` vs `"high"`/`"max"`), optional
     /// `enable_thinking`, and tokenized `prompt_tokens`.
     ///
-    /// Matches `crates/server/src/parsers/mistral_tools.rs`:
-    /// - `enable_thinking == Some(false)` or `reasoning_effort == "low"` (`"none"`/`"minimal"`)
-    ///   on chat requests never starts inside `[THINK]`,
+    /// Matches `normalize_reasoning_effort` in `crates/models/mistral_large5/src/chat.rs`:
+    /// - `enable_thinking == Some(false)` or `reasoning_effort == "low"` (normalized from
+    ///   `"none"`/`"minimal"`) on chat requests never starts inside `[THINK]`,
     /// - `"high"` / `"max"` / default on chat requests starts inside `[THINK]`
     ///   when the prompt ends with an unclosed `[THINK]` (or when `open_tokens`
     ///   is empty).
@@ -279,6 +279,11 @@ impl ThinkingBoundary {
 
     /// Build a [`ThinkingBudgetState`] for Mistral 5 respecting `reasoning_effort`
     /// (`"low"` starts outside `[THINK]`, `"high"`/`"max"` starts inside `[THINK]`).
+    ///
+    /// Mirrors [`Self::build_budget_state`]: chat requests with
+    /// `enable_thinking == Some(false)` synthesize a `0`-token thinking budget;
+    /// non-chat requests only activate budget enforcement when an explicit
+    /// `thinking_budget` is provided.
     pub fn build_mistral_budget_state(
         &self,
         is_chat: bool,

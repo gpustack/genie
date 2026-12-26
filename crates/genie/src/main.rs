@@ -1773,6 +1773,7 @@ struct ResolvedGeneratePlan {
 /// `plan`, `serve`, `start`, and `attach` share the single unified solver.
 fn build_generate_planner_constraints(
     model_dir: &Path,
+    default_target_context: usize,
     options: &Options,
     drafter_dir: Option<&Path>,
     lookup_window_tokens: usize,
@@ -1781,7 +1782,7 @@ fn build_generate_planner_constraints(
     let external_drafter_bytes = match drafter_dir {
         Some(dir) if !dir.starts_with(model_dir) => planner::estimate_local_drafter_bytes(
             dir,
-            options.context.unwrap_or(planner::DEFAULT_TARGET_CONTEXT),
+            options.context.unwrap_or(default_target_context),
         ),
         _ => 0,
     };
@@ -1837,6 +1838,7 @@ fn resolve_generate_plan(
     let host = planner::HostProfile::probe_current();
     let mut constraints = build_generate_planner_constraints(
         model_dir,
+        profile.default_target_context(),
         options,
         drafter_dir,
         lookup_window_tokens,
@@ -9923,6 +9925,7 @@ mod tests {
             moe_shared_staging_bytes: 0,
             bundled_speculator_bytes: 0,
             bundled_speculator_label: None,
+            bundled_speculator_is_native_mtp: false,
             native_mtp_fallback_bytes: 0,
             native_mtp_fallback_label: None,
             total_download_bytes: 16 * GIB,
@@ -10067,6 +10070,7 @@ mod tests {
             moe_shared_staging_bytes: 0,
             bundled_speculator_bytes: 0,
             bundled_speculator_label: None,
+            bundled_speculator_is_native_mtp: false,
             native_mtp_fallback_bytes: 0,
             native_mtp_fallback_label: None,
             total_download_bytes: (19.3 * GIB as f64) as u64,
@@ -10187,6 +10191,7 @@ mod tests {
             moe_shared_staging_bytes: 0,
             bundled_speculator_bytes: 0,
             bundled_speculator_label: None,
+            bundled_speculator_is_native_mtp: false,
             native_mtp_fallback_bytes: 0,
             native_mtp_fallback_label: None,
             total_download_bytes: weight_gib * GIB,
@@ -10577,6 +10582,7 @@ mod tests {
             moe_shared_staging_bytes: 0,
             bundled_speculator_bytes: 0,
             bundled_speculator_label: None,
+            bundled_speculator_is_native_mtp: false,
             native_mtp_fallback_bytes: 0,
             native_mtp_fallback_label: None,
             total_download_bytes: 20 * GIB,
@@ -11712,6 +11718,7 @@ mod tests {
                 moe_shared_staging_bytes: 0,
                 bundled_speculator_bytes: 0,
                 bundled_speculator_label: None,
+                bundled_speculator_is_native_mtp: false,
                 native_mtp_fallback_bytes: 0,
                 native_mtp_fallback_label: None,
                 total_download_bytes: non_exp.saturating_add(exact_routed),
@@ -13406,6 +13413,7 @@ mod tests {
             parse(&arguments(&["--model", dir_str, "--prompt", "hi"])).expect("parse generate");
         let gen_constraints = build_generate_planner_constraints(
             model_dir.path(),
+            profile.default_target_context(),
             &gen_opts,
             None,
             0,
