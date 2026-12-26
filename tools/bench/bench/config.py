@@ -10,18 +10,22 @@ import subprocess
 
 
 DEFAULT_BENCH_HOME = Path.home() / ".cache" / "genie-bench"
-ALL_ENGINES = ("genie", "dllm.cpp", "llama.cpp", "mlx-lm", "mlx-vlm", "mlx-dspark", "uzu", "splash", "strata", "omlx", "kapitsa")
+ALL_ENGINES = ("genie", "dllm.cpp", "llama.cpp", "mlx-lm", "mlx-vlm", "mlx-dspark", "uzu", "splash", "strata", "omlx", "kapitsa", "inferrax")
 STRATA_PRESETS = ("default", "m5-exact", "m5-fast")
 OMLX_KV_FORMATS = ("bf16", "affine8", "affine4", "turboquant")
 OMLX_SPEC_METHODS = ("dflash2", "mtp")
+GENIE_SPEC_METHODS = ("dflash2", "mtp")
+INFERRAX_QUANTS = ("native", "nvfp4", "mxfp4", "int4-row", "int8-row", "mxfp8", "nvfp8", "int4", "int8", "fp16", "bf16")
+INFERRAX_KV_FORMATS = ("fp16", "fp32")
 KAPITSA_PROFILES = ("precise", "fast")
-MLX_DYNAMIC_VARIANTS = ("4bit-dynamic", "5bit-dynamic", "8bit-dynamic")
+MLX_DYNAMIC_VARIANTS = ("4bit-dynamic", "5bit-dynamic", "8bit-dynamic", "oq4e-mtp")
 CLOVER_ACCEPTANCE_POLICIES = ("entropy", "exact")
 CLOVER_VERIFY_EXPERTS_CHOICES = (6, 8)
 CLOVER_PENALTY_MODES = ("on", "off")
 DEFAULT_TEXT_SUITES = ("prefill", "decode", "cached", "concurrent", "multiturn")
 VISION_SUITES = ("vision", "vision_concurrent")
 AGENTX_SUITES = ("agentx",)
+PPL_SUITES = ("ppl",)
 SPLASH_MODEL_FORMATS = ("gguf", "mlx")
 EVAL_SUITES = ("seceval", "humaneval", "livecodebench", "mmmu-pro", "math500", "aime2024", "aime2025", "gpqa-diamond", "zebralogic")
 DECISION_EVAL_SUITES = ("typed-decisions", "safeagents-judge", "workflow-evals")
@@ -30,7 +34,7 @@ DECISION_SUITES = DECISION_EVAL_SUITES + DECISION_PERF_SUITES
 ASR_EVAL_SUITES = ("asr-samples", "open-asr", "fleurs", "asr-silence")
 ASR_PERF_SUITES = ("asr-perf",)
 ASR_SUITES = ASR_EVAL_SUITES + ASR_PERF_SUITES
-GENERATIVE_SUITES = DEFAULT_TEXT_SUITES + VISION_SUITES + AGENTX_SUITES + EVAL_SUITES
+GENERATIVE_SUITES = DEFAULT_TEXT_SUITES + VISION_SUITES + AGENTX_SUITES + EVAL_SUITES + PPL_SUITES
 ALL_SUITES = GENERATIVE_SUITES + DECISION_SUITES + ASR_SUITES
 DEFAULT_AGENTX_DATASET = "semianalysis_cc_traces_weka_062126"
 DEFAULT_AGENTX_DURATION_S = 900
@@ -70,6 +74,8 @@ def is_high_eval_reasoning_effort(value: str | None) -> bool:
     if norm.isdigit():
         return int(norm) >= 50
     return False
+
+
 DEFAULT_EVAL_CONTEXT_LENGTH = 65536
 DEFAULT_EVAL_MAX_TOKENS_HIGH = 32768
 DEFAULT_EVAL_MAX_TOKENS = 4096
@@ -295,6 +301,7 @@ class ModelSpec:
     default_suites: tuple[str, ...] = ()
     kapitsa_uses_mtp: bool = False
     kapitsa_default_profile: str = "precise"
+    inferrax_uses_mtp: bool = False
 
     def unsupported_engine_reason(self, engine: str) -> str | None:
         for name, reason in self.unsupported_engines:
@@ -421,6 +428,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
             ("dllm.cpp", "dllm.cpp only supports block-diffusion models (clover_moe)"),
             ("mlx-lm", "mlx-lm does not support inkling2_loop architecture"),
             ("uzu", "uzu does not support inkling2_loop architecture"),
+            ("inferrax", "inferrax does not support inkling2_loop architecture"),
         ),
         unsupported_dflash2_engines=(
             (
@@ -479,6 +487,10 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
                 "mlx-vlm",
                 "mlx-vlm does not support hy_v4_flash architecture (Engram + DFly2)",
             ),
+            (
+                "inferrax",
+                "inferrax does not support hy_v4_flash architecture (Engram + DFly2)",
+            ),
         ),
     ),
     "minicpm5-15b-a2.5b": ModelSpec(
@@ -501,6 +513,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
             ("strata", "strata does not support minicpm5_moe architecture"),
             ("omlx", "omlx relies on mlx-lm which does not support minicpm5_moe"),
             ("kapitsa", "kapitsa does not support minicpm5_moe architecture"),
+            ("inferrax", "inferrax does not support minicpm5_moe architecture"),
         ),
     ),
     "qwen4-35b-a3b": ModelSpec(
@@ -568,6 +581,36 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
             ("dllm.cpp", "dllm.cpp only supports block-diffusion models (clover_moe)"),
             ("uzu", "uzu does not support qwen4_moe architecture"),
             ("mlx-dspark", "mlx-dspark does not support qwen4_moe architecture"),
+            ("strata", "strata-inkling only supports Inkling-2-Mini (.strata)"),
+        ),
+    ),
+    "nemochonk-nano-95b": ModelSpec(
+        key="nemochonk-nano-95b",
+        display_name="NemoChonk-Nano-95B-A7B-Preview (4-bit)",
+        gguf_repo="",
+        gguf_file="",
+        mmproj_file="",
+        mlx_repo="gpustack/NemoChonk-Nano-95B-A7B-Preview-MLX-4bit-dynamic",
+        base_repo="mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        uzu_model_id="",
+        splash_model="",
+        dflash2_bf16_repo="TensorFold/NemoChonk-Nano-95B-A7B-DFlash2",
+        bundled_speculator_subdir="speculator",
+        mlx_variant_repos=(
+            ("4bit-dynamic", "gpustack/NemoChonk-Nano-95B-A7B-Preview-MLX-4bit-dynamic"),
+            ("5bit-dynamic", "gpustack/NemoChonk-Nano-95B-A7B-Preview-MLX-5bit-dynamic"),
+            ("8bit-dynamic", "gpustack/NemoChonk-Nano-95B-A7B-Preview-MLX-8bit-dynamic"),
+            ("oq4e-mtp", "mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp"),
+        ),
+        has_gdn_cached_state=True,
+        is_sparse_moe=True,
+        inferrax_uses_mtp=True,
+        unsupported_engines=(
+            ("dllm.cpp", "dllm.cpp only supports block-diffusion models (clover_moe)"),
+            ("llama.cpp", "llama.cpp has no GGUF configured for mistral_large5 (nemochonk-nano-95b)"),
+            ("mlx-dspark", "mlx-dspark does not support mistral_large5 architecture"),
+            ("uzu", "uzu does not support mistral_large5 architecture"),
+            ("splash", "splash does not support mistral_large5 architecture"),
             ("strata", "strata-inkling only supports Inkling-2-Mini (.strata)"),
         ),
     ),
@@ -896,6 +939,16 @@ ENGINE_REPOS: dict[str, EngineRepo] = {
         default_concurrency="4 (--slots auto)",
         vision_support="native",
     ),
+    "inferrax": EngineRepo(
+        name="inferrax",
+        repo_url="https://github.com/erfanzar/inferrax.git",
+        model_format="mlx",
+        dflash2_mode="toggleable",
+        draft_format="bf16",
+        kv_cache_default="fp16/fp16 (--kv-cache fp16)",
+        default_concurrency="8 (--cc 8)",
+        vision_support="unsupported",
+    ),
 }
 
 
@@ -986,6 +1039,11 @@ class BenchConfig:
     genie_mask_eos_on_ignore_eos: bool = False
     genie_prefix_cache_cold: bool = False
     genie_prefix_cache_disk_quota: str = "8g"
+    genie_spec_method: str = "dflash2"
+    inferrax_quant: str | None = None
+    inferrax_kv_cache: str | None = None
+    inferrax_expert_cache_mib: int | None = None
+    inferrax_lookahead: int | None = None
     mlx_variant: str | None = None
     clover_acceptance: str | None = None
     clover_verify_experts: int | None = None
@@ -1070,6 +1128,11 @@ class BenchConfig:
         genie_mask_eos_on_ignore_eos: bool = False,
         genie_prefix_cache_cold: bool = False,
         genie_prefix_cache_disk_quota: str = "8g",
+        genie_spec_method: str = "dflash2",
+        inferrax_quant: str | None = None,
+        inferrax_kv_cache: str | None = None,
+        inferrax_expert_cache_mib: int | None = None,
+        inferrax_lookahead: int | None = None,
         mlx_variant: str | None = None,
         clover_acceptance: str | None = None,
         clover_verify_experts: int | None = None,
@@ -1189,6 +1252,26 @@ class BenchConfig:
         if kapitsa_profile is not None and kapitsa_profile not in KAPITSA_PROFILES:
             raise ValueError(
                 f"invalid kapitsa_profile {kapitsa_profile!r}; expected one of {KAPITSA_PROFILES}"
+            )
+        if genie_spec_method not in GENIE_SPEC_METHODS:
+            raise ValueError(
+                f"invalid genie_spec_method {genie_spec_method!r}; expected one of {GENIE_SPEC_METHODS}"
+            )
+        if inferrax_quant is not None and inferrax_quant not in INFERRAX_QUANTS:
+            raise ValueError(
+                f"invalid inferrax_quant {inferrax_quant!r}; expected one of {INFERRAX_QUANTS}"
+            )
+        if inferrax_kv_cache is not None and inferrax_kv_cache not in INFERRAX_KV_FORMATS:
+            raise ValueError(
+                f"invalid inferrax_kv_cache {inferrax_kv_cache!r}; expected one of {INFERRAX_KV_FORMATS}"
+            )
+        if inferrax_expert_cache_mib is not None and inferrax_expert_cache_mib < 0:
+            raise ValueError(
+                f"inferrax_expert_cache_mib must be >= 0, got {inferrax_expert_cache_mib!r}"
+            )
+        if inferrax_lookahead is not None and not (0 <= inferrax_lookahead <= 15):
+            raise ValueError(
+                f"inferrax_lookahead must be in [0, 15], got {inferrax_lookahead!r}"
             )
         if agentx_duration_s < 1:
             raise ValueError(f"agentx_duration_s must be >= 1, got {agentx_duration_s!r}")
@@ -1341,6 +1424,15 @@ class BenchConfig:
         self.genie_mask_eos_on_ignore_eos = genie_mask_eos_on_ignore_eos
         self.genie_prefix_cache_cold = bool(genie_prefix_cache_cold)
         self.genie_prefix_cache_disk_quota = str(genie_prefix_cache_disk_quota)
+        self.genie_spec_method = genie_spec_method
+        self.inferrax_quant = inferrax_quant
+        self.inferrax_kv_cache = inferrax_kv_cache
+        self.inferrax_expert_cache_mib = (
+            int(inferrax_expert_cache_mib) if inferrax_expert_cache_mib is not None else None
+        )
+        self.inferrax_lookahead = (
+            int(inferrax_lookahead) if inferrax_lookahead is not None else None
+        )
         self.mlx_variant = mlx_variant
         self.clover_acceptance = clover_acceptance
         self.clover_verify_experts = clover_verify_experts

@@ -674,12 +674,55 @@ def load_eval_dataset(
     return items
 
 
+def _split_tag_pair(
+    answer: str,
+    open_tag: str,
+    close_tag: str,
+    reasoning_parts: list[str],
+) -> tuple[str, bool]:
+    """Extract `<think>...</think>` or `[THINK]...[/THINK]` segments out of `answer`."""
+
+    if open_tag not in answer and close_tag not in answer:
+        return answer, False
+
+    pos = 0
+    out_parts: list[str] = []
+    n = len(answer)
+    has_unclosed = False
+    while pos < n:
+        open_idx = answer.find(open_tag, pos)
+        close_idx = answer.find(close_tag, pos)
+        if open_idx == -1 and close_idx == -1:
+            out_parts.append(answer[pos:])
+            break
+        if close_idx != -1 and (open_idx == -1 or close_idx < open_idx):
+            # Orphan close tag (template prefilled open tag in prompt): prior segment is thinking.
+            prior = "".join(out_parts) + answer[pos:close_idx]
+            if prior:
+                reasoning_parts.append(prior)
+            out_parts.clear()
+            pos = close_idx + len(close_tag)
+            continue
+        if open_idx > pos:
+            out_parts.append(answer[pos:open_idx])
+        think_start = open_idx + len(open_tag)
+        matching_close = answer.find(close_tag, think_start)
+        if matching_close == -1:
+            reasoning_parts.append(answer[think_start:])
+            has_unclosed = True
+            out_parts.clear()
+            break
+        reasoning_parts.append(answer[think_start:matching_close])
+        pos = matching_close + len(close_tag)
+    return ("".join(out_parts) if not has_unclosed else ""), has_unclosed
+
+
 def split_thinking_and_answer(
     raw_reasoning: str,
     raw_content: str,
     finish_reason: str,
 ) -> ParsedThinking:
-    """Keep `reasoning_content` separate from `content` and split inline `<think>...</think>`."""
+    """Keep `reasoning_content` separate from `content` and split inline `<think>` / `[THINK]`."""
 
     reasoning_parts: list[str] = []
     if raw_reasoning:
@@ -713,39 +756,10 @@ def split_thinking_and_answer(
             has_unclosed_think = True
             answer = ""
 
-    if "<think>" in answer or "</think>" in answer:
-        open_tag = "<think>"
-        close_tag = "</think>"
-        pos = 0
-        out_parts: list[str] = []
-        n = len(answer)
-        while pos < n:
-            open_idx = answer.find(open_tag, pos)
-            close_idx = answer.find(close_tag, pos)
-            if open_idx == -1 and close_idx == -1:
-                out_parts.append(answer[pos:])
-                break
-            if close_idx != -1 and (open_idx == -1 or close_idx < open_idx):
-                # Orphan </think> (e.g., template prefilled <think> in prompt): prior segment is thinking.
-                prior = "".join(out_parts) + answer[pos:close_idx]
-                if prior:
-                    reasoning_parts.append(prior)
-                out_parts.clear()
-                pos = close_idx + len(close_tag)
-                continue
-            # Found <think> before </think>.
-            if open_idx > pos:
-                out_parts.append(answer[pos:open_idx])
-            think_start = open_idx + len(open_tag)
-            matching_close = answer.find(close_tag, think_start)
-            if matching_close == -1:
-                reasoning_parts.append(answer[think_start:])
-                has_unclosed_think = True
-                out_parts.clear()
-                break
-            reasoning_parts.append(answer[think_start:matching_close])
-            pos = matching_close + len(close_tag)
-        answer = "".join(out_parts) if not has_unclosed_think else ""
+    for open_tag, close_tag in (("<think>", "</think>"), ("[THINK]", "[/THINK]")):
+        answer, unclosed = _split_tag_pair(answer, open_tag, close_tag, reasoning_parts)
+        if unclosed:
+            has_unclosed_think = True
 
     combined_reasoning = "\n".join(p for p in reasoning_parts if p).strip()
     ans_stripped = answer.strip()

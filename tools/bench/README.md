@@ -1,6 +1,6 @@
 # Cross-Engine Benchmark Suite (`tools/bench`)
 
-One-command local benchmark harness comparing **`genie`**, **`dllm.cpp`**, **`kapitsa`**, **`omlx`**, **`llama.cpp`**, **`mlx-lm`**, **`mlx-dspark`**, **`uzu`**, **`splash`**, and **`strata`** — including **baseline vs `+dflash2` / native self-speculative decoding**, **multi-turn prefix reuse**, **multimodal vision**, and **AgentX long-horizon coding replay** — on Apple Silicon. See [docs/bench.md](../../docs/bench.md) for full option details and run [`./tools/bench/reproduce.sh`](./reproduce.sh) to reproduce every table and SVG row locally.
+One-command local benchmark harness comparing **`genie`**, **`inferrax`**, **`dllm.cpp`**, **`kapitsa`**, **`omlx`**, **`llama.cpp`**, **`mlx-lm`**, **`mlx-dspark`**, **`uzu`**, **`splash`**, and **`strata`** — including **baseline vs `+dflash2` / `+mtp` / native self-speculative decoding**, **multi-turn prefix reuse**, **multimodal vision**, and **AgentX long-horizon coding replay** — on Apple Silicon. See [docs/bench.md](../../docs/bench.md) for full option details and run [`./tools/bench/reproduce.sh`](./reproduce.sh) to reproduce every table and SVG row locally.
 
 ## Unified Cache Layout
 
@@ -54,6 +54,21 @@ python3 tools/bench/run.py \
   --eval-drain-timeout 90 \
   --eval-concurrency 4 \
   --eval-reasoning-effort high \
+  --eval-seed 42
+
+# NemoChonk-Nano-95B-A7B-Preview (`mistral_large5`): Genie vs Inferrax (`5bit-dynamic` / `8bit-dynamic` Q8/BF16 trunk; `inferrax` does not load `4bit-dynamic`'s Q6 trunk on GPU)
+python3 tools/bench/run.py \
+  --model nemochonk-nano-95b \
+  --mlx-variant 5bit-dynamic \
+  --engines genie,inferrax \
+  --genie-spec-method mtp \
+  --speculative-mode both \
+  --inferrax-quant mxfp4 \
+  --inferrax-kv-cache fp16 \
+  --inferrax-expert-cache-mib 19456 \
+  --inferrax-lookahead 3 \
+  --suites prefill,decode,cached,concurrent,livecodebench,humaneval,seceval,mmmu-pro,ppl \
+  --eval-reasoning-effort max \
   --eval-seed 42
 
 # Clover-35B-A3B-Preview self-speculative vs AR + dllm.cpp Metal and 4-suite eval
@@ -145,6 +160,7 @@ python3 tools/bench/run.py \
 | `multiturn` | Multi-turn prefix reuse (`1×` / `8×`) | Deterministic multi-turn dialogue traces |
 | `vision` | Multimodal image prefill & decode (`1024×1024` inputs, VLM models) | Deterministic local PNG fixtures |
 | `agentx` | Long-horizon coding replay (`128K`, `c = 2`, `--agentx` / `RUN_AGENTX=1`) | AIPerf trace replay (time-bounded via `--agentx-duration`) |
+| `ppl` | Teacher-forced perplexity & mean NLL (`genie eval-ppl`) summary table | `--eval-ppl-corpus` file |
 | `systemone` | Non-autoregressive decision latency (`p50`/`p95`/`mean`), question fan-out (`1`/`16`/`64`), prefix-cache speedup (`T > 1024`), long-context (`8k`/`16k`/`32k`) cold vs warm scaling, multi-image throughput (`--max-images`, `--systemone-image-counts`, `--systemone-image-size`), concurrent QPS (`1×`/`4×`/`8×`), & Peak RSS (`POST /v1/systemone`) | Deterministic structured JSON `state`, `questions`, & synthetic PNGs |
 
 ### Generic Accuracy & Anti-Collapse Eval Suites (`--suites`)
@@ -175,7 +191,7 @@ Eval datasets are downloaded on demand into `$BENCH_HOME/datasets/<suite>/` usin
 
 Key controls and guardrails for dataset eval suites:
 - **Time-bounded execution**: `--eval-duration <sec>` stops dispatching new items when the budget expires (`0` runs the full dataset); `--eval-drain-timeout <sec>` bounds draining of in-flight requests and cancels stragglers cleanly. `--eval-max-items` caps shuffled item counts, and `--eval-seed` guarantees identical item ordering across arms.
-- **Reasoning, token/latency & collapse diagnostics**: `--eval-reasoning-effort off|low|high|xhigh` (`off` maps to wire `"none"`; `high`/`xhigh` auto-raise `--eval-max-tokens` to `32768`). Streaming separates `<think>` traces from final answers, records per-item `completion_tokens` and `reasoning_tokens` from SSE `usage` (omitting token metrics as `None` / `—` when `usage` is unavailable, and estimating `reasoning_tokens` proportionally from `usage.completion_tokens` when `reasoning_tokens` is omitted), `reasoning_chars`, `answer_chars`, and `latency_s` (plus mean/median suite aggregates `eval_<suite>_{mean,median}_{completion_tokens,reasoning_tokens,latency_s}` and `eval_<suite>_{agg,mean,median}_tok_s`), and tracks `repetition_collapse_count`, `truncated_thinking_count`, and `empty_answer_count`.
+- **Reasoning, token/latency & collapse diagnostics**: `--eval-reasoning-effort off|low|medium|high|xhigh|max` (`off` maps to wire `"none"`; `high`/`xhigh`/`max` auto-raise `--eval-max-tokens` to `32768`). Streaming separates `<think>` or `[THINK]` traces from final answers, records per-item `completion_tokens` and `reasoning_tokens` from SSE `usage` (omitting token metrics as `None` / `—` when `usage` is unavailable, and estimating `reasoning_tokens` proportionally from `usage.completion_tokens` when `reasoning_tokens` is omitted), `reasoning_chars`, `answer_chars`, and `latency_s` (plus mean/median suite aggregates `eval_<suite>_{mean,median}_{completion_tokens,reasoning_tokens,latency_s}` and `eval_<suite>_{agg,mean,median}_tok_s`), and tracks `repetition_collapse_count`, `truncated_thinking_count`, and `empty_answer_count`.
 - **Paired intersection & cross-model reporting**: When multiple arms or checkpoints run under a time budget, `summary.md` and `results.json` report per-model paired accuracy deltas (`Delta pp`, plus paired token/latency deltas when available) and additive cross-model comparisons (`eval_cross_model_paired_comparisons` across models sharing `(suite, engine, variant)`, e.g. `swift-qwen4-35b-a3b` vs `qwen4-35b-a3b`) strictly over the exact `item_id` intersection completed by both arms.
 
 ## Sampling & Config Alignment
