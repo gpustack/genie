@@ -3739,13 +3739,6 @@ fn resolve_cached_hf_snapshot_in(hub_dir: &Path, spec: &HfRepoSpec) -> Option<Pa
     None
 }
 
-/// Return whether a GGUF filename represents a multimodal vision projector
-/// (matching either a leading `mmproj*` prefix or a delimiter-bounded `mmproj`
-/// token such as `DeepSeek-V4.1-mmproj-BF16.gguf`).
-fn is_mmproj_filename_hint(lower_name: &str) -> bool {
-    blocks::gguf::is_mmproj_filename_hint(lower_name)
-}
-
 /// Return whether a lowercased GGUF filename contains a delimiter-bounded
 /// `engram` or `ple` token (avoiding false matches like `Multiple.gguf`).
 fn is_ple_filename_hint(lower_name: &str) -> bool {
@@ -3776,14 +3769,13 @@ pub fn detect_gguf_only_hf_repo_error(
         if !is_gguf {
             continue;
         }
-        let lower_name = Path::new(path)
+        let file_name = Path::new(path)
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or(path)
-            .to_ascii_lowercase();
-        if is_mmproj_filename_hint(&lower_name) {
+            .unwrap_or(path);
+        if blocks::gguf::is_mmproj_filename_hint(file_name) {
             mmproj_files.push((*path).to_string());
-        } else if is_ple_filename_hint(&lower_name) {
+        } else if is_ple_filename_hint(&file_name.to_ascii_lowercase()) {
             ple_files.push((*path).to_string());
         } else {
             backbone_files.push((*path).to_string());

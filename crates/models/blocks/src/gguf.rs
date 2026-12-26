@@ -1641,7 +1641,6 @@ pub fn is_ple_only_shard(path: impl AsRef<Path>) -> Result<bool, GgufError> {
     Ok(file.is_ple_only())
 }
 
-/// Discover backbone GGUF shard paths and an optional unambiguous sibling or
 /// Return whether a GGUF filename represents a multimodal vision projector
 /// (matching either a leading `mmproj*` prefix or a delimiter-bounded `mmproj`
 /// token such as `DeepSeek-V4.1-mmproj-BF16.gguf`).
@@ -1654,7 +1653,7 @@ pub fn is_mmproj_filename_hint(name: &str) -> bool {
 }
 
 /// Discover all shards of a GGUF model (backbone split shards plus optional
-/// parent-root PLE-only shard starting from either a `.gguf` file or a directory.
+/// parent-root PLE-only shard) starting from either a `.gguf` file or a directory.
 pub fn discover_gguf_shards(path: impl AsRef<Path>) -> Result<DiscoveredGgufShards, GgufError> {
     let input = path.as_ref();
     if input.is_dir() {

@@ -2875,29 +2875,32 @@ fn add_visual_checkpoint_depths(
     restored: usize,
     final_depth: usize,
 ) {
+    let mut image_spans: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    for seg in segments {
+        let seg_end = cursor + seg.token_count();
+        if seg.is_image() {
+            image_spans.push((cursor, seg_end));
+        }
+        cursor = seg_end;
+    }
+    if image_spans.is_empty() {
+        return;
+    }
     // Drop any fallback/turn checkpoint that falls strictly inside an image
     // segment so every visual prefix-cache entry spans all `img_tokens >= 4`
     // independent 31-bit synthetic keys (>= 124 bits of collision resistance).
     depths.retain(|&depth| {
-        let mut seg_start = 0usize;
-        for seg in segments {
-            let seg_end = seg_start + seg.token_count();
-            if seg.is_image() && depth > seg_start && depth < seg_end {
-                return false;
-            }
-            seg_start = seg_end;
-        }
-        true
+        !image_spans
+            .iter()
+            .any(|&(seg_start, seg_end)| depth > seg_start && depth < seg_end)
     });
-    let mut cursor = 0usize;
     let mut added = false;
-    for seg in segments {
-        let seg_end = cursor + seg.token_count();
-        if seg.is_image() && seg_end > restored && seg_end < final_depth {
+    for &(_, seg_end) in &image_spans {
+        if seg_end > restored && seg_end < final_depth {
             depths.push(seg_end);
             added = true;
         }
-        cursor = seg_end;
     }
     if added {
         depths.sort_unstable();
