@@ -257,6 +257,7 @@ pub enum ModelArchitecture {
     CloverMoe,
     CohereAsrV2,
     MuseGlimmer,
+    DeepSeekV4Flash,
 }
 
 impl ModelArchitecture {
@@ -270,11 +271,15 @@ impl ModelArchitecture {
             Self::CloverMoe => "clover_moe",
             Self::CohereAsrV2 => "cohere_asr_v2",
             Self::MuseGlimmer => "muse_glimmer",
+            Self::DeepSeekV4Flash => deepseek_v4_flash::ARCHITECTURE,
         }
     }
 
     pub fn supports_int8_kv(self) -> bool {
-        !matches!(self, Self::Hy4Flash | Self::CohereAsrV2)
+        !matches!(
+            self,
+            Self::Hy4Flash | Self::CohereAsrV2 | Self::DeepSeekV4Flash
+        )
     }
 
     pub fn has_gdn_cached_state(self) -> bool {
@@ -289,6 +294,7 @@ impl ModelArchitecture {
                 | Self::CloverMoe
                 | Self::Qwen4Moe
                 | Self::MiniCpm5Moe
+                | Self::DeepSeekV4Flash
         )
     }
 }
@@ -438,8 +444,35 @@ impl ModelProfile {
         }
     }
 
-    /// Inspect a local checkpoint directory.
+    /// Total per-lane session state bytes (fixed SWA/recurrent state + per-token
+    /// KV/indexer state at `context`).
+    pub fn session_state_bytes_per_lane(&self, context: usize, kv_format: KvFormat) -> u64 {
+        let fixed = (self.gdn_layers as u64).saturating_mul(self.state_bytes_per_layer(kv_format));
+        let kv = (context as u64).saturating_mul(self.kv_bytes_per_token(kv_format));
+        fixed.saturating_add(kv)
+    }
+
+    /// Inspect a local checkpoint directory (or GGUF shard file / directory).
     pub fn from_local_dir(model_dir: &Path) -> Result<Self, String> {
+        Self::from_local_path(model_dir, &[])
+    }
+
+    /// Inspect a local checkpoint path (either a safetensors directory with
+    /// `config.json`, a `.gguf` shard file, or a directory containing `.gguf`
+    /// shards) with optional explicit auxiliary GGUF shards (`--gguf-shard` /
+    /// `--ple`).
+    pub fn from_local_path(
+        model_path: &Path,
+        extra_gguf_shards: &[PathBuf],
+    ) -> Result<Self, String> {
+        if is_gguf_file_path(model_path)
+            || (model_path.is_dir()
+                && !model_path.join("config.json").is_file()
+                && dir_contains_gguf_files(model_path))
+        {
+            return Self::from_local_gguf(model_path, extra_gguf_shards);
+        }
+        let model_dir = model_path;
         let config_path = model_dir.join("config.json");
         let config_json = std::fs::read_to_string(&config_path)
             .map_err(|err| format!("cannot read '{}': {err}", config_path.display()))?;
@@ -654,7 +687,9 @@ impl ModelProfile {
                 asr_per_chunk_workspace_bytes = planning.per_chunk_workspace_bytes;
                 asr_per_stream_decoder_bytes = planning.per_stream_decoder_bytes;
             }
-            ModelArchitecture::Qwen35 | ModelArchitecture::MuseGlimmer => {}
+            ModelArchitecture::Qwen35
+            | ModelArchitecture::MuseGlimmer
+            | ModelArchitecture::DeepSeekV4Flash => {}
         }
 
         resident_weight_bytes = resident_weight_bytes.saturating_add(joint_head_weight_bytes);
@@ -900,7 +935,9 @@ impl ModelProfile {
                         ));
                 asr_per_stream_decoder_bytes = cohere_asr_v2::decoder_fixed_overhead_bytes(&cfg);
             }
-            ModelArchitecture::Qwen35 | ModelArchitecture::MuseGlimmer => {}
+            ModelArchitecture::Qwen35
+            | ModelArchitecture::MuseGlimmer
+            | ModelArchitecture::DeepSeekV4Flash => {}
         }
 
         resident_weight_bytes = resident_weight_bytes.saturating_add(joint_head_weight_bytes);
@@ -936,6 +973,84 @@ impl ModelProfile {
             asr_per_chunk_workspace_bytes,
             asr_per_stream_decoder_bytes,
         )
+    }
+
+    /// Inspect a local GGUF shard file or directory directly from GGUF metadata
+    /// (without requiring `config.json` or touching GPU memory).
+    ///
+    /// GPU UMA weight budget is computed strictly from
+    /// [`deepseek_v4_flash::DeepSeekV4FlashConfig::backbone_weight_bytes`],
+    /// excluding external NVMe `per_layer_token_embd.weight` Engram bytes.
+    fn from_local_gguf(model_path: &Path, extra_gguf_shards: &[PathBuf]) -> Result<Self, String> {
+        if model_path.is_file() && matches!(blocks::gguf::is_ple_only_shard(model_path), Ok(true)) {
+            return Err(format!(
+                "'{}' is a PLE-only Engram shard ({}); pass the backbone .gguf shard to --model and this file to --ple / --gguf-shard",
+                model_path.display(),
+                blocks::gguf::PLE_TENSOR_NAME,
+            ));
+        }
+
+        let shards = deepseek_v4_flash::DeepSeekV4FlashWeights::open_shard_set(
+            model_path,
+            extra_gguf_shards,
+        )
+        .map_err(|err| format_gguf_weights_error(model_path, err))?;
+        let cfg = deepseek_v4_flash::DeepSeekV4FlashConfig::from_shard_set(&shards)
+            .map_err(|err| format!("cannot parse DeepSeek-V4.1-Flash GGUF metadata: {err}"))?;
+
+        let backbone_bytes =
+            deepseek_v4_flash::DeepSeekV4FlashConfig::backbone_weight_bytes(&shards);
+        let engram_nvme_bytes =
+            deepseek_v4_flash::DeepSeekV4FlashConfig::engram_nvme_bytes(&shards);
+        let moe_layer_specs = cfg.moe_layer_specs(&shards).unwrap_or_default();
+        let (non_expert_weight_bytes, routed_expert_weight_bytes) = if moe_layer_specs.is_empty() {
+            (None, None)
+        } else {
+            (
+                Some(deepseek_v4_flash::DeepSeekV4FlashConfig::non_expert_backbone_bytes(&shards)),
+                Some(
+                    deepseek_v4_flash::DeepSeekV4FlashConfig::routed_expert_backbone_bytes(&shards),
+                ),
+            )
+        };
+        let headroom = deepseek_v4_flash::DEFAULT_SWA_CHUNK_HEADROOM;
+        let swa_and_carry_bytes = cfg.session_state_bytes(0, headroom);
+        let comp_bytes_1024 = cfg
+            .session_state_bytes(PLANNER_CONTEXT_ALIGN, headroom)
+            .saturating_sub(swa_and_carry_bytes);
+        let fixed_kv_bytes_per_token = comp_bytes_1024.div_ceil(PLANNER_CONTEXT_ALIGN as u64);
+        let quant_label = detect_gguf_quant_label(&shards);
+
+        Ok(ModelProfile {
+            source_label: model_path.display().to_string(),
+            is_remote: false,
+            kind: ModelKind::Generation,
+            architecture: ModelArchitecture::DeepSeekV4Flash,
+            quant_label,
+            max_position_embeddings: cfg.max_context_length,
+            full_attention_layers: cfg.kv_source_layers.len(),
+            kv_heads: 1,
+            head_dim: cfg.head_dim,
+            fixed_kv_bytes_per_token: Some(fixed_kv_bytes_per_token),
+            gdn_layers: 1,
+            gdn_conv_bytes_per_layer: 0,
+            gdn_state_bytes_per_layer_bf16: swa_and_carry_bytes,
+            gdn_state_bytes_per_layer_int8: swa_and_carry_bytes,
+            self_spec_staging_bytes_per_lane: 0,
+            resident_weight_bytes: backbone_bytes,
+            joint_head_weight_bytes: 0,
+            disk_backed_weight_bytes: engram_nvme_bytes,
+            disk_backed_label: Some("Engram (NVMe IQ4_NL)"),
+            non_expert_weight_bytes,
+            routed_expert_weight_bytes,
+            moe_layer_specs,
+            moe_shared_staging_bytes: 0,
+            bundled_speculator_bytes: 0,
+            bundled_speculator_label: None,
+            total_download_bytes: backbone_bytes.saturating_add(engram_nvme_bytes),
+            asr_per_chunk_workspace_bytes: 0,
+            asr_per_stream_decoder_bytes: 0,
+        })
     }
 
     /// Resolve a Hugging Face spec: uses the local HF cache snapshot when
@@ -1723,6 +1838,14 @@ pub fn plan_runtime(
             hub::format_bytes(swa_per_lane),
         ));
     }
+    if model.architecture == ModelArchitecture::DeepSeekV4Flash {
+        let session_bytes = model.session_state_bytes_per_lane(context, kv_format);
+        rationale.push(format!(
+            "Session state: {}/lane at {} ctx (SWA rings + compressed KV + indexer)",
+            hub::format_bytes(session_bytes),
+            format_context_tokens(context),
+        ));
+    }
     if model.kind == ModelKind::Decision {
         rationale.push(format!(
             "Decision model: budgeted {} BF16 JointSchemaHead weights with zero decode/speculator reserves",
@@ -2498,6 +2621,23 @@ pub fn format_plan_report(plan: &RuntimePlan, cli_source_flags: &str) -> String 
         ));
     }
     out.push_str(&format!("    concurrency         : {}\n", plan.concurrency));
+    if plan.model.architecture == ModelArchitecture::DeepSeekV4Flash {
+        let session_bytes = plan
+            .model
+            .session_state_bytes_per_lane(plan.context, plan.kv_format);
+        out.push_str(&format!(
+            "    session-state       : {} / lane (SWA rings + compressed KV + indexer)\n",
+            hub::format_bytes(session_bytes),
+        ));
+        if plan.model.disk_backed_weight_bytes > 0 {
+            out.push_str(&format!(
+                "    engram (NVMe)       : {} (external IQ4_NL; excluded from GPU UMA)\n",
+                hub::format_bytes(plan.model.disk_backed_weight_bytes),
+            ));
+        } else {
+            out.push_str("    engram (NVMe)       : none (no PLE shard discovered)\n");
+        }
+    }
     if let Some(pool_bytes) = plan.expert_pool_budget_bytes {
         if plan.expert_identity_full_capacity {
             out.push_str(&format!(
@@ -2628,6 +2768,11 @@ pub fn format_plan_json(plan: &RuntimePlan) -> String {
             "routed_expert_weight_bytes": plan.model.routed_expert_weight_bytes,
             "joint_head_weight_bytes": plan.model.joint_head_weight_bytes,
             "disk_backed_weight_bytes": plan.model.disk_backed_weight_bytes,
+            "engram_nvme_bytes": if plan.model.architecture == ModelArchitecture::DeepSeekV4Flash {
+                Some(plan.model.disk_backed_weight_bytes)
+            } else {
+                None
+            },
             "drafter_weight_bytes": plan.drafter_weight_bytes,
             "total_download_bytes": plan.model.total_download_bytes,
         },
@@ -2642,6 +2787,9 @@ pub fn format_plan_json(plan: &RuntimePlan) -> String {
             "expert_pool_budget_bytes": plan.expert_pool_budget_bytes,
             "expert_identity_full_capacity": plan.expert_identity_full_capacity,
             "kv_bytes_per_token": plan.kv_bytes_per_token,
+            "session_state_bytes": plan
+                .model
+                .session_state_bytes_per_lane(plan.context, plan.kv_format),
             "prefix_cache_budget_bytes": plan.prefix_cache_budget_bytes,
             "estimated_peak_uma_bytes": plan.estimated_peak_uma_bytes,
             "remaining_system_uma_bytes": plan.remaining_system_uma_bytes,
@@ -3420,7 +3568,88 @@ fn build_profile_from_config(
                 asr_per_stream_decoder_bytes,
             })
         }
+        ModelArchitecture::DeepSeekV4Flash => Err(
+            "DeepSeek-V4.1-Flash GGUF checkpoints are inspected directly from GGUF metadata, not config.json"
+                .to_string(),
+        ),
     }
+}
+
+fn is_gguf_file_path(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+}
+
+fn dir_contains_gguf_files(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|entry| is_gguf_file_path(&entry.path()))
+}
+
+/// Format a [`blocks::gguf::GgufError`] with actionable candidate instructions
+/// when multiple GGUF backbone builds coexist in the same directory.
+pub(crate) fn format_gguf_discovery_error(err: &blocks::gguf::GgufError) -> String {
+    match err {
+        blocks::gguf::GgufError::AmbiguousBackbone { dir, candidates } => {
+            let mut msg = format!(
+                "multiple GGUF backbone builds found in '{}':\n",
+                dir.display()
+            );
+            for cand in candidates {
+                msg.push_str(&format!("  - \"{}\"\n", cand.display()));
+            }
+            msg.push_str(
+                "Pass a specific backbone shard with `--model <path-to-shard-1.gguf>` \
+                 (and optionally `--ple <engram.gguf>`).",
+            );
+            msg
+        }
+        other => other.to_string(),
+    }
+}
+
+fn format_gguf_weights_error(
+    model_path: &Path,
+    err: deepseek_v4_flash::DeepSeekV4WeightsError,
+) -> String {
+    match err {
+        deepseek_v4_flash::DeepSeekV4WeightsError::Gguf(ref gguf_err) => {
+            format_gguf_discovery_error(gguf_err)
+        }
+        other => format!("cannot open GGUF model '{}': {other}", model_path.display()),
+    }
+}
+
+/// Infer a concise quantization label (e.g. `IQ1_M`, `IQ2_XXS`, `Q8_0`, or `GGUF`)
+/// from a loaded GGUF shard set without reading any tensor payload bytes.
+pub(crate) fn detect_gguf_quant_label(shards: &blocks::gguf::GgufShardSet) -> String {
+    for name in shards.tensor_names() {
+        if name.contains("ffn_gate_exps")
+            || name.contains("ffn_up_exps")
+            || name.contains("ffn_down_exps")
+        {
+            if let Some(tensor) = shards.tensor(name) {
+                return tensor.info.ggml_type.name().to_ascii_uppercase();
+            }
+        }
+    }
+    for name in shards.tensor_names() {
+        if name == blocks::gguf::PLE_TENSOR_NAME {
+            continue;
+        }
+        if let Some(tensor) = shards.tensor(name) {
+            if tensor.info.ggml_type.is_quantized() {
+                return tensor.info.ggml_type.name().to_ascii_uppercase();
+            }
+        }
+    }
+    "GGUF".to_string()
 }
 
 /// Parsed tensor entry extracted from remote safetensors JSON headers.
@@ -4681,7 +4910,7 @@ fn sum_matching_tensor_bytes(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn mock_host(uma_gib: u64, supports_tensor_ops: bool) -> HostProfile {
@@ -8088,5 +8317,619 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    pub(crate) mod gguf_test_fixtures {
+        use std::fs::File;
+        use std::io::Write;
+        use std::path::{Path, PathBuf};
+
+        pub(crate) const GGML_TYPE_Q8_0: u32 = 8;
+        pub(crate) const GGML_TYPE_IQ2_XXS: u32 = 16;
+        pub(crate) const GGML_TYPE_IQ4_NL: u32 = 20;
+        pub(crate) const GGML_TYPE_IQ1_M: u32 = 29;
+
+        enum KvVal {
+            U16(u16),
+            U32(u32),
+            I32(i32),
+            F32(f32),
+            Bool(bool),
+            Str(String),
+            ArrU32(Vec<u32>),
+            ArrI32(Vec<i32>),
+            ArrU64(Vec<u64>),
+            ArrStr(Vec<String>),
+        }
+
+        struct TensorSpec {
+            name: String,
+            dims: Vec<u64>,
+            ggml_type: u32,
+            byte_len: usize,
+        }
+
+        fn write_str(buf: &mut Vec<u8>, s: &str) {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+
+        fn write_kv(buf: &mut Vec<u8>, key: &str, val: &KvVal) {
+            write_str(buf, key);
+            match val {
+                KvVal::U16(v) => {
+                    buf.extend_from_slice(&2u32.to_le_bytes());
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                KvVal::U32(v) => {
+                    buf.extend_from_slice(&4u32.to_le_bytes());
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                KvVal::I32(v) => {
+                    buf.extend_from_slice(&5u32.to_le_bytes());
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                KvVal::F32(v) => {
+                    buf.extend_from_slice(&6u32.to_le_bytes());
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                KvVal::Bool(v) => {
+                    buf.extend_from_slice(&7u32.to_le_bytes());
+                    buf.push(u8::from(*v));
+                }
+                KvVal::Str(s) => {
+                    buf.extend_from_slice(&8u32.to_le_bytes());
+                    write_str(buf, s);
+                }
+                KvVal::ArrU32(v) => {
+                    buf.extend_from_slice(&9u32.to_le_bytes());
+                    buf.extend_from_slice(&4u32.to_le_bytes());
+                    buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                    for x in v {
+                        buf.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                KvVal::ArrI32(v) => {
+                    buf.extend_from_slice(&9u32.to_le_bytes());
+                    buf.extend_from_slice(&5u32.to_le_bytes());
+                    buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                    for x in v {
+                        buf.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                KvVal::ArrU64(v) => {
+                    buf.extend_from_slice(&9u32.to_le_bytes());
+                    buf.extend_from_slice(&10u32.to_le_bytes());
+                    buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                    for x in v {
+                        buf.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                KvVal::ArrStr(v) => {
+                    buf.extend_from_slice(&9u32.to_le_bytes());
+                    buf.extend_from_slice(&8u32.to_le_bytes());
+                    buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                    for s in v {
+                        write_str(buf, s);
+                    }
+                }
+            }
+        }
+
+        fn write_gguf(path: &Path, kvs: &[(&str, KvVal)], tensors: &[TensorSpec]) {
+            let alignment: usize = 32;
+            let mut header = Vec::new();
+            header.extend_from_slice(b"GGUF");
+            header.extend_from_slice(&3u32.to_le_bytes());
+            header.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+            header.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+            for (k, v) in kvs {
+                write_kv(&mut header, k, v);
+            }
+
+            let mut rel_offset = 0usize;
+            let mut offsets = Vec::with_capacity(tensors.len());
+            for t in tensors {
+                let aligned = rel_offset.div_ceil(alignment) * alignment;
+                offsets.push(aligned);
+                rel_offset = aligned + t.byte_len;
+            }
+
+            for (t, &off) in tensors.iter().zip(offsets.iter()) {
+                write_str(&mut header, &t.name);
+                header.extend_from_slice(&(t.dims.len() as u32).to_le_bytes());
+                for &d in &t.dims {
+                    header.extend_from_slice(&d.to_le_bytes());
+                }
+                header.extend_from_slice(&t.ggml_type.to_le_bytes());
+                header.extend_from_slice(&(off as u64).to_le_bytes());
+            }
+
+            let data_start = header.len().div_ceil(alignment) * alignment;
+            header.resize(data_start, 0);
+
+            let mut file = File::create(path).expect("create synthetic GGUF");
+            file.write_all(&header).expect("write GGUF header");
+            let mut cursor = 0usize;
+            for (t, &off) in tensors.iter().zip(offsets.iter()) {
+                if off > cursor {
+                    file.write_all(&vec![0u8; off - cursor]).unwrap();
+                    cursor = off;
+                }
+                file.write_all(&vec![0u8; t.byte_len]).unwrap();
+                cursor += t.byte_len;
+            }
+            file.flush().unwrap();
+        }
+
+        fn deepseek41_base_kvs(
+            split_no: Option<u16>,
+            split_count: Option<u16>,
+            split_tensors_count: Option<i32>,
+        ) -> Vec<(&'static str, KvVal)> {
+            let vocab = 32usize;
+            let tokens: Vec<String> = (0..vocab).map(|i| format!("tok_{i}")).collect();
+            let token_types = vec![1i32; vocab];
+            let token_map: Vec<i32> = (0..vocab as i32).collect();
+            let small_primes: [u64; 24] = [
+                17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101,
+                103, 107, 109, 113,
+            ];
+            let mut head_offsets = Vec::with_capacity(48);
+            let mut head_vocab_sizes = Vec::with_capacity(48);
+            let mut total_rows = 0u64;
+            for _ in 0..2 {
+                for &p in &small_primes {
+                    head_offsets.push(total_rows);
+                    head_vocab_sizes.push(p);
+                    total_rows += p;
+                }
+            }
+
+            let mut kvs = vec![
+                ("general.architecture", KvVal::Str("deepseek41".to_owned())),
+                ("general.alignment", KvVal::U32(32)),
+            ];
+            if let Some(no) = split_no {
+                kvs.push(("split.no", KvVal::U16(no)));
+            }
+            if let Some(cnt) = split_count {
+                kvs.push(("split.count", KvVal::U16(cnt)));
+            }
+            if let Some(tc) = split_tensors_count {
+                kvs.push(("split.tensors.count", KvVal::I32(tc)));
+            }
+            kvs.extend([
+                ("deepseek41.context_length", KvVal::U32(131_072)),
+                ("deepseek41.embedding_length", KvVal::U32(256)),
+                ("deepseek41.block_count", KvVal::U32(6)),
+                ("deepseek41.feed_forward_length", KvVal::U32(0)),
+                ("deepseek41.attention.head_count", KvVal::U32(8)),
+                ("deepseek41.attention.head_count_kv", KvVal::U32(1)),
+                ("deepseek41.attention.key_length", KvVal::U32(64)),
+                ("deepseek41.attention.value_length", KvVal::U32(64)),
+                (
+                    "deepseek41.attention.layer_norm_rms_epsilon",
+                    KvVal::F32(1e-20),
+                ),
+                ("deepseek41.attention.q_lora_rank", KvVal::U32(256)),
+                ("deepseek41.attention.sliding_window", KvVal::U32(128)),
+                ("deepseek41.attention.output_group_count", KvVal::U32(4)),
+                ("deepseek41.attention.output_lora_rank", KvVal::U32(64)),
+                (
+                    "deepseek41.attention.compress_ratios",
+                    KvVal::ArrU32(vec![0, 0, 2, 2, 1, 1]),
+                ),
+                (
+                    "deepseek41.attention.compress_rope_freq_base",
+                    KvVal::F32(100_000.0),
+                ),
+                (
+                    "deepseek41.attention.kv_source_layers",
+                    KvVal::ArrU32(vec![2, 4]),
+                ),
+                ("deepseek41.attention.indexer.head_count", KvVal::U32(4)),
+                ("deepseek41.attention.indexer.key_length", KvVal::U32(32)),
+                ("deepseek41.attention.indexer.top_k", KvVal::U32(16)),
+                (
+                    "deepseek41.attention.indexer.source_layers",
+                    KvVal::ArrU32(vec![2, 4]),
+                ),
+                (
+                    "deepseek41.attention.indexer.candidate_source_layer",
+                    KvVal::I32(4),
+                ),
+                (
+                    "deepseek41.attention.indexer.candidate_top_k_blocks",
+                    KvVal::U32(8),
+                ),
+                (
+                    "deepseek41.attention.indexer.candidate_block_size",
+                    KvVal::U32(8),
+                ),
+                ("deepseek41.hyper_connection.count", KvVal::U32(4)),
+                (
+                    "deepseek41.hyper_connection.sinkhorn_iterations",
+                    KvVal::U32(20),
+                ),
+                ("deepseek41.hyper_connection.epsilon", KvVal::F32(1e-6)),
+                ("deepseek41.hash_layer_count", KvVal::U32(0)),
+                ("deepseek41.expert_count", KvVal::U32(8)),
+                ("deepseek41.expert_used_count", KvVal::U32(2)),
+                ("deepseek41.expert_feed_forward_length", KvVal::U32(256)),
+                ("deepseek41.expert_shared_count", KvVal::U32(1)),
+                ("deepseek41.expert_gating_func", KvVal::U32(4)),
+                ("deepseek41.expert_weights_norm", KvVal::Bool(true)),
+                ("deepseek41.expert_weights_scale", KvVal::F32(1.5)),
+                ("deepseek41.expert_group_count", KvVal::U32(2)),
+                ("deepseek41.expert_group_used_count", KvVal::U32(1)),
+                ("deepseek41.swiglu_clamp_exp", KvVal::F32(10.0)),
+                ("deepseek41.swiglu_clamp_shexp", KvVal::F32(10.0)),
+                ("deepseek41.rope.dimension_count", KvVal::U32(32)),
+                ("deepseek41.rope.freq_base", KvVal::F32(10_000.0)),
+                (
+                    "deepseek41.rope.scaling.type",
+                    KvVal::Str("yarn".to_owned()),
+                ),
+                ("deepseek41.rope.scaling.factor", KvVal::F32(4.0)),
+                (
+                    "deepseek41.rope.scaling.original_context_length",
+                    KvVal::U32(128),
+                ),
+                ("deepseek41.rope.scaling.finetuned", KvVal::Bool(true)),
+                ("deepseek41.rope.scaling.yarn_ext_factor", KvVal::F32(1.0)),
+                ("deepseek41.rope.scaling.yarn_attn_factor", KvVal::F32(1.0)),
+                ("deepseek41.rope.scaling.yarn_beta_fast", KvVal::F32(32.0)),
+                ("deepseek41.rope.scaling.yarn_beta_slow", KvVal::F32(1.0)),
+                ("deepseek41.ple.layers", KvVal::ArrU32(vec![1, 4])),
+                ("deepseek41.ple.ngram_size", KvVal::U32(4)),
+                ("deepseek41.ple.heads_per_ngram", KvVal::U32(8)),
+                (
+                    "deepseek41.embedding_length_per_layer_input",
+                    KvVal::U32(256),
+                ),
+                (
+                    "deepseek41.ple.layer_multipliers",
+                    KvVal::ArrU64(vec![101, 211, 307, 401, 503, 601, 701, 809]),
+                ),
+                ("deepseek41.ple.head_offsets", KvVal::ArrU64(head_offsets)),
+                (
+                    "deepseek41.ple.head_vocab_sizes",
+                    KvVal::ArrU64(head_vocab_sizes),
+                ),
+                ("deepseek41.engram.pad_token_id", KvVal::U32(0)),
+                ("deepseek41.engram.token_map", KvVal::ArrI32(token_map)),
+                ("tokenizer.ggml.model", KvVal::Str("gpt2".to_owned())),
+                ("tokenizer.ggml.tokens", KvVal::ArrStr(tokens)),
+                ("tokenizer.ggml.merges", KvVal::ArrStr(Vec::new())),
+                ("tokenizer.ggml.token_type", KvVal::ArrI32(token_types)),
+                ("tokenizer.ggml.bos_token_id", KvVal::U32(0)),
+                ("tokenizer.ggml.eos_token_id", KvVal::U32(1)),
+            ]);
+            kvs
+        }
+
+        fn make_tensor(name: &str, dims: &[u64], ggml_type: u32) -> TensorSpec {
+            let ty = blocks::gguf::GgmlType::from_u32(ggml_type).unwrap();
+            let byte_len = ty.tensor_bytes(dims).unwrap() as usize;
+            TensorSpec {
+                name: name.to_owned(),
+                dims: dims.to_vec(),
+                ggml_type,
+                byte_len,
+            }
+        }
+
+        /// Write a single-file synthetic `deepseek41` backbone GGUF shard.
+        pub(crate) fn write_single_backbone(path: &Path, expert_type: u32) -> u64 {
+            let kvs = deepseek41_base_kvs(None, None, None);
+            let tensors = vec![
+                make_tensor("token_embd.weight", &[256, 32], GGML_TYPE_Q8_0),
+                make_tensor("blk.0.ffn_gate_exps.weight", &[256, 256, 8], expert_type),
+            ];
+            let bytes: u64 = tensors.iter().map(|t| t.byte_len as u64).sum();
+            write_gguf(path, &kvs, &tensors);
+            bytes
+        }
+
+        /// Write a 2-shard split synthetic `deepseek41` backbone (`<prefix>-00001-of-00002.gguf`
+        /// and `<prefix>-00002-of-00002.gguf`) and return `(shard1_path, shard2_path, total_backbone_bytes)`.
+        pub(crate) fn write_split_backbone(
+            dir: &Path,
+            prefix: &str,
+            expert_type: u32,
+        ) -> (PathBuf, PathBuf, u64) {
+            std::fs::create_dir_all(dir).unwrap();
+            let shard1_path = dir.join(format!("{prefix}-00001-of-00002.gguf"));
+            let shard2_path = dir.join(format!("{prefix}-00002-of-00002.gguf"));
+            let t1 = vec![make_tensor("token_embd.weight", &[256, 32], GGML_TYPE_Q8_0)];
+            let t2 = vec![make_tensor(
+                "blk.0.ffn_gate_exps.weight",
+                &[256, 256, 8],
+                expert_type,
+            )];
+            let kvs1 = deepseek41_base_kvs(Some(0), Some(2), Some(2));
+            let kvs2 = vec![
+                ("general.architecture", KvVal::Str("deepseek41".to_owned())),
+                ("general.alignment", KvVal::U32(32)),
+                ("split.no", KvVal::U16(1)),
+                ("split.count", KvVal::U16(2)),
+                ("split.tensors.count", KvVal::I32(2)),
+            ];
+            write_gguf(&shard1_path, &kvs1, &t1);
+            write_gguf(&shard2_path, &kvs2, &t2);
+            let total_bytes: u64 = t1.iter().chain(t2.iter()).map(|t| t.byte_len as u64).sum();
+            (shard1_path, shard2_path, total_bytes)
+        }
+
+        /// Write a standalone PLE-only GGUF file containing ONLY `per_layer_token_embd.weight`
+        /// (`IQ4_NL`) with `num_rows` rows (`144` bytes per 256-dim row) and return its exact byte size.
+        pub(crate) fn write_ple_shard(path: &Path, num_rows: u64) -> u64 {
+            let kvs = vec![
+                ("general.architecture", KvVal::Str("deepseek41".to_owned())),
+                ("general.alignment", KvVal::U32(32)),
+            ];
+            let tensor = make_tensor(
+                blocks::gguf::PLE_TENSOR_NAME,
+                &[256, num_rows],
+                GGML_TYPE_IQ4_NL,
+            );
+            let bytes = tensor.byte_len as u64;
+            write_gguf(path, &kvs, &[tensor]);
+            bytes
+        }
+    }
+
+    #[test]
+    fn deepseek_v4_flash_plan_reads_gguf_without_config_json_and_excludes_nvme_engram() {
+        let dir =
+            std::env::temp_dir().join(format!("genie-planner-dsv4-gguf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (shard1, _shard2, expected_backbone_bytes) = gguf_test_fixtures::write_split_backbone(
+            &dir,
+            "DeepSeek-V4.1-IQ1_M",
+            gguf_test_fixtures::GGML_TYPE_IQ1_M,
+        );
+        // Deliberately write a huge 32,768-row (`~4.7 MiB`) external NVMe PLE shard
+        // compared to the tiny backbone so any leakage into GPU UMA is unmistakable.
+        let ple_path = dir.join("Engram-IQ4_NL.gguf");
+        let expected_engram_bytes = gguf_test_fixtures::write_ple_shard(&ple_path, 32_768);
+        assert!(
+            expected_engram_bytes > expected_backbone_bytes * 10,
+            "PLE shard must dwarf backbone in fixture"
+        );
+        assert!(!dir.join("config.json").exists());
+
+        // Inspect directly via shard-1 `.gguf` (auto-discovers shard-2 + sibling PLE).
+        let profile = ModelProfile::from_local_path(&shard1, &[])
+            .expect("planner reads GGUF directly without config.json");
+        assert_eq!(profile.architecture, ModelArchitecture::DeepSeekV4Flash);
+        assert_eq!(profile.quant_label, "IQ1_M");
+        assert_eq!(profile.resident_weight_bytes, expected_backbone_bytes);
+        assert_eq!(profile.disk_backed_weight_bytes, expected_engram_bytes);
+        assert_eq!(profile.disk_backed_label, Some("Engram (NVMe IQ4_NL)"));
+
+        // Verify parity against `DeepSeekV4FlashConfig` helpers.
+        let shards = deepseek_v4_flash::DeepSeekV4FlashWeights::open_shard_set(&shard1, &[])
+            .expect("open shard set");
+        let cfg = deepseek_v4_flash::DeepSeekV4FlashConfig::from_shard_set(&shards)
+            .expect("parse deepseek41 config");
+        assert_eq!(
+            profile.resident_weight_bytes,
+            deepseek_v4_flash::DeepSeekV4FlashConfig::backbone_weight_bytes(&shards)
+        );
+        assert_eq!(
+            profile.disk_backed_weight_bytes,
+            deepseek_v4_flash::DeepSeekV4FlashConfig::engram_nvme_bytes(&shards)
+        );
+
+        let host = mock_host(64, false);
+        let plan = plan_runtime(&host, &profile, &PlannerConstraints::default());
+        assert_eq!(
+            plan.effective_weight_bytes, expected_backbone_bytes,
+            "GPU UMA weight budget MUST exclude external NVMe per_layer_token_embd.weight bytes"
+        );
+        let expected_session_bytes =
+            cfg.session_state_bytes(plan.context, deepseek_v4_flash::DEFAULT_SWA_CHUNK_HEADROOM);
+        assert_eq!(
+            profile.session_state_bytes_per_lane(plan.context, plan.kv_format),
+            expected_session_bytes
+        );
+
+        let report = format_plan_report(&plan, &format!("--model {}", shard1.display()));
+        assert!(report.contains("deepseek41"), "report:\n{report}");
+        assert!(report.contains("IQ1_M"), "report:\n{report}");
+        assert!(report.contains("session-state"), "report:\n{report}");
+        assert!(report.contains("engram (NVMe)"), "report:\n{report}");
+        assert!(
+            report.contains("excluded from GPU UMA"),
+            "report:\n{report}"
+        );
+
+        let json_val: Value = serde_json::from_str(&format_plan_json(&plan)).unwrap();
+        assert_eq!(
+            json_val["model"]["resident_weight_bytes"].as_u64(),
+            Some(expected_backbone_bytes)
+        );
+        assert_eq!(
+            json_val["model"]["engram_nvme_bytes"].as_u64(),
+            Some(expected_engram_bytes)
+        );
+        assert_eq!(
+            json_val["recommended"]["session_state_bytes"].as_u64(),
+            Some(expected_session_bytes)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deepseek_v4_flash_plan_parent_root_ple_and_explicit_override() {
+        let root = std::env::temp_dir().join(format!(
+            "genie-planner-dsv4-parent-ple-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let build_dir = root.join("IQ1_M");
+        let custom_dir = root.join("custom");
+        std::fs::create_dir_all(&build_dir).unwrap();
+        std::fs::create_dir_all(&custom_dir).unwrap();
+
+        let (shard1, _shard2, backbone_bytes) = gguf_test_fixtures::write_split_backbone(
+            &build_dir,
+            "DeepSeek-V4.1-IQ1_M",
+            gguf_test_fixtures::GGML_TYPE_IQ1_M,
+        );
+        let parent_ple = root.join("Engram-IQ4_NL.gguf");
+        let parent_ple_bytes = gguf_test_fixtures::write_ple_shard(&parent_ple, 4_096);
+        let override_ple = custom_dir.join("Custom-Engram-IQ4_NL.gguf");
+        let override_ple_bytes = gguf_test_fixtures::write_ple_shard(&override_ple, 8_192);
+
+        // Directory auto-resolve finds parent-root PLE shard.
+        let auto_profile = ModelProfile::from_local_path(&build_dir, &[])
+            .expect("single-build dir auto-resolves backbone + parent PLE");
+        assert_eq!(auto_profile.resident_weight_bytes, backbone_bytes);
+        assert_eq!(auto_profile.disk_backed_weight_bytes, parent_ple_bytes);
+
+        // Explicit `--ple` / `--gguf-shard` overrides parent-root PLE auto-discovery.
+        let override_profile = ModelProfile::from_local_path(&shard1, &[override_ple])
+            .expect("explicit extra_gguf_shards overrides auto-discovered PLE");
+        assert_eq!(override_profile.resident_weight_bytes, backbone_bytes);
+        assert_eq!(
+            override_profile.disk_backed_weight_bytes,
+            override_ple_bytes
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deepseek_v4_flash_plan_multi_build_dir_fails_fast_with_candidate_list() {
+        let dir = std::env::temp_dir().join(format!(
+            "genie-planner-dsv4-ambiguous-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let iq1 = dir.join("DeepSeek-V4.1-IQ1_M.gguf");
+        let iq2 = dir.join("DeepSeek-V4.1-IQ2_XXS.gguf");
+        gguf_test_fixtures::write_single_backbone(&iq1, gguf_test_fixtures::GGML_TYPE_IQ1_M);
+        gguf_test_fixtures::write_single_backbone(&iq2, gguf_test_fixtures::GGML_TYPE_IQ2_XXS);
+
+        let err = ModelProfile::from_local_path(&dir, &[])
+            .expect_err("multi-build GGUF dir must fail fast");
+        assert!(err.contains("multiple GGUF backbone builds"), "err: {err}");
+        assert!(err.contains("DeepSeek-V4.1-IQ1_M.gguf"), "err: {err}");
+        assert!(err.contains("DeepSeek-V4.1-IQ2_XXS.gguf"), "err: {err}");
+        assert!(err.contains("--model"), "err: {err}");
+
+        // Selecting one explicit shard succeeds cleanly.
+        let selected = ModelProfile::from_local_path(&iq2, &[])
+            .expect("explicit shard-1 bypasses directory ambiguity");
+        assert_eq!(selected.quant_label, "IQ2_XXS");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deepseek_v4_flash_plan_streams_moe_slot_pool_on_64gib_host() {
+        // Synthetic 40-layer DeepSeek-V4.1-Flash IQ1_M profile matching production geometry:
+        // ~7.5 GiB dense trunk + ~105.2 GiB routed experts (40L x 384E x ~7.2 MiB) + 103 GiB NVMe Engram.
+        let bytes_per_expert = 7_549_744usize;
+        let num_layers = 40usize;
+        let num_experts = 384usize;
+        let top_k = 6usize;
+        let layer_specs: Vec<LayerExpertSpec> = (0..num_layers)
+            .map(|_| LayerExpertSpec {
+                num_experts,
+                top_k,
+                bytes_per_expert,
+                visit_weight: 1,
+            })
+            .collect();
+        let non_expert_bytes = 7_500_000_000u64;
+        let routed_expert_bytes = (num_layers * num_experts * bytes_per_expert) as u64;
+        let profile = ModelProfile {
+            source_label: "DeepSeek-V4.1-Flash-1214-IQ1_M".to_string(),
+            is_remote: false,
+            kind: ModelKind::Generation,
+            architecture: ModelArchitecture::DeepSeekV4Flash,
+            quant_label: "IQ1_M".to_string(),
+            max_position_embeddings: 131_072,
+            full_attention_layers: 4,
+            kv_heads: 1,
+            head_dim: 512,
+            fixed_kv_bytes_per_token: Some(4_608),
+            gdn_layers: 1,
+            gdn_conv_bytes_per_layer: 0,
+            gdn_state_bytes_per_layer_bf16: 64 * 1024 * 1024,
+            gdn_state_bytes_per_layer_int8: 64 * 1024 * 1024,
+            self_spec_staging_bytes_per_lane: 0,
+            resident_weight_bytes: non_expert_bytes + routed_expert_bytes,
+            joint_head_weight_bytes: 0,
+            disk_backed_weight_bytes: 110_600_000_000,
+            disk_backed_label: Some("Engram (NVMe IQ4_NL)"),
+            non_expert_weight_bytes: Some(non_expert_bytes),
+            routed_expert_weight_bytes: Some(routed_expert_bytes),
+            moe_layer_specs: layer_specs,
+            moe_shared_staging_bytes: 0,
+            bundled_speculator_bytes: 0,
+            bundled_speculator_label: None,
+            total_download_bytes: non_expert_bytes + routed_expert_bytes + 110_600_000_000,
+            asr_per_chunk_workspace_bytes: 0,
+            asr_per_stream_decoder_bytes: 0,
+        };
+
+        // 1. On 64 GiB M5 Max, Auto plans Streamed `MoeSlotPool` fitting cleanly inside safe UMA!
+        let host_64 = mock_host(64, true);
+        let plan_64 = plan_runtime(&host_64, &profile, &PlannerConstraints::default());
+        assert!(
+            plan_64.warning.is_none(),
+            "64 GiB streamed plan must fit without UMA warning, got: {:?}",
+            plan_64.warning
+        );
+        assert!(
+            plan_64.effective_weight_bytes < host_64.safe_budget_bytes(),
+            "64 GiB effective weights ({}) must stay under safe UMA ({})",
+            plan_64.effective_weight_bytes,
+            host_64.safe_budget_bytes()
+        );
+        assert!(
+            plan_64.expert_streaming_expected && plan_64.expert_pool_budget_bytes.is_some(),
+            "64 GiB plan must enable MoeSlotPool streamed expert residency"
+        );
+
+        // 2. Under ForceResident (--no-expert-streaming) on 64 GiB, planner warns about UMA overflow.
+        let plan_64_forced = plan_runtime(
+            &host_64,
+            &profile,
+            &PlannerConstraints {
+                expert_residency: ExpertResidencyPolicy::ForceResident,
+                ..PlannerConstraints::default()
+            },
+        );
+        assert!(
+            plan_64_forced.warning.is_some(),
+            "64 GiB ForceResident must warn about exceeding UMA"
+        );
+
+        // 3. On 192 GiB M2 Ultra, ForceResident fits cleanly with zero warning!
+        let host_192 = mock_host(192, false);
+        let plan_192 = plan_runtime(
+            &host_192,
+            &profile,
+            &PlannerConstraints {
+                expert_residency: ExpertResidencyPolicy::ForceResident,
+                ..PlannerConstraints::default()
+            },
+        );
+        assert!(
+            plan_192.warning.is_none(),
+            "192 GiB M2 Ultra must fit DeepSeek-V4.1-Flash without warning: {:?}",
+            plan_192.warning
+        );
     }
 }

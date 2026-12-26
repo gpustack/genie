@@ -933,3 +933,717 @@ kernel void dsa_idx_compact_kv_ivg_f16(
         }
     }
 }
+
+// ============================================================================
+// 7. Zero-CPU-Sync Two-Level Direct GPU DSA Indexer (No Hadamard)
+// ============================================================================
+
+struct DsaTwoLevelScoreParams {
+    uint tokens;
+    uint num_heads;
+    uint key_dim;
+    uint p0;
+    uint compress_ratio;
+    uint n_comp;
+    uint ik_row_stride;
+    uint ik_col_offset;
+    uint score_stride;
+    uint flags; // bit 0: use_positions buffer
+    uint pad0;
+    uint pad1;
+};
+
+struct DsaTwoLevelBlockTopkParams {
+    uint tokens;
+    uint p0;
+    uint compress_ratio;
+    uint n_comp;
+    uint score_stride;
+    uint block_size;
+    uint top_k_blocks;
+    uint block_score_stride;
+    uint cand_blocks_stride;
+    uint flags; // bit 0: use_positions buffer, bit 1: apply cand_pin (+1e30f)
+    float cand_pin_value;
+    uint pad0;
+};
+
+struct DsaTwoLevelFineTopkParams {
+    uint tokens;
+    uint p0;
+    uint compress_ratio;
+    uint n_comp;
+    uint score_stride;
+    uint top_k;
+    uint sel_stride;
+    uint flags; // bit 0: use_positions buffer
+};
+
+struct DsaTwoLevelScoreCandParams {
+    uint tokens;
+    uint num_heads;
+    uint key_dim;
+    uint p0;
+    uint compress_ratio;
+    uint n_comp;
+    uint ik_row_stride;
+    uint ik_col_offset;
+    uint block_size;
+    uint max_cand_blocks;
+    uint cand_blocks_stride;
+    uint cand_stride;
+    uint flags; // bit 0: use_positions buffer
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+struct DsaTwoLevelSelectCandParams {
+    uint tokens;
+    uint block_size;
+    uint cand_stride;
+    uint top_k;
+    uint sel_stride;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+DSA_INLINE uint dsa_visible_comp_count(
+    uint t,
+    uint p0,
+    uint compress_ratio,
+    uint n_comp,
+    uint flags,
+    device const int* positions
+) {
+    const int pos_i = ((flags & 1u) != 0u) ? positions[t] : int(p0 + t);
+    const uint pos_q = uint(max(pos_i, 0));
+    const uint n_vis = (compress_ratio > 0u) ? ((pos_q + 1u) / compress_ratio) : 0u;
+    return min(n_vis, n_comp);
+}
+
+template <typename KT>
+DSA_INLINE float dsa_twolevel_dot_heads_sg(
+    device const float* iq_tok,
+    device const float* iw_tok,
+    device const KT* ik_row,
+    uint num_heads,
+    uint key_dim,
+    uint lane
+) {
+    float acc = 0.0f;
+    if (key_dim == 128u) {
+        const uint d0 = lane << 2u;
+        const float4 k4 = float4(
+            float(ik_row[d0 + 0u]),
+            float(ik_row[d0 + 1u]),
+            float(ik_row[d0 + 2u]),
+            float(ik_row[d0 + 3u])
+        );
+        for (uint h = 0u; h < num_heads; ++h) {
+            device const float* qh = iq_tok + ulong(h) * 128ul + ulong(d0);
+            const float4 q4 = float4(qh[0], qh[1], qh[2], qh[3]);
+            const float d = simd_sum(dot(q4, k4));
+            acc = fma(max(d, 0.0f), iw_tok[h], acc);
+        }
+    } else {
+        for (uint h = 0u; h < num_heads; ++h) {
+            device const float* qh = iq_tok + ulong(h) * ulong(key_dim);
+            float partial = 0.0f;
+            for (uint d = lane; d < key_dim; d += 32u) {
+                partial = fma(qh[d], float(ik_row[d]), partial);
+            }
+            const float d = simd_sum(partial);
+            acc = fma(max(d, 0.0f), iw_tok[h], acc);
+        }
+    }
+    return acc;
+}
+
+template <typename KT>
+DSA_INLINE void dsa_twolevel_score_impl(
+    device const float* iq,
+    device const float* iw,
+    device const KT* ik,
+    device const int* positions,
+    device float* scores_out,
+    constant DsaTwoLevelScoreParams& p,
+    uint2 tgp,
+    uint sg,
+    uint lane
+) {
+    const uint j = tgp.x * 4u + sg;
+    const uint t = tgp.y;
+    if (t >= p.tokens || j >= p.n_comp) {
+        return;
+    }
+    const uint n_vis = dsa_visible_comp_count(t, p.p0, p.compress_ratio, p.n_comp, p.flags, positions);
+    if (j >= n_vis) {
+        if (lane == 0u) {
+            scores_out[ulong(t) * ulong(p.score_stride) + ulong(j)] = -INFINITY;
+        }
+        return;
+    }
+    device const float* iq_tok = iq + ulong(t) * ulong(p.num_heads) * ulong(p.key_dim);
+    device const float* iw_tok = iw + ulong(t) * ulong(p.num_heads);
+    device const KT* ik_row = ik + ulong(j) * ulong(p.ik_row_stride) + ulong(p.ik_col_offset);
+    const float sc = dsa_twolevel_dot_heads_sg<KT>(iq_tok, iw_tok, ik_row, p.num_heads, p.key_dim, lane);
+    if (lane == 0u) {
+        scores_out[ulong(t) * ulong(p.score_stride) + ulong(j)] = sc;
+    }
+}
+
+kernel void dsa_twolevel_score_f16k_f32(
+    device const float* iq [[buffer(0)]],
+    device const float* iw [[buffer(1)]],
+    device const half* ik [[buffer(2)]],
+    device const int* positions [[buffer(3)]],
+    device float* scores_out [[buffer(4)]],
+    constant DsaTwoLevelScoreParams& p [[buffer(5)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    dsa_twolevel_score_impl<half>(iq, iw, ik, positions, scores_out, p, tgp, sg, lane);
+}
+
+kernel void dsa_twolevel_score_f32k_f32(
+    device const float* iq [[buffer(0)]],
+    device const float* iw [[buffer(1)]],
+    device const float* ik [[buffer(2)]],
+    device const int* positions [[buffer(3)]],
+    device float* scores_out [[buffer(4)]],
+    constant DsaTwoLevelScoreParams& p [[buffer(5)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    dsa_twolevel_score_impl<float>(iq, iw, ik, positions, scores_out, p, tgp, sg, lane);
+}
+
+// Shared 4-pass 8-bit radix top-K over contiguous valid indices [0, n_items)
+// with `-ffast-math`-safe `-0.0f -> +0.0f` bit canonicalization and
+// deterministic lower-index tie-breaking, emitting strictly ascending indices.
+DSA_INLINE void dsa_radix_topk_contiguous_i32(
+    device const float* sc,
+    uint n_items,
+    uint top_k,
+    device int* out_indices,
+    device int* out_count,
+    uint tid,
+    threadgroup atomic_uint* hist,
+    threadgroup int* red_a,
+    threadgroup int* red_b,
+    threadgroup uint* s_byte,
+    threadgroup int* s_above
+) {
+    if (n_items == 0u) {
+        if (tid == 0u) {
+            *out_count = 0;
+        }
+        return;
+    }
+    if (n_items <= top_k) {
+        for (uint i = tid; i < n_items; i += 256u) {
+            out_indices[i] = int(i);
+        }
+        if (tid == 0u) {
+            *out_count = int(n_items);
+        }
+        return;
+    }
+
+    uint kc[8];
+    const bool cached = (n_items <= 2048u);
+    if (cached) {
+        #pragma unroll
+        for (uint r = 0u; r < 8u; ++r) {
+            const uint i = tid + r * 256u;
+            kc[r] = (i < n_items) ? dsa_f2key(sc[i]) : 0u;
+        }
+    }
+
+    uint prefix = 0u;
+    int rem = int(top_k);
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+
+    for (uint pass = 0u; pass < 4u; ++pass) {
+        const uint shift = (3u - pass) * 8u;
+        const uint mask = (pass == 0u) ? 0u : (~0u << (shift + 8u));
+        atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (cached) {
+            #pragma unroll
+            for (uint r = 0u; r < 8u; ++r) {
+                const uint i = tid + r * 256u;
+                if (i < n_items) {
+                    const uint k = kc[r];
+                    if (pass == 0u || (k & mask) == prefix) {
+                        atomic_fetch_add_explicit(&hist[(k >> shift) & 255u], 1u, memory_order_relaxed);
+                    }
+                }
+            }
+        } else {
+            for (uint i = tid; i < n_items; i += 256u) {
+                const uint k = dsa_f2key(sc[i]);
+                if (pass == 0u || (k & mask) == prefix) {
+                    atomic_fetch_add_explicit(&hist[(k >> shift) & 255u], 1u, memory_order_relaxed);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint c0 = atomic_load_explicit(&hist[255u - tid], memory_order_relaxed);
+        const uint sg_inc = simd_prefix_inclusive_sum(c0);
+        if (lane == 31u) {
+            red_a[sg] = int(sg_inc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint base = 0u;
+        for (uint w = 0u; w < sg; ++w) {
+            base += uint(red_a[w]);
+        }
+        const uint cum = base + sg_inc;
+        const uint prev = cum - c0;
+        if (prev < uint(rem) && cum >= uint(rem)) {
+            *s_byte = 255u - tid;
+            *s_above = int(prev);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        prefix |= ((*s_byte) << shift);
+        rem -= (*s_above);
+    }
+
+    const uint thr = prefix;
+    const int n_eq_need = rem;
+
+    const uint per = (n_items + 255u) / 256u;
+    const uint i0 = tid * per;
+    const uint i1 = min(n_items, i0 + per);
+
+    int cnt_eq = 0;
+    for (uint i = i0; i < i1; ++i) {
+        cnt_eq += (dsa_f2key(sc[i]) == thr) ? 1 : 0;
+    }
+    const int ex_eq = simd_prefix_exclusive_sum(cnt_eq);
+    if (lane == 31u) {
+        red_a[sg] = ex_eq + cnt_eq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int base_eq = 0;
+    for (uint w = 0u; w < sg; ++w) {
+        base_eq += red_a[w];
+    }
+    const int eq_rank_0 = base_eq + ex_eq;
+
+    int eq_rank = eq_rank_0;
+    int cnt_sel = 0;
+    for (uint i = i0; i < i1; ++i) {
+        const uint k = dsa_f2key(sc[i]);
+        if (k > thr) {
+            ++cnt_sel;
+        } else if (k == thr) {
+            if (eq_rank < n_eq_need) {
+                ++cnt_sel;
+            }
+            ++eq_rank;
+        }
+    }
+
+    const int ex_sel = simd_prefix_exclusive_sum(cnt_sel);
+    if (lane == 31u) {
+        red_b[sg] = ex_sel + cnt_sel;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int base_sel = 0;
+    for (uint w = 0u; w < sg; ++w) {
+        base_sel += red_b[w];
+    }
+    int out_pos = base_sel + ex_sel;
+    eq_rank = eq_rank_0;
+    for (uint i = i0; i < i1; ++i) {
+        const uint k = dsa_f2key(sc[i]);
+        bool take = false;
+        if (k > thr) {
+            take = true;
+        } else if (k == thr) {
+            if (eq_rank < n_eq_need) {
+                take = true;
+            }
+            ++eq_rank;
+        }
+        if (take) {
+            out_indices[out_pos] = int(i);
+            ++out_pos;
+        }
+    }
+    if (tid == 0u) {
+        *out_count = int(top_k);
+    }
+}
+
+kernel void dsa_twolevel_block_topk_i32(
+    device const float* scores [[buffer(0)]],
+    device const int* positions [[buffer(1)]],
+    device float* block_scores [[buffer(2)]],
+    device int* cand_blocks [[buffer(3)]],
+    device int* cand_counts [[buffer(4)]],
+    constant DsaTwoLevelBlockTopkParams& p [[buffer(5)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (t >= p.tokens) {
+        return;
+    }
+    threadgroup atomic_uint hist[256];
+    threadgroup int red_a[8];
+    threadgroup int red_b[8];
+    threadgroup uint s_byte;
+    threadgroup int s_above;
+
+    const uint n_vis = dsa_visible_comp_count(t, p.p0, p.compress_ratio, p.n_comp, p.flags, positions);
+    const uint n_vis_blk = (n_vis + p.block_size - 1u) / p.block_size;
+    const uint pin_blk = (n_vis > 0u) ? ((n_vis - 1u) / p.block_size) : 0u;
+    const bool apply_pin = ((p.flags & 2u) != 0u) && (n_vis > 0u);
+
+    device const float* sc = scores + ulong(t) * ulong(p.score_stride);
+    device float* bsc = block_scores + ulong(t) * ulong(p.block_score_stride);
+
+    for (uint b = tid; b < n_vis_blk; b += 256u) {
+        const uint j0 = b * p.block_size;
+        const uint j1 = min(n_vis, j0 + p.block_size);
+        float bmax = -INFINITY;
+        for (uint j = j0; j < j1; ++j) {
+            bmax = max(bmax, sc[j]);
+        }
+        if (apply_pin && b == pin_blk) {
+            bmax += p.cand_pin_value;
+        }
+        bsc[b] = bmax;
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    device int* cb_out = cand_blocks + ulong(t) * ulong(p.cand_blocks_stride);
+    dsa_radix_topk_contiguous_i32(
+        bsc, n_vis_blk, p.top_k_blocks, cb_out, &cand_counts[t], tid,
+        hist, red_a, red_b, &s_byte, &s_above
+    );
+}
+
+kernel void dsa_twolevel_fine_topk_i32(
+    device const float* scores [[buffer(0)]],
+    device const int* positions [[buffer(1)]],
+    device int* sel_indices [[buffer(2)]],
+    device int* sel_counts [[buffer(3)]],
+    constant DsaTwoLevelFineTopkParams& p [[buffer(4)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (t >= p.tokens) {
+        return;
+    }
+    threadgroup atomic_uint hist[256];
+    threadgroup int red_a[8];
+    threadgroup int red_b[8];
+    threadgroup uint s_byte;
+    threadgroup int s_above;
+
+    const uint n_vis = dsa_visible_comp_count(t, p.p0, p.compress_ratio, p.n_comp, p.flags, positions);
+    device const float* sc = scores + ulong(t) * ulong(p.score_stride);
+    device int* out_idx = sel_indices + ulong(t) * ulong(p.sel_stride);
+
+    dsa_radix_topk_contiguous_i32(
+        sc, n_vis, p.top_k, out_idx, &sel_counts[t], tid,
+        hist, red_a, red_b, &s_byte, &s_above
+    );
+}
+
+template <typename KT>
+DSA_INLINE void dsa_twolevel_score_candidates_impl(
+    device const float* iq,
+    device const float* iw,
+    device const KT* ik,
+    device const int* cand_blocks,
+    device const int* cand_counts,
+    device const int* positions,
+    device float* cand_scores,
+    device int* cand_tok_ids,
+    constant DsaTwoLevelScoreCandParams& p,
+    uint2 tgp,
+    uint sg,
+    uint lane
+) {
+    const uint ci = tgp.x * 4u + sg;
+    const uint t = tgp.y;
+    const uint max_cand_tokens = p.max_cand_blocks * p.block_size;
+    if (t >= p.tokens || ci >= max_cand_tokens) {
+        return;
+    }
+    const uint n_cb = uint(max(cand_counts[t], 0));
+    const uint cb = ci / p.block_size;
+    const uint u = ci % p.block_size;
+    const ulong dst_off = ulong(t) * ulong(p.cand_stride) + ulong(ci);
+    if (cb >= n_cb) {
+        if (lane == 0u) {
+            cand_scores[dst_off] = -INFINITY;
+            cand_tok_ids[dst_off] = -1;
+        }
+        return;
+    }
+    const uint n_vis = dsa_visible_comp_count(t, p.p0, p.compress_ratio, p.n_comp, p.flags, positions);
+    const int blk_id = cand_blocks[ulong(t) * ulong(p.cand_blocks_stride) + ulong(cb)];
+    if (blk_id < 0) {
+        if (lane == 0u) {
+            cand_scores[dst_off] = -INFINITY;
+            cand_tok_ids[dst_off] = -1;
+        }
+        return;
+    }
+    const uint tok_j = uint(blk_id) * p.block_size + u;
+    if (tok_j >= n_vis) {
+        if (lane == 0u) {
+            cand_scores[dst_off] = -INFINITY;
+            cand_tok_ids[dst_off] = -1;
+        }
+        return;
+    }
+    device const float* iq_tok = iq + ulong(t) * ulong(p.num_heads) * ulong(p.key_dim);
+    device const float* iw_tok = iw + ulong(t) * ulong(p.num_heads);
+    device const KT* ik_row = ik + ulong(tok_j) * ulong(p.ik_row_stride) + ulong(p.ik_col_offset);
+    const float sc = dsa_twolevel_dot_heads_sg<KT>(iq_tok, iw_tok, ik_row, p.num_heads, p.key_dim, lane);
+    if (lane == 0u) {
+        cand_scores[dst_off] = sc;
+        cand_tok_ids[dst_off] = int(tok_j);
+    }
+}
+
+kernel void dsa_twolevel_score_candidates_f16k_f32(
+    device const float* iq [[buffer(0)]],
+    device const float* iw [[buffer(1)]],
+    device const half* ik [[buffer(2)]],
+    device const int* cand_blocks [[buffer(3)]],
+    device const int* cand_counts [[buffer(4)]],
+    device const int* positions [[buffer(5)]],
+    device float* cand_scores [[buffer(6)]],
+    device int* cand_tok_ids [[buffer(7)]],
+    constant DsaTwoLevelScoreCandParams& p [[buffer(8)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    dsa_twolevel_score_candidates_impl<half>(
+        iq, iw, ik, cand_blocks, cand_counts, positions, cand_scores, cand_tok_ids, p, tgp, sg, lane
+    );
+}
+
+kernel void dsa_twolevel_score_candidates_f32k_f32(
+    device const float* iq [[buffer(0)]],
+    device const float* iw [[buffer(1)]],
+    device const float* ik [[buffer(2)]],
+    device const int* cand_blocks [[buffer(3)]],
+    device const int* cand_counts [[buffer(4)]],
+    device const int* positions [[buffer(5)]],
+    device float* cand_scores [[buffer(6)]],
+    device int* cand_tok_ids [[buffer(7)]],
+    constant DsaTwoLevelScoreCandParams& p [[buffer(8)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    dsa_twolevel_score_candidates_impl<float>(
+        iq, iw, ik, cand_blocks, cand_counts, positions, cand_scores, cand_tok_ids, p, tgp, sg, lane
+    );
+}
+
+kernel void dsa_twolevel_select_candidates_i32(
+    device const float* cand_scores [[buffer(0)]],
+    device const int* cand_tok_ids [[buffer(1)]],
+    device const int* cand_counts [[buffer(2)]],
+    device int* sel_indices [[buffer(3)]],
+    device int* sel_counts [[buffer(4)]],
+    constant DsaTwoLevelSelectCandParams& p [[buffer(5)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (t >= p.tokens) {
+        return;
+    }
+    threadgroup atomic_uint hist[256];
+    threadgroup int red_a[8];
+    threadgroup int red_b[8];
+    threadgroup uint s_byte;
+    threadgroup int s_above;
+
+    const uint n_cb = uint(max(cand_counts[t], 0));
+    const uint n_slots = min(n_cb * p.block_size, p.cand_stride);
+    device const float* sc = cand_scores + ulong(t) * ulong(p.cand_stride);
+    device const int* tids = cand_tok_ids + ulong(t) * ulong(p.cand_stride);
+    device int* out_idx = sel_indices + ulong(t) * ulong(p.sel_stride);
+
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint per = (n_slots + 255u) / 256u;
+    const uint i0 = tid * per;
+    const uint i1 = min(n_slots, i0 + per);
+
+    int cnt_valid = 0;
+    for (uint i = i0; i < i1; ++i) {
+        cnt_valid += (tids[i] >= 0) ? 1 : 0;
+    }
+    const int ex_valid = simd_prefix_exclusive_sum(cnt_valid);
+    if (lane == 31u) {
+        red_a[sg] = ex_valid + cnt_valid;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int base_valid = 0;
+    int total_valid = 0;
+    for (uint w = 0u; w < 8u; ++w) {
+        if (w < sg) {
+            base_valid += red_a[w];
+        }
+        total_valid += red_a[w];
+    }
+
+    if (total_valid == 0) {
+        if (tid == 0u) {
+            sel_counts[t] = 0;
+        }
+        return;
+    }
+
+    if (uint(total_valid) <= p.top_k) {
+        int out_pos = base_valid + ex_valid;
+        for (uint i = i0; i < i1; ++i) {
+            if (tids[i] >= 0) {
+                out_idx[out_pos] = tids[i];
+                ++out_pos;
+            }
+        }
+        if (tid == 0u) {
+            sel_counts[t] = total_valid;
+        }
+        return;
+    }
+
+    uint prefix = 0u;
+    int rem = int(p.top_k);
+    for (uint pass = 0u; pass < 4u; ++pass) {
+        const uint shift = (3u - pass) * 8u;
+        const uint mask = (pass == 0u) ? 0u : (~0u << (shift + 8u));
+        atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint i = tid; i < n_slots; i += 256u) {
+            if (tids[i] >= 0) {
+                const uint k = dsa_f2key(sc[i]);
+                if (pass == 0u || (k & mask) == prefix) {
+                    atomic_fetch_add_explicit(&hist[(k >> shift) & 255u], 1u, memory_order_relaxed);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint c0 = atomic_load_explicit(&hist[255u - tid], memory_order_relaxed);
+        const uint sg_inc = simd_prefix_inclusive_sum(c0);
+        if (lane == 31u) {
+            red_a[sg] = int(sg_inc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint base = 0u;
+        for (uint w = 0u; w < sg; ++w) {
+            base += uint(red_a[w]);
+        }
+        const uint cum = base + sg_inc;
+        const uint prev = cum - c0;
+        if (prev < uint(rem) && cum >= uint(rem)) {
+            s_byte = 255u - tid;
+            s_above = int(prev);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        prefix |= (s_byte << shift);
+        rem -= s_above;
+    }
+
+    const uint thr = prefix;
+    const int n_eq_need = rem;
+
+    int cnt_eq = 0;
+    for (uint i = i0; i < i1; ++i) {
+        if (tids[i] >= 0 && dsa_f2key(sc[i]) == thr) {
+            ++cnt_eq;
+        }
+    }
+    const int ex_eq = simd_prefix_exclusive_sum(cnt_eq);
+    if (lane == 31u) {
+        red_a[sg] = ex_eq + cnt_eq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int base_eq = 0;
+    for (uint w = 0u; w < sg; ++w) {
+        base_eq += red_a[w];
+    }
+    const int eq_rank_0 = base_eq + ex_eq;
+
+    int eq_rank = eq_rank_0;
+    int cnt_sel = 0;
+    for (uint i = i0; i < i1; ++i) {
+        if (tids[i] < 0) {
+            continue;
+        }
+        const uint k = dsa_f2key(sc[i]);
+        if (k > thr) {
+            ++cnt_sel;
+        } else if (k == thr) {
+            if (eq_rank < n_eq_need) {
+                ++cnt_sel;
+            }
+            ++eq_rank;
+        }
+    }
+
+    const int ex_sel = simd_prefix_exclusive_sum(cnt_sel);
+    if (lane == 31u) {
+        red_b[sg] = ex_sel + cnt_sel;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int base_sel = 0;
+    for (uint w = 0u; w < sg; ++w) {
+        base_sel += red_b[w];
+    }
+    int out_pos = base_sel + ex_sel;
+    eq_rank = eq_rank_0;
+    for (uint i = i0; i < i1; ++i) {
+        if (tids[i] < 0) {
+            continue;
+        }
+        const uint k = dsa_f2key(sc[i]);
+        bool take = false;
+        if (k > thr) {
+            take = true;
+        } else if (k == thr) {
+            if (eq_rank < n_eq_need) {
+                take = true;
+            }
+            ++eq_rank;
+        }
+        if (take) {
+            out_idx[out_pos] = tids[i];
+            ++out_pos;
+        }
+    }
+    if (tid == 0u) {
+        sel_counts[t] = int(p.top_k);
+    }
+}

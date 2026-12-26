@@ -374,6 +374,67 @@ impl<'a> ContinuousIntake<'a> {
     }
 }
 
+/// Detected resident model family for a local checkpoint path (directory or
+/// GGUF shard file).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModelFamily {
+    /// Qwen3.5 / default ChatML dense backbone.
+    Qwen3_5,
+    /// Qwen4 sparse MoE (`qwen4_moe`).
+    Qwen4,
+    /// Hy4-flash (`hy_v4_flash`).
+    Hy4Flash,
+    /// MiniCPM5 (`minicpm5`).
+    MiniCpm5,
+    /// Clover self-speculative sparse MoE (`clover_moe`).
+    Clover,
+    /// MuseGlimmer (`muse_glimmer`).
+    MuseGlimmer,
+    /// DeepSeek-V4.1-Flash GGUF (`deepseek41`).
+    DeepSeekV4Flash,
+}
+
+impl ModelFamily {
+    /// Canonical lowercase architecture identifier for routing and logging.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Qwen3_5 => "qwen3_5",
+            Self::Qwen4 => "qwen4_moe",
+            Self::Hy4Flash => "hy_v4_flash",
+            Self::MiniCpm5 => "minicpm5",
+            Self::Clover => "clover_moe",
+            Self::MuseGlimmer => "muse_glimmer",
+            Self::DeepSeekV4Flash => deepseek_v4_flash::ARCHITECTURE,
+        }
+    }
+}
+
+impl std::fmt::Display for ModelFamily {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Detect the resident [`ModelFamily`] for a local model directory or GGUF shard
+/// path without loading weights or requiring `config.json` on GGUF checkpoints.
+pub fn detect_model_family(path: &Path) -> ModelFamily {
+    if crate::deepseek_v4_flash_resident::is_deepseek_v4_flash_path(path) {
+        ModelFamily::DeepSeekV4Flash
+    } else if crate::hy4_flash_resident::is_hy4_flash_directory(path) {
+        ModelFamily::Hy4Flash
+    } else if crate::minicpm5_resident::is_minicpm5_directory(path) {
+        ModelFamily::MiniCpm5
+    } else if crate::clover_resident::is_clover_directory(path) {
+        ModelFamily::Clover
+    } else if crate::qwen4_resident::is_qwen4_directory(path) {
+        ModelFamily::Qwen4
+    } else if crate::muse_glimmer_resident::is_muse_glimmer_directory(path) {
+        ModelFamily::MuseGlimmer
+    } else {
+        ModelFamily::Qwen3_5
+    }
+}
+
 /// A cloneable handle to one resident model.
 #[derive(Debug, Clone)]
 pub struct Engine {
@@ -442,6 +503,15 @@ impl Engine {
     /// execution thread. Nothing else uploads weights.
     pub fn open(directory: &Path, config: EngineConfig) -> Result<Self, EngineError> {
         Self::spawn(directory.to_path_buf(), config, |directory, config| {
+            if crate::deepseek_v4_flash_resident::is_deepseek_v4_flash_path(directory) {
+                return crate::deepseek_v4_flash_resident::load_deepseek_v4_flash_with_pressure_and_options(
+                    directory,
+                    config,
+                    None,
+                    Arc::new(MacOsMemoryPressure::default()),
+                    crate::EngineOpenOptions::default(),
+                );
+            }
             if crate::hy4_flash_resident::is_hy4_flash_directory(directory) {
                 return crate::hy4_flash_resident::load_hy4_flash_with_pressure_and_options(
                     directory,
@@ -508,6 +578,15 @@ impl Engine {
         options: crate::EngineOpenOptions,
     ) -> Result<Self, EngineError> {
         Self::spawn(directory.to_path_buf(), config, move |directory, config| {
+            if crate::deepseek_v4_flash_resident::is_deepseek_v4_flash_path(directory) {
+                return crate::deepseek_v4_flash_resident::load_deepseek_v4_flash_with_pressure_and_options(
+                    directory,
+                    config,
+                    None,
+                    Arc::new(MacOsMemoryPressure::default()),
+                    options,
+                );
+            }
             if crate::hy4_flash_resident::is_hy4_flash_directory(directory) {
                 return crate::hy4_flash_resident::load_hy4_flash_with_pressure_and_options(
                     directory,
@@ -567,6 +646,15 @@ impl Engine {
         cold: Option<crate::prefix_cache::ColdCacheConfig>,
     ) -> Result<Self, EngineError> {
         Self::spawn(directory.to_path_buf(), config, move |directory, config| {
+            if crate::deepseek_v4_flash_resident::is_deepseek_v4_flash_path(directory) {
+                return crate::deepseek_v4_flash_resident::load_deepseek_v4_flash_with_pressure_and_options(
+                    directory,
+                    config,
+                    cold,
+                    Arc::new(MacOsMemoryPressure::default()),
+                    crate::EngineOpenOptions::default(),
+                );
+            }
             if crate::hy4_flash_resident::is_hy4_flash_directory(directory) {
                 return crate::hy4_flash_resident::load_hy4_flash_with_pressure_and_options(
                     directory,
@@ -633,6 +721,15 @@ impl Engine {
             config,
             pressure,
             move |directory, config| {
+                if crate::deepseek_v4_flash_resident::is_deepseek_v4_flash_path(directory) {
+                    return crate::deepseek_v4_flash_resident::load_deepseek_v4_flash_with_pressure_and_options(
+                        directory,
+                        config,
+                        None,
+                        pressure_for_resident,
+                        crate::EngineOpenOptions::default(),
+                    );
+                }
                 if crate::hy4_flash_resident::is_hy4_flash_directory(directory) {
                     return crate::hy4_flash_resident::load_hy4_flash_with_pressure_and_options(
                         directory,

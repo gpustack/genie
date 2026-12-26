@@ -4020,6 +4020,100 @@ pub enum MoeScoringKind {
     Softmax,
 }
 
+/// Extended router probability function for additive MoE routing kernels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoeRoutingFunc {
+    Sigmoid,
+    Softmax,
+    /// Numerically stable `sqrt(softplus(x))` probability with `1e-20f` normalization denominator.
+    SqrtSoftplus,
+}
+
+impl From<MoeScoringKind> for MoeRoutingFunc {
+    fn from(kind: MoeScoringKind) -> Self {
+        match kind {
+            MoeScoringKind::Sigmoid => Self::Sigmoid,
+            MoeScoringKind::Softmax => Self::Softmax,
+        }
+    }
+}
+
+impl MoeRoutingFunc {
+    pub(crate) const fn as_raw(self) -> u32 {
+        match self {
+            Self::Sigmoid => 0,
+            Self::Softmax => 1,
+            Self::SqrtSoftplus => 2,
+        }
+    }
+}
+
+/// Optional hierarchical `noaux_tc` group-limited top-k routing parameters.
+///
+/// Experts are partitioned into `group_count` contiguous groups of `num_experts / group_count`.
+/// Each group is scored by the sum of its top-2 biased expert scores, only the top
+/// `group_used_count` groups remain eligible, and final top-`k` expert selection runs over those
+/// kept groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoeNoAuxTcConfig {
+    pub group_count: usize,
+    pub group_used_count: usize,
+}
+
+impl MoeNoAuxTcConfig {
+    pub fn validate(&self, num_experts: usize) -> Result<(), GpuError> {
+        if self.group_count <= 1
+            || self.group_count > 64
+            || self.group_used_count == 0
+            || self.group_used_count >= self.group_count
+            || !num_experts.is_multiple_of(self.group_count)
+        {
+            return Err(GpuError::Encode(
+                "invalid noaux_tc group routing configuration".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) const fn pack_u16_pair(self) -> u32 {
+        (self.group_count as u32) | ((self.group_used_count as u32) << 16)
+    }
+
+    pub(crate) const fn pack_into_pad0_upper(self, pad0_flags: u32) -> u32 {
+        (pad0_flags & 0xF)
+            | ((self.group_count as u32) << 4)
+            | ((self.group_used_count as u32) << 16)
+    }
+}
+
+/// Extended MoE top-k router configuration supporting `SqrtSoftplus` and `noaux_tc`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MoeRouterConfig {
+    pub routing: MoeRoutingFunc,
+    pub route_scale: f32,
+    pub norm_topk_prob: bool,
+    pub noaux_tc: Option<MoeNoAuxTcConfig>,
+}
+
+impl MoeRouterConfig {
+    pub const fn new(routing: MoeRoutingFunc, route_scale: f32, norm_topk_prob: bool) -> Self {
+        Self {
+            routing,
+            route_scale,
+            norm_topk_prob,
+            noaux_tc: None,
+        }
+    }
+
+    pub const fn with_noaux_tc(mut self, group_count: usize, group_used_count: usize) -> Self {
+        self.noaux_tc = Some(MoeNoAuxTcConfig {
+            group_count,
+            group_used_count,
+        });
+        self
+    }
+}
+
 /// Expert FFN activation for grouped MoE kernels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MoeActivationKind {
@@ -4030,6 +4124,10 @@ pub enum MoeActivationKind {
     },
     /// Clamped SwiGLU (`min(silu(gate), limit) * clamp(up, -limit, limit)`).
     ClampedSwiGlu {
+        limit: f32,
+    },
+    /// Pre-clamped SwiGLU (`silu(min(gate, limit)) * clamp(up, -limit, limit)`).
+    PreClampedSwiGlu {
         limit: f32,
     },
 }
@@ -4060,6 +4158,14 @@ impl MoeActivationKind {
                     ));
                 }
                 Ok((2, limit, limit))
+            }
+            Self::PreClampedSwiGlu { limit } => {
+                if !limit.is_finite() || limit <= 0.0 {
+                    return Err(GpuError::Encode(
+                        "PreClampedSwiGlu limit must be finite and strictly positive".into(),
+                    ));
+                }
+                Ok((3, limit, limit))
             }
         }
     }
@@ -4241,19 +4347,51 @@ pub fn encode_moe_route_topk(
     route_scale: f32,
     norm_topk_prob: bool,
 ) -> Result<(), GpuError> {
+    encode_moe_route_topk_configured(
+        encoder,
+        logits,
+        bias,
+        topk_ids,
+        topk_weights,
+        num_tokens,
+        num_experts,
+        top_k,
+        MoeRouterConfig::new(scoring.into(), route_scale, norm_topk_prob),
+    )
+}
+
+/// Dispatch `moe_route_topk_f32` / `moe_route_topk_e512_f32` using an extended [`MoeRouterConfig`].
+#[allow(clippy::too_many_arguments)]
+pub fn encode_moe_route_topk_configured(
+    encoder: &Encoder<'_>,
+    logits: &Buffer,
+    bias: Option<&Buffer>,
+    topk_ids: &Buffer,
+    topk_weights: &Buffer,
+    num_tokens: usize,
+    num_experts: usize,
+    top_k: usize,
+    config: MoeRouterConfig,
+) -> Result<(), GpuError> {
     if num_tokens == 0
         || num_experts == 0
         || num_experts > MAX_MOE_EXPERTS
         || top_k == 0
         || top_k > MAX_MOE_TOPK
         || top_k > num_experts
-        || !route_scale.is_finite()
-        || route_scale <= 0.0
+        || !config.route_scale.is_finite()
+        || config.route_scale <= 0.0
     {
         return Err(GpuError::Encode(
             "invalid moe_route_topk configuration".into(),
         ));
     }
+    let noaux_packed = if let Some(noaux) = config.noaux_tc {
+        noaux.validate(num_experts)?;
+        noaux.pack_u16_pair()
+    } else {
+        0
+    };
     check_buf_bytes(
         logits,
         checked_f32_bytes(num_tokens, num_experts, "router logits")?,
@@ -4279,14 +4417,11 @@ pub fn encode_moe_route_topk(
         num_tokens: num_tokens as u32,
         num_experts: num_experts as u32,
         top_k: top_k as u32,
-        scoring: match scoring {
-            MoeScoringKind::Sigmoid => 0,
-            MoeScoringKind::Softmax => 1,
-        },
+        scoring: config.routing.as_raw(),
         has_bias,
-        norm_topk_prob: u32::from(norm_topk_prob),
-        route_scale,
-        pad0: 0,
+        norm_topk_prob: u32::from(config.norm_topk_prob),
+        route_scale: config.route_scale,
+        pad0: noaux_packed,
     };
 
     encoder.bind(0, logits);

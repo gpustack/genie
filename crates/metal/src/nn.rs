@@ -35,6 +35,7 @@ pub mod dsa;
 mod fused_mlp;
 mod fwht32;
 pub mod gated_hc;
+pub mod ggml_linear;
 pub mod hc_bf16;
 pub mod host_step;
 pub mod ihc_engram;
@@ -256,6 +257,20 @@ pub use gated_hc::{
     ROW_CACHE_GATHER_AFFINE_G64_F32_KERNEL, ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
     ROW_CACHE_SENTINEL_SLOT, SCALAR_SIGMOID_GATE_ADD_KERNEL, TREE_VERIFY_PREP_GPU_KERNEL,
 };
+pub use ggml_linear::{
+    encode_ggml_dequant_f16_panel, encode_ggml_embed_gather, encode_ggml_f32_to_f16,
+    encode_ggml_linear, encode_ggml_linear_f16, encode_ggml_q5_k_grouped_gemv,
+    encode_ggml_q5_k_grouped_gemv_r1, ggml_panel_cols, GgmlDequantParams, GgmlEmbedParams,
+    GgmlLinearBackend, GgmlLinearParams, GgmlLinearScratch, GgmlLinearShape, GgmlWeight,
+    GgmlWeightFormat, GGML_DEQUANT_KERNELS, GGML_DEQUANT_KERNEL_STEM, GGML_LINEAR_KERNELS,
+    GGML_LINEAR_KERNEL_STEM, GGML_MAX_PANEL_BYTES, GGML_MAX_PANEL_COLS, GGML_Q5_K_BLOCK_BYTES,
+    GGML_Q5_K_BLOCK_ELEMS, GGML_Q5_K_DEQUANT_F16_TILED_KERNEL, GGML_Q5_K_EMBED_GATHER_F32_KERNEL,
+    GGML_Q5_K_F16_MATMUL_M64_KERNEL, GGML_Q5_K_F16_SKINNY_R8_KERNEL, GGML_Q5_K_F32_GEMV_R1_KERNEL,
+    GGML_Q5_K_F32_GEMV_R4_KERNEL, GGML_Q8_0_BLOCK_BYTES, GGML_Q8_0_BLOCK_ELEMS,
+    GGML_Q8_0_DEQUANT_F16_TILED_KERNEL, GGML_Q8_0_EMBED_GATHER_F32_KERNEL,
+    GGML_Q8_0_F16_MATMUL_M64_KERNEL, GGML_Q8_0_F16_SKINNY_R8_KERNEL, GGML_Q8_0_F32_GEMV_R1_KERNEL,
+    GGML_Q8_0_F32_GEMV_R4_KERNEL, GGML_TILED_DEQUANT_MIN_ROWS, GGML_TILE_COLS,
+};
 pub use hc_bf16::{
     encode_gdn_norm_sigmoid_to_bf16_into, encode_grouped_rmsnorm_bf16_into,
     encode_hc_gated_mix_bf16_into, encode_hc_inject_scale_add_rmsnorm_bf16_into,
@@ -280,12 +295,14 @@ pub use ihc_engram::{
 };
 pub use linear_dispatch::{
     encode_embed_gather, encode_embed_gather_f32, encode_linear, encode_linear_typed,
-    required_embed_kernels, required_linear_kernels, required_moe_kernels, resolve_embed_entry,
-    resolve_linear_entry, resolve_moe_entry, EmbedDispatchEntry, EmbedWeight, EmbedWeightFormat,
-    EntryStatus, HardwareTier, LinearBackend, LinearDispatchEntry, LinearParams, LinearScratch,
-    LinearWeight, MoeBackend, MoeDispatchEntry, MoeRegime, MoeWeightFormat, OutputFormat,
-    RowRegime, WeightFormat, EMBED_DISPATCH_TABLE, EMBED_GATHER_F32_KERNEL, LINEAR_DISPATCH_TABLE,
-    MOE_DISPATCH_TABLE,
+    required_embed_kernels, required_ggml_embed_kernels, required_ggml_linear_kernels,
+    required_linear_kernels, required_moe_kernels, resolve_embed_entry, resolve_ggml_embed_entry,
+    resolve_ggml_linear_entry, resolve_linear_entry, resolve_moe_entry, EmbedDispatchEntry,
+    EmbedWeight, EmbedWeightFormat, EntryStatus, GgmlEmbedDispatchEntry, GgmlLinearDispatchEntry,
+    HardwareTier, LinearBackend, LinearDispatchEntry, LinearParams, LinearScratch, LinearWeight,
+    MoeBackend, MoeDispatchEntry, MoeRegime, MoeWeightFormat, OutputFormat, RowRegime,
+    WeightFormat, EMBED_DISPATCH_TABLE, EMBED_GATHER_F32_KERNEL, GGML_EMBED_DISPATCH_TABLE,
+    GGML_LINEAR_DISPATCH_TABLE, LINEAR_DISPATCH_TABLE, MOE_DISPATCH_TABLE,
 };
 pub use mla::{
     build_interleaved_mrope_selector, choose_mla_splits, encode_mla_attend, encode_mla_attend_tree,
@@ -1665,6 +1682,20 @@ impl Device {
         {
             wrapper_fallbacks.push(LOGIT_SCALE_SOFTCAP_VEC4_F32_KERNEL);
         }
+        if kernels
+            .iter()
+            .any(|k| GGML_LINEAR_KERNELS.contains(k) || GGML_DEQUANT_KERNELS.contains(k))
+        {
+            for &name in GGML_LINEAR_KERNELS
+                .iter()
+                .chain(GGML_DEQUANT_KERNELS.iter())
+                .chain(&[MMA_F32_TO_F16_KERNEL, F16_MATMUL_MMA_TILED_KERNEL])
+            {
+                if !kernels.contains(&name) && !wrapper_fallbacks.contains(&name) {
+                    wrapper_fallbacks.push(name);
+                }
+            }
+        }
         let mut pipelines = HashMap::with_capacity(kernels.len() + wrapper_fallbacks.len());
         for name in kernels.iter().chain(wrapper_fallbacks.iter()) {
             let function = if is_tensor_kernel_name(name) {
@@ -2466,6 +2497,31 @@ impl Device {
         })
     }
 
+    /// Whether this device supports two-pass pre-tiled FP16 `simdgroup_matrix`
+    /// matmul (`mma_f32_to_f16` + `f16_matmul_mma_tiled`), decoupled from
+    /// Apple8-only [`Device::supports_wide_gemm`].
+    ///
+    /// Returns `true` across Apple7+ (`Apple7`, `Apple8`, `Apple9`, `Apple10+`)
+    /// whenever the routing supports it and the required pipelines are prepared
+    /// in baseline `genie.metallib`.
+    pub fn supports_f16_matmul_mma_tiled(&self) -> bool {
+        self.routing.supports_f16_matmul_mma_tiled()
+            && self
+                .pipelines
+                .get(MMA_F32_TO_F16_KERNEL)
+                .is_some_and(|pso| {
+                    pso.thread_execution_width() == SIMDGROUP_WIDTH
+                        && pso.max_total_threads_per_threadgroup() >= MMA_F32_TO_F16_LANES
+                })
+            && self
+                .pipelines
+                .get(F16_MATMUL_MMA_TILED_KERNEL)
+                .is_some_and(|pso| {
+                    pso.thread_execution_width() == SIMDGROUP_WIDTH
+                        && pso.max_total_threads_per_threadgroup() >= Q4_HALF_MMA_WIDE_LANES
+                })
+    }
+
     /// Whether this device supports Apple10+ planar `Q5G64` `W5A8` repacking and
     /// coalesced `32x32x32` TensorOps matmuls (`q5_repack_planar_g64` +
     /// `q5_planar_matmul_tensor_w5a8*`).
@@ -2597,6 +2653,11 @@ impl Device {
         self.metal
             .recommended_max_working_set_size()
             .saturating_sub(self.metal.current_allocated_size() as u64)
+    }
+
+    /// Maximum single Metal buffer allocation supported by this device, in bytes.
+    pub fn max_buffer_length(&self) -> usize {
+        self.metal.max_buffer_length()
     }
 
     /// Copy `bytes` from one buffer into another and wait for the copy.
@@ -3755,6 +3816,13 @@ impl Encoder<'_> {
     /// Whether this device supports two-pass pre-tiled wide-M (`M >= 320`) Q4 prefill GEMM.
     pub fn supports_tiled_wide_gemm(&self) -> bool {
         self.device.supports_tiled_wide_gemm()
+    }
+
+    /// Whether this device supports two-pass pre-tiled FP16 `simdgroup_matrix`
+    /// matmul (`mma_f32_to_f16` + `f16_matmul_mma_tiled`), decoupled from
+    /// Apple8-only [`Self::supports_wide_gemm`].
+    pub fn supports_f16_matmul_mma_tiled(&self) -> bool {
+        self.device.supports_f16_matmul_mma_tiled()
     }
 
     /// Whether this device supports Apple10+ planar `Q5G64` `W5A8` repacking and matmuls.

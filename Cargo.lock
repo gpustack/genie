@@ -244,6 +244,7 @@ dependencies = [
 name = "blocks"
 version = "0.0.0"
 dependencies = [
+ "fancy-regex",
  "serde",
  "serde_json",
 ]
@@ -599,6 +600,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "deepseek_v4_flash"
+version = "0.0.0"
+dependencies = [
+ "blocks",
+ "memmap2",
+ "metal",
+ "mtl-rs",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -715,6 +729,7 @@ dependencies = [
  "cache",
  "clover",
  "cohere_asr_v2",
+ "deepseek_v4_flash",
  "dflash2",
  "hy4_flash",
  "inkling2",
@@ -935,6 +950,7 @@ dependencies = [
  "blocks",
  "clover",
  "cohere_asr_v2",
+ "deepseek_v4_flash",
  "dflash2",
  "engine",
  "hf-hub",

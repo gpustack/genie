@@ -889,8 +889,51 @@ impl GenerationRequest {
     /// stream rather than as a refusal at submit time. The message names the
     /// field that is wrong.
     pub fn validate(&self) -> Result<(), GenerationError> {
+        self.validate_inner(true)
+    }
+
+    /// Validate all request fields except `reasoning_effort`, allowing model
+    /// residents with architecture-specific effort domains (such as numeric
+    /// `1..=100` for `DeepSeek-V4.1-Flash`) to validate `reasoning_effort`
+    /// using their single-source-of-truth parser.
+    pub fn validate_without_reasoning_effort(&self) -> Result<(), GenerationError> {
+        self.validate_inner(false)
+    }
+
+    /// Validate a request for `DeepSeek-V4.1-Flash`, resolving numeric
+    /// `reasoning_effort` (`1..=100`, OpenAI aliases `low`/`medium`/`high`/
+    /// `xhigh`/`max`, or `0`/`none`/`off`/`no_think`, default `75`) through
+    /// [`deepseek_v4_flash::encoding::parse_reasoning_effort`] and
+    /// [`deepseek_v4_flash::encoding::resolve_reasoning_effort`].
+    pub fn validate_for_deepseek_v4_flash(
+        &self,
+    ) -> Result<deepseek_v4_flash::ReasoningEffort, GenerationError> {
+        self.validate_without_reasoning_effort()?;
+        self.resolve_deepseek_v4_reasoning_effort()
+    }
+
+    /// Resolve and validate `DeepSeek-V4.1-Flash` `reasoning_effort` +
+    /// `enable_thinking` consistency without cloning the request.
+    pub fn resolve_deepseek_v4_reasoning_effort(
+        &self,
+    ) -> Result<deepseek_v4_flash::ReasoningEffort, GenerationError> {
+        let parsed = match self.reasoning_effort.as_deref() {
+            Some(raw) => Some(
+                deepseek_v4_flash::parse_reasoning_effort(raw)
+                    .map_err(|err| invalid(format!("GenerationRequest.reasoning_effort: {err}")))?,
+            ),
+            None => None,
+        };
+        deepseek_v4_flash::resolve_reasoning_effort(self.enable_thinking, parsed).map_err(|err| {
+            invalid(format!(
+                "GenerationRequest.enable_thinking/reasoning_effort: {err}"
+            ))
+        })
+    }
+
+    fn validate_inner(&self, check_default_reasoning_effort: bool) -> Result<(), GenerationError> {
         self.validate_prompt_source()?;
-        self.validate_generation_fields()?;
+        self.validate_generation_fields(check_default_reasoning_effort)?;
         self.sampling.validate("GenerationRequest.sampling")?;
         validate_messages(&self.messages)?;
         validate_tools(&self.tools, self.tool_choice.as_ref())?;
@@ -916,7 +959,10 @@ impl GenerationRequest {
         }
     }
 
-    fn validate_generation_fields(&self) -> Result<(), GenerationError> {
+    fn validate_generation_fields(
+        &self,
+        check_default_reasoning_effort: bool,
+    ) -> Result<(), GenerationError> {
         if self.max_tokens == Some(0) {
             return Err(invalid(
                 "GenerationRequest.max_tokens must be at least 1 when present",
@@ -929,13 +975,15 @@ impl GenerationRequest {
                 }
             }
         }
-        if let Some(effort) = &self.reasoning_effort {
-            if !REASONING_EFFORTS.contains(&effort.as_str()) {
-                return Err(invalid(format!(
-                    "GenerationRequest.reasoning_effort is {effort:?}; the \
-                     model template accepts one of {}",
-                    REASONING_EFFORTS.join(", ")
-                )));
+        if check_default_reasoning_effort {
+            if let Some(effort) = &self.reasoning_effort {
+                if !REASONING_EFFORTS.contains(&effort.as_str()) {
+                    return Err(invalid(format!(
+                        "GenerationRequest.reasoning_effort is {effort:?}; the \
+                         model template accepts one of {}",
+                        REASONING_EFFORTS.join(", ")
+                    )));
+                }
             }
         }
         Ok(())
@@ -1214,6 +1262,88 @@ mod tests {
         let request = GenerationRequest::from_user("hi");
         assert!(request.reasoning_effort.is_none());
         assert!(request.validate().is_ok());
+    }
+
+    #[test]
+    fn deepseek_v4_numeric_reasoning_effort_aliases_and_conflict_validation() {
+        use deepseek_v4_flash::{ReasoningEffort, DEFAULT_REASONING_EFFORT};
+
+        // Unspecified defaults to 75.
+        let req = GenerationRequest::from_user("hi");
+        assert_eq!(
+            req.validate_for_deepseek_v4_flash().unwrap(),
+            ReasoningEffort::Numeric(DEFAULT_REASONING_EFFORT)
+        );
+
+        // Numeric 1..=100, aliases, and disable values.
+        for (raw, expected) in [
+            ("1", ReasoningEffort::Numeric(1)),
+            ("42", ReasoningEffort::Numeric(42)),
+            ("75", ReasoningEffort::Numeric(75)),
+            ("100", ReasoningEffort::Numeric(100)),
+            ("low", ReasoningEffort::Numeric(25)),
+            ("minimal", ReasoningEffort::Numeric(25)),
+            ("medium", ReasoningEffort::Numeric(50)),
+            ("high", ReasoningEffort::Numeric(75)),
+            ("xhigh", ReasoningEffort::Numeric(90)),
+            ("max", ReasoningEffort::Numeric(100)),
+            ("0", ReasoningEffort::Disabled),
+            ("none", ReasoningEffort::Disabled),
+            ("off", ReasoningEffort::Disabled),
+            ("no_think", ReasoningEffort::Disabled),
+        ] {
+            let mut r = GenerationRequest::from_user("hi");
+            r.reasoning_effort = Some(raw.to_string());
+            assert_eq!(
+                r.validate_for_deepseek_v4_flash().unwrap(),
+                expected,
+                "raw={raw}"
+            );
+        }
+
+        // Invalid values rejected with InvalidRequest naming reasoning_effort.
+        for bad in ["", "-1", "101", "50.0", "75.5", "+50", "ultra"] {
+            let mut r = GenerationRequest::from_user("hi");
+            r.reasoning_effort = Some(bad.to_string());
+            let err = r
+                .validate_for_deepseek_v4_flash()
+                .expect_err(&format!("expected rejection for {bad:?}"));
+            assert!(
+                matches!(err, GenerationError::InvalidRequest(_)),
+                "got {err:?}"
+            );
+            assert!(err.to_string().contains("reasoning_effort"), "got {}", err);
+        }
+
+        // Conflicting enable_thinking and reasoning_effort rejected.
+        let mut conflict_false_num = GenerationRequest::from_user("hi");
+        conflict_false_num.enable_thinking = Some(false);
+        conflict_false_num.reasoning_effort = Some("50".to_string());
+        assert!(matches!(
+            conflict_false_num.validate_for_deepseek_v4_flash(),
+            Err(GenerationError::InvalidRequest(_))
+        ));
+
+        let mut conflict_true_off = GenerationRequest::from_user("hi");
+        conflict_true_off.enable_thinking = Some(true);
+        conflict_true_off.reasoning_effort = Some("off".to_string());
+        assert!(matches!(
+            conflict_true_off.validate_for_deepseek_v4_flash(),
+            Err(GenerationError::InvalidRequest(_))
+        ));
+
+        // Consistent combinations pass.
+        let mut ok_disabled = GenerationRequest::from_user("hi");
+        ok_disabled.enable_thinking = Some(false);
+        assert_eq!(
+            ok_disabled.validate_for_deepseek_v4_flash().unwrap(),
+            ReasoningEffort::Disabled
+        );
+        ok_disabled.reasoning_effort = Some("0".to_string());
+        assert_eq!(
+            ok_disabled.validate_for_deepseek_v4_flash().unwrap(),
+            ReasoningEffort::Disabled
+        );
     }
 
     #[test]

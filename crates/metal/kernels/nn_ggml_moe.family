@@ -1,0 +1,10 @@
+# Supported GPU families for kernel nn_ggml_moe.
+#
+# Universal Metal 3.1 compute, simdgroup scans/reductions, indirect dispatch,
+# and `simdgroup_half8x8` MMA across Apple7+.
+apple7
+apple8
+apple9
+apple10
+apple11
+mac2

@@ -31,6 +31,7 @@
 //!         activation_format: engine::ActivationFormat::Bf16,
 //!         gpu_keepalive: false,
 //!         max_images: engine::DEFAULT_MAX_IMAGES,
+//!         extra_gguf_shards: Vec::new(),
 //!     },
 //! )?;
 //!
@@ -77,6 +78,7 @@ mod asr_resident;
 mod clef_resident;
 mod clover_resident;
 mod config;
+mod deepseek_v4_flash_resident;
 mod engine;
 mod error;
 mod expert_hotset;
@@ -125,7 +127,8 @@ pub use config::{
     CachedStateFormat, CloverAcceptanceMode, DecodeMlp, EngineConfig, EngineOpenOptions,
     ExpertResidencyPolicy, SpeculativeConfig, DEFAULT_MAX_IMAGES,
 };
-pub use engine::{Engine, EVENT_QUEUE_CAPACITY, GROUP_LIMIT};
+pub use deepseek_v4_flash_resident::{is_deepseek_v4_flash_directory, is_deepseek_v4_flash_path};
+pub use engine::{detect_model_family, Engine, ModelFamily, EVENT_QUEUE_CAPACITY, GROUP_LIMIT};
 pub use error::{EngineError, GenerationError};
 pub use hy4_flash_resident::is_hy4_flash_directory;
 pub use info::EngineInfo;

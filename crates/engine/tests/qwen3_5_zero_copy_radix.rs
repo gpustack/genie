@@ -472,6 +472,7 @@ fn engine_diverging_user_turns_reuse_system_boundary_with_greedy_parity() {
         kv_pool_bytes: None,
         gpu_keepalive: false,
         max_images: engine::DEFAULT_MAX_IMAGES,
+        extra_gguf_shards: Vec::new(),
     };
 
     // Uncached reference for Request 2.

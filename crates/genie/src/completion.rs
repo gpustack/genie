@@ -428,7 +428,7 @@ _genie_completions() {
     local top_commands="plan generate eval-ppl transcribe serve start attach detach stop ps logs model cache completion help"
 
     local serve_flags="
-        --model --model-hf --served-model-name --host --port
+        --model --model-hf --gguf-shard --ple --served-model-name --host --port
         --control-socket --registry --idle-timeout --max-loaded-models
         --context --kv-format --activation-format --cached-state-format
         --kv-pool-bytes --concurrency --max-images --max-audio-bytes
@@ -449,7 +449,7 @@ _genie_completions() {
     "
 
     local attach_flags="
-        --served-model-name --model --model-hf --preload --replace
+        --served-model-name --model --model-hf --gguf-shard --ple --preload --replace
         --idle-timeout --control-socket
         --context --kv-format --activation-format --cached-state-format
         --kv-pool-bytes --concurrency --max-images
@@ -526,12 +526,24 @@ _genie_completions() {
             COMPREPLY=( $(compgen -W "auto 16k 32k 64k 128k 256k" -- "$cur") )
             return 0
             ;;
-        --model|--speculative|--draft-model|--prefix-cache-cold-dir|--frames)
+        --model)
             if [[ "$cmd" == "logs" ]]; then
                 COMPREPLY=( $(compgen -W "$(_genie_attached_models)" -- "$cur") )
             else
-                COMPREPLY=( $(compgen -d -- "$cur") )
+                COMPREPLY=( $(compgen -f -- "$cur") )
             fi
+            return 0
+            ;;
+        --speculative|--draft-model|--prefix-cache-cold-dir|--frames)
+            COMPREPLY=( $(compgen -d -- "$cur") )
+            return 0
+            ;;
+        --gguf-shard|--ple)
+            COMPREPLY=( $(compgen -f -- "$cur") )
+            return 0
+            ;;
+        --reasoning-effort)
+            COMPREPLY=( $(compgen -W "0 off none low medium high xhigh max 25 50 75 90 100" -- "$cur") )
             return 0
             ;;
         -m)
@@ -581,13 +593,13 @@ _genie_completions() {
             COMPREPLY=( $(compgen -W "-h --help" -- "$cur") )
             ;;
         plan)
-            COMPREPLY=( $(compgen -W "--model --model-hf --context --kv-format --activation-format --cached-state-format --concurrency --speculative --speculative-hf --no-speculative --no-prefix-cache --no-expert-streaming --speculative-lookup-window --no-speculative-lookup --json -h --help" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--model --model-hf --gguf-shard --ple --context --kv-format --activation-format --cached-state-format --concurrency --speculative --speculative-hf --no-speculative --no-prefix-cache --no-expert-streaming --speculative-lookup-window --no-speculative-lookup --json -h --help" -- "$cur") )
             ;;
         generate)
-            COMPREPLY=( $(compgen -W "--model --model-hf --prompt --max-tokens --context --kv-format --activation-format --kv-pool-bytes --speculative --draft-model --speculative-hf --no-speculative --no-ane-accelerate --no-expert-streaming --no-async-schedule --mask-eos-on-ignore-eos --image --frames -h --help" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--model --model-hf --gguf-shard --ple --prompt --max-tokens --context --reasoning-effort --kv-format --activation-format --kv-pool-bytes --speculative --draft-model --speculative-hf --no-speculative --no-ane-accelerate --no-expert-streaming --no-async-schedule --mask-eos-on-ignore-eos --image --frames -h --help" -- "$cur") )
             ;;
         eval-ppl)
-            COMPREPLY=( $(compgen -W "--model --model-hf --corpus --max-tokens --kv-format --activation-format -h --help" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--model --model-hf --gguf-shard --ple --corpus --max-tokens --kv-format --activation-format -h --help" -- "$cur") )
             ;;
         transcribe)
             if [[ "$cur" == -* ]]; then
@@ -666,8 +678,10 @@ _genie_attached_models() {
 
 _genie_serve_common_args() {
     reply=(
-        '--model[Local quantized model directory]:directory:_files -/'
+        '--model[Local model directory or .gguf backbone shard]:path:_files'
         '--model-hf[Hugging Face Hub repository spec]:repo:'
+        '*--gguf-shard[Additional GGUF shard file (repeatable)]:file:_files'
+        '*--ple[Alias for --gguf-shard (PLE/Engram GGUF shard)]:file:_files'
         '--served-model-name[Model identifier exposed on API endpoints]:name:_genie_attached_models'
         '--idle-timeout[Sleep idle loaded model after duration]:duration:(5m 10m 30m 1h off)'
         '--context[Token cache capacity or auto]:tokens:(auto 16k 32k 64k 128k 256k)'
@@ -816,8 +830,10 @@ _genie() {
                     ;;
                 plan)
                     _arguments -s \
-                        '--model[Local model directory]:directory:_files -/' \
+                        '--model[Local model directory or .gguf backbone shard]:path:_files' \
                         '--model-hf[Hugging Face Hub repository spec]:repo:' \
+                        '*--gguf-shard[Additional GGUF shard file (repeatable)]:file:_files' \
+                        '*--ple[Alias for --gguf-shard (PLE/Engram GGUF shard)]:file:_files' \
                         '--context[Pin target context window]:tokens:(auto 16k 32k 64k 128k 256k)' \
                         '--kv-format[Pin KV cache precision]:format:(bf16 int8 fp32)' \
                         '--activation-format[Pin prefill activation precision]:format:(bf16 int8 auto fp32)' \
@@ -832,15 +848,18 @@ _genie() {
                         '--no-speculative-lookup[Plan with suffix lookup disabled]' \
                         '--json[Emit machine-readable JSON output]' \
                         '(-h --help)'{-h,--help}'[Show help message]' \
-                        '1:model:_files -/'
+                        '1:model:_files'
                     ;;
                 generate)
                     _arguments -s \
-                        '--model[Local quantized model directory]:directory:_files -/' \
+                        '--model[Local model directory or .gguf backbone shard]:path:_files' \
                         '--model-hf[Hugging Face Hub repository spec]:repo:' \
+                        '*--gguf-shard[Additional GGUF shard file (repeatable)]:file:_files' \
+                        '*--ple[Alias for --gguf-shard (PLE/Engram GGUF shard)]:file:_files' \
                         '--prompt[Text prompt to continue]:text:' \
                         '--max-tokens[Maximum tokens to generate]:count:' \
                         '--context[Token cache capacity or auto]:tokens:(auto 16k 32k 64k 128k 256k)' \
+                        '--reasoning-effort[Thinking/reasoning effort level]:effort:(0 off none low medium high xhigh max 25 50 75 90 100)' \
                         '--kv-format[Full-attention KV cache precision]:format:(bf16 int8 fp32)' \
                         '--activation-format[Prefill intermediate activation precision]:format:(bf16 int8 auto fp32)' \
                         '--kv-pool-bytes[Explicit KV page pool ceiling]:bytes:' \
@@ -858,14 +877,16 @@ _genie() {
                     ;;
                 eval-ppl)
                     _arguments -s \
-                        '--model[Local model directory]:directory:_files -/' \
+                        '--model[Local model directory or .gguf backbone shard]:path:_files' \
                         '--model-hf[Hugging Face Hub repository spec]:repo:' \
+                        '*--gguf-shard[Additional GGUF shard file (repeatable)]:file:_files' \
+                        '*--ple[Alias for --gguf-shard (PLE/Engram GGUF shard)]:file:_files' \
                         '--corpus[UTF-8 text corpus path]:file:_files' \
                         '--max-tokens[Maximum tokenized corpus length]:count:' \
                         '--kv-format[Global KV cache precision]:format:(bf16 int8 fp32)' \
                         '--activation-format[Activation precision]:format:(auto bf16 int8 fp32)' \
                         '(-h --help)'{-h,--help}'[Show help message]' \
-                        '1:model:_files -/'
+                        '1:model:_files'
                     ;;
                 transcribe)
                     _arguments -s \
@@ -1197,6 +1218,9 @@ mod tests {
         assert!(bash.contains("install uninstall"));
         assert!(bash.contains("--no-completion"));
         assert!(bash.contains("ls list pull rm remove"));
+        assert!(bash.contains("--gguf-shard"));
+        assert!(bash.contains("--ple"));
+        assert!(bash.contains("--reasoning-effort"));
 
         let zsh = generate_completion_script(CompletionShell::Zsh);
         assert!(zsh.starts_with("#compdef genie\n"));
@@ -1207,5 +1231,8 @@ mod tests {
         assert!(zsh.contains("_genie_attached_models"));
         assert!(zsh.contains("--no-completion"));
         assert!(zsh.contains("'pull:Pre-download a Hugging Face Hub model into the local cache'"));
+        assert!(zsh.contains("--gguf-shard"));
+        assert!(zsh.contains("--ple"));
+        assert!(zsh.contains("--reasoning-effort"));
     }
 }

@@ -68,14 +68,19 @@ Run 'genie <command> --help' for detailed options on a subcommand.
 ";
 
 const GENERATE_USAGE: &str = "\
-genie generate (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
+genie generate (--model <dir-or-gguf> | --model-hf <owner/repo[/subdir][@rev]>)
+                  [--gguf-shard <path> ... | --ple <path>]
                   --prompt <text> [--max-tokens <n>] [--context <n|auto>]
+                  [--reasoning-effort <0..=100|off|none|low|medium|high|xhigh|max>]
                   [--speculative <dir> | --speculative-hf <owner/repo[/subdir][@rev]> | --no-speculative]
                   [--image <path> ...] [--frames <directory> ...]
 
   --model       a directory holding index.json (or an mlx-community 4-bit
-                group-64 layout), the shards it names, config.json and
-                tokenizer.json of one quantized model
+                group-64 layout, config.json and tokenizer.json), a directory
+                holding one GGUF build, or a `.gguf` backbone shard file
+                (auto-discovers sibling split shards and sibling/parent PLE)
+  --gguf-shard  additional GGUF shard file (repeatable; alias: --ple; env:
+                GENIE_GGUF_SHARDS colon/comma-separated, GENIE_PLE single path)
   --model-hf    Hugging Face Hub repo (and optional /subdir and @revision)
                 downloaded into the standard HF Hub cache via hf-hub/Xet;
                 mutually exclusive with --model (env: GENIE_MODEL_HF)
@@ -84,6 +89,9 @@ genie generate (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
                 to be at least 1
   --context     how many tokens the caches hold, or \"auto\" (default: auto,
                 UMA-aware and 1024-aligned)
+  --reasoning-effort
+                thinking/reasoning effort level (`1..=100`, `0`/`off`/`none`,
+                or `low`/`medium`/`high`/`xhigh`/`max`; env: GENIE_REASONING_EFFORT)
   --kv-format   full-attention KV cache precision: bf16 (default), int8, or fp32;
                 Gated DeltaNet states always stay fp32
   --activation-format
@@ -134,7 +142,8 @@ Environment variables:
 ";
 
 const SERVE_USAGE: &str = "\
-genie serve [--model <directory> | --model-hf <owner/repo[/subdir][@rev]>]
+genie serve [--model <dir-or-gguf> | --model-hf <owner/repo[/subdir][@rev]>]
+               [--gguf-shard <path> ... | --ple <path>]
                [--served-model-name <name>] [--host <addr>] [--port <n>]
                [--control-socket <path>] [--registry <path>]
                [--idle-timeout <dur|off>] [--max-loaded-models <n|auto>]
@@ -144,7 +153,10 @@ genie serve [--model <directory> | --model-hf <owner/repo[/subdir][@rev]>]
   any persisted attached models in `sleeping` state) and wakes models on demand
   when requests arrive or via `genie attach`.
 
-  --model            a local model directory, preloaded at startup
+  --model            a local model directory or `.gguf` backbone shard file,
+                     preloaded at startup (auto-discovers split shards & PLE)
+  --gguf-shard       additional GGUF shard file (repeatable; alias: --ple; env:
+                     GENIE_GGUF_SHARDS colon/comma-separated, GENIE_PLE single)
   --model-hf         Hugging Face Hub repo (and optional /subdir and @revision)
                      downloaded into the standard HF Hub cache via hf-hub/Xet;
                      mutually exclusive with --model (env: GENIE_MODEL_HF)
@@ -334,7 +346,8 @@ genie start [--model <directory> | --model-hf <owner/repo[/subdir][@rev]>]
 
 const ATTACH_USAGE: &str = "\
 genie attach --served-model-name <name>
-             (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
+             (--model <dir-or-gguf> | --model-hf <owner/repo[/subdir][@rev]>)
+             [--gguf-shard <path> ... | --ple <path>]
              [--preload] [--replace] [--idle-timeout <dur|off>]
              [--control-socket <path>] [per-model `genie serve` options...]
 
@@ -345,7 +358,10 @@ genie attach --served-model-name <name>
 
   --served-model-name <name>  required model name exposed by `/v1/models` and
                               matched by API requests
-  --model <dir>               local model directory (absolutized before sending)
+  --model <dir-or-gguf>       local model directory or `.gguf` shard file
+                              (canonicalized to an absolute path before sending)
+  --gguf-shard <path>         additional GGUF shard file (repeatable; alias:
+                              --ple; canonicalized before sending)
   --model-hf <repo>           Hugging Face repo spec (`owner/repo[/subdir][@rev]`)
   --preload                   download (if needed) and load into Metal memory
                               immediately instead of waiting for the first request
@@ -530,7 +546,8 @@ genie cache rm (<id|model>... | --all) [-y|--yes]
 ";
 
 const PLAN_USAGE: &str = "\
-genie plan (--model <directory> | --model-hf <owner/repo[/subdir][@rev]> | <dir-or-hf-repo>)
+genie plan (--model <dir-or-gguf> | --model-hf <owner/repo[/subdir][@rev]> | <path-or-hf-repo>)
+           [--gguf-shard <path> ... | --ple <path>]
            [--context <n|auto>] [--kv-format <bf16|int8|fp32>]
            [--activation-format <bf16|int8|auto|fp32>]
            [--cached-state-format <exact|int8>] [--concurrency <n>]
@@ -538,8 +555,9 @@ genie plan (--model <directory> | --model-hf <owner/repo[/subdir][@rev]> | <dir-
            [--no-prefix-cache] [--no-expert-streaming] [--json]
 
   Inspect this Mac's unified memory and GPU architecture alongside a local
-  model directory or remote Hugging Face repository (fetching only lightweight
-  config.json and safetensors headers — no weights are downloaded), then print:
+  model directory, local `.gguf` shard, or remote Hugging Face repository
+  (fetching only lightweight config.json and safetensors headers — no weights
+  are downloaded), then print:
   - Safe UMA budget reserving >= 35% of total memory for macOS and other apps
   - Model weight footprint (GPU-resident vs disk-backed PLE/Engrams)
   - Recommended runtime configuration (context, KV/activation/state formats,
@@ -550,7 +568,9 @@ genie plan (--model <directory> | --model-hf <owner/repo[/subdir][@rev]> | <dir-
   Any explicitly supplied option acts as a hard constraint so you can preview
   exact UMA headroom and achievable context under your preferred overrides.
 
-  --model <dir>               local model directory
+  --model <dir-or-gguf>       local model directory or `.gguf` backbone shard
+  --gguf-shard <path>         additional GGUF shard file (repeatable; alias:
+                              --ple; env: GENIE_GGUF_SHARDS, GENIE_PLE)
   --model-hf <repo>           Hugging Face repo spec (`owner/repo[/subdir][@rev]`)
   --context <n|auto>          pin a target context window (default: model max,
                               capped at 256k)
@@ -601,7 +621,8 @@ genie transcribe (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
 ";
 
 const EVAL_PPL_USAGE: &str = "\
-genie eval-ppl (<model-dir-or-hf> | --model <dir> | --model-hf <owner/repo[/subdir][@rev]>)
+genie eval-ppl (<path-or-hf> | --model <dir-or-gguf> | --model-hf <owner/repo[/subdir][@rev]>)
+               [--gguf-shard <path> ... | --ple <path>]
                --corpus <path> [--max-tokens <n>] [--kv-format <bf16|int8|fp32>]
                [--activation-format <auto|bf16|int8|fp32>]
 
@@ -609,8 +630,9 @@ genie eval-ppl (<model-dir-or-hf> | --model <dir> | --model-hf <owner/repo[/subd
   text corpus and print one JSON line to stdout:
     {\"perplexity\": <f64>, \"token_count\": <usize>, \"mean_nll\": <f64>}
 
-  <model-dir-or-hf>        local checkpoint directory or Hugging Face repo spec
-  --model <dir>            local checkpoint directory
+  <path-or-hf>             local checkpoint directory, `.gguf` file, or HF repo spec
+  --model <dir-or-gguf>    local checkpoint directory or `.gguf` shard file
+  --gguf-shard <path>      additional GGUF shard file (repeatable; alias: --ple)
   --model-hf <repo>        Hugging Face Hub repo (`owner/repo[/subdir][@rev]`)
   --corpus <path>          UTF-8 text file evaluated with teacher forcing
   --max-tokens <n>         optional maximum tokenized corpus length (>= 2)
@@ -800,6 +822,189 @@ fn directory_weight_bytes(directory: &Path) -> u64 {
     0
 }
 
+/// Colon/comma-separated auxiliary GGUF shard paths fallback environment variable.
+const GGUF_SHARDS_ENV: &str = "GENIE_GGUF_SHARDS";
+
+/// Single PLE/Engram GGUF shard path fallback environment variable.
+const PLE_ENV: &str = "GENIE_PLE";
+
+/// Detect whether `path` is a `.gguf` file on disk.
+fn is_gguf_file_path(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+}
+
+/// Detect whether `dir` directly contains at least one `.gguf` file.
+fn dir_contains_gguf_files(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|entry| is_gguf_file_path(&entry.path()))
+}
+
+/// Detect whether `path` (a `.gguf` file or directory without `config.json`)
+/// declares a `DeepSeek-V4.1-Flash` (`deepseek41`) checkpoint.
+fn is_deepseek_v4_flash_model(path: &Path) -> bool {
+    engine::is_deepseek_v4_flash_path(path)
+}
+
+/// Parse colon- or comma-separated paths from `GENIE_GGUF_SHARDS`.
+fn parse_gguf_shards_env(raw: &str) -> Vec<PathBuf> {
+    raw.split([':', ','])
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// Resolve auxiliary GGUF shards (`--gguf-shard` / `--ple`), with explicit CLI
+/// flags overriding `GENIE_GGUF_SHARDS` and `GENIE_PLE` environment fallbacks.
+fn resolve_extra_gguf_shards(
+    cli_shards: Vec<PathBuf>,
+    env: &impl Fn(&str) -> Option<String>,
+) -> Result<Vec<PathBuf>, String> {
+    if !cli_shards.is_empty() {
+        for shard in &cli_shards {
+            if shard.as_os_str().is_empty() {
+                return Err("--gguf-shard / --ple path must not be empty".to_string());
+            }
+        }
+        return Ok(cli_shards);
+    }
+    let mut out = Vec::new();
+    if let Some(raw) = env(GGUF_SHARDS_ENV) {
+        out.extend(parse_gguf_shards_env(&raw));
+    }
+    if let Some(raw) = env(PLE_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Validate a local `--model` path (directory or `.gguf` shard file) and any
+/// explicit `--gguf-shard` / `--ple` auxiliary shard files.
+fn validate_local_model_path_and_shards(
+    model_path: &Path,
+    extra_gguf_shards: &[PathBuf],
+) -> Result<(), String> {
+    validate_extra_gguf_shards(extra_gguf_shards)?;
+    if model_path.is_file() {
+        if !is_gguf_file_path(model_path) {
+            return Err(format!(
+                "model path '{}' is a file, not a model directory or .gguf shard",
+                model_path.display()
+            ));
+        }
+        if matches!(blocks::gguf::is_ple_only_shard(model_path), Ok(true)) {
+            return Err(format!(
+                "'{}' is a PLE-only Engram shard ({}); pass the backbone .gguf shard to --model and this file to --ple / --gguf-shard",
+                model_path.display(),
+                blocks::gguf::PLE_TENSOR_NAME,
+            ));
+        }
+        blocks::gguf::discover_gguf_shards(model_path)
+            .map_err(|err| planner::format_gguf_discovery_error(&err))?;
+        return Ok(());
+    }
+    if model_path.is_dir() {
+        if !model_path.join("config.json").is_file() && dir_contains_gguf_files(model_path) {
+            blocks::gguf::discover_gguf_shards(model_path)
+                .map_err(|err| planner::format_gguf_discovery_error(&err))?;
+        }
+        return Ok(());
+    }
+    Err(format!(
+        "model directory or GGUF shard '{}' does not exist",
+        model_path.display()
+    ))
+}
+
+/// Validate every explicit `--gguf-shard` / `--ple` path exists and parses as GGUF v3.
+fn validate_extra_gguf_shards(extra_gguf_shards: &[PathBuf]) -> Result<(), String> {
+    for shard in extra_gguf_shards {
+        if shard.as_os_str().is_empty() {
+            return Err("--gguf-shard / --ple path must not be empty".to_string());
+        }
+        if !shard.is_file() {
+            return Err(format!(
+                "GGUF shard file '{}' does not exist",
+                shard.display()
+            ));
+        }
+        blocks::gguf::GgufFile::open(shard)
+            .map_err(|err| format!("invalid GGUF shard '{}': {err}", shard.display()))?;
+    }
+    Ok(())
+}
+
+/// Validate CLI `--reasoning-effort` against the unified `1..=100`, `0`/`off`/`none`,
+/// and `low`/`medium`/`high`/`xhigh`/`max` contract.
+fn parse_cli_reasoning_effort(raw: &str) -> Result<String, String> {
+    deepseek_v4_flash::parse_reasoning_effort(raw)
+        .map_err(|err| format!("--reasoning-effort: {err}"))?;
+    Ok(raw.trim().to_string())
+}
+
+/// Apply CLI `--reasoning-effort` onto an [`engine::GenerationRequest`].
+fn apply_generate_reasoning_effort(
+    req: &mut engine::GenerationRequest,
+    is_deepseek_v4_flash: bool,
+    reasoning_effort: Option<&str>,
+) -> Result<(), String> {
+    let Some(raw) = reasoning_effort else {
+        return Ok(());
+    };
+    if is_deepseek_v4_flash {
+        let effort = deepseek_v4_flash::parse_reasoning_effort(raw)
+            .map_err(|err| format!("--reasoning-effort: {err}"))?;
+        if req.messages.is_empty() {
+            if let Some(prompt) = req.prompt.take() {
+                req.messages = vec![engine::Message::new(engine::Role::User, prompt)];
+            }
+        }
+        match effort {
+            deepseek_v4_flash::ReasoningEffort::Disabled => {
+                req.enable_thinking = Some(false);
+                req.reasoning_effort = None;
+            }
+            deepseek_v4_flash::ReasoningEffort::Numeric(level) => {
+                req.enable_thinking = None;
+                req.reasoning_effort = Some(level.to_string());
+            }
+        }
+    } else {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        match lower.as_str() {
+            "0" | "off" | "none" | "no_think" => {
+                req.enable_thinking = Some(false);
+                req.reasoning_effort = None;
+            }
+            _ if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) => {
+                return Err(format!(
+                    "--reasoning-effort: numeric level '{trimmed}' is only supported on \
+                     DeepSeek-V4.1 models; use one of: off, none, minimal, low, medium, high, xhigh, max"
+                ));
+            }
+            _ => {
+                req.reasoning_effort = Some(trimmed.to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Detect whether `directory/config.json` declares a `Hy4-flash` (`hy_v4_flash`) checkpoint.
 fn is_hy4_flash_model(directory: &Path) -> bool {
     engine::is_hy4_flash_directory(directory)
@@ -963,9 +1168,11 @@ impl ExclusiveSource {
 #[derive(Debug)]
 struct Options {
     model: ModelSource,
+    extra_gguf_shards: Vec<PathBuf>,
     prompt: String,
     max_tokens: usize,
     context: Option<usize>,
+    reasoning_effort: Option<String>,
     kv_format: KvFormat,
     kv_format_explicit: bool,
     activation_format: engine::ActivationFormat,
@@ -1082,6 +1289,7 @@ fn run(arguments: &[String]) -> Result<(), String> {
         (ModelSource::HfRepo(_), Some(path)) => path,
         (ModelSource::HfRepo(_), None) => unreachable!("HF model spec must resolve to a path"),
     };
+    validate_local_model_path_and_shards(&model_dir, &options.extra_gguf_shards)?;
     guard_generate_model_dir(&model_dir)?;
     if let Some(drafter_path) = downloaded_drafter {
         options.speculative.drafter = Some(drafter_path);
@@ -1126,6 +1334,7 @@ fn run(arguments: &[String]) -> Result<(), String> {
     if is_hy4_flash_model(&model_dir)
         || is_minicpm5_model(&model_dir)
         || is_clover_model(&model_dir)
+        || is_deepseek_v4_flash_model(&model_dir)
     {
         let spec_config = options
             .speculative
@@ -1601,7 +1810,7 @@ fn resolve_generate_plan(
     lookup_window_tokens: usize,
     expert_residency: blocks::ExpertResidencyPolicy,
 ) -> Result<ResolvedGeneratePlan, String> {
-    let profile = planner::ModelProfile::from_local_dir(model_dir)?;
+    let profile = planner::ModelProfile::from_local_path(model_dir, &options.extra_gguf_shards)?;
     let host = planner::HostProfile::probe_current();
     let mut constraints = build_generate_planner_constraints(
         model_dir,
@@ -1680,6 +1889,7 @@ fn generate_via_engine(
             .filter(|v| matches!(v.kind, VisualInputKind::Image))
             .count()
             .max(engine::DEFAULT_MAX_IMAGES),
+        extra_gguf_shards: options.extra_gguf_shards.clone(),
     };
     let eng = engine::Engine::open_with_options(
         model_dir,
@@ -1756,6 +1966,14 @@ fn generate_via_engine(
     };
     req.max_tokens = Some(u32::try_from(options.max_tokens).unwrap_or(u32::MAX));
     req.sampling.temperature = Some(0.0);
+    if let Err(err) = apply_generate_reasoning_effort(
+        &mut req,
+        is_deepseek_v4_flash_model(model_dir),
+        options.reasoning_effort.as_deref(),
+    ) {
+        eng.shutdown();
+        return Err(err);
+    }
     let stream = eng
         .submit(req)
         .map_err(|error| format!("cannot submit request: {error}"))?;
@@ -3005,6 +3223,11 @@ const GENERATE_ENV_FLAGS: &[EnvFlagSpec] = &[
         is_bool: false,
     },
     EnvFlagSpec {
+        flag: "--reasoning-effort",
+        env_var: "GENIE_REASONING_EFFORT",
+        is_bool: false,
+    },
+    EnvFlagSpec {
         flag: "--kv-format",
         env_var: "GENIE_KV_FORMAT",
         is_bool: false,
@@ -3414,9 +3637,11 @@ fn parse_with_env(
     let (arguments, env_arg_count) = prepend_env_args(GENERATE_ENV_FLAGS, &env, arguments)?;
     let mut model_sources = ExclusiveSource::default();
     let mut speculative_sources = ExclusiveSource::default();
+    let mut cli_gguf_shards: Vec<PathBuf> = Vec::new();
     let mut prompt = None;
     let mut max_tokens = 32usize;
     let mut context: Option<usize> = None;
+    let mut reasoning_effort: Option<String> = None;
     let mut kv_format = KvFormat::Bf16;
     let mut kv_format_explicit = false;
     let mut activation_format = engine::ActivationFormat::default();
@@ -3444,6 +3669,15 @@ fn parse_with_env(
         match flag {
             "--model" => {
                 model_sources.set_local(PathBuf::from(value()?), is_cli);
+                index += 2;
+                continue;
+            }
+            "--gguf-shard" | "--ple" => {
+                let raw = value()?;
+                if raw.trim().is_empty() {
+                    return Err(format!("{flag} path must not be empty"));
+                }
+                cli_gguf_shards.push(PathBuf::from(raw));
                 index += 2;
                 continue;
             }
@@ -3509,6 +3743,10 @@ fn parse_with_env(
             }
             "--context" => {
                 context = parse_context_arg(&value()?)?;
+                index += 2;
+            }
+            "--reasoning-effort" => {
+                reasoning_effort = Some(parse_cli_reasoning_effort(&value()?)?);
                 index += 2;
             }
             "--kv-format" => {
@@ -3590,14 +3828,17 @@ fn parse_with_env(
     };
     speculative.validate_before_download(local_clover_dir.is_none())?;
     validate_clover_options(local_clover_dir, &speculative, &env)?;
+    let extra_gguf_shards = resolve_extra_gguf_shards(cli_gguf_shards, &env)?;
     let cached_state_format_explicit = cached_state_format.is_some();
     let cached_state_format =
         cached_state_format.unwrap_or_else(|| derive_cached_state_format(kv_format));
     Ok(Options {
         model,
+        extra_gguf_shards,
         prompt,
         max_tokens,
         context,
+        reasoning_effort,
         kv_format,
         kv_format_explicit,
         activation_format,
@@ -3993,6 +4234,7 @@ const DEFAULT_SERVED_MODEL_NAME: &str = "genie";
 #[derive(Debug)]
 struct ServeOptions {
     model: Option<ModelSource>,
+    extra_gguf_shards: Vec<PathBuf>,
     served_model_name: String,
     host: String,
     port: u16,
@@ -4089,6 +4331,7 @@ fn parse_control_socket_arg(arguments: &[String], index: usize) -> Result<PathBu
 #[derive(Debug)]
 struct PlanOptions {
     model: ModelSource,
+    extra_gguf_shards: Vec<PathBuf>,
     drafter: Option<ModelSource>,
     speculative_disabled: bool,
     context: Option<usize>,
@@ -4112,6 +4355,7 @@ fn parse_plan_cli_with_env(
 ) -> Result<PlanOptions, String> {
     let mut model_sources = ExclusiveSource::default();
     let mut drafter_sources = ExclusiveSource::default();
+    let mut cli_gguf_shards: Vec<PathBuf> = Vec::new();
     let mut positional_model: Option<String> = None;
     let mut speculative_disabled = false;
     let mut context: Option<usize> = None;
@@ -4139,6 +4383,14 @@ fn parse_plan_cli_with_env(
         match flag {
             "--model" => {
                 model_sources.set_local(PathBuf::from(value()?), true);
+                index += 2;
+            }
+            "--gguf-shard" | "--ple" => {
+                let raw = value()?;
+                if raw.trim().is_empty() {
+                    return Err(format!("{flag} path must not be empty"));
+                }
+                cli_gguf_shards.push(PathBuf::from(raw));
                 index += 2;
             }
             "--model-hf" => {
@@ -4228,13 +4480,13 @@ fn parse_plan_cli_with_env(
 
     if let Some(pos) = positional_model {
         let path = PathBuf::from(&pos);
-        if path.is_dir() {
+        if path.is_dir() || is_gguf_file_path(&path) {
             model_sources.set_local(path, true);
         } else if pos.contains('/') {
             model_sources.set_hf(pos, true);
         } else {
             return Err(format!(
-                "'{pos}' is neither an existing local directory nor a Hugging Face repo (`owner/repo`)"
+                "'{pos}' is neither an existing local directory / .gguf shard nor a Hugging Face repo (`owner/repo`)"
             ));
         }
     }
@@ -4263,8 +4515,11 @@ fn parse_plan_cli_with_env(
         return Err("--context must be at least 1".to_string());
     }
 
+    let extra_gguf_shards = resolve_extra_gguf_shards(cli_gguf_shards, &env)?;
+
     Ok(PlanOptions {
         model,
+        extra_gguf_shards,
         drafter,
         speculative_disabled,
         context,
@@ -4284,6 +4539,9 @@ fn format_plan_source_flags(options: &PlanOptions) -> String {
         ModelSource::LocalDir(dir) => format!("--model {}", dir.display()),
         ModelSource::HfRepo(spec) => format!("--model-hf {spec}"),
     }];
+    for shard in &options.extra_gguf_shards {
+        source_parts.push(format!("--gguf-shard {}", shard.display()));
+    }
     match &options.drafter {
         Some(ModelSource::LocalDir(dir)) => {
             source_parts.push(format!("--speculative {}", dir.display()))
@@ -4311,7 +4569,10 @@ fn plan_command(arguments: &[String]) -> Result<(), String> {
 
     let host = planner::HostProfile::probe_current();
     let profile = match &options.model {
-        ModelSource::LocalDir(dir) => planner::ModelProfile::from_local_dir(dir)?,
+        ModelSource::LocalDir(path) => {
+            validate_local_model_path_and_shards(path, &options.extra_gguf_shards)?;
+            planner::ModelProfile::from_local_path(path, &options.extra_gguf_shards)?
+        }
         ModelSource::HfRepo(spec) => planner::ModelProfile::from_hf_spec(spec)?,
     };
 
@@ -4380,6 +4641,7 @@ fn plan_command(arguments: &[String]) -> Result<(), String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct EvalPplOptions {
     model: ModelSource,
+    extra_gguf_shards: Vec<PathBuf>,
     corpus: PathBuf,
     max_tokens: Option<usize>,
     kv_format: KvFormat,
@@ -4387,7 +4649,15 @@ struct EvalPplOptions {
 }
 
 fn parse_eval_ppl_cli(arguments: &[String]) -> Result<EvalPplOptions, String> {
+    parse_eval_ppl_cli_with_env(arguments, env_lookup)
+}
+
+fn parse_eval_ppl_cli_with_env(
+    arguments: &[String],
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<EvalPplOptions, String> {
     let mut model_sources = ExclusiveSource::default();
+    let mut cli_gguf_shards: Vec<PathBuf> = Vec::new();
     let mut positional_model: Option<String> = None;
     let mut corpus: Option<PathBuf> = None;
     let mut max_tokens: Option<usize> = None;
@@ -4406,6 +4676,14 @@ fn parse_eval_ppl_cli(arguments: &[String]) -> Result<EvalPplOptions, String> {
         match flag {
             "--model" => {
                 model_sources.set_local(PathBuf::from(value()?), true);
+                index += 2;
+            }
+            "--gguf-shard" | "--ple" => {
+                let raw = value()?;
+                if raw.trim().is_empty() {
+                    return Err(format!("{flag} path must not be empty"));
+                }
+                cli_gguf_shards.push(PathBuf::from(raw));
                 index += 2;
             }
             "--model-hf" => {
@@ -4449,13 +4727,13 @@ fn parse_eval_ppl_cli(arguments: &[String]) -> Result<EvalPplOptions, String> {
 
     if let Some(pos) = positional_model {
         let path = PathBuf::from(&pos);
-        if path.is_dir() {
+        if path.is_dir() || is_gguf_file_path(&path) {
             model_sources.set_local(path, true);
         } else if pos.contains('/') {
             model_sources.set_hf(pos, true);
         } else {
             return Err(format!(
-                "'{pos}' is neither an existing local directory nor a Hugging Face repo (`owner/repo`)"
+                "'{pos}' is neither an existing local directory / .gguf shard nor a Hugging Face repo (`owner/repo`)"
             ));
         }
     }
@@ -4464,16 +4742,18 @@ fn parse_eval_ppl_cli(arguments: &[String]) -> Result<EvalPplOptions, String> {
         model_sources.resolve("--model", "--model-hf", "GENIE_MODEL", "GENIE_MODEL_HF")?
     else {
         return Err(format!(
-            "a model directory or Hugging Face repo is required\n\n{EVAL_PPL_USAGE}"
+            "a model directory, .gguf shard, or Hugging Face repo is required\n\n{EVAL_PPL_USAGE}"
         ));
     };
 
     let Some(corpus) = corpus else {
         return Err(format!("--corpus <path> is required\n\n{EVAL_PPL_USAGE}"));
     };
+    let extra_gguf_shards = resolve_extra_gguf_shards(cli_gguf_shards, &env)?;
 
     Ok(EvalPplOptions {
         model,
+        extra_gguf_shards,
         corpus,
         max_tokens,
         kv_format,
@@ -4509,6 +4789,23 @@ impl From<muse_glimmer::PerplexityReport> for EvalPplReport {
 impl From<qwen4::PerplexityReport> for EvalPplReport {
     fn from(report: qwen4::PerplexityReport) -> Self {
         let qwen4::PerplexityReport {
+            total_nll,
+            token_count,
+            mean_nll,
+            perplexity,
+        } = report;
+        Self {
+            total_nll,
+            token_count,
+            mean_nll,
+            perplexity,
+        }
+    }
+}
+
+impl From<deepseek_v4_flash::PerplexityReport> for EvalPplReport {
+    fn from(report: deepseek_v4_flash::PerplexityReport) -> Self {
+        let deepseek_v4_flash::PerplexityReport {
             total_nll,
             token_count,
             mean_nll,
@@ -4661,8 +4958,56 @@ fn run_qwen4_eval_ppl(
         .map_err(|err| format!("eval-ppl failed: {err}"))
 }
 
+fn run_deepseek_v4_flash_eval_ppl(
+    model_path: &Path,
+    extra_gguf_shards: &[PathBuf],
+    corpus_path: &Path,
+    max_tokens: Option<usize>,
+) -> Result<EvalPplReport, String> {
+    let model = deepseek_v4_flash::DeepSeekV4FlashModel::open(
+        model_path,
+        deepseek_v4_flash::DeepSeekV4OpenOptions {
+            extra_gguf_shards: extra_gguf_shards.to_vec(),
+            ..Default::default()
+        },
+    )
+    .map_err(|err| format!("cannot open deepseek41 model: {err}"))?;
+    let mut tokens = load_eval_ppl_corpus_tokens(corpus_path, max_tokens, |text| {
+        model
+            .tokenizer()
+            .encode_with_options(
+                text,
+                blocks::EncodeOptions {
+                    add_bos: true,
+                    add_eos: false,
+                    parse_special: false,
+                },
+            )
+            .map_err(|err| format!("cannot tokenize corpus: {err}"))
+    })?;
+    let max_context = tokens.len().min(model.config().max_context_length);
+    if tokens.len() > max_context {
+        eprintln!(
+            "genie: warning: corpus tokenized to {} tokens (exceeds context_length {}); \
+             truncating evaluation to the first {} tokens",
+            tokens.len(),
+            model.config().max_context_length,
+            max_context,
+        );
+        tokens.truncate(max_context);
+    }
+    let chunk_tokens = deepseek_v4_flash::DEFAULT_EVAL_PPL_CHUNK_TOKENS
+        .min(tokens.len().saturating_sub(1))
+        .max(1);
+    model
+        .eval_ppl(&tokens, chunk_tokens)
+        .map(EvalPplReport::from)
+        .map_err(|err| format!("eval-ppl failed: {err}"))
+}
+
 fn run_eval_ppl_on_dir(
     model_dir: &Path,
+    extra_gguf_shards: &[PathBuf],
     corpus_path: &Path,
     max_tokens: Option<usize>,
     kv_format: KvFormat,
@@ -4686,8 +5031,16 @@ fn run_eval_ppl_on_dir(
             activation_format,
         );
     }
+    if engine::is_deepseek_v4_flash_path(model_dir) {
+        return run_deepseek_v4_flash_eval_ppl(
+            model_dir,
+            extra_gguf_shards,
+            corpus_path,
+            max_tokens,
+        );
+    }
     Err(format!(
-        "eval-ppl supports muse_glimmer, qwen4_moe, and qwen4_moe_text checkpoints; '{}' is not a supported model",
+        "eval-ppl supports muse_glimmer, qwen4_moe, qwen4_moe_text, and deepseek41 checkpoints; '{}' is not a supported model",
         model_dir.display()
     ))
 }
@@ -4705,8 +5058,10 @@ fn eval_ppl_command(arguments: &[String]) -> Result<(), String> {
         (ModelSource::HfRepo(_), Some(path)) => path,
         (ModelSource::HfRepo(_), None) => unreachable!("HF model spec must resolve to a path"),
     };
+    validate_local_model_path_and_shards(&model_dir, &options.extra_gguf_shards)?;
     let report = run_eval_ppl_on_dir(
         &model_dir,
+        &options.extra_gguf_shards,
         &options.corpus,
         options.max_tokens,
         options.kv_format,
@@ -4759,7 +5114,17 @@ fn materialize_per_model_arguments(
     cwd: &Path,
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<Vec<String>, String> {
-    let (with_env, _) = prepend_env_args(SERVE_ENV_FLAGS, &env, arguments)?;
+    let (mut with_env, _) = prepend_env_args(SERVE_ENV_FLAGS, &env, arguments)?;
+    let cli_has_gguf_shards = arguments
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--gguf-shard" | "--ple"));
+    if !cli_has_gguf_shards {
+        let env_shards = resolve_extra_gguf_shards(Vec::new(), &env)?;
+        for shard in env_shards {
+            with_env.push("--gguf-shard".to_string());
+            with_env.push(shard.to_string_lossy().into_owned());
+        }
+    }
     let normalized = launchd::normalize_serve_args(&with_env, cwd);
     let mut out = Vec::with_capacity(normalized.len());
     let mut i = 0usize;
@@ -4811,13 +5176,10 @@ fn validate_model_serve_options(
     if require_model && options.model.is_none() {
         return Err("either --model or --model-hf is required".to_string());
     }
-    if let Some(ModelSource::LocalDir(ref dir)) = options.model {
-        if !dir.is_dir() {
-            return Err(format!(
-                "model directory '{}' does not exist",
-                dir.display()
-            ));
-        }
+    if let Some(ModelSource::LocalDir(ref path)) = options.model {
+        validate_local_model_path_and_shards(path, &options.extra_gguf_shards)?;
+    } else {
+        validate_extra_gguf_shards(&options.extra_gguf_shards)?;
     }
     options.speculative.validate_before_download(false)?;
     let local_clover_dir = match &options.model {
@@ -6077,6 +6439,9 @@ fn cache_command(arguments: &[String]) -> Result<(), String> {
 }
 
 fn detect_model_kind(directory: &Path) -> Result<server::engine::ModelKind, String> {
+    if is_deepseek_v4_flash_model(directory) || is_gguf_file_path(directory) {
+        return Ok(server::engine::ModelKind::Generation);
+    }
     if cohere_asr_v2::is_cohere_asr_v2_directory(directory) {
         return Ok(server::engine::ModelKind::Transcription);
     }
@@ -6440,6 +6805,17 @@ fn format_model_source_label(source: &ModelSource) -> String {
 }
 
 fn read_local_config_context_hint(directory: &Path) -> Option<usize> {
+    if is_deepseek_v4_flash_model(directory) {
+        let shards =
+            deepseek_v4_flash::DeepSeekV4FlashWeights::open_shard_set(directory, &[]).ok()?;
+        let cfg = deepseek_v4_flash::DeepSeekV4FlashConfig::from_shard_set(&shards).ok()?;
+        if cfg.max_context_length > 0 {
+            return Some(cfg.max_context_length.clamp(
+                planner::PLANNER_CONTEXT_ALIGN,
+                planner::DEFAULT_TARGET_CONTEXT,
+            ));
+        }
+    }
     let raw = std::fs::read_to_string(directory.join("config.json")).ok()?;
     let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
     let max_pos = value
@@ -6525,7 +6901,8 @@ impl registry::ModelLoader for RealModelLoader {
         let model = options.model.as_ref().expect("validated model exists");
 
         let plan_for_local_dir = |dir: &Path| -> Option<(usize, usize)> {
-            let profile = planner::ModelProfile::from_local_dir(dir).ok()?;
+            let profile =
+                planner::ModelProfile::from_local_path(dir, &options.extra_gguf_shards).ok()?;
             let host = planner::HostProfile::probe_current();
             let resolved_drafter = options.speculative.resolve_drafter(dir);
             let drafter_dir = resolved_drafter.as_ref().map(|(path, _)| path.as_path());
@@ -6735,7 +7112,8 @@ impl registry::ModelLoader for RealModelLoader {
             .speculative
             .effective_lookup_window(drafter_dir.is_some());
         let prefix_cache_enabled = !options.prefix_cache.disabled;
-        let profile = planner::ModelProfile::from_local_dir(&model_dir)?;
+        let profile =
+            planner::ModelProfile::from_local_path(&model_dir, &options.extra_gguf_shards)?;
         let host = planner::HostProfile::probe_current();
         let external_drafter_bytes = match drafter_dir {
             Some(dir) if !dir.starts_with(&model_dir) => directory_weight_bytes(dir),
@@ -6841,6 +7219,7 @@ impl registry::ModelLoader for RealModelLoader {
             kv_pool_bytes: options.kv_pool_bytes,
             gpu_keepalive: options.gpu_keepalive,
             max_images,
+            extra_gguf_shards: options.extra_gguf_shards.clone(),
         };
         let open_options = engine::EngineOpenOptions::default()
             .with_cached_state_format(options.cached_state_format)
@@ -7089,6 +7468,7 @@ fn parse_serve_with_env(
     let (arguments, env_arg_count) = prepend_env_args(SERVE_ENV_FLAGS, &env, arguments)?;
     let mut model_sources = ExclusiveSource::default();
     let mut speculative_sources = ExclusiveSource::default();
+    let mut cli_gguf_shards: Vec<PathBuf> = Vec::new();
     let mut served_model_name = DEFAULT_SERVED_MODEL_NAME.to_string();
     let mut host = "0.0.0.0".to_string();
     let mut port = 8000u16;
@@ -7146,6 +7526,15 @@ fn parse_serve_with_env(
         match flag {
             "--model" => {
                 model_sources.set_local(PathBuf::from(value()?), is_cli);
+                index += 2;
+                continue;
+            }
+            "--gguf-shard" | "--ple" => {
+                let raw = value()?;
+                if raw.trim().is_empty() {
+                    return Err(format!("{flag} path must not be empty"));
+                }
+                cli_gguf_shards.push(PathBuf::from(raw));
                 index += 2;
                 continue;
             }
@@ -7406,6 +7795,7 @@ fn parse_serve_with_env(
     if max_images == 0 {
         return Err("--max-images must be at least 1 (got 0)".to_string());
     }
+    let extra_gguf_shards = resolve_extra_gguf_shards(cli_gguf_shards, &env)?;
     let cached_state_format =
         cached_state_format.unwrap_or_else(|| derive_cached_state_format(kv_format));
     Ok(ServeOptions {
@@ -7418,6 +7808,7 @@ fn parse_serve_with_env(
         gpu_keepalive,
         block_private_image_urls,
         model,
+        extra_gguf_shards,
         served_model_name,
         host,
         port,
@@ -12513,6 +12904,7 @@ mod tests {
         .unwrap();
         let err = run_eval_ppl_on_dir(
             dir.path(),
+            &[],
             &corpus,
             None,
             KvFormat::Bf16,
@@ -12522,6 +12914,7 @@ mod tests {
         assert!(err.contains("muse_glimmer"), "unexpected error: {err}");
         assert!(err.contains("qwen4_moe"), "unexpected error: {err}");
         assert!(err.contains("qwen4_moe_text"), "unexpected error: {err}");
+        assert!(err.contains("deepseek41"), "unexpected error: {err}");
 
         // JSON formatter matches tools/bench/bench/perplexity.py schema and rejects NaN.
         let report = EvalPplReport::from(muse_glimmer::PerplexityReport {
@@ -12544,6 +12937,17 @@ mod tests {
         });
         assert_eq!(
             format_eval_ppl_json(&qwen_report).expect("qwen4 JSON line"),
+            line
+        );
+
+        let dsv4_report = EvalPplReport::from(deepseek_v4_flash::PerplexityReport {
+            total_nll: 10.0,
+            token_count: 5,
+            mean_nll: 2.0,
+            perplexity: 2.0f64.exp(),
+        });
+        assert_eq!(
+            format_eval_ppl_json(&dsv4_report).expect("deepseek41 JSON line"),
             line
         );
 
@@ -12573,6 +12977,7 @@ mod tests {
             .unwrap();
             let err = run_eval_ppl_on_dir(
                 dir.path(),
+                &[],
                 &corpus,
                 None,
                 KvFormat::Bf16,
@@ -12917,5 +13322,1142 @@ mod tests {
         assert!(!SERVE_USAGE.contains("--no-lazy"));
         assert!(!GENERATE_USAGE.contains("--no-lazy"));
         assert!(!PLAN_USAGE.contains("--no-lazy"));
+    }
+
+    #[test]
+    fn gguf_cli_model_and_shard_flags_across_subcommands() {
+        let dir = TempDir::new("cli-gguf-flags");
+        let (shard1, _shard2, _) = planner::tests::gguf_test_fixtures::write_split_backbone(
+            dir.path(),
+            "DeepSeek-V4.1-IQ1_M",
+            planner::tests::gguf_test_fixtures::GGML_TYPE_IQ1_M,
+        );
+        let ple1 = dir.path().join("Engram-IQ4_NL.gguf");
+        let ple2 = dir.path().join("Extra-Shard.gguf");
+        planner::tests::gguf_test_fixtures::write_ple_shard(&ple1, 64);
+        planner::tests::gguf_test_fixtures::write_ple_shard(&ple2, 64);
+        let corpus = dir.path().join("corpus.txt");
+        std::fs::write(&corpus, "hello world").unwrap();
+
+        let s1 = shard1.to_string_lossy().into_owned();
+        let p1 = ple1.to_string_lossy().into_owned();
+        let p2 = ple2.to_string_lossy().into_owned();
+        let cp = corpus.to_string_lossy().into_owned();
+
+        // 1. Repeatable `--gguf-shard` and `--ple` alias across generate, serve, plan, eval-ppl.
+        let gen = parse_with_env(
+            &arguments(&[
+                "--model",
+                &s1,
+                "--gguf-shard",
+                &p1,
+                "--ple",
+                &p2,
+                "--prompt",
+                "hi",
+            ]),
+            |_| None,
+        )
+        .expect("generate parses --model <.gguf>, --gguf-shard, --ple");
+        assert_eq!(gen.model, ModelSource::LocalDir(shard1.clone()));
+        assert_eq!(gen.extra_gguf_shards, vec![ple1.clone(), ple2.clone()]);
+
+        let srv = parse_serve_with_env(
+            &arguments(&["--model", &s1, "--ple", &p1, "--gguf-shard", &p2]),
+            |_| None,
+        )
+        .expect("serve parses --model <.gguf>, --ple, --gguf-shard");
+        assert_eq!(srv.model, Some(ModelSource::LocalDir(shard1.clone())));
+        assert_eq!(srv.extra_gguf_shards, vec![ple1.clone(), ple2.clone()]);
+
+        let pln = parse_plan_cli_with_env(&arguments(&[&s1, "--ple", &p1]), |_| None)
+            .expect("plan accepts positional .gguf and --ple");
+        assert_eq!(pln.model, ModelSource::LocalDir(shard1.clone()));
+        assert_eq!(pln.extra_gguf_shards, vec![ple1.clone()]);
+        assert!(format_plan_source_flags(&pln).contains("--gguf-shard"));
+
+        let ppl =
+            parse_eval_ppl_cli_with_env(&arguments(&[&s1, "--ple", &p1, "--corpus", &cp]), |_| {
+                None
+            })
+            .expect("eval-ppl accepts positional .gguf and --ple");
+        assert_eq!(ppl.model, ModelSource::LocalDir(shard1.clone()));
+        assert_eq!(ppl.extra_gguf_shards, vec![ple1.clone()]);
+
+        // 2. Env fallbacks: GENIE_GGUF_SHARDS (colon/comma separated) and GENIE_PLE.
+        let colon_env = format!("{p1}:{p2}");
+        let from_colon = parse_serve_with_env(&arguments(&["--model", &s1]), |k| match k {
+            "GENIE_GGUF_SHARDS" => Some(colon_env.clone()),
+            _ => None,
+        })
+        .expect("GENIE_GGUF_SHARDS colon-separated");
+        assert_eq!(
+            from_colon.extra_gguf_shards,
+            vec![ple1.clone(), ple2.clone()]
+        );
+
+        let comma_env = format!("{p1},{p2}");
+        let from_comma = parse_plan_cli_with_env(&arguments(&["--model", &s1]), |k| match k {
+            "GENIE_GGUF_SHARDS" => Some(comma_env.clone()),
+            _ => None,
+        })
+        .expect("GENIE_GGUF_SHARDS comma-separated");
+        assert_eq!(
+            from_comma.extra_gguf_shards,
+            vec![ple1.clone(), ple2.clone()]
+        );
+
+        let from_ple_env =
+            parse_with_env(
+                &arguments(&["--model", &s1, "--prompt", "hi"]),
+                |k| match k {
+                    "GENIE_PLE" => Some(p1.clone()),
+                    _ => None,
+                },
+            )
+            .expect("GENIE_PLE fallback");
+        assert_eq!(from_ple_env.extra_gguf_shards, vec![ple1.clone()]);
+
+        // 3. Explicit CLI `--ple` overrides `GENIE_GGUF_SHARDS` and `GENIE_PLE`.
+        let overridden =
+            parse_serve_with_env(&arguments(&["--model", &s1, "--ple", &p2]), |k| match k {
+                "GENIE_GGUF_SHARDS" => Some(p1.clone()),
+                "GENIE_PLE" => Some(p1.clone()),
+                _ => None,
+            })
+            .expect("CLI --ple overrides env shards");
+        assert_eq!(overridden.extra_gguf_shards, vec![ple2.clone()]);
+    }
+
+    #[test]
+    fn gguf_generate_reasoning_effort_cli_and_request_mapping() {
+        for valid in [
+            "0", "1", "25", "50", "75", "90", "100", "off", "none", "no_think", "low", "medium",
+            "high", "xhigh", "max",
+        ] {
+            let parsed = parse(&arguments(&[
+                "--model",
+                "/tmp/m.gguf",
+                "--prompt",
+                "solve 2+2",
+                "--reasoning-effort",
+                valid,
+            ]))
+            .unwrap_or_else(|e| panic!("expected --reasoning-effort {valid} to parse, got {e}"));
+            assert_eq!(parsed.reasoning_effort.as_deref(), Some(valid));
+        }
+
+        for invalid in ["101", "-1", "50.5", "50.0", "ultra", ""] {
+            assert!(
+                parse(&arguments(&[
+                    "--model",
+                    "/tmp/m.gguf",
+                    "--prompt",
+                    "solve 2+2",
+                    "--reasoning-effort",
+                    invalid,
+                ]))
+                .is_err(),
+                "expected --reasoning-effort {invalid:?} to be rejected"
+            );
+        }
+
+        // DeepSeekV4Flash maps aliases and numeric levels cleanly and wraps raw prompt in user turn.
+        let mut req_xhigh = engine::GenerationRequest::from_prompt("solve 2+2");
+        apply_generate_reasoning_effort(&mut req_xhigh, true, Some("xhigh")).unwrap();
+        assert_eq!(req_xhigh.reasoning_effort.as_deref(), Some("90"));
+        assert_eq!(req_xhigh.enable_thinking, None);
+        assert!(req_xhigh.prompt.is_none());
+        assert_eq!(req_xhigh.messages.len(), 1);
+
+        let mut req_max = engine::GenerationRequest::from_prompt("solve 2+2");
+        apply_generate_reasoning_effort(&mut req_max, true, Some("max")).unwrap();
+        assert_eq!(req_max.reasoning_effort.as_deref(), Some("100"));
+
+        let mut req_off = engine::GenerationRequest::from_prompt("solve 2+2");
+        apply_generate_reasoning_effort(&mut req_off, true, Some("off")).unwrap();
+        assert_eq!(req_off.enable_thinking, Some(false));
+        assert_eq!(req_off.reasoning_effort, None);
+
+        let mut req_zero = engine::GenerationRequest::from_prompt("solve 2+2");
+        apply_generate_reasoning_effort(&mut req_zero, true, Some("0")).unwrap();
+        assert_eq!(req_zero.enable_thinking, Some(false));
+        assert_eq!(req_zero.reasoning_effort, None);
+
+        // Non-DeepSeek models reject numeric reasoning-effort levels (`1..=100`) cleanly,
+        // while still accepting `0`/`off`/`none`/`no_think` and named effort aliases.
+        let mut req_other_num = engine::GenerationRequest::from_prompt("solve 2+2");
+        let err = apply_generate_reasoning_effort(&mut req_other_num, false, Some("50"))
+            .expect_err("non-DeepSeek model must reject numeric reasoning effort 50");
+        assert!(err.contains("DeepSeek-V4.1"), "unexpected error: {err}");
+
+        let mut req_other_zero = engine::GenerationRequest::from_prompt("solve 2+2");
+        apply_generate_reasoning_effort(&mut req_other_zero, false, Some("0")).unwrap();
+        assert_eq!(req_other_zero.enable_thinking, Some(false));
+        assert_eq!(req_other_zero.reasoning_effort, None);
+
+        let mut req_other_high = engine::GenerationRequest::from_prompt("solve 2+2");
+        apply_generate_reasoning_effort(&mut req_other_high, false, Some("high")).unwrap();
+        assert_eq!(req_other_high.reasoning_effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn gguf_attach_canonicalizes_relative_model_and_ple_paths() {
+        let root = TempDir::new("attach-gguf-canon");
+        let build_dir = root.path().join("IQ1_M");
+        let ple_dir = root.path().join("engram");
+        std::fs::create_dir_all(&ple_dir).unwrap();
+
+        let (shard1, _shard2, _) = planner::tests::gguf_test_fixtures::write_split_backbone(
+            &build_dir,
+            "DeepSeek-V4.1-IQ1_M",
+            planner::tests::gguf_test_fixtures::GGML_TYPE_IQ1_M,
+        );
+        let ple_path = ple_dir.join("Engram-IQ4_NL.gguf");
+        planner::tests::gguf_test_fixtures::write_ple_shard(&ple_path, 128);
+
+        let canon_shard1 = std::fs::canonicalize(&shard1)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let canon_ple = std::fs::canonicalize(&ple_path)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        // Pass RELATIVE paths against `root.path()` as cwd.
+        let attached = parse_attach_cli(
+            &arguments(&[
+                "--served-model-name",
+                "dsv4-flash",
+                "--model",
+                "./IQ1_M/DeepSeek-V4.1-IQ1_M-00001-of-00002.gguf",
+                "--ple",
+                "./engram/Engram-IQ4_NL.gguf",
+            ]),
+            root.path(),
+            |_| None,
+        )
+        .expect("attach with relative .gguf and --ple parses and validates");
+
+        let model_idx = attached
+            .model_arguments
+            .iter()
+            .position(|a| a == "--model")
+            .expect("--model preserved");
+        assert_eq!(
+            attached.model_arguments[model_idx + 1],
+            canon_shard1,
+            "--model must be canonicalized to an absolute path for UDS forwarding"
+        );
+        let ple_idx = attached
+            .model_arguments
+            .iter()
+            .position(|a| a == "--ple")
+            .expect("--ple preserved");
+        assert_eq!(
+            attached.model_arguments[ple_idx + 1],
+            canon_ple,
+            "--ple must be canonicalized to an absolute path for UDS forwarding"
+        );
+
+        // Verify env-supplied relative `GENIE_PLE` is materialized as absolute `--gguf-shard`.
+        let attached_env = parse_attach_cli(
+            &arguments(&["--served-model-name", "dsv4-env", "--model", "./IQ1_M"]),
+            root.path(),
+            |k| match k {
+                "GENIE_PLE" => Some("./engram/Engram-IQ4_NL.gguf".to_string()),
+                _ => None,
+            },
+        )
+        .expect("attach with relative dir + GENIE_PLE materializes and canonicalizes");
+        let shard_idx = attached_env
+            .model_arguments
+            .iter()
+            .position(|a| a == "--gguf-shard")
+            .expect("GENIE_PLE materialized as --gguf-shard");
+        assert_eq!(attached_env.model_arguments[shard_idx + 1], canon_ple);
+
+        // Daemon-side validation works using the canonicalized UDS arguments regardless of cwd.
+        use crate::registry::ModelLoader as _;
+        let loader = RealModelLoader::default();
+        let validated = loader
+            .validate(&attached.served_model_name, &attached.model_arguments)
+            .expect("RealModelLoader validates canonicalized DeepSeek-V4.1 GGUF attach args");
+        assert_eq!(
+            validated.output_format,
+            server::parsers::OutputFormat::DeepSeekV4
+        );
+        assert_eq!(validated.kind, Some(server::engine::ModelKind::Generation));
+    }
+
+    #[test]
+    fn gguf_dir_single_build_auto_resolve_vs_multi_build_fail_fast() {
+        let dir = TempDir::new("gguf-dir-validate");
+        let iq1 = dir.path().join("DeepSeek-V4.1-IQ1_M.gguf");
+        let ple = dir.path().join("Engram-IQ4_NL.gguf");
+        planner::tests::gguf_test_fixtures::write_single_backbone(
+            &iq1,
+            planner::tests::gguf_test_fixtures::GGML_TYPE_IQ1_M,
+        );
+        planner::tests::gguf_test_fixtures::write_ple_shard(&ple, 64);
+
+        // Single backbone + sibling PLE in dir resolves cleanly.
+        validate_local_model_path_and_shards(dir.path(), &[])
+            .expect("single-build dir with sibling PLE validates");
+        // Passing the PLE-only shard directly as `--model` is rejected with clear guidance.
+        let ple_err = validate_local_model_path_and_shards(&ple, &[])
+            .expect_err("PLE-only shard as --model must fail");
+        assert!(ple_err.contains("PLE-only"), "got: {ple_err}");
+        assert!(ple_err.contains("--ple"), "got: {ple_err}");
+
+        // Adding a second backbone build (`IQ2_XXS`) causes directory validation to fail fast
+        // with an actionable candidate list.
+        let iq2 = dir.path().join("DeepSeek-V4.1-IQ2_XXS.gguf");
+        planner::tests::gguf_test_fixtures::write_single_backbone(
+            &iq2,
+            planner::tests::gguf_test_fixtures::GGML_TYPE_IQ2_XXS,
+        );
+        let ambig_err = validate_local_model_path_and_shards(dir.path(), &[])
+            .expect_err("multi-build GGUF directory must fail fast");
+        assert!(
+            ambig_err.contains("DeepSeek-V4.1-IQ1_M.gguf"),
+            "got: {ambig_err}"
+        );
+        assert!(
+            ambig_err.contains("DeepSeek-V4.1-IQ2_XXS.gguf"),
+            "got: {ambig_err}"
+        );
+        assert!(ambig_err.contains("--model"), "got: {ambig_err}");
+
+        // Passing either explicit shard file still succeeds.
+        validate_local_model_path_and_shards(&iq1, &[]).expect("explicit IQ1_M shard validates");
+        validate_local_model_path_and_shards(&iq2, std::slice::from_ref(&ple))
+            .expect("explicit IQ2_XXS shard + --ple validates");
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn run_eval_ppl_on_dir_evaluates_synthetic_deepseek41_gguf_with_explicit_ple() {
+        use std::io::Write as _;
+
+        struct SynthRng(u64);
+        impl SynthRng {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                self.0
+            }
+
+            fn next_f32(&mut self, scale: f32) -> f32 {
+                let unit = ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32);
+                (unit * 2.0 - 1.0) * scale
+            }
+        }
+
+        fn f32_to_f16_bits(value: f32) -> u16 {
+            let bits = value.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let abs = bits & 0x7FFF_FFFF;
+            if abs > 0x7F80_0000 {
+                return sign | 0x7E00;
+            }
+            if abs >= 0x477F_F000 {
+                return sign | 0x7C00;
+            }
+            if abs < 0x3880_0000 {
+                return sign;
+            }
+            let exp16 = (((abs >> 23) as i32) - 112) as u32;
+            let mant23 = abs & 0x007F_FFFF;
+            let rem = mant23 & 0x1FFF;
+            let mut out = (exp16 << 10) | (mant23 >> 13);
+            if rem > 0x1000 || (rem == 0x1000 && (out & 1) != 0) {
+                out += 1;
+            }
+            sign | (out as u16)
+        }
+
+        enum SynthKv {
+            U16(u16),
+            U32(u32),
+            I32(i32),
+            F32(f32),
+            Bool(bool),
+            Str(String),
+            ArrU32(Vec<u32>),
+            ArrI32(Vec<i32>),
+            ArrU64(Vec<u64>),
+            ArrStr(Vec<String>),
+        }
+
+        fn write_str(buf: &mut Vec<u8>, s: &str) {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+
+        fn write_kv(buf: &mut Vec<u8>, key: &str, val: &SynthKv) {
+            write_str(buf, key);
+            match val {
+                SynthKv::U16(v) => {
+                    buf.extend_from_slice(&2u32.to_le_bytes());
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                SynthKv::U32(v) => {
+                    buf.extend_from_slice(&4u32.to_le_bytes());
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                SynthKv::I32(v) => {
+                    buf.extend_from_slice(&5u32.to_le_bytes());
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                SynthKv::F32(v) => {
+                    buf.extend_from_slice(&6u32.to_le_bytes());
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                SynthKv::Bool(v) => {
+                    buf.extend_from_slice(&7u32.to_le_bytes());
+                    buf.push(u8::from(*v));
+                }
+                SynthKv::Str(s) => {
+                    buf.extend_from_slice(&8u32.to_le_bytes());
+                    write_str(buf, s);
+                }
+                SynthKv::ArrU32(v) => {
+                    buf.extend_from_slice(&9u32.to_le_bytes());
+                    buf.extend_from_slice(&4u32.to_le_bytes());
+                    buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                    for x in v {
+                        buf.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                SynthKv::ArrI32(v) => {
+                    buf.extend_from_slice(&9u32.to_le_bytes());
+                    buf.extend_from_slice(&5u32.to_le_bytes());
+                    buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                    for x in v {
+                        buf.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                SynthKv::ArrU64(v) => {
+                    buf.extend_from_slice(&9u32.to_le_bytes());
+                    buf.extend_from_slice(&10u32.to_le_bytes());
+                    buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                    for x in v {
+                        buf.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                SynthKv::ArrStr(v) => {
+                    buf.extend_from_slice(&9u32.to_le_bytes());
+                    buf.extend_from_slice(&8u32.to_le_bytes());
+                    buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                    for s in v {
+                        write_str(buf, s);
+                    }
+                }
+            }
+        }
+
+        struct SynthTensor {
+            name: String,
+            dims: Vec<u64>,
+            ggml_type: u32,
+            data: Vec<u8>,
+        }
+
+        fn write_gguf(path: &Path, kvs: &[(&str, SynthKv)], tensors: &[SynthTensor]) {
+            let alignment = 32usize;
+            let mut header = Vec::new();
+            header.extend_from_slice(b"GGUF");
+            header.extend_from_slice(&3u32.to_le_bytes());
+            header.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+            header.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+            for (k, v) in kvs {
+                write_kv(&mut header, k, v);
+            }
+            let mut rel = 0usize;
+            let mut offsets = Vec::with_capacity(tensors.len());
+            for t in tensors {
+                let aligned = rel.div_ceil(alignment) * alignment;
+                offsets.push(aligned);
+                rel = aligned + t.data.len();
+            }
+            for (t, &off) in tensors.iter().zip(offsets.iter()) {
+                write_str(&mut header, &t.name);
+                header.extend_from_slice(&(t.dims.len() as u32).to_le_bytes());
+                for &d in &t.dims {
+                    header.extend_from_slice(&d.to_le_bytes());
+                }
+                header.extend_from_slice(&t.ggml_type.to_le_bytes());
+                header.extend_from_slice(&(off as u64).to_le_bytes());
+            }
+            let data_start = header.len().div_ceil(alignment) * alignment;
+            header.resize(data_start, 0);
+            let mut f = std::fs::File::create(path).unwrap();
+            f.write_all(&header).unwrap();
+            let mut cursor = 0usize;
+            for (t, &off) in tensors.iter().zip(offsets.iter()) {
+                if off > cursor {
+                    f.write_all(&vec![0u8; off - cursor]).unwrap();
+                    cursor = off;
+                }
+                f.write_all(&t.data).unwrap();
+                cursor += t.data.len();
+            }
+        }
+
+        fn gen_f32(rng: &mut SynthRng, count: usize, scale: f32, bias: f32) -> Vec<u8> {
+            let mut out = Vec::with_capacity(count * 4);
+            for _ in 0..count {
+                out.extend_from_slice(&(rng.next_f32(scale) + bias).to_le_bytes());
+            }
+            out
+        }
+
+        fn gen_q8_0(rng: &mut SynthRng, rows: usize, cols: usize, scale: f32) -> Vec<u8> {
+            let nblk = rows * (cols / 32);
+            let mut out = Vec::with_capacity(nblk * 34);
+            let d = f32_to_f16_bits(scale / 64.0).to_le_bytes();
+            for _ in 0..nblk {
+                out.extend_from_slice(&d);
+                for _ in 0..32 {
+                    out.push((((rng.next_u64() & 0x7F) as i8).wrapping_sub(64)) as u8);
+                }
+            }
+            out
+        }
+
+        fn gen_q5_k(rng: &mut SynthRng, rows: usize, cols: usize, scale: f32) -> Vec<u8> {
+            let nblk = rows * (cols / 256);
+            let mut out = Vec::with_capacity(nblk * 176);
+            let d = f32_to_f16_bits(scale / 32.0).to_le_bytes();
+            let dmin = f32_to_f16_bits(scale / 64.0).to_le_bytes();
+            for _ in 0..nblk {
+                out.extend_from_slice(&d);
+                out.extend_from_slice(&dmin);
+                for _ in 0..12 {
+                    out.push(((rng.next_u64() & 0x07) + 1) as u8);
+                }
+                for _ in 0..160 {
+                    out.push((rng.next_u64() & 0xFF) as u8);
+                }
+            }
+            out
+        }
+
+        fn gen_iq1_m(
+            rng: &mut SynthRng,
+            experts: usize,
+            rows: usize,
+            cols: usize,
+            scale: f32,
+        ) -> Vec<u8> {
+            let nblk = experts * rows * (cols / 256);
+            let mut out = Vec::with_capacity(nblk * 56);
+            let d = f32_to_f16_bits(scale);
+            let sc0 = ((d & 0x000F) << 12) | 0x0249;
+            let sc1 = ((d & 0x00F0) << 8) | 0x0249;
+            let sc2 = ((d & 0x0F00) << 4) | 0x0249;
+            let sc3 = (d & 0xF000) | 0x0249;
+            for _ in 0..nblk {
+                for _ in 0..48 {
+                    out.push((rng.next_u64() & 0xFF) as u8);
+                }
+                out.extend_from_slice(&sc0.to_le_bytes());
+                out.extend_from_slice(&sc1.to_le_bytes());
+                out.extend_from_slice(&sc2.to_le_bytes());
+                out.extend_from_slice(&sc3.to_le_bytes());
+            }
+            out
+        }
+
+        fn gen_iq2_xxs(
+            rng: &mut SynthRng,
+            experts: usize,
+            rows: usize,
+            cols: usize,
+            scale: f32,
+        ) -> Vec<u8> {
+            let nblk = experts * rows * (cols / 256);
+            let mut out = Vec::with_capacity(nblk * 66);
+            let d = f32_to_f16_bits(scale).to_le_bytes();
+            for _ in 0..nblk {
+                out.extend_from_slice(&d);
+                for _ in 0..64 {
+                    out.push((rng.next_u64() & 0xFF) as u8);
+                }
+            }
+            out
+        }
+
+        fn gen_iq4_nl(rng: &mut SynthRng, rows: usize, cols: usize, scale: f32) -> Vec<u8> {
+            let nblk = rows * (cols / 32);
+            let mut out = Vec::with_capacity(nblk * 18);
+            let d = f32_to_f16_bits(scale / 64.0).to_le_bytes();
+            for _ in 0..nblk {
+                out.extend_from_slice(&d);
+                for _ in 0..16 {
+                    out.push((rng.next_u64() & 0xFF) as u8);
+                }
+            }
+            out
+        }
+
+        const GGML_TYPE_F32: u32 = 0;
+        const GGML_TYPE_Q8_0: u32 = 8;
+        const GGML_TYPE_Q5_K: u32 = 13;
+        const GGML_TYPE_IQ2_XXS: u32 = 16;
+        const GGML_TYPE_IQ4_NL: u32 = 20;
+        const GGML_TYPE_IQ1_M: u32 = 29;
+
+        let model_dir = TempDir::new("eval_ppl_dsv4_model");
+        let ple_dir = TempDir::new("eval_ppl_dsv4_ple");
+        let mut rng = SynthRng(0xD504_4242_u64 | 1);
+
+        let mut vocab_tokens = Vec::with_capacity(262);
+        let mut token_types = Vec::with_capacity(262);
+        for special in [
+            deepseek_v4_flash::BOS_TOKEN,
+            deepseek_v4_flash::EOS_TOKEN,
+            deepseek_v4_flash::USER_TOKEN,
+            deepseek_v4_flash::ASSISTANT_TOKEN,
+            deepseek_v4_flash::THINK_START_TOKEN,
+            deepseek_v4_flash::THINK_END_TOKEN,
+        ] {
+            vocab_tokens.push(special.to_owned());
+            token_types.push(3i32);
+        }
+        for b in 0u8..=255u8 {
+            vocab_tokens.push(format!("<0x{b:02X}>"));
+            token_types.push(6i32);
+        }
+        let vocab = vocab_tokens.len();
+        let hidden = 256usize;
+        let num_layers = 6usize;
+        let n_head = 8usize;
+        let head_dim = 64usize;
+        let rotary_dim = 32usize;
+        let q_rank = 256usize;
+        let swa = 128usize;
+        let o_groups = 4usize;
+        let o_rank = 64usize;
+        let group_in = (n_head * head_dim) / o_groups;
+        let idx_nh = 4usize;
+        let idx_hd = 32usize;
+        let idx_top_k = 16usize;
+        let cand_src = 4i32;
+        let cand_topk_blocks = 8usize;
+        let cand_bs = 8usize;
+        let hc_mult = 4usize;
+        let hc_dim = hc_mult * hidden;
+        let hc_mix_dim = 24usize;
+        let n_exp = 8usize;
+        let n_exp_used = 2usize;
+        let exp_ff = 256usize;
+        let ple_layers: Vec<u32> = vec![1, 4];
+        let ple_ngram = 4usize;
+        let ple_heads_per_ngram = 8usize;
+        let ple_n_heads = (ple_ngram - 1) * ple_heads_per_ngram;
+        let ple_head_dim = 256usize;
+        let small_primes: [u64; 24] = [
+            17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103,
+            107, 109, 113,
+        ];
+        let mut head_offsets = Vec::with_capacity(48);
+        let mut head_vocab_sizes = Vec::with_capacity(48);
+        let mut total_ple_rows = 0u64;
+        for _ in 0..2 {
+            for &p in &small_primes {
+                head_offsets.push(total_ple_rows);
+                head_vocab_sizes.push(p);
+                total_ple_rows += p;
+            }
+        }
+        let layer_multipliers: Vec<u64> = vec![101, 211, 307, 401, 503, 601, 701, 809];
+        let token_map: Vec<i32> = (0..vocab as i32).collect();
+
+        let mut shard1_tensors = vec![
+            SynthTensor {
+                name: "token_embd.weight".to_owned(),
+                dims: vec![hidden as u64, vocab as u64],
+                ggml_type: GGML_TYPE_Q8_0,
+                data: gen_q8_0(&mut rng, vocab, hidden, 0.25),
+            },
+            SynthTensor {
+                name: "output_norm.weight".to_owned(),
+                dims: vec![hidden as u64],
+                ggml_type: GGML_TYPE_F32,
+                data: gen_f32(&mut rng, hidden, 0.05, 1.0),
+            },
+            SynthTensor {
+                name: "output.weight".to_owned(),
+                dims: vec![hidden as u64, vocab as u64],
+                ggml_type: GGML_TYPE_Q5_K,
+                data: gen_q5_k(&mut rng, vocab, hidden, 0.15),
+            },
+        ];
+        let mut shard2_tensors = Vec::new();
+        let compress_ratios: [u32; 6] = [0, 0, 2, 2, 1, 1];
+        let kv_sources: [u32; 2] = [2, 4];
+        let idx_sources: [u32; 3] = [2, 4, 5];
+
+        for (i, &ratio) in compress_ratios.iter().enumerate() {
+            let dst = if i < 3 {
+                &mut shard1_tensors
+            } else {
+                &mut shard2_tensors
+            };
+            dst.extend([
+                SynthTensor {
+                    name: format!("blk.{i}.hc_attn_fn.weight"),
+                    dims: vec![hc_dim as u64, hc_mix_dim as u64],
+                    ggml_type: GGML_TYPE_Q8_0,
+                    data: gen_q8_0(&mut rng, hc_mix_dim, hc_dim, 0.08),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.hc_attn_base.weight"),
+                    dims: vec![hc_mix_dim as u64],
+                    ggml_type: GGML_TYPE_F32,
+                    data: gen_f32(&mut rng, hc_mix_dim, 0.1, 0.0),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.hc_attn_scale.weight"),
+                    dims: vec![3],
+                    ggml_type: GGML_TYPE_F32,
+                    data: gen_f32(&mut rng, 3, 0.05, 0.1),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.hc_ffn_fn.weight"),
+                    dims: vec![hc_dim as u64, hc_mix_dim as u64],
+                    ggml_type: GGML_TYPE_Q8_0,
+                    data: gen_q8_0(&mut rng, hc_mix_dim, hc_dim, 0.08),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.hc_ffn_base.weight"),
+                    dims: vec![hc_mix_dim as u64],
+                    ggml_type: GGML_TYPE_F32,
+                    data: gen_f32(&mut rng, hc_mix_dim, 0.1, 0.0),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.hc_ffn_scale.weight"),
+                    dims: vec![3],
+                    ggml_type: GGML_TYPE_F32,
+                    data: gen_f32(&mut rng, 3, 0.05, 0.1),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.attn_norm.weight"),
+                    dims: vec![hidden as u64],
+                    ggml_type: GGML_TYPE_F32,
+                    data: gen_f32(&mut rng, hidden, 0.05, 1.0),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.attn_sinks.weight"),
+                    dims: vec![n_head as u64],
+                    ggml_type: GGML_TYPE_F32,
+                    data: gen_f32(&mut rng, n_head, 0.2, 0.0),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.attn_q_a.weight"),
+                    dims: vec![hidden as u64, q_rank as u64],
+                    ggml_type: GGML_TYPE_Q5_K,
+                    data: gen_q5_k(&mut rng, q_rank, hidden, 0.12),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.attn_q_a_norm.weight"),
+                    dims: vec![q_rank as u64],
+                    ggml_type: GGML_TYPE_F32,
+                    data: gen_f32(&mut rng, q_rank, 0.05, 1.0),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.attn_q_b.weight"),
+                    dims: vec![q_rank as u64, (n_head * head_dim) as u64],
+                    ggml_type: GGML_TYPE_Q8_0,
+                    data: gen_q8_0(&mut rng, n_head * head_dim, q_rank, 0.12),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.attn_kv.weight"),
+                    dims: vec![hidden as u64, head_dim as u64],
+                    ggml_type: GGML_TYPE_Q8_0,
+                    data: gen_q8_0(&mut rng, head_dim, hidden, 0.12),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.attn_kv_a_norm.weight"),
+                    dims: vec![head_dim as u64],
+                    ggml_type: GGML_TYPE_F32,
+                    data: gen_f32(&mut rng, head_dim, 0.05, 1.0),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.attn_output_a.weight"),
+                    dims: vec![group_in as u64, (o_groups * o_rank) as u64],
+                    ggml_type: GGML_TYPE_Q8_0,
+                    data: gen_q8_0(&mut rng, o_groups * o_rank, group_in, 0.12),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.attn_output_b.weight"),
+                    dims: vec![(o_groups * o_rank) as u64, hidden as u64],
+                    ggml_type: GGML_TYPE_Q5_K,
+                    data: gen_q5_k(&mut rng, hidden, o_groups * o_rank, 0.12),
+                },
+            ]);
+            if kv_sources.contains(&(i as u32)) {
+                dst.extend([
+                    SynthTensor {
+                        name: format!("blk.{i}.attn_compressor_kv.weight"),
+                        dims: vec![hidden as u64, head_dim as u64],
+                        ggml_type: GGML_TYPE_Q8_0,
+                        data: gen_q8_0(&mut rng, head_dim, hidden, 0.12),
+                    },
+                    SynthTensor {
+                        name: format!("blk.{i}.attn_compressor_norm.weight"),
+                        dims: vec![head_dim as u64],
+                        ggml_type: GGML_TYPE_F32,
+                        data: gen_f32(&mut rng, head_dim, 0.05, 1.0),
+                    },
+                    SynthTensor {
+                        name: format!("blk.{i}.indexer.attn_k.weight"),
+                        dims: vec![head_dim as u64, idx_hd as u64],
+                        ggml_type: GGML_TYPE_Q8_0,
+                        data: gen_q8_0(&mut rng, idx_hd, head_dim, 0.12),
+                    },
+                    SynthTensor {
+                        name: format!("blk.{i}.indexer.k_norm.weight"),
+                        dims: vec![idx_hd as u64],
+                        ggml_type: GGML_TYPE_F32,
+                        data: gen_f32(&mut rng, idx_hd, 0.05, 1.0),
+                    },
+                ]);
+                if ratio > 1 {
+                    dst.push(SynthTensor {
+                        name: format!("blk.{i}.attn_compressor_gate.weight"),
+                        dims: vec![hidden as u64, head_dim as u64],
+                        ggml_type: GGML_TYPE_Q8_0,
+                        data: gen_q8_0(&mut rng, head_dim, hidden, 0.12),
+                    });
+                }
+            }
+            if idx_sources.contains(&(i as u32)) {
+                dst.extend([
+                    SynthTensor {
+                        name: format!("blk.{i}.indexer.attn_q_b.weight"),
+                        dims: vec![q_rank as u64, (idx_nh * idx_hd) as u64],
+                        ggml_type: GGML_TYPE_Q8_0,
+                        data: gen_q8_0(&mut rng, idx_nh * idx_hd, q_rank, 0.12),
+                    },
+                    SynthTensor {
+                        name: format!("blk.{i}.indexer.proj.weight"),
+                        dims: vec![hidden as u64, idx_nh as u64],
+                        ggml_type: GGML_TYPE_F32,
+                        data: gen_f32(&mut rng, idx_nh * hidden, 0.15, 0.0),
+                    },
+                ]);
+            }
+            if ple_layers.contains(&(i as u32)) {
+                let concat_w = ple_n_heads * ple_head_dim;
+                dst.extend([
+                    SynthTensor {
+                        name: format!("blk.{i}.engram_kv.weight"),
+                        dims: vec![concat_w as u64, ((hc_mult + 1) * hidden) as u64],
+                        ggml_type: GGML_TYPE_Q8_0,
+                        data: gen_q8_0(&mut rng, (hc_mult + 1) * hidden, concat_w, 0.04),
+                    },
+                    SynthTensor {
+                        name: format!("blk.{i}.engram_gate.weight"),
+                        dims: vec![hidden as u64, hc_mult as u64],
+                        ggml_type: GGML_TYPE_F32,
+                        data: gen_f32(&mut rng, hc_mult * hidden, 0.1, 1.0),
+                    },
+                ]);
+            }
+            dst.extend([
+                SynthTensor {
+                    name: format!("blk.{i}.ffn_norm.weight"),
+                    dims: vec![hidden as u64],
+                    ggml_type: GGML_TYPE_F32,
+                    data: gen_f32(&mut rng, hidden, 0.05, 1.0),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.ffn_gate_inp.weight"),
+                    dims: vec![hidden as u64, n_exp as u64],
+                    ggml_type: GGML_TYPE_F32,
+                    data: gen_f32(&mut rng, n_exp * hidden, 0.15, 0.0),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.exp_probs_b.bias"),
+                    dims: vec![n_exp as u64],
+                    ggml_type: GGML_TYPE_F32,
+                    data: gen_f32(&mut rng, n_exp, 0.05, 0.0),
+                },
+            ]);
+            let (exp_ty, g_data, u_data, d_data) = if i % 2 == 0 {
+                (
+                    GGML_TYPE_IQ1_M,
+                    gen_iq1_m(&mut rng, n_exp, exp_ff, hidden, 0.02),
+                    gen_iq1_m(&mut rng, n_exp, exp_ff, hidden, 0.02),
+                    gen_iq1_m(&mut rng, n_exp, hidden, exp_ff, 0.02),
+                )
+            } else {
+                (
+                    GGML_TYPE_IQ2_XXS,
+                    gen_iq2_xxs(&mut rng, n_exp, exp_ff, hidden, 0.02),
+                    gen_iq2_xxs(&mut rng, n_exp, exp_ff, hidden, 0.02),
+                    gen_iq2_xxs(&mut rng, n_exp, hidden, exp_ff, 0.02),
+                )
+            };
+            dst.extend([
+                SynthTensor {
+                    name: format!("blk.{i}.ffn_gate_exps.weight"),
+                    dims: vec![hidden as u64, exp_ff as u64, n_exp as u64],
+                    ggml_type: exp_ty,
+                    data: g_data,
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.ffn_up_exps.weight"),
+                    dims: vec![hidden as u64, exp_ff as u64, n_exp as u64],
+                    ggml_type: exp_ty,
+                    data: u_data,
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.ffn_down_exps.weight"),
+                    dims: vec![exp_ff as u64, hidden as u64, n_exp as u64],
+                    ggml_type: exp_ty,
+                    data: d_data,
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.ffn_gate_shexp.weight"),
+                    dims: vec![hidden as u64, exp_ff as u64],
+                    ggml_type: GGML_TYPE_Q8_0,
+                    data: gen_q8_0(&mut rng, exp_ff, hidden, 0.1),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.ffn_up_shexp.weight"),
+                    dims: vec![hidden as u64, exp_ff as u64],
+                    ggml_type: GGML_TYPE_Q8_0,
+                    data: gen_q8_0(&mut rng, exp_ff, hidden, 0.1),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.ffn_down_shexp.weight"),
+                    dims: vec![exp_ff as u64, hidden as u64],
+                    ggml_type: GGML_TYPE_Q5_K,
+                    data: gen_q5_k(&mut rng, hidden, exp_ff, 0.1),
+                },
+            ]);
+        }
+
+        let total_backbone_tensors = (shard1_tensors.len() + shard2_tensors.len()) as i32;
+        let shard1_kvs = vec![
+            (
+                "general.architecture",
+                SynthKv::Str("deepseek41".to_owned()),
+            ),
+            ("general.alignment", SynthKv::U32(32)),
+            ("split.no", SynthKv::U16(0)),
+            ("split.count", SynthKv::U16(2)),
+            ("split.tensors.count", SynthKv::I32(total_backbone_tensors)),
+            ("deepseek41.context_length", SynthKv::U32(512)),
+            ("deepseek41.embedding_length", SynthKv::U32(hidden as u32)),
+            ("deepseek41.block_count", SynthKv::U32(num_layers as u32)),
+            ("deepseek41.feed_forward_length", SynthKv::U32(0)),
+            (
+                "deepseek41.attention.head_count",
+                SynthKv::U32(n_head as u32),
+            ),
+            ("deepseek41.attention.head_count_kv", SynthKv::U32(1)),
+            (
+                "deepseek41.attention.key_length",
+                SynthKv::U32(head_dim as u32),
+            ),
+            (
+                "deepseek41.attention.value_length",
+                SynthKv::U32(head_dim as u32),
+            ),
+            (
+                "deepseek41.attention.layer_norm_rms_epsilon",
+                SynthKv::F32(1e-20),
+            ),
+            (
+                "deepseek41.attention.q_lora_rank",
+                SynthKv::U32(q_rank as u32),
+            ),
+            (
+                "deepseek41.attention.sliding_window",
+                SynthKv::U32(swa as u32),
+            ),
+            (
+                "deepseek41.attention.output_group_count",
+                SynthKv::U32(o_groups as u32),
+            ),
+            (
+                "deepseek41.attention.output_lora_rank",
+                SynthKv::U32(o_rank as u32),
+            ),
+            (
+                "deepseek41.attention.compress_ratios",
+                SynthKv::ArrU32(compress_ratios.to_vec()),
+            ),
+            (
+                "deepseek41.attention.compress_rope_freq_base",
+                SynthKv::F32(100_000.0),
+            ),
+            (
+                "deepseek41.attention.kv_source_layers",
+                SynthKv::ArrU32(kv_sources.to_vec()),
+            ),
+            (
+                "deepseek41.attention.indexer.head_count",
+                SynthKv::U32(idx_nh as u32),
+            ),
+            (
+                "deepseek41.attention.indexer.key_length",
+                SynthKv::U32(idx_hd as u32),
+            ),
+            (
+                "deepseek41.attention.indexer.top_k",
+                SynthKv::U32(idx_top_k as u32),
+            ),
+            (
+                "deepseek41.attention.indexer.source_layers",
+                SynthKv::ArrU32(idx_sources.to_vec()),
+            ),
+            (
+                "deepseek41.attention.indexer.candidate_source_layer",
+                SynthKv::I32(cand_src),
+            ),
+            (
+                "deepseek41.attention.indexer.candidate_top_k_blocks",
+                SynthKv::U32(cand_topk_blocks as u32),
+            ),
+            (
+                "deepseek41.attention.indexer.candidate_block_size",
+                SynthKv::U32(cand_bs as u32),
+            ),
+            (
+                "deepseek41.hyper_connection.count",
+                SynthKv::U32(hc_mult as u32),
+            ),
+            (
+                "deepseek41.hyper_connection.sinkhorn_iterations",
+                SynthKv::U32(20),
+            ),
+            ("deepseek41.hyper_connection.epsilon", SynthKv::F32(1e-6)),
+            ("deepseek41.hash_layer_count", SynthKv::U32(0)),
+            ("deepseek41.expert_count", SynthKv::U32(n_exp as u32)),
+            (
+                "deepseek41.expert_used_count",
+                SynthKv::U32(n_exp_used as u32),
+            ),
+            (
+                "deepseek41.expert_feed_forward_length",
+                SynthKv::U32(exp_ff as u32),
+            ),
+            ("deepseek41.expert_shared_count", SynthKv::U32(1)),
+            ("deepseek41.expert_gating_func", SynthKv::U32(4)),
+            ("deepseek41.expert_weights_norm", SynthKv::Bool(true)),
+            ("deepseek41.expert_weights_scale", SynthKv::F32(1.5)),
+            ("deepseek41.expert_group_count", SynthKv::U32(2)),
+            ("deepseek41.expert_group_used_count", SynthKv::U32(1)),
+            ("deepseek41.swiglu_clamp_exp", SynthKv::F32(10.0)),
+            ("deepseek41.swiglu_clamp_shexp", SynthKv::F32(10.0)),
+            (
+                "deepseek41.rope.dimension_count",
+                SynthKv::U32(rotary_dim as u32),
+            ),
+            ("deepseek41.rope.freq_base", SynthKv::F32(10_000.0)),
+            (
+                "deepseek41.rope.scaling.type",
+                SynthKv::Str("yarn".to_owned()),
+            ),
+            ("deepseek41.rope.scaling.factor", SynthKv::F32(4.0)),
+            (
+                "deepseek41.rope.scaling.original_context_length",
+                SynthKv::U32(128),
+            ),
+            ("deepseek41.rope.scaling.finetuned", SynthKv::Bool(true)),
+            ("deepseek41.rope.scaling.yarn_ext_factor", SynthKv::F32(1.0)),
+            (
+                "deepseek41.rope.scaling.yarn_attn_factor",
+                SynthKv::F32(1.0),
+            ),
+            ("deepseek41.rope.scaling.yarn_beta_fast", SynthKv::F32(32.0)),
+            ("deepseek41.rope.scaling.yarn_beta_slow", SynthKv::F32(1.0)),
+            ("deepseek41.ple.layers", SynthKv::ArrU32(ple_layers)),
+            ("deepseek41.ple.ngram_size", SynthKv::U32(ple_ngram as u32)),
+            (
+                "deepseek41.ple.heads_per_ngram",
+                SynthKv::U32(ple_heads_per_ngram as u32),
+            ),
+            (
+                "deepseek41.embedding_length_per_layer_input",
+                SynthKv::U32(ple_head_dim as u32),
+            ),
+            (
+                "deepseek41.ple.layer_multipliers",
+                SynthKv::ArrU64(layer_multipliers),
+            ),
+            ("deepseek41.ple.head_offsets", SynthKv::ArrU64(head_offsets)),
+            (
+                "deepseek41.ple.head_vocab_sizes",
+                SynthKv::ArrU64(head_vocab_sizes),
+            ),
+            ("deepseek41.engram.pad_token_id", SynthKv::U32(0)),
+            ("deepseek41.engram.token_map", SynthKv::ArrI32(token_map)),
+            ("tokenizer.ggml.model", SynthKv::Str("gpt2".to_owned())),
+            ("tokenizer.ggml.pre", SynthKv::Str("deepseek-v3".to_owned())),
+            ("tokenizer.ggml.tokens", SynthKv::ArrStr(vocab_tokens)),
+            ("tokenizer.ggml.merges", SynthKv::ArrStr(Vec::new())),
+            ("tokenizer.ggml.token_type", SynthKv::ArrI32(token_types)),
+            ("tokenizer.ggml.bos_token_id", SynthKv::U32(0)),
+            ("tokenizer.ggml.eos_token_id", SynthKv::U32(1)),
+            ("tokenizer.ggml.add_bos_token", SynthKv::Bool(true)),
+            ("tokenizer.ggml.add_eos_token", SynthKv::Bool(false)),
+        ];
+        let shard2_kvs = vec![
+            ("general.alignment", SynthKv::U32(32)),
+            ("split.no", SynthKv::U16(1)),
+            ("split.count", SynthKv::U16(2)),
+            ("split.tensors.count", SynthKv::I32(total_backbone_tensors)),
+        ];
+
+        let shard1_path = model_dir.path().join("dsv41-eval-00001-of-00002.gguf");
+        let shard2_path = model_dir.path().join("dsv41-eval-00002-of-00002.gguf");
+        write_gguf(&shard1_path, &shard1_kvs, &shard1_tensors);
+        write_gguf(&shard2_path, &shard2_kvs, &shard2_tensors);
+
+        // Place the PLE Engram shard in a separate directory so explicit
+        // `--ple` / `extra_gguf_shards` wiring is exercised end-to-end.
+        let ple_path = ple_dir.path().join("custom-engram-iq4nl.gguf");
+        let ple_tensor = SynthTensor {
+            name: blocks::PLE_TENSOR_NAME.to_owned(),
+            dims: vec![ple_head_dim as u64, total_ple_rows],
+            ggml_type: GGML_TYPE_IQ4_NL,
+            data: gen_iq4_nl(&mut rng, total_ple_rows as usize, ple_head_dim, 0.2),
+        };
+        write_gguf(
+            &ple_path,
+            &[("general.alignment", SynthKv::U32(32))],
+            &[ple_tensor],
+        );
+
+        let corpus_path = model_dir.path().join("corpus.txt");
+        std::fs::write(&corpus_path, "The quick brown fox jumps over the lazy dog.").unwrap();
+
+        let report = run_eval_ppl_on_dir(
+            &shard1_path,
+            std::slice::from_ref(&ple_path),
+            &corpus_path,
+            Some(24),
+            KvFormat::Bf16,
+            ActivationFormat::Auto,
+        )
+        .expect("run_eval_ppl_on_dir must succeed for synthetic deepseek41 GGUF + --ple");
+
+        assert_eq!(report.token_count, 23);
+        assert!(report.total_nll.is_finite() && report.total_nll > 0.0);
+        assert!(report.mean_nll.is_finite() && report.mean_nll > 0.0);
+        assert!(report.perplexity.is_finite() && report.perplexity > 1.0);
+        let json_line = format_eval_ppl_json(&report).expect("valid eval-ppl JSON line");
+        let parsed: serde_json::Value = serde_json::from_str(&json_line).unwrap();
+        assert_eq!(parsed["token_count"], 23);
     }
 }

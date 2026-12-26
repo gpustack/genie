@@ -22,6 +22,7 @@ members = [
     "crates/models/clover",
     "crates/models/cohere_asr_v2",
     "crates/models/muse_glimmer",
+    "crates/models/deepseek_v4_flash",
     "tools/verify",
 ]
 resolver = "2"

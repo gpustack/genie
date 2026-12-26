@@ -8714,6 +8714,12 @@ fn build_layer_disk_index(
     let affine_bits = match spec.precision {
         MoeSlotPrecision::Affine { bits, .. } => Some(bits),
         MoeSlotPrecision::Bf16 { .. } | MoeSlotPrecision::F32 { .. } => None,
+        MoeSlotPrecision::RawSplit { .. } => {
+            return Err(CloverModelError::InvalidState(
+                "RawSplit expert slot precision is not supported by Clover MoE streaming"
+                    .to_owned(),
+            ));
+        }
     };
 
     let mut w13_gate_or_fused = Vec::with_capacity(spec.num_experts);

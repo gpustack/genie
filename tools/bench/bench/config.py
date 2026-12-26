@@ -23,7 +23,7 @@ DEFAULT_TEXT_SUITES = ("prefill", "decode", "cached", "concurrent", "multiturn")
 VISION_SUITES = ("vision", "vision_concurrent")
 AGENTX_SUITES = ("agentx",)
 SPLASH_MODEL_FORMATS = ("gguf", "mlx")
-EVAL_SUITES = ("seceval", "humaneval", "livecodebench", "mmmu-pro", "math500", "aime2024", "gpqa-diamond", "zebralogic")
+EVAL_SUITES = ("seceval", "humaneval", "livecodebench", "mmmu-pro", "math500", "aime2024", "aime2025", "gpqa-diamond", "zebralogic")
 DECISION_EVAL_SUITES = ("typed-decisions", "safeagents-judge", "workflow-evals")
 DECISION_PERF_SUITES = ("systemone",)
 DECISION_SUITES = DECISION_EVAL_SUITES + DECISION_PERF_SUITES
@@ -36,8 +36,40 @@ DEFAULT_AGENTX_DATASET = "semianalysis_cc_traces_weka_062126"
 DEFAULT_AGENTX_DURATION_S = 900
 DEFAULT_AGENTX_CONCURRENCY = 2
 DEFAULT_AGENTX_CONTEXT_LENGTH = 131072
-EVAL_REASONING_EFFORTS = ("off", "none", "low", "medium", "high", "xhigh")
-HIGH_REASONING_EFFORTS = ("high", "xhigh")
+EVAL_REASONING_EFFORTS = ("off", "none", "low", "medium", "high", "xhigh", "max")
+HIGH_REASONING_EFFORTS = ("high", "xhigh", "max")
+
+
+def is_valid_eval_reasoning_effort(value: str | None) -> bool:
+    """Return whether `value` is a supported `--eval-reasoning-effort` token.
+
+    Accepts canonical aliases (`off`, `none`, `low`, `medium`, `high`, `xhigh`,
+    `max`) and unsigned integer percentages `"0"`..`"100"` (for models such as
+    DeepSeek-V4.1 that accept numeric reasoning effort like `50`).
+    """
+
+    if value is None:
+        return True
+    norm = value.strip().lower()
+    if norm in EVAL_REASONING_EFFORTS:
+        return True
+    if norm.isdigit():
+        num = int(norm)
+        return 0 <= num <= 100
+    return False
+
+
+def is_high_eval_reasoning_effort(value: str | None) -> bool:
+    """Return whether `value` warrants extended eval context and output token budgets."""
+
+    if value is None:
+        return False
+    norm = value.strip().lower()
+    if norm in HIGH_REASONING_EFFORTS:
+        return True
+    if norm.isdigit():
+        return int(norm) >= 50
+    return False
 DEFAULT_EVAL_CONTEXT_LENGTH = 65536
 DEFAULT_EVAL_MAX_TOKENS_HIGH = 32768
 DEFAULT_EVAL_MAX_TOKENS = 4096
@@ -213,13 +245,17 @@ class ModelSpec:
 
     key: str
     display_name: str
-    # GGUF (shared by llama.cpp and splash)
+    # GGUF (shared by llama.cpp, splash, and GGUF-only genie models)
     gguf_repo: str
     gguf_file: str
     # MLX 4-bit safetensors (shared by genie and mlx-lm)
     mlx_repo: str
     # Base HF weights for Genie conversion (tools/convert)
     base_repo: str
+    # Optional multi-shard GGUF glob pattern (e.g. "IQ1_M/*.gguf") when split shards exist
+    gguf_include: str = ""
+    # Optional root/auxiliary PLE/Engram GGUF file in `gguf_repo`
+    ple_file: str = ""
     # Optional GGUF multimodal projector sibling (`mmproj-*.gguf`) in `gguf_repo`
     mmproj_file: str = ""
     # uzu / Mirai registry identifier (empty when unavailable upstream)
@@ -252,6 +288,7 @@ class ModelSpec:
     # Explicit engine/architecture capability flags
     has_gdn_cached_state: bool = False
     is_sparse_moe: bool = False
+    supports_numeric_reasoning_effort: bool = False
     is_decision_model: bool = False
     is_asr_model: bool = False
     is_self_speculative: bool = False
@@ -687,6 +724,48 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
             )
             for eng in ALL_ENGINES
             if eng != "genie"
+        ),
+    ),
+    "deepseek-v4.1-flash-iq1m": ModelSpec(
+        key="deepseek-v4.1-flash-iq1m",
+        display_name="DeepSeek-V4.1-Flash-1214 (IQ1_M)",
+        gguf_repo="ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+        gguf_file="",
+        gguf_include="DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-*.gguf",
+        ple_file="DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf",
+        mlx_repo="",
+        base_repo="deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        is_sparse_moe=True,
+        supports_numeric_reasoning_effort=True,
+        has_gdn_cached_state=False,
+        unsupported_engines=tuple(
+            (
+                eng,
+                f"{eng} does not support deepseek41 GGUF architecture (IQ1_M + NVMe IQ4_NL Engram)",
+            )
+            for eng in ALL_ENGINES
+            if eng not in ("genie", "llama.cpp")
+        ),
+    ),
+    "deepseek-v4.1-flash-iq2xxs": ModelSpec(
+        key="deepseek-v4.1-flash-iq2xxs",
+        display_name="DeepSeek-V4.1-Flash-1214 (IQ2_XXS)",
+        gguf_repo="ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+        gguf_file="",
+        gguf_include="DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-*.gguf",
+        ple_file="DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf",
+        mlx_repo="",
+        base_repo="deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        is_sparse_moe=True,
+        supports_numeric_reasoning_effort=True,
+        has_gdn_cached_state=False,
+        unsupported_engines=tuple(
+            (
+                eng,
+                f"{eng} does not support deepseek41 GGUF architecture (IQ2_XXS + NVMe IQ4_NL Engram)",
+            )
+            for eng in ALL_ENGINES
+            if eng not in ("genie", "llama.cpp")
         ),
     ),
 }
@@ -1131,11 +1210,23 @@ class BenchConfig:
             raise ValueError(f"eval_max_items must be >= 1, got {eval_max_items!r}")
         if eval_concurrency < 1:
             raise ValueError(f"eval_concurrency must be >= 1, got {eval_concurrency!r}")
-        if eval_reasoning_effort is not None and eval_reasoning_effort not in EVAL_REASONING_EFFORTS:
+        if eval_reasoning_effort is not None and not is_valid_eval_reasoning_effort(eval_reasoning_effort):
             raise ValueError(
                 f"invalid eval_reasoning_effort {eval_reasoning_effort!r}; "
-                f"expected one of {EVAL_REASONING_EFFORTS}"
+                f"expected one of {EVAL_REASONING_EFFORTS} or integer 0..100"
             )
+        if eval_reasoning_effort is not None:
+            norm_effort = eval_reasoning_effort.strip().lower()
+            if norm_effort.isdigit() and int(norm_effort) > 0:
+                unsupported_models = [
+                    m.key for m in resolved_models if not m.supports_numeric_reasoning_effort
+                ]
+                if unsupported_models:
+                    raise ValueError(
+                        f"numeric eval_reasoning_effort {eval_reasoning_effort!r} is only "
+                        f"supported on models with numeric reasoning effort support, not "
+                        f"{', '.join(unsupported_models)}; use one of {EVAL_REASONING_EFFORTS}"
+                    )
         if eval_temperature is not None and eval_temperature < 0.0:
             raise ValueError(f"eval_temperature must be >= 0, got {eval_temperature!r}")
         if eval_top_p is not None and not (0.0 < eval_top_p <= 1.0):
@@ -1185,7 +1276,7 @@ class BenchConfig:
         else:
             resolved_suites = tuple(suites)
         has_eval = any(s in EVAL_SUITES for s in resolved_suites)
-        is_high_reasoning = eval_reasoning_effort in HIGH_REASONING_EFFORTS
+        is_high_reasoning = is_high_eval_reasoning_effort(eval_reasoning_effort)
         if context_length is not None:
             resolved_context_length = int(context_length)
         elif "agentx" in resolved_suites:

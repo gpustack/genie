@@ -40,6 +40,7 @@ fn emit_kernel_rerun_hints(kernels_dir: &Path) {
             continue;
         };
         if name.ends_with(".metal")
+            || name.ends_with(".h")
             || name.ends_with(".family")
             || name.ends_with(".tensor")
             || name == "machines.table"

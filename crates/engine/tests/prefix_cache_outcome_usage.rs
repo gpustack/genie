@@ -135,6 +135,7 @@ fn outcome_reports_zero_cache_usage_when_prefix_cache_is_disabled() {
             kv_pool_bytes: None,
             gpu_keepalive: false,
             max_images: engine::DEFAULT_MAX_IMAGES,
+            extra_gguf_shards: Vec::new(),
         },
     )
     .expect("open engine");
@@ -178,6 +179,7 @@ fn outcome_reports_cache_creation_hit_and_partial_hit_counts() {
             kv_pool_bytes: None,
             gpu_keepalive: false,
             max_images: engine::DEFAULT_MAX_IMAGES,
+            extra_gguf_shards: Vec::new(),
         },
     )
     .expect("open engine");

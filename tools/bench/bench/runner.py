@@ -49,6 +49,7 @@ from .config import (
 )
 from .engines import BuiltEngine
 from .eval_suite import run_eval_suite
+from .models import find_gguf_shard1, find_ple_sibling
 from .perplexity import run_genie_eval_ppl
 from .systemone_eval import (
     run_safeagents_judge_suite,
@@ -714,6 +715,35 @@ def server_command(
     name = engine.name
     exe = str(engine.executable)
 
+    if (
+        model_path.is_dir()
+        and not active_model.mlx_repo
+        and active_model.gguf_repo
+        and not (model_path / "config.json").is_file()
+    ):
+        resolved_shard = find_gguf_shard1(
+            model_path,
+            active_model.gguf_include or "*.gguf",
+            ple_file=active_model.ple_file,
+        )
+        if resolved_shard is None and active_model.gguf_include:
+            resolved_shard = find_gguf_shard1(
+                model_path, "*.gguf", ple_file=active_model.ple_file
+            )
+            if resolved_shard is not None:
+                print(
+                    f"[runner] warning: no GGUF matched {active_model.gguf_include!r} under "
+                    f"{model_path}; falling back to {resolved_shard.name}"
+                )
+        if resolved_shard is not None:
+            model_path = resolved_shard
+
+    ple_path = (
+        find_ple_sibling(model_path, active_model, dry_run=config.dry_run)
+        if name in ("genie", "llama.cpp")
+        else None
+    )
+
     if name == "genie":
         cmd = [
             exe,
@@ -727,6 +757,8 @@ def server_command(
             "--context",
             str(config.context_length),
         ]
+        if ple_path is not None:
+            cmd.extend(["--ple", str(ple_path)])
         if dflash2:
             if draft_path is not None:
                 cmd.extend(["--speculative", str(draft_path)])
@@ -856,6 +888,8 @@ def server_command(
         mmproj = find_mmproj_sibling(model_path)
         if mmproj is not None:
             cmd.extend(["--mmproj", str(mmproj)])
+        if ple_path is not None:
+            cmd.extend(["--ple", str(ple_path), "--lazy-mode", "auto"])
         if dflash2:
             if draft_path is None:
                 raise ValueError("llama.cpp dflash2 mode requires draft_path")
@@ -1120,6 +1154,8 @@ def _compact_server_flags(cmd: list[str]) -> str:
         "--draft-model",
         "--speculative",
         "--mmproj",
+        "--ple",
+        "--gguf-shard",
         "--drafter",
         "-m",
         "-md",

@@ -28,12 +28,25 @@
 
 pub mod attn_res;
 pub mod engram;
+pub mod gguf;
+pub mod gguf_tokenizer;
 pub mod ihc;
 pub mod looped;
 pub mod moe;
 pub mod moe_cache;
 pub mod shortconv;
 pub mod swa;
+
+pub use gguf::{
+    discover_gguf_shards, is_ple_only_shard, DiscoveredGgufShards, GgmlType, GgufError, GgufFile,
+    GgufMetadataArray, GgufMetadataValue, GgufShardSet, GgufShardTensor, GgufTensorInfo,
+    GgufValueType, DEFAULT_GGUF_ALIGNMENT, GGUF_MAGIC, GGUF_MAX_DIMS, GGUF_VERSION_3,
+    MIN_GGUF_ALIGNMENT, PLE_TENSOR_NAME,
+};
+pub use gguf_tokenizer::{
+    EncodeOptions, GgufPreTokenizer, GgufStreamingDecoder, GgufTokenType, GgufTokenizer,
+    GgufTokenizerError,
+};
 
 pub use engram::{
     bf16_to_f32, derive_engram_multipliers, engram_apply, engram_gate_apply, engram_norm_rows,

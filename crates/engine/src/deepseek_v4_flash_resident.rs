@@ -1,0 +1,5642 @@
+//! Resident execution thread implementation for `DeepSeek-V4.1-Flash` (`deepseek41`).
+//!
+//! Owns the uploaded [`DeepSeekV4FlashModel`], pooled demand-paged
+//! [`DeepSeekV4FlashState`] arenas, per-lane deterministic samplers, RAM radix
+//! prefix cache with immutable chunked [`cache::cold::ColdTier`] persistence
+//! and foreground I/O yield, EWMA chunked prefill scheduler, and unified UMA +
+//! host `IQ4_NL` Engram Clock-LRU memory-pressure shedding on the engine's
+//! dedicated execution thread.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt::{self, Write as _};
+use std::fs::{self, File};
+use std::hash::{Hash, Hasher};
+use std::io::{BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use cache::cold::{
+    crc32c, ColdConfig, ColdError, ColdEvent, ColdRestore, ColdTier, Crc32c, EvictionPolicy,
+    NamespaceDigest, RestorePoint, DEFAULT_QUEUE_BYTES, MIN_RESTORE_TOKENS,
+};
+use cache::page::{Page, PageRef};
+use cache::Namespace;
+use deepseek_v4_flash::{
+    encode_chat_prompt, ChatMessage, ChatRole, ChatToolCall, ChatToolFunction,
+    DeepSeekV4FlashConfig, DeepSeekV4FlashModel, DeepSeekV4FlashState, DeepSeekV4FlashWeights,
+    DeepSeekV4LogitMode, DeepSeekV4ModelError, DeepSeekV4OpenOptions, DeepSeekV4PrefixSnapshot,
+    EncodePromptOptions, EngramPrefetchTicket, ExpertResidencyMode, ExpertResidencyPolicy,
+    ReasoningEffort, ToolDefinition, ARCHITECTURE, ASSISTANT_TOKEN, DEFAULT_ENGRAM_CACHE_BYTES,
+    DEFAULT_ENGRAM_PREAD_THREADS, DEFAULT_SWA_CHUNK_HEADROOM, EOS_TOKEN, THINK_END_TOKEN,
+    THINK_START_TOKEN,
+};
+use serde_json::Value as JsonValue;
+
+use crate::config::{EngineConfig, EngineOpenOptions};
+use crate::engine::{ContinuousIntake, Job, PrefixAffinity, Resident, GROUP_LIMIT};
+use crate::error::{invalid, EngineError, GenerationError};
+use crate::expert_hotset::{
+    init_hotset_tracker_and_prewarm, load_startup_hotset_profile, maybe_save_hotset,
+    ExpertHotsetTracker,
+};
+use crate::info::EngineInfo;
+use crate::memory_guard::{HotCacheStats, MemoryGuard, MemoryPressureLevel, MemoryPressureSource};
+use crate::prefix_cache::{
+    cold_record_namespace, cold_refusal_is_ordinary, cold_unix_ms, write_cold_scope_metadata,
+    ColdCacheConfig, ColdCheckpointFingerprint, PrefixCacheConfig, COLD_ADOPT_POLL_INTERVAL,
+};
+use crate::request::{ContentPart, GenerationRequest, Message, Role, ToolChoice};
+use crate::sampling::{
+    resolve_sampling_seed, SamplingOverrides, SamplingParams, SamplingResolution,
+    SUFFIX_REPETITION_ALL,
+};
+use crate::scheduler_policy::{
+    plan_contended_prefill_chunk_rows, select_next_prefill_slot, PrefillCandidate,
+    PrefillLatencyTracker, TimeDebtController, DEFAULT_DECODE_SHARE,
+};
+use crate::startup_log::{
+    detect_weight_format, format_gguf_engram_summary, DeviceSummary, ExpertResidencySummary,
+    ModelSummary, ModelTopology, PrecisionSummary, PrefillAccelerationSummary, PrefixCacheSummary,
+    SpeculativeSummary, StartupEntryLog,
+};
+use crate::stream::{FinishReason, Outcome};
+use crate::thinking::{ThinkingBoundary, ThinkingBudgetState, ThinkingStepOutcome};
+
+/// Brief yield between consecutive background `.dsv4c` cold-chunk writes while
+/// foreground GPU inference or NVMe Engram `pread` is active so background SSD
+/// writes never starve foreground `IQ4_NL` Engram lookups.
+const COLD_CHUNK_FOREGROUND_YIELD: Duration = Duration::from_millis(2);
+
+/// Maximum time to drain queued Cold Tier writes during clean resident shutdown.
+const COLD_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Immutable cold-chunk payload size (`256 KiB`), balancing fine-grained
+/// foreground I/O yield against minimal file-handle overhead.
+const COLD_CHUNK_PAYLOAD_BYTES: usize = 256 * 1024;
+
+/// Maximum pending `.dsv4c` background encoding/persistence jobs queued per
+/// resident before new cold-persist requests are skipped so the resident loop
+/// remains strictly non-blocking and host memory stays bounded.
+const MAX_COLD_WRITE_QUEUE_ENTRIES: usize = 16;
+
+/// Magic header for `DeepSeek-V4.1-Flash` chunked cold-tier manifest payloads.
+const DSV4_MANIFEST_MAGIC: &[u8; 8] = b"DSV4MNF1";
+const DSV4_MANIFEST_VERSION: u32 = 1;
+
+/// Maximum GGUF header bytes folded into the fast shard fingerprint.
+const MAX_GGUF_HEADER_FINGERPRINT_BYTES: usize = 1024 * 1024;
+
+/// Leading data sample bytes folded into the fast shard fingerprint.
+const MAX_GGUF_SAMPLE_BYTES: usize = 4096;
+
+/// Contended prefill decode-gap target (ms) for sparse-MoE `DeepSeek-V4.1-Flash`.
+const DSV4_CONTENDED_DECODE_GAP_MS: f64 = 200.0;
+
+/// Minimum contended prefill chunk rows.
+const DSV4_MIN_CONTENDED_CHUNK_ROWS: usize = 64;
+
+/// Maximum uncontended prefill chunk rows (bounded by session SWA headroom).
+const DSV4_MAX_PREFILL_CHUNK_ROWS: usize = 512;
+
+/// Maximum intermediate prefix checkpoints captured along a single prompt prefill.
+const MAX_INTERMEDIATE_CHECKPOINTS: usize = 12;
+
+/// Periodic checkpoint stride (tokens) for long prompts.
+const FALLBACK_CHECKPOINT_STRIDE_TOKENS: usize = 512;
+
+/// Minimum token gap between consecutive intermediate prefix checkpoints.
+const MIN_TURN_CHECKPOINT_GAP_TOKENS: usize = 64;
+
+/// Upper safety cap (`16 GiB`) for hot host-RAM prefix snapshots.
+const MAX_HOT_PREFIX_CACHE_BYTES: usize = 16 * 1024 * 1024 * 1024;
+
+/// Minimum auto-sized hot prefix cache budget (`32 MiB`) when UMA allows.
+const MIN_AUTO_HOT_PREFIX_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Minimum host `IQ4_NL` Engram Clock-LRU cache budget (`4 MiB`) when an
+/// external NVMe Engram table is present and UMA allows.
+const MIN_AUTO_ENGRAM_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
+// ---------------------------------------------------------------------------
+// Architecture Detection (File or Directory, No `config.json` Required)
+// ---------------------------------------------------------------------------
+
+fn is_gguf_file_path(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+}
+
+fn dir_contains_gguf(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|entry| is_gguf_file_path(&entry.path()))
+}
+
+/// Detect whether `path` (either a `.gguf` shard file OR a directory containing
+/// `.gguf` shard(s), without requiring `config.json`) is a `DeepSeek-V4.1-Flash`
+/// (`general.architecture == "deepseek41"`) checkpoint.
+pub fn is_deepseek_v4_flash_path(path: &Path) -> bool {
+    if !is_gguf_file_path(path) && !(path.is_dir() && dir_contains_gguf(path)) {
+        return false;
+    }
+    let Ok(shards) = DeepSeekV4FlashWeights::open_shard_set(path, &[]) else {
+        return false;
+    };
+    DeepSeekV4FlashConfig::from_shard_set(&shards).is_ok()
+}
+
+/// Directory/path detector alias matching [`is_hy4_flash_directory`](crate::is_hy4_flash_directory)
+/// and [`is_qwen4_directory`](crate::is_qwen4_directory).
+pub fn is_deepseek_v4_flash_directory(path: &Path) -> bool {
+    is_deepseek_v4_flash_path(path)
+}
+
+// ---------------------------------------------------------------------------
+// Unified UMA Budget Partitioning (Hot Prefix Cache + IQ4_NL Engram LRU)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UnifiedUmaBudgets {
+    uma_remaining_bytes: usize,
+    engram_cache_bytes: usize,
+    hot_prefix_bytes: usize,
+}
+
+/// Derive physical, geometry-backed budgets for the host `IQ4_NL` Engram
+/// Clock-LRU and the hot RAM prefix cache from post-weight UMA headroom.
+fn compute_unified_uma_budgets(
+    working_set_bytes: u64,
+    backbone_weight_bytes: u64,
+    session_state_bytes: u64,
+    max_concurrency: usize,
+    engram_nvme_bytes: u64,
+    prefix_cfg: Option<&PrefixCacheConfig>,
+) -> UnifiedUmaBudgets {
+    let active_sessions = session_state_bytes.saturating_mul(max_concurrency.max(1) as u64);
+    let uma_remaining_u64 = working_set_bytes
+        .saturating_sub(backbone_weight_bytes)
+        .saturating_sub(active_sessions);
+    let uma_remaining_bytes = usize::try_from(uma_remaining_u64).unwrap_or(usize::MAX);
+
+    // Engram Clock-LRU gets up to `uma_remaining / 8`, capped by both the
+    // default 256 MiB ceiling and the physical NVMe table size itself.
+    let engram_cache_bytes = if engram_nvme_bytes == 0 {
+        0
+    } else {
+        let nvme_usize = usize::try_from(engram_nvme_bytes).unwrap_or(usize::MAX);
+        let uma_share = uma_remaining_bytes / 8;
+        let capped = DEFAULT_ENGRAM_CACHE_BYTES.min(nvme_usize);
+        if uma_share >= MIN_AUTO_ENGRAM_CACHE_BYTES {
+            capped.min(uma_share)
+        } else {
+            capped.min(uma_remaining_bytes / 4)
+        }
+    };
+
+    // Remaining UMA headroom available for hot RAM prefix snapshots (`<= uma_remaining / 4`
+    // and never exceeding half of post-Engram headroom).
+    let post_engram_uma = uma_remaining_bytes.saturating_sub(engram_cache_bytes);
+    let uma_prefix_cap = (post_engram_uma / 4).min(MAX_HOT_PREFIX_CACHE_BYTES);
+    let geometry_target =
+        usize::try_from(session_state_bytes.saturating_mul((max_concurrency.max(1) + 1) as u64))
+            .unwrap_or(MAX_HOT_PREFIX_CACHE_BYTES)
+            .max(MIN_AUTO_HOT_PREFIX_CACHE_BYTES.min(uma_prefix_cap));
+
+    let hot_prefix_bytes = match prefix_cfg {
+        None => 0,
+        Some(cfg) => {
+            let configured = usize::try_from(cfg.hot_bytes).unwrap_or(usize::MAX);
+            let admission = usize::try_from(cfg.admission_total_bytes).unwrap_or(usize::MAX);
+            if configured == 0 {
+                geometry_target.min(uma_prefix_cap).min(admission)
+            } else {
+                configured
+                    .min(admission)
+                    .min(uma_prefix_cap.max(configured.min(post_engram_uma)))
+            }
+        }
+    };
+
+    UnifiedUmaBudgets {
+        uma_remaining_bytes,
+        engram_cache_bytes,
+        hot_prefix_bytes,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fast GGUF Shard Fingerprint & Layout Tag for `NamespaceDigest`
+// ---------------------------------------------------------------------------
+
+fn stable_hash64(salt: &str, model_key: &str, weights_key: &str, layout_key: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    salt.hash(&mut hasher);
+    model_key.hash(&mut hasher);
+    weights_key.hash(&mut hasher);
+    layout_key.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn hash_token_page(namespace_hash: u64, tokens: &[u32]) -> u64 {
+    if tokens.is_empty() {
+        return 0;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    namespace_hash.hash(&mut hasher);
+    tokens.hash(&mut hasher);
+    let h = hasher.finish();
+    if h == 0 {
+        1
+    } else {
+        h
+    }
+}
+
+fn hash_chunk_id_128(bytes: &[u8]) -> [u64; 2] {
+    let seeds: [u32; 4] = [0x9e37_79b9, 0x85eb_ca6b, 0xc2b2_ae35, 0x27d4_eb2f];
+    let mut words = [0u32; 4];
+    for (slot, seed) in words.iter_mut().zip(seeds) {
+        let mut crc = Crc32c::new();
+        crc.update(&seed.to_le_bytes());
+        crc.update(&(bytes.len() as u64).to_le_bytes());
+        crc.update(bytes);
+        *slot = crc.finish();
+    }
+    let lo = u64::from(words[0]) | (u64::from(words[1]) << 32);
+    let hi = u64::from(words[2]) | (u64::from(words[3]) << 32);
+    [lo, hi]
+}
+
+fn deepseek_v4_layout_tag(cfg: &DeepSeekV4FlashConfig) -> String {
+    let ratios: String = cfg
+        .compress_ratios
+        .iter()
+        .map(|r| r.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let engram_layers = cfg.engram.as_ref().map_or(0, |e| e.layers.len());
+    format!(
+        "dsv4snap=v1/L={}/H={}/hd={}/swa={}/idx={}x{}x{}/ratios={ratios}/ple={engram_layers}",
+        cfg.num_layers,
+        cfg.hidden_size,
+        cfg.head_dim,
+        cfg.sliding_window,
+        cfg.indexer.num_heads,
+        cfg.indexer.key_length,
+        cfg.indexer.top_k,
+    )
+}
+
+/// Derive a deterministic shard fingerprint from GGUF file names, sizes,
+/// headers, and leading payload samples without scanning multi-GiB shards.
+fn derive_deepseek_v4_weights_key(model_path: &Path, extra_gguf_shards: &[PathBuf]) -> String {
+    let mut states = [Crc32c::new(), Crc32c::new(), Crc32c::new(), Crc32c::new()];
+    for (idx, state) in states.iter_mut().enumerate() {
+        state.update(&[b'd', b's', b'v', b'4', idx as u8]);
+    }
+    let feed = |states: &mut [Crc32c; 4], bytes: &[u8]| {
+        let len_le = (bytes.len() as u64).to_le_bytes();
+        for state in states.iter_mut() {
+            state.update(&len_le);
+            state.update(bytes);
+        }
+    };
+
+    let mut shard_paths: Vec<PathBuf> = Vec::new();
+    if is_gguf_file_path(model_path) {
+        if let Some(parent) = model_path.parent() {
+            if let Ok(entries) = fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if is_gguf_file_path(&p) {
+                        shard_paths.push(p);
+                    }
+                }
+            }
+        }
+        if shard_paths.is_empty() {
+            shard_paths.push(model_path.to_path_buf());
+        }
+    } else if model_path.is_dir() {
+        if let Ok(entries) = fs::read_dir(model_path) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if is_gguf_file_path(&p) {
+                    shard_paths.push(p);
+                }
+            }
+        }
+    }
+    for extra in extra_gguf_shards {
+        shard_paths.push(extra.clone());
+    }
+    shard_paths.sort();
+    shard_paths.dedup();
+
+    for (shard_idx, path) in shard_paths.iter().enumerate() {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            feed(&mut states, name.as_bytes());
+        }
+        if let Ok(mut file) = File::open(path) {
+            let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+            feed(&mut states, &file_len.to_le_bytes());
+            let header_cap = usize::try_from(file_len)
+                .unwrap_or(MAX_GGUF_HEADER_FINGERPRINT_BYTES)
+                .min(MAX_GGUF_HEADER_FINGERPRINT_BYTES);
+            let mut header = vec![0u8; header_cap];
+            let n = file.read(&mut header).unwrap_or(0);
+            feed(&mut states, &header[..n]);
+            if shard_idx == 0 {
+                let mut sample = [0u8; MAX_GGUF_SAMPLE_BYTES];
+                let sn = file.read(&mut sample).unwrap_or(0);
+                feed(&mut states, &sample[..sn]);
+            }
+        }
+    }
+
+    let mut hex = String::with_capacity(40);
+    hex.push_str("dsv4gguf-");
+    for state in states {
+        for byte in state.finish().to_le_bytes() {
+            let _ = write!(hex, "{byte:02x}");
+        }
+    }
+    hex
+}
+
+// ---------------------------------------------------------------------------
+// Immutable Content-Addressed Cold Chunk Store + Foreground I/O Yield
+// ---------------------------------------------------------------------------
+
+struct ColdForegroundIoGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for ColdForegroundIoGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct ColdChunkStoreState {
+    entries: HashMap<[u64; 2], (u64, u64)>, // id -> (file_bytes, access_seq)
+    used_bytes: u64,
+    access_seq: u64,
+}
+
+/// Content-addressed immutable `.dsv4c` chunk store paired with `ColdTier`.
+///
+/// Each chunk file is written with `F_NOCACHE`, an embedded 4-byte CRC32C
+/// header, and atomic `.tmp` rename. Between consecutive chunk writes, if
+/// foreground GPU/Engram NVMe I/O is active (`foreground_io_active > 0`), the
+/// writer yields for [`COLD_CHUNK_FOREGROUND_YIELD`] so NVMe Engram `pread`s
+/// are never starved.
+struct DeepSeekV4ColdChunkStore {
+    dir: PathBuf,
+    quota_bytes: u64,
+    state: Mutex<ColdChunkStoreState>,
+    tmp_seq: AtomicU64,
+    dirty_dir: AtomicBool,
+    foreground_io_active: Arc<AtomicUsize>,
+    foreground_yield_count: AtomicU64,
+}
+
+impl DeepSeekV4ColdChunkStore {
+    fn open(dir: PathBuf, quota_bytes: u64) -> Result<Self, String> {
+        fs::create_dir_all(&dir)
+            .map_err(|err| format!("create cold chunk dir {}: {err}", dir.display()))?;
+        let mut entries = HashMap::new();
+        let mut used_bytes = 0u64;
+        let mut access_seq = 0u64;
+        if let Ok(read_dir) = fs::read_dir(&dir) {
+            for entry in read_dir.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name.contains(".dsv4c.tmp.") {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+                if let Some(id) = Self::parse_chunk_filename(name) {
+                    if let Ok(meta) = entry.metadata() {
+                        access_seq = access_seq.saturating_add(1);
+                        used_bytes = used_bytes.saturating_add(meta.len());
+                        entries.insert(id, (meta.len(), access_seq));
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            dir,
+            quota_bytes,
+            state: Mutex::new(ColdChunkStoreState {
+                entries,
+                used_bytes,
+                access_seq,
+            }),
+            tmp_seq: AtomicU64::new(0),
+            dirty_dir: AtomicBool::new(false),
+            foreground_io_active: Arc::new(AtomicUsize::new(0)),
+            foreground_yield_count: AtomicU64::new(0),
+        })
+    }
+
+    fn begin_foreground_io(&self) -> ColdForegroundIoGuard {
+        self.foreground_io_active.fetch_add(1, Ordering::AcqRel);
+        ColdForegroundIoGuard {
+            counter: Arc::clone(&self.foreground_io_active),
+        }
+    }
+
+    fn is_foreground_io_active(&self) -> bool {
+        self.foreground_io_active.load(Ordering::Acquire) > 0
+    }
+
+    fn record_foreground_yield(&self) {
+        self.foreground_yield_count.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    fn foreground_yield_count(&self) -> u64 {
+        self.foreground_yield_count.load(Ordering::Acquire)
+    }
+
+    fn chunk_filename(id: [u64; 2]) -> String {
+        format!("{:016x}{:016x}.dsv4c", id[0], id[1])
+    }
+
+    fn parse_chunk_filename(name: &str) -> Option<[u64; 2]> {
+        let hex = name.strip_suffix(".dsv4c")?;
+        if hex.len() != 32 {
+            return None;
+        }
+        let lo = u64::from_str_radix(&hex[0..16], 16).ok()?;
+        let hi = u64::from_str_radix(&hex[16..32], 16).ok()?;
+        Some([lo, hi])
+    }
+
+    fn chunk_path(&self, id: [u64; 2]) -> PathBuf {
+        self.dir.join(Self::chunk_filename(id))
+    }
+
+    fn sync_dir(&self) {
+        self.dirty_dir.store(false, Ordering::Release);
+        if let Ok(dir) = File::open(&self.dir) {
+            let _ = dir.sync_data();
+        }
+    }
+
+    fn flush_pending_dir_sync(&self) {
+        if self.dirty_dir.load(Ordering::Acquire) {
+            self.sync_dir();
+        }
+    }
+
+    fn invalidate_chunk(&self, id: [u64; 2]) {
+        let _ = fs::remove_file(self.chunk_path(id));
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((old_sz, _)) = guard.entries.remove(&id) {
+            guard.used_bytes = guard.used_bytes.saturating_sub(old_sz);
+        }
+    }
+
+    fn ensure_persisted(
+        &self,
+        id: [u64; 2],
+        body: &[u8],
+        protected: &HashSet<[u64; 2]>,
+    ) -> Result<bool, String> {
+        let path = self.chunk_path(id);
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let next_seq = guard.access_seq.saturating_add(1);
+            if let Some(entry) = guard.entries.get_mut(&id) {
+                if path.exists() {
+                    entry.1 = next_seq;
+                    guard.access_seq = next_seq;
+                    return Ok(false);
+                }
+                let old_bytes = entry.0;
+                guard.entries.remove(&id);
+                guard.used_bytes = guard.used_bytes.saturating_sub(old_bytes);
+            }
+        }
+
+        let checksum = crc32c(body);
+        let file_bytes = (4 + body.len()) as u64;
+        if file_bytes > self.quota_bytes {
+            return Err(format!(
+                "single cold chunk ({file_bytes} B) exceeds chunk store quota ({} B)",
+                self.quota_bytes
+            ));
+        }
+
+        let victims: Vec<[u64; 2]> = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut to_remove = Vec::new();
+            if guard.used_bytes.saturating_add(file_bytes) > self.quota_bytes {
+                let mut cands: Vec<([u64; 2], u64, u64)> = guard
+                    .entries
+                    .iter()
+                    .filter(|(cid, _)| !protected.contains(*cid))
+                    .map(|(&cid, &(sz, seq))| (cid, sz, seq))
+                    .collect();
+                cands.sort_unstable_by_key(|&(_, _, seq)| seq);
+                for (cid, sz, _) in cands {
+                    if guard.used_bytes.saturating_add(file_bytes) <= self.quota_bytes {
+                        break;
+                    }
+                    guard.entries.remove(&cid);
+                    guard.used_bytes = guard.used_bytes.saturating_sub(sz);
+                    to_remove.push(cid);
+                }
+                if guard.used_bytes.saturating_add(file_bytes) > self.quota_bytes {
+                    return Err("cold chunk store quota exhausted by protected chunks".to_string());
+                }
+            }
+            to_remove
+        };
+        for cid in victims {
+            let _ = fs::remove_file(self.chunk_path(cid));
+        }
+
+        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = self.dir.join(format!(
+            "{:016x}{:016x}.dsv4c.tmp.{}.{seq}",
+            id[0],
+            id[1],
+            std::process::id()
+        ));
+        let write_res = (|| -> Result<(), String> {
+            let mut f = File::create(&tmp_path)
+                .map_err(|err| format!("create temp chunk {}: {err}", tmp_path.display()))?;
+            metal::io::configure_cold_file_nocache(&f);
+            f.write_all(&checksum.to_le_bytes())
+                .map_err(|err| format!("write chunk crc: {err}"))?;
+            f.write_all(body)
+                .map_err(|err| format!("write chunk body: {err}"))?;
+            drop(f);
+            fs::rename(&tmp_path, &path)
+                .map_err(|err| format!("publish chunk {}: {err}", path.display()))?;
+            self.dirty_dir.store(true, Ordering::Release);
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.access_seq = guard.access_seq.saturating_add(1);
+        let access_seq = guard.access_seq;
+        if let Some((old_sz, _)) = guard.entries.insert(id, (file_bytes, access_seq)) {
+            guard.used_bytes = guard.used_bytes.saturating_sub(old_sz);
+        }
+        guard.used_bytes = guard.used_bytes.saturating_add(file_bytes);
+        Ok(true)
+    }
+
+    fn load_chunk(&self, id: [u64; 2], expected_len: usize) -> Result<Vec<u8>, String> {
+        let path = self.chunk_path(id);
+        let file = match File::open(&path) {
+            Ok(f) => f,
+            Err(err) => {
+                self.invalidate_chunk(id);
+                return Err(format!(
+                    "missing cold chunk {:016x}{:016x}: {err}",
+                    id[0], id[1]
+                ));
+            }
+        };
+        metal::io::configure_cold_file_nocache(&file);
+        let mut reader = BufReader::with_capacity(256 * 1024, file);
+        let mut crc_buf = [0u8; 4];
+        if let Err(err) = reader.read_exact(&mut crc_buf) {
+            self.invalidate_chunk(id);
+            return Err(format!("truncated cold chunk crc: {err}"));
+        }
+        let expected_crc = u32::from_le_bytes(crc_buf);
+        let mut body = Vec::with_capacity(expected_len);
+        if let Err(err) = reader.read_to_end(&mut body) {
+            self.invalidate_chunk(id);
+            return Err(format!("read cold chunk body: {err}"));
+        }
+        if body.len() != expected_len {
+            self.invalidate_chunk(id);
+            return Err(format!(
+                "cold chunk length mismatch: expected {expected_len}, got {}",
+                body.len()
+            ));
+        }
+        let actual_crc = crc32c(&body);
+        if actual_crc != expected_crc {
+            self.invalidate_chunk(id);
+            return Err(format!(
+                "cold chunk CRC32C mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"
+            ));
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.access_seq = guard.access_seq.saturating_add(1);
+        let seq = guard.access_seq;
+        if let Some(entry) = guard.entries.get_mut(&id) {
+            entry.1 = seq;
+        }
+        Ok(body)
+    }
+}
+
+impl Drop for DeepSeekV4ColdChunkStore {
+    fn drop(&mut self) {
+        self.flush_pending_dir_sync();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ColdChunkRef {
+    id: [u64; 2],
+    len: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ColdSnapshotManifest {
+    seq_len: usize,
+    total_bytes: usize,
+    chunks: Vec<ColdChunkRef>,
+}
+
+impl ColdSnapshotManifest {
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + 4 + 8 + 8 + 4 + self.chunks.len() * 20);
+        out.extend_from_slice(DSV4_MANIFEST_MAGIC);
+        out.extend_from_slice(&DSV4_MANIFEST_VERSION.to_le_bytes());
+        out.extend_from_slice(&(self.seq_len as u64).to_le_bytes());
+        out.extend_from_slice(&(self.total_bytes as u64).to_le_bytes());
+        out.extend_from_slice(&(self.chunks.len() as u32).to_le_bytes());
+        for c in &self.chunks {
+            out.extend_from_slice(&c.id[0].to_le_bytes());
+            out.extend_from_slice(&c.id[1].to_le_bytes());
+            out.extend_from_slice(&c.len.to_le_bytes());
+        }
+        out
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 32 {
+            return Err("truncated deepseek41 cold manifest".to_string());
+        }
+        if &bytes[0..8] != DSV4_MANIFEST_MAGIC {
+            return Err("invalid deepseek41 cold manifest magic".to_string());
+        }
+        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        if version != DSV4_MANIFEST_VERSION {
+            return Err(format!(
+                "unsupported deepseek41 cold manifest version {version}"
+            ));
+        }
+        let seq_len = usize::try_from(u64::from_le_bytes(bytes[12..20].try_into().unwrap()))
+            .map_err(|_| "manifest seq_len overflow".to_string())?;
+        let total_bytes = usize::try_from(u64::from_le_bytes(bytes[20..28].try_into().unwrap()))
+            .map_err(|_| "manifest total_bytes overflow".to_string())?;
+        let chunk_count = u32::from_le_bytes(bytes[28..32].try_into().unwrap()) as usize;
+        let expected_len = 32usize
+            .checked_add(
+                chunk_count
+                    .checked_mul(20)
+                    .ok_or("manifest chunk count overflow")?,
+            )
+            .ok_or("manifest byte length overflow")?;
+        if bytes.len() != expected_len {
+            return Err(format!(
+                "manifest byte length mismatch: expected {expected_len}, got {}",
+                bytes.len()
+            ));
+        }
+        let mut chunks = Vec::with_capacity(chunk_count);
+        let mut offset = 32usize;
+        let mut summed = 0usize;
+        for _ in 0..chunk_count {
+            let lo = u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
+            let hi = u64::from_le_bytes(bytes[offset + 8..offset + 16].try_into().unwrap());
+            let len = u32::from_le_bytes(bytes[offset + 16..offset + 20].try_into().unwrap());
+            offset += 20;
+            summed = summed
+                .checked_add(len as usize)
+                .ok_or("manifest total chunk size overflow")?;
+            chunks.push(ColdChunkRef { id: [lo, hi], len });
+        }
+        if summed != total_bytes {
+            return Err(format!(
+                "manifest chunk sum ({summed}) != total_bytes ({total_bytes})"
+            ));
+        }
+        Ok(Self {
+            seq_len,
+            total_bytes,
+            chunks,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RAM Radix Prefix Cache + Immutable Chunked `ColdTier`
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+enum DeepSeekV4PrefixOpenError {
+    InvalidConfig(String),
+    Cold(ColdError),
+}
+
+impl fmt::Display for DeepSeekV4PrefixOpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidConfig(reason) => f.write_str(reason),
+            Self::Cold(err) => write!(f, "the cold tier refused an operation: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for DeepSeekV4PrefixOpenError {}
+
+struct OutstandingColdAdopt {
+    request_id: u64,
+    tokens: Vec<u32>,
+}
+
+struct ColdWriteJob {
+    record_ns: Namespace,
+    prefix_tokens: Vec<u32>,
+    fingerprint: ColdCheckpointFingerprint,
+    snapshot: Arc<DeepSeekV4PrefixSnapshot>,
+    hot_depths: HashMap<NamespaceDigest, usize>,
+    submitted_ms: u64,
+}
+
+struct ColdWriteReady {
+    record_ns: Namespace,
+    prefix_tokens: Vec<u32>,
+    fingerprint: ColdCheckpointFingerprint,
+    manifest: ColdSnapshotManifest,
+    hot_depths: HashMap<NamespaceDigest, usize>,
+    submitted_ms: u64,
+}
+
+enum ColdWriteOutcome {
+    Ready(Box<ColdWriteReady>),
+    Failed(ColdCheckpointFingerprint),
+}
+
+struct BackgroundWriterState {
+    queue: VecDeque<ColdWriteJob>,
+    outcomes: VecDeque<ColdWriteOutcome>,
+    closed: bool,
+}
+
+/// Bounded background `.dsv4c` chunk encoder and writer thread.
+///
+/// Offloads `DeepSeekV4PrefixSnapshot::to_bytes()`, content-addressed `.dsv4c`
+/// writes (with [`COLD_CHUNK_FOREGROUND_YIELD`] whenever foreground GPU/Engram
+/// NVMe I/O is active), and directory fsync off the resident loop thread.
+struct ColdBackgroundWriter {
+    shared: Arc<(Mutex<BackgroundWriterState>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ColdBackgroundWriter {
+    fn spawn(chunk_store: Arc<DeepSeekV4ColdChunkStore>) -> Result<Self, String> {
+        let shared = Arc::new((
+            Mutex::new(BackgroundWriterState {
+                queue: VecDeque::new(),
+                outcomes: VecDeque::new(),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let thread_shared = Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name("dsv4-cold-writer".to_string())
+            .spawn(move || loop {
+                let job = {
+                    let (lock, cv) = &*thread_shared;
+                    let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+                    loop {
+                        if let Some(job) = state.queue.pop_front() {
+                            break Some(job);
+                        }
+                        if state.closed {
+                            break None;
+                        }
+                        state = cv.wait(state).unwrap_or_else(|p| p.into_inner());
+                    }
+                };
+                let Some(job) = job else {
+                    break;
+                };
+                let outcome = persist_snapshot_chunks_background(&chunk_store, job);
+                let (lock, cv) = &*thread_shared;
+                let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+                state.outcomes.push_back(outcome);
+                cv.notify_all();
+            })
+            .map_err(|err| format!("spawn deepseek41 cold writer thread: {err}"))?;
+        Ok(Self {
+            shared,
+            thread: Some(handle),
+        })
+    }
+
+    fn try_enqueue(&self, job: ColdWriteJob) -> bool {
+        let (lock, cv) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if state.closed || state.queue.len() >= MAX_COLD_WRITE_QUEUE_ENTRIES {
+            return false;
+        }
+        state.queue.push_back(job);
+        cv.notify_one();
+        true
+    }
+
+    fn drain_outcomes(&self) -> Vec<ColdWriteOutcome> {
+        let (lock, _) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+        state.outcomes.drain(..).collect()
+    }
+
+    fn shutdown_and_drain(&mut self) -> Vec<ColdWriteOutcome> {
+        {
+            let (lock, cv) = &*self.shared;
+            let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+            state.closed = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        self.drain_outcomes()
+    }
+}
+
+impl Drop for ColdBackgroundWriter {
+    fn drop(&mut self) {
+        let _ = self.shutdown_and_drain();
+    }
+}
+
+fn persist_snapshot_chunks_background(
+    chunk_store: &DeepSeekV4ColdChunkStore,
+    job: ColdWriteJob,
+) -> ColdWriteOutcome {
+    // Split immutable snapshot payload into content-addressed `.dsv4c`
+    // chunks, yielding `COLD_CHUNK_FOREGROUND_YIELD` whenever foreground
+    // GPU/Engram NVMe I/O is active so background writes never starve
+    // foreground `IQ4_NL` Engram reads.
+    let encoded = job.snapshot.to_bytes();
+    let total_bytes = encoded.len();
+    let mut chunk_refs = Vec::with_capacity(total_bytes.div_ceil(COLD_CHUNK_PAYLOAD_BYTES));
+    let mut chunk_slices: Vec<([u64; 2], &[u8])> = Vec::with_capacity(chunk_refs.capacity());
+    let mut protected = HashSet::new();
+    for slice in encoded.chunks(COLD_CHUNK_PAYLOAD_BYTES) {
+        let id = hash_chunk_id_128(slice);
+        protected.insert(id);
+        chunk_refs.push(ColdChunkRef {
+            id,
+            len: slice.len() as u32,
+        });
+        chunk_slices.push((id, slice));
+    }
+
+    let mut wrote_any = false;
+    for (id, slice) in chunk_slices {
+        match chunk_store.ensure_persisted(id, slice, &protected) {
+            Ok(true) => {
+                wrote_any = true;
+                if chunk_store.is_foreground_io_active() {
+                    chunk_store.record_foreground_yield();
+                    std::thread::sleep(COLD_CHUNK_FOREGROUND_YIELD);
+                }
+            }
+            Ok(false) => {}
+            Err(err) => {
+                if wrote_any {
+                    chunk_store.flush_pending_dir_sync();
+                }
+                metal::log_warn!(
+                    metal::log::LogDomain::Cache,
+                    model = ARCHITECTURE,
+                    "cold chunk store declined prefix chunk: {err}"
+                );
+                return ColdWriteOutcome::Failed(job.fingerprint);
+            }
+        }
+    }
+    if wrote_any {
+        chunk_store.sync_dir();
+    }
+
+    let manifest = ColdSnapshotManifest {
+        seq_len: job.snapshot.seq_len,
+        total_bytes,
+        chunks: chunk_refs,
+    };
+    ColdWriteOutcome::Ready(Box::new(ColdWriteReady {
+        record_ns: job.record_ns,
+        prefix_tokens: job.prefix_tokens,
+        fingerprint: job.fingerprint,
+        manifest,
+        hot_depths: job.hot_depths,
+        submitted_ms: job.submitted_ms,
+    }))
+}
+
+fn submit_ready_cold_write(state: &mut DeepSeekV4ColdState, ready: ColdWriteReady) {
+    state.in_flight_bg_writes.remove(&ready.fingerprint);
+    if state
+        .in_flight_writes
+        .values()
+        .any(|in_flight| *in_flight == ready.fingerprint)
+    {
+        return;
+    }
+    if state.persisted.contains(&ready.fingerprint)
+        && state
+            .tier
+            .contains_record(&ready.record_ns, ready.prefix_tokens.len())
+    {
+        return;
+    }
+
+    let manifest_page: PageRef = Page::new(0, ready.manifest.to_bytes());
+    // Deduplicated by `PageRef` pointer identity inside `RestorePoint::new`:
+    // writes the manifest bytes ONCE on disk while matching arbitrary depth `N`.
+    let pages: Vec<PageRef> = vec![manifest_page; ready.prefix_tokens.len()];
+    let demand =
+        RestorePoint::disk_demand_of(&ready.record_ns, ready.prefix_tokens.len(), &pages, None);
+
+    let submit_res = (|| -> Result<(), ColdError> {
+        let reservation = state.tier.reserve_evicting_with_policy(
+            demand,
+            EvictionPolicy {
+                prefer_namespace: Some(&ready.record_ns),
+                hot_depths: Some(&ready.hot_depths),
+                allow_cold_only_eviction: false,
+            },
+        )?;
+        let point = RestorePoint::new(&ready.record_ns, &ready.prefix_tokens, &pages, None, 1, 1)?;
+        let request = state.tier.submit(point, reservation, ready.submitted_ms)?;
+        state.in_flight_writes.insert(request, ready.fingerprint);
+        Ok(())
+    })();
+
+    if let Err(err) = submit_res {
+        if !cold_refusal_is_ordinary(&err) {
+            metal::log_warn!(
+                metal::log::LogDomain::Cache,
+                model = ARCHITECTURE,
+                "cold tier declined prefix: {err}"
+            );
+        }
+    }
+}
+
+struct DeepSeekV4ColdState {
+    tier: ColdTier,
+    chunk_store: Arc<DeepSeekV4ColdChunkStore>,
+    bg_writer: ColdBackgroundWriter,
+    min_tokens: usize,
+    outstanding_adopt: Option<OutstandingColdAdopt>,
+    ready_restore: Option<ColdRestore>,
+    in_flight_bg_writes: HashSet<ColdCheckpointFingerprint>,
+    in_flight_writes: HashMap<u64, ColdCheckpointFingerprint>,
+    persisted: HashSet<ColdCheckpointFingerprint>,
+}
+
+struct CachedPrefixEntry {
+    namespace_hash: u64,
+    tokens: Vec<u32>,
+    snapshot: Arc<DeepSeekV4PrefixSnapshot>,
+    last_used_at: Instant,
+}
+
+/// Bounded LRU host-RAM radix prefix cache for [`DeepSeekV4PrefixSnapshot`]
+/// paired with immutable chunked [`ColdTier`] SSD persistence and foreground
+/// I/O yield (`COLD_CHUNK_FOREGROUND_YIELD`).
+struct DeepSeekV4PrefixCache {
+    page_size: usize,
+    hot_budget_bytes: usize,
+    session_admission_bytes: usize,
+    ttl: Duration,
+    namespace: Namespace,
+    namespace_hash: u64,
+    live_bytes: usize,
+    entries: VecDeque<CachedPrefixEntry>,
+    cold: Option<DeepSeekV4ColdState>,
+}
+
+impl DeepSeekV4PrefixCache {
+    #[allow(clippy::too_many_arguments)]
+    fn open(
+        cfg: &PrefixCacheConfig,
+        cold_override: Option<&ColdCacheConfig>,
+        model_key: &str,
+        weights_key: &str,
+        layout_key: &str,
+        hot_budget_bytes: usize,
+        context_tokens: usize,
+    ) -> Result<Self, DeepSeekV4PrefixOpenError> {
+        if cfg.salt.is_empty() {
+            return Err(DeepSeekV4PrefixOpenError::InvalidConfig(
+                "the namespace salt must not be empty".to_string(),
+            ));
+        }
+
+        let effective_cold_dir = cold_override
+            .map(|c| c.root.clone())
+            .or_else(|| cfg.cold_dir.clone());
+        let effective_cold_quota = cold_override.map(|c| c.disk_quota).or(cfg.cold_disk_quota);
+
+        if let Some(dir) = &effective_cold_dir {
+            if dir.as_os_str().is_empty() {
+                return Err(DeepSeekV4PrefixOpenError::InvalidConfig(
+                    "the cold tier directory must not be empty".to_string(),
+                ));
+            }
+        }
+        if effective_cold_quota == Some(0) {
+            return Err(DeepSeekV4PrefixOpenError::InvalidConfig(
+                "the cold tier disk quota must be at least 1 byte".to_string(),
+            ));
+        }
+        if effective_cold_dir.is_none() && effective_cold_quota.is_some() {
+            return Err(DeepSeekV4PrefixOpenError::InvalidConfig(
+                "cold_disk_quota requires cold_dir to be set".to_string(),
+            ));
+        }
+
+        let page_size = cfg.page_size.max(1);
+        let session_admission_bytes =
+            usize::try_from(cfg.admission_session_bytes).unwrap_or(usize::MAX);
+        let namespace = Namespace::new(model_key, weights_key, layout_key).with_salt(&cfg.salt);
+        let namespace_hash = stable_hash64(&cfg.salt, model_key, weights_key, layout_key);
+
+        // Production contexts (`>= 4096`) keep the standard `MIN_RESTORE_TOKENS`
+        // (`2048`) threshold; small-context models/fixtures whose entire window
+        // cannot hold 2048 tokens scale the threshold down so cold persistence
+        // remains physically reachable.
+        let cold_min_tokens = if context_tokens >= MIN_RESTORE_TOKENS * 2 {
+            MIN_RESTORE_TOKENS
+        } else {
+            (context_tokens / 64)
+                .max(8)
+                .min(context_tokens.saturating_sub(1).max(1))
+        };
+
+        let cold = match effective_cold_dir {
+            None => None,
+            Some(base_root) => {
+                let scoped_root = base_root.join(NamespaceDigest::of(&namespace).as_hex());
+                let disk_quota =
+                    effective_cold_quota.unwrap_or(PrefixCacheConfig::DEFAULT_COLD_DISK_QUOTA);
+                let chunk_dir = scoped_root.join("chunks");
+                let chunk_store = Arc::new(
+                    DeepSeekV4ColdChunkStore::open(chunk_dir, disk_quota)
+                        .map_err(DeepSeekV4PrefixOpenError::InvalidConfig)?,
+                );
+                // `page_size(1).grid(1)` lets `ColdTier` persist exact arbitrary
+                // depths (including odd `pos % 2 == 1` compressor carry and
+                // partial `pos % 8 == 3` L20 candidate blocks) with 1 deduplicated
+                // manifest `PageRef` per restore point.
+                let cold_cfg = ColdConfig::builder()
+                    .persistent_restore()
+                    .root(scoped_root)
+                    .disk_quota(disk_quota)
+                    .queue_bytes(disk_quota.max(DEFAULT_QUEUE_BYTES))
+                    .page_size(1)
+                    .grid(1)
+                    .min_tokens(cold_min_tokens)
+                    .write_delay_ms(0)
+                    .file_prepare(metal::io::configure_cold_file_nocache)
+                    .build()
+                    .map_err(|err| DeepSeekV4PrefixOpenError::InvalidConfig(err.to_string()))?;
+                let tier = ColdTier::open(cold_cfg).map_err(DeepSeekV4PrefixOpenError::Cold)?;
+                write_cold_scope_metadata(tier.config().root(), model_key);
+                let bg_writer = ColdBackgroundWriter::spawn(Arc::clone(&chunk_store))
+                    .map_err(DeepSeekV4PrefixOpenError::InvalidConfig)?;
+                Some(DeepSeekV4ColdState {
+                    tier,
+                    chunk_store,
+                    bg_writer,
+                    min_tokens: cold_min_tokens,
+                    outstanding_adopt: None,
+                    ready_restore: None,
+                    in_flight_bg_writes: HashSet::new(),
+                    in_flight_writes: HashMap::new(),
+                    persisted: HashSet::new(),
+                })
+            }
+        };
+
+        Ok(Self {
+            page_size,
+            hot_budget_bytes,
+            session_admission_bytes,
+            ttl: Duration::from_millis(cfg.ttl_ms.max(1)),
+            namespace,
+            namespace_hash,
+            live_bytes: 0,
+            entries: VecDeque::new(),
+            cold,
+        })
+    }
+
+    fn cold_root(&self) -> Option<&Path> {
+        self.cold.as_ref().and_then(|s| s.tier.root())
+    }
+
+    fn chunk_store(&self) -> Option<Arc<DeepSeekV4ColdChunkStore>> {
+        self.cold.as_ref().map(|s| Arc::clone(&s.chunk_store))
+    }
+
+    fn live_bytes(&self) -> usize {
+        self.live_bytes
+    }
+
+    fn hot_budget_bytes(&self) -> usize {
+        self.hot_budget_bytes
+    }
+
+    fn poll_cold(&mut self, now_ms: u64) {
+        let Some(state) = self.cold.as_mut() else {
+            return;
+        };
+        for outcome in state.bg_writer.drain_outcomes() {
+            match outcome {
+                ColdWriteOutcome::Ready(ready) => submit_ready_cold_write(state, *ready),
+                ColdWriteOutcome::Failed(fp) => {
+                    state.in_flight_bg_writes.remove(&fp);
+                }
+            }
+        }
+        for event in state.tier.tick(now_ms) {
+            match event {
+                ColdEvent::Persisted { request, .. } => {
+                    if let Some(fp) = state.in_flight_writes.remove(&request) {
+                        state.persisted.retain(|existing| {
+                            !(existing.digest == fp.digest && existing.depth == fp.depth)
+                        });
+                        state.persisted.insert(fp);
+                    }
+                }
+                ColdEvent::WriteFailed { request, .. } => {
+                    state.in_flight_writes.remove(&request);
+                }
+                ColdEvent::Adopted {
+                    request, restore, ..
+                } => {
+                    if restore.invalidated() > 0 {
+                        let digest = NamespaceDigest::of(restore.namespace());
+                        state.persisted.retain(|fp| fp.digest != digest);
+                    }
+                    if state
+                        .outstanding_adopt
+                        .as_ref()
+                        .is_some_and(|pending| pending.request_id == request)
+                    {
+                        state.outstanding_adopt = None;
+                        state.ready_restore = Some(*restore);
+                    }
+                }
+                ColdEvent::Collected { .. } => {
+                    state.persisted.clear();
+                }
+                ColdEvent::CollectFailed { .. } | ColdEvent::WriteRatePaused { .. } => {}
+            }
+        }
+    }
+
+    fn shutdown_cold(&mut self) {
+        let Some(mut state) = self.cold.take() else {
+            return;
+        };
+        for outcome in state.bg_writer.shutdown_and_drain() {
+            match outcome {
+                ColdWriteOutcome::Ready(ready) => submit_ready_cold_write(&mut state, *ready),
+                ColdWriteOutcome::Failed(fp) => {
+                    state.in_flight_bg_writes.remove(&fp);
+                }
+            }
+        }
+        state.chunk_store.flush_pending_dir_sync();
+        let flush_ms = cold_unix_ms()
+            .saturating_add(state.tier.config().write_delay_ms())
+            .saturating_add(1);
+        let deadline = Instant::now() + COLD_SHUTDOWN_TIMEOUT;
+        while state.tier.pending_entries() > 0 && Instant::now() < deadline {
+            let _ = state.tier.tick(flush_ms);
+            if state.tier.pending_entries() == 0 {
+                break;
+            }
+            std::thread::sleep(COLD_ADOPT_POLL_INTERVAL);
+        }
+        let _ = state.tier.tick(flush_ms);
+        state.tier.shutdown();
+    }
+
+    fn purge_expired(&mut self, now: Instant) {
+        let ttl = self.ttl;
+        let mut live_bytes = 0usize;
+        self.entries.retain(|entry| {
+            let keep = now.saturating_duration_since(entry.last_used_at) <= ttl;
+            if keep {
+                live_bytes = live_bytes.saturating_add(entry.snapshot.payload_bytes());
+            }
+            keep
+        });
+        self.live_bytes = live_bytes;
+    }
+
+    fn decode_and_promote_cold(
+        &mut self,
+        ready: ColdRestore,
+        expected_record_ns: &Namespace,
+        query_tokens: &[u32],
+        min_useful_depth: usize,
+        now: Instant,
+        allow_orphan_promote: bool,
+    ) -> Option<(usize, Arc<DeepSeekV4PrefixSnapshot>)> {
+        if !ready.is_hit() || !ready.is_verified() {
+            return None;
+        }
+        let matched_depth = ready.depth();
+        let serves_current = matched_depth > min_useful_depth
+            && ready.namespace() == expected_record_ns
+            && query_tokens.starts_with(ready.tokens());
+        if !serves_current {
+            if !allow_orphan_promote {
+                // Active decode lanes are running: never run synchronous chunk SSD reads
+                // or deserialization for a non-matching orphan on the inference thread.
+                // Preserve the verified restore for the next matching or idle admission.
+                if let Some(state) = self.cold.as_mut() {
+                    if state.ready_restore.is_none() {
+                        state.ready_restore = Some(ready);
+                    }
+                }
+                return None;
+            }
+            // Idle admission: promote a valid, same-namespace orphaned restore into hot
+            // RAM so subsequent prompts reuse it without repeating cold SSD reads, unless
+            // it is already resident in RAM or exceeds the hot cache budget.
+            let min_tokens = self.cold.as_ref()?.min_tokens;
+            if ready.tokens().len() < min_tokens
+                || self.hot_budget_bytes == 0
+                || self.session_admission_bytes == 0
+            {
+                return None;
+            }
+            let own_ns = cold_record_namespace(&self.namespace, ready.tokens(), min_tokens);
+            if ready.namespace() != &own_ns
+                || self.entries.iter().any(|entry| {
+                    entry.namespace_hash == self.namespace_hash && entry.tokens == ready.tokens()
+                })
+            {
+                return None;
+            }
+        }
+        let first_page = ready.pages().first()?;
+        let manifest = match ColdSnapshotManifest::from_bytes(first_page.as_bytes()) {
+            Ok(m) => m,
+            Err(err) => {
+                metal::log_warn!(
+                    metal::log::LogDomain::Cache,
+                    model = ARCHITECTURE,
+                    "ignoring corrupt cold manifest at depth {matched_depth}: {err}"
+                );
+                return None;
+            }
+        };
+        if manifest.seq_len != matched_depth {
+            metal::log_warn!(
+                metal::log::LogDomain::Cache,
+                model = ARCHITECTURE,
+                "ignoring cold manifest seq_len ({}) != matched depth ({matched_depth})",
+                manifest.seq_len
+            );
+            return None;
+        }
+        if !serves_current {
+            // Skip chunk SSD reads when the serialized snapshot clearly exceeds the hot
+            // cache / session admission budget (allowing small codec header overhead).
+            const MANIFEST_HEADER_SLACK_BYTES: usize = 4096;
+            let max_admissible = self
+                .hot_budget_bytes
+                .min(self.session_admission_bytes)
+                .saturating_add(MANIFEST_HEADER_SLACK_BYTES);
+            if manifest.total_bytes > max_admissible {
+                metal::log_warn!(
+                    metal::log::LogDomain::Cache,
+                    model = ARCHITECTURE,
+                    "skipping orphaned cold restore at depth {matched_depth}: {} B exceeds hot budget ({} B)",
+                    manifest.total_bytes,
+                    self.hot_budget_bytes.min(self.session_admission_bytes)
+                );
+                return None;
+            }
+        }
+        let chunk_store = self.chunk_store()?;
+        let mut assembled = Vec::with_capacity(manifest.total_bytes);
+        for cref in &manifest.chunks {
+            match chunk_store.load_chunk(cref.id, cref.len as usize) {
+                Ok(chunk_bytes) => assembled.extend_from_slice(&chunk_bytes),
+                Err(err) => {
+                    metal::log_warn!(
+                        metal::log::LogDomain::Cache,
+                        model = ARCHITECTURE,
+                        "failing open on corrupt/missing cold chunk at depth {matched_depth}: {err}"
+                    );
+                    return None;
+                }
+            }
+        }
+        let snapshot = match DeepSeekV4PrefixSnapshot::from_bytes(&assembled) {
+            Ok(s) => s,
+            Err(err) => {
+                metal::log_warn!(
+                    metal::log::LogDomain::Cache,
+                    model = ARCHITECTURE,
+                    "ignoring corrupt decoded cold snapshot at depth {matched_depth}: {err}"
+                );
+                return None;
+            }
+        };
+        if snapshot.seq_len != matched_depth {
+            metal::log_warn!(
+                metal::log::LogDomain::Cache,
+                model = ARCHITECTURE,
+                "ignoring cold snapshot seq_len ({}) != matched depth ({matched_depth})",
+                snapshot.seq_len
+            );
+            return None;
+        }
+        let snap_arc = Arc::new(snapshot);
+        let promoted = self.insert_hot_only(ready.tokens().to_vec(), Arc::clone(&snap_arc), now);
+        if !promoted && !serves_current {
+            metal::log_warn!(
+                metal::log::LogDomain::Cache,
+                model = ARCHITECTURE,
+                "dropping orphaned cold restore at depth {matched_depth}: hot insertion rejected ({} B vs hot_budget={} B, session_limit={} B)",
+                snap_arc.payload_bytes(),
+                self.hot_budget_bytes,
+                self.session_admission_bytes
+            );
+        }
+        if serves_current {
+            Some((matched_depth, snap_arc))
+        } else {
+            None
+        }
+    }
+
+    fn adopt_from_cold(
+        &mut self,
+        query_tokens: &[u32],
+        min_useful_depth: usize,
+        now: Instant,
+        allow_blocking_wait: bool,
+    ) -> Option<(usize, Arc<DeepSeekV4PrefixSnapshot>)> {
+        let min_tokens = self.cold.as_ref()?.min_tokens;
+        if query_tokens.len() < min_tokens {
+            return None;
+        }
+        let cold_ns = cold_record_namespace(&self.namespace, query_tokens, min_tokens);
+        let query_len = query_tokens.len();
+        let (suggested, has_ready, has_outstanding) = self.cold.as_ref().map(|state| {
+            (
+                state
+                    .tier
+                    .suggested_adopt_timeout_deeper(&cold_ns, min_useful_depth, query_len),
+                state.ready_restore.is_some(),
+                state.outstanding_adopt.is_some(),
+            )
+        })?;
+        if suggested.is_none() && !has_ready && !has_outstanding {
+            return None;
+        }
+
+        if let Some(ready) = self
+            .cold
+            .as_mut()
+            .and_then(|state| state.ready_restore.take())
+        {
+            if let Some(hit) = self.decode_and_promote_cold(
+                ready,
+                &cold_ns,
+                query_tokens,
+                min_useful_depth,
+                now,
+                allow_blocking_wait,
+            ) {
+                return Some(hit);
+            }
+        }
+
+        if suggested.is_none()
+            && self
+                .cold
+                .as_ref()
+                .is_none_or(|state| state.outstanding_adopt.is_none())
+        {
+            return None;
+        }
+
+        let timeout = suggested.unwrap_or(cache::cold::MIN_ADOPT_TIMEOUT);
+        let deadline = Instant::now() + timeout;
+
+        let mut issued_for_current = self
+            .cold
+            .as_ref()
+            .and_then(|s| s.outstanding_adopt.as_ref())
+            .is_some_and(|pending| pending.tokens == query_tokens);
+
+        let enqueue_for_query = |this: &mut Self| -> bool {
+            let now_ms = cold_unix_ms();
+            let Some(state) = this.cold.as_mut() else {
+                return false;
+            };
+            if state.outstanding_adopt.is_some() {
+                return true;
+            }
+            match state.tier.adopt(&cold_ns, query_tokens, now_ms) {
+                Ok(request_id) => {
+                    state.outstanding_adopt = Some(OutstandingColdAdopt {
+                        request_id,
+                        tokens: query_tokens.to_vec(),
+                    });
+                    true
+                }
+                Err(err) => {
+                    if !cold_refusal_is_ordinary(&err) {
+                        metal::log_warn!(
+                            metal::log::LogDomain::Cache,
+                            model = ARCHITECTURE,
+                            "cold tier refused adoption: {err}"
+                        );
+                    }
+                    false
+                }
+            }
+        };
+
+        if self
+            .cold
+            .as_ref()
+            .is_some_and(|s| s.outstanding_adopt.is_none())
+        {
+            if suggested.is_none() || !enqueue_for_query(self) {
+                return None;
+            }
+            issued_for_current = true;
+        }
+
+        if !allow_blocking_wait {
+            // Active decode lanes are running: never stall the continuous loop with
+            // `std::thread::sleep` or orphan chunk SSD reads. The async restore (if
+            // enqueued above) completes in the background and is picked up on a
+            // subsequent poll/admission.
+            self.poll_cold(cold_unix_ms());
+            if let Some(ready) = self
+                .cold
+                .as_mut()
+                .and_then(|state| state.ready_restore.take())
+            {
+                return self.decode_and_promote_cold(
+                    ready,
+                    &cold_ns,
+                    query_tokens,
+                    min_useful_depth,
+                    now,
+                    false,
+                );
+            }
+            return None;
+        }
+
+        loop {
+            self.poll_cold(cold_unix_ms());
+            if let Some(ready) = self
+                .cold
+                .as_mut()
+                .and_then(|state| state.ready_restore.take())
+            {
+                if let Some(hit) = self.decode_and_promote_cold(
+                    ready,
+                    &cold_ns,
+                    query_tokens,
+                    min_useful_depth,
+                    now,
+                    true,
+                ) {
+                    return Some(hit);
+                }
+                if issued_for_current || suggested.is_none() {
+                    return None;
+                }
+                if Instant::now() >= deadline || !enqueue_for_query(self) {
+                    return None;
+                }
+                issued_for_current = true;
+            }
+
+            let still_waiting = self
+                .cold
+                .as_ref()
+                .is_some_and(|state| state.outstanding_adopt.is_some());
+            if !still_waiting {
+                return None;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            std::thread::sleep(COLD_ADOPT_POLL_INTERVAL.min(remaining));
+        }
+    }
+
+    /// Match the longest valid cached prefix strictly shorter than `prompt_tokens.len()`.
+    #[cfg(test)]
+    fn match_longest(
+        &mut self,
+        prompt_tokens: &[u32],
+    ) -> Option<(usize, Arc<DeepSeekV4PrefixSnapshot>)> {
+        self.match_longest_with_cold_wait(prompt_tokens, true)
+    }
+
+    /// Match the longest valid cached prefix strictly shorter than `prompt_tokens.len()`.
+    ///
+    /// When `allow_blocking_cold_wait` is `false` (for example while active decode lanes
+    /// are streaming in `run_continuous`), cold-tier restores are polled/enqueued
+    /// asynchronously without sleeping on the inference thread.
+    fn match_longest_with_cold_wait(
+        &mut self,
+        prompt_tokens: &[u32],
+        allow_blocking_cold_wait: bool,
+    ) -> Option<(usize, Arc<DeepSeekV4PrefixSnapshot>)> {
+        self.poll_cold(cold_unix_ms());
+        if prompt_tokens.len() < 2 {
+            return None;
+        }
+        let now = Instant::now();
+        self.purge_expired(now);
+        let max_reusable = prompt_tokens.len() - 1;
+        let ns = self.namespace_hash;
+
+        let mut best_idx: Option<usize> = None;
+        let mut best_len = 0usize;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let depth = entry.tokens.len();
+            if entry.namespace_hash == ns
+                && depth > best_len
+                && depth <= max_reusable
+                && prompt_tokens[..depth] == entry.tokens[..]
+            {
+                best_len = depth;
+                best_idx = Some(idx);
+            }
+        }
+
+        if let Some(min_cold_tokens) = self.cold.as_ref().map(|s| s.min_tokens) {
+            if max_reusable >= min_cold_tokens && best_len < max_reusable {
+                if let Some(cold_hit) = self.adopt_from_cold(
+                    &prompt_tokens[..max_reusable],
+                    best_len,
+                    now,
+                    allow_blocking_cold_wait,
+                ) {
+                    return Some(cold_hit);
+                }
+            }
+        }
+
+        let idx = best_idx?;
+        let mut hit = self.entries.remove(idx)?;
+        hit.last_used_at = now;
+        let snap = Arc::clone(&hit.snapshot);
+        self.entries.push_back(hit);
+        Some((best_len, snap))
+    }
+
+    /// Read-only longest-prefix probe for LPM burst grouping.
+    fn probe_affinity(&self, prompt_tokens: &[u32]) -> PrefixAffinity {
+        if prompt_tokens.len() < 2 {
+            return PrefixAffinity::default();
+        }
+        let now = Instant::now();
+        let max_reusable = prompt_tokens.len() - 1;
+        let ns = self.namespace_hash;
+        let mut matched_tokens = 0usize;
+        for entry in &self.entries {
+            if now.saturating_duration_since(entry.last_used_at) > self.ttl {
+                continue;
+            }
+            let depth = entry.tokens.len();
+            if entry.namespace_hash == ns
+                && depth > matched_tokens
+                && depth <= max_reusable
+                && prompt_tokens[..depth] == entry.tokens[..]
+            {
+                matched_tokens = depth;
+            }
+        }
+        let hash_span = prompt_tokens.len().min(self.page_size);
+        let prefix_hash = if hash_span >= self.page_size {
+            hash_token_page(ns, &prompt_tokens[..hash_span])
+        } else {
+            0
+        };
+        PrefixAffinity {
+            matched_tokens,
+            prefix_hash,
+        }
+    }
+
+    fn insert_hot_only(
+        &mut self,
+        prefix_tokens: Vec<u32>,
+        snapshot: Arc<DeepSeekV4PrefixSnapshot>,
+        now: Instant,
+    ) -> bool {
+        let bytes = snapshot.payload_bytes();
+        if prefix_tokens.is_empty()
+            || bytes == 0
+            || bytes > self.hot_budget_bytes
+            || bytes > self.session_admission_bytes
+        {
+            return false;
+        }
+        self.purge_expired(now);
+        let ns = self.namespace_hash;
+
+        // Replace only exact duplicate prefixes within the same namespace so
+        // intermediate turn/stride checkpoints stay hot in RAM for diverging
+        // sibling branches (bounded by `hot_budget_bytes` LRU eviction below).
+        let mut live_bytes = 0usize;
+        self.entries.retain(|entry| {
+            let superseded = entry.namespace_hash == ns && entry.tokens == prefix_tokens;
+            if !superseded {
+                live_bytes = live_bytes.saturating_add(entry.snapshot.payload_bytes());
+            }
+            !superseded
+        });
+        self.live_bytes = live_bytes;
+
+        while self.live_bytes.saturating_add(bytes) > self.hot_budget_bytes {
+            let Some(evicted) = self.entries.pop_front() else {
+                break;
+            };
+            self.live_bytes = self
+                .live_bytes
+                .saturating_sub(evicted.snapshot.payload_bytes());
+        }
+
+        self.live_bytes = self.live_bytes.saturating_add(bytes);
+        self.entries.push_back(CachedPrefixEntry {
+            namespace_hash: ns,
+            tokens: prefix_tokens,
+            snapshot,
+            last_used_at: now,
+        });
+        true
+    }
+
+    fn persist_to_cold_async(
+        &mut self,
+        prefix_tokens: &[u32],
+        snapshot: &Arc<DeepSeekV4PrefixSnapshot>,
+    ) {
+        if self.cold.is_none() {
+            return;
+        }
+        let now_ms = cold_unix_ms();
+        self.poll_cold(now_ms);
+        let min_tokens = match self.cold.as_ref() {
+            Some(state) => state.min_tokens,
+            None => return,
+        };
+        if prefix_tokens.len() < min_tokens {
+            return;
+        }
+        let record_ns = cold_record_namespace(&self.namespace, prefix_tokens, min_tokens);
+        let fingerprint = ColdCheckpointFingerprint::of(&record_ns, prefix_tokens);
+        if let Some(state) = self.cold.as_mut() {
+            if state.in_flight_bg_writes.contains(&fingerprint) {
+                return;
+            }
+            if state
+                .in_flight_writes
+                .values()
+                .any(|in_flight| *in_flight == fingerprint)
+            {
+                return;
+            }
+            if state.persisted.contains(&fingerprint) {
+                if state.tier.contains_record(&record_ns, prefix_tokens.len()) {
+                    return;
+                }
+                state.persisted.remove(&fingerprint);
+            }
+            if prefix_tokens
+                .len()
+                .checked_add(1)
+                .is_some_and(|min_depth| state.tier.has_record_at_or_deeper(&record_ns, min_depth))
+            {
+                return;
+            }
+        }
+
+        let mut hot_depths: HashMap<NamespaceDigest, usize> = HashMap::new();
+        for entry in &self.entries {
+            if entry.tokens.len() < min_tokens {
+                continue;
+            }
+            let entry_ns = cold_record_namespace(&self.namespace, &entry.tokens, min_tokens);
+            let digest = NamespaceDigest::of(&entry_ns);
+            hot_depths
+                .entry(digest)
+                .and_modify(|max_depth| *max_depth = (*max_depth).max(entry.tokens.len()))
+                .or_insert(entry.tokens.len());
+        }
+
+        let job = ColdWriteJob {
+            record_ns,
+            prefix_tokens: prefix_tokens.to_vec(),
+            fingerprint,
+            snapshot: Arc::clone(snapshot),
+            hot_depths,
+            submitted_ms: now_ms,
+        };
+        if let Some(state) = self.cold.as_mut() {
+            if state.bg_writer.try_enqueue(job) {
+                state.in_flight_bg_writes.insert(fingerprint);
+            }
+        }
+    }
+
+    fn insert(&mut self, prefix_tokens: Vec<u32>, snapshot: Arc<DeepSeekV4PrefixSnapshot>) -> bool {
+        let now = Instant::now();
+        let inserted = self.insert_hot_only(prefix_tokens.clone(), Arc::clone(&snapshot), now);
+        if inserted {
+            self.persist_to_cold_async(&prefix_tokens, &snapshot);
+        }
+        inserted
+    }
+
+    fn evict_fraction(&mut self, fraction: f64) {
+        if self.entries.is_empty() || fraction <= 0.0 {
+            return;
+        }
+        if fraction >= 1.0 {
+            self.entries.clear();
+            self.live_bytes = 0;
+            return;
+        }
+        let remove = ((self.entries.len() as f64) * fraction).ceil() as usize;
+        for _ in 0..remove.min(self.entries.len()) {
+            if let Some(evicted) = self.entries.pop_front() {
+                self.live_bytes = self
+                    .live_bytes
+                    .saturating_sub(evicted.snapshot.payload_bytes());
+            }
+        }
+    }
+}
+
+impl Drop for DeepSeekV4PrefixCache {
+    fn drop(&mut self) {
+        self.shutdown_cold();
+    }
+}
+
+/// Plan ordered prefix checkpoint depths strictly after `restored`.
+///
+/// Captures intermediate page-aligned checkpoints on long prompts PLUS the
+/// exact final reusable depth (`prompt_tokens.len() - 1`) — including odd
+/// `pos % 2 == 1` (`ratio = 2` compressor carry) and `pos % 8 == 3` (partial
+/// `L20` candidate block) depths — so multi-turn continuations reuse 100% of
+/// the prompt without rounding loss.
+fn plan_deepseek_v4_checkpoint_depths(
+    prompt_tokens: &[u32],
+    turn_end_id: Option<u32>,
+    assistant_turn_id: Option<u32>,
+    restored: usize,
+    page_size: usize,
+) -> Vec<usize> {
+    if prompt_tokens.len() < 2 {
+        return Vec::new();
+    }
+    let page = page_size.max(1);
+    let final_depth = prompt_tokens.len() - 1;
+    if final_depth <= restored {
+        return Vec::new();
+    }
+
+    let min_gap = MIN_TURN_CHECKPOINT_GAP_TOKENS.max(page);
+
+    // Locate a trailing `<｜Assistant｜>` generation header closing the user
+    // turn. Capturing `assistant_idx - 1` (1-token BPE-merge margin) ensures
+    // single-turn tail-appended prompts (`prompt + "\nFollow-up..."`) reuse
+    // ~100% of the prompt instead of falling back to the prior 512-token stride.
+    let tail_window_start = prompt_tokens.len().saturating_sub(16);
+    let stable_tail = assistant_turn_id.and_then(|asst_tok| {
+        prompt_tokens[tail_window_start..]
+            .iter()
+            .rposition(|&tok| tok == asst_tok)
+            .map(|rel| (tail_window_start + rel).saturating_sub(1))
+            .filter(|&d| d >= min_gap && d > restored && d < final_depth)
+    });
+
+    let scan_limit = stable_tail.unwrap_or(final_depth);
+    let mut candidates = Vec::new();
+    if let Some(end_tok) = turn_end_id {
+        for (idx, &tok) in prompt_tokens[..scan_limit].iter().enumerate() {
+            if tok == end_tok {
+                let depth = idx + 1;
+                let prev = candidates.last().copied().unwrap_or(restored);
+                if depth > restored
+                    && depth < scan_limit
+                    && depth.saturating_sub(prev) >= min_gap
+                    && scan_limit.saturating_sub(depth) >= min_gap
+                {
+                    candidates.push(depth);
+                }
+            }
+        }
+    }
+
+    let aligned_stride = (FALLBACK_CHECKPOINT_STRIDE_TOKENS / page)
+        .max(1)
+        .saturating_mul(page);
+    let last_boundary = candidates.last().copied().unwrap_or(restored);
+    if scan_limit.saturating_sub(last_boundary) > aligned_stride {
+        let mut depth = ((last_boundary / aligned_stride) + 1).saturating_mul(aligned_stride);
+        while depth < scan_limit && scan_limit.saturating_sub(depth) >= min_gap {
+            if depth > last_boundary && candidates.last() != Some(&depth) {
+                candidates.push(depth);
+            }
+            match depth.checked_add(aligned_stride) {
+                Some(next) => depth = next,
+                None => break,
+            }
+        }
+    }
+
+    let mut depths = if candidates.len() <= MAX_INTERMEDIATE_CHECKPOINTS {
+        candidates
+    } else {
+        let mut selected = Vec::with_capacity(MAX_INTERMEDIATE_CHECKPOINTS);
+        selected.push(candidates[0]);
+        let tail_start = candidates.len() - (MAX_INTERMEDIATE_CHECKPOINTS - 1);
+        selected.extend_from_slice(&candidates[tail_start..]);
+        selected
+    };
+    if let Some(tail) = stable_tail {
+        depths.push(tail);
+    }
+    depths.push(final_depth);
+    depths.sort_unstable();
+    depths.dedup();
+    depths
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic CPU Sampler (Matching `sampling::reference` Contract)
+// ---------------------------------------------------------------------------
+
+struct DeepSeekV4Sampler {
+    params: sampling::Params,
+    banned: BTreeSet<u32>,
+    seed: u64,
+    vocab_size: usize,
+    counts: Vec<u32>,
+    window: VecDeque<u32>,
+}
+
+impl DeepSeekV4Sampler {
+    fn new(vocab_size: usize) -> Self {
+        Self {
+            params: to_sampler_params(crate::sampling::NEUTRAL),
+            banned: BTreeSet::new(),
+            seed: 0,
+            vocab_size,
+            counts: vec![0u32; vocab_size],
+            window: VecDeque::new(),
+        }
+    }
+
+    fn reset(&mut self, params: sampling::Params, banned: BTreeSet<u32>, seed: u64) {
+        self.params = params;
+        self.banned = banned;
+        self.seed = seed;
+        self.counts.fill(0);
+        self.window.clear();
+    }
+
+    fn push_history(&mut self, token: u32) {
+        let limit = self.params.suffix_repetition_length;
+        if limit == 0 {
+            return;
+        }
+        let idx = token as usize;
+        if idx < self.vocab_size {
+            self.counts[idx] = self.counts[idx].saturating_add(1);
+        }
+        if limit != sampling::WHOLE_REQUEST {
+            self.window.push_back(token);
+            while self.window.len() > limit {
+                if let Some(old) = self.window.pop_front() {
+                    let old_idx = old as usize;
+                    if old_idx < self.vocab_size {
+                        self.counts[old_idx] = self.counts[old_idx].saturating_sub(1);
+                    }
+                }
+            }
+        }
+    }
+
+    fn sample(&self, logits: &[f32], step: u64) -> Result<u32, GenerationError> {
+        let input = sampling::reference::Input {
+            logits,
+            counts: &self.counts,
+            banned: &self.banned,
+            params: self.params,
+            seed: self.seed,
+            step,
+        };
+        sampling::reference::sample(&input).map_err(|err| match err {
+            sampling::reference::ReferenceError::NoCandidates => GenerationError::NoCandidates,
+        })
+    }
+}
+
+fn to_sampler_params(p: SamplingParams) -> sampling::Params {
+    sampling::Params {
+        temperature: p.temperature,
+        top_k: p.top_k,
+        top_p: p.top_p,
+        min_p: p.min_p,
+        repetition_penalty: p.repetition_penalty,
+        presence_penalty: p.presence_penalty,
+        frequency_penalty: p.frequency_penalty,
+        suffix_repetition_length: if p.suffix_repetition_length == SUFFIX_REPETITION_ALL {
+            sampling::WHOLE_REQUEST
+        } else {
+            p.suffix_repetition_length
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Incremental UTF-8 + Stop-String Stream Assembler
+// ---------------------------------------------------------------------------
+
+fn utf8_valid_prefix_len(bytes: &[u8]) -> usize {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes.len(),
+        Err(err) => {
+            if err.error_len().is_none() {
+                err.valid_up_to()
+            } else {
+                bytes.len()
+            }
+        }
+    }
+}
+
+fn longest_stop_prefix_hold(text: &str, stops: &[String]) -> usize {
+    if stops.is_empty() || text.is_empty() {
+        return 0;
+    }
+    let bytes = text.as_bytes();
+    let max_hold = stops
+        .iter()
+        .map(|s| s.len().saturating_sub(1))
+        .max()
+        .unwrap_or(0)
+        .min(bytes.len());
+    for len in (1..=max_hold).rev() {
+        let start = bytes.len() - len;
+        if !text.is_char_boundary(start) {
+            continue;
+        }
+        let suffix = &text[start..];
+        if stops.iter().any(|s| len < s.len() && s.starts_with(suffix)) {
+            return len;
+        }
+    }
+    0
+}
+
+fn find_earliest_stop(text: &str, stops: &[String]) -> Option<(usize, String)> {
+    let mut best: Option<(usize, &str)> = None;
+    for s in stops {
+        if s.is_empty() {
+            continue;
+        }
+        if let Some(pos) = text.find(s.as_str()) {
+            match best {
+                None => best = Some((pos, s.as_str())),
+                Some((cur_pos, cur_s))
+                    if pos < cur_pos || (pos == cur_pos && s.len() > cur_s.len()) =>
+                {
+                    best = Some((pos, s.as_str()));
+                }
+                _ => {}
+            }
+        }
+    }
+    best.map(|(pos, s)| (pos, s.to_string()))
+}
+
+enum StreamPushOutcome {
+    Continue,
+    StopMatched {
+        emit_before_stop: String,
+        matched_stop: String,
+    },
+}
+
+struct DeepSeekV4TextStreamer {
+    raw_bytes: Vec<u8>,
+    decoded_cursor: usize,
+    pending_text: String,
+    stops: Vec<String>,
+}
+
+impl DeepSeekV4TextStreamer {
+    fn new(stops: Vec<String>) -> Self {
+        Self {
+            raw_bytes: Vec::new(),
+            decoded_cursor: 0,
+            pending_text: String::new(),
+            stops,
+        }
+    }
+
+    fn push_bytes(&mut self, piece_bytes: &[u8]) -> (Option<String>, StreamPushOutcome) {
+        self.raw_bytes.extend_from_slice(piece_bytes);
+        let tail = &self.raw_bytes[self.decoded_cursor..];
+        let valid_len = utf8_valid_prefix_len(tail);
+        if valid_len > 0 {
+            let chunk = String::from_utf8_lossy(&tail[..valid_len]);
+            self.pending_text.push_str(&chunk);
+            self.decoded_cursor += valid_len;
+        }
+
+        if let Some((pos, matched)) = find_earliest_stop(&self.pending_text, &self.stops) {
+            let before = self.pending_text[..pos].to_string();
+            self.pending_text.clear();
+            return (
+                None,
+                StreamPushOutcome::StopMatched {
+                    emit_before_stop: before,
+                    matched_stop: matched,
+                },
+            );
+        }
+
+        let hold = longest_stop_prefix_hold(&self.pending_text, &self.stops);
+        let cut = self.pending_text.len().saturating_sub(hold);
+        if cut > 0 {
+            let emit = self.pending_text[..cut].to_string();
+            self.pending_text.drain(..cut);
+            (Some(emit), StreamPushOutcome::Continue)
+        } else {
+            (None, StreamPushOutcome::Continue)
+        }
+    }
+
+    fn flush_remaining(&mut self) -> Option<String> {
+        if self.decoded_cursor < self.raw_bytes.len() {
+            let rest = String::from_utf8_lossy(&self.raw_bytes[self.decoded_cursor..]);
+            self.pending_text.push_str(&rest);
+            self.decoded_cursor = self.raw_bytes.len();
+        }
+        if self.pending_text.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut self.pending_text))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Prompt Encoding (`encoding.py` + `GgufTokenizer`)
+// ---------------------------------------------------------------------------
+
+struct RenderedDeepSeekV4Prompt {
+    tokens: Vec<u32>,
+    is_chat: bool,
+    reasoning_effort: ReasoningEffort,
+    request_starts_in_thinking: bool,
+}
+
+fn lower_chat_message(msg: &Message) -> Result<ChatMessage, GenerationError> {
+    let mut text = String::new();
+    for part in msg.content.parts() {
+        match part {
+            ContentPart::Text(t) => text.push_str(t.as_str()),
+            ContentPart::Visual(_) => {
+                return Err(GenerationError::Unsupported(
+                    "DeepSeek-V4.1-Flash GGUF text runtime does not yet accept visual inputs"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    let role = match msg.role {
+        Role::System => ChatRole::System,
+        Role::User => ChatRole::User,
+        Role::Assistant => ChatRole::Assistant,
+        Role::Tool => ChatRole::Tool,
+    };
+    let tool_calls: Vec<ChatToolCall> = msg
+        .tool_calls
+        .iter()
+        .map(|tc| ChatToolCall {
+            id: tc.id.clone(),
+            namespace: None,
+            function: ChatToolFunction {
+                name: tc.name.clone(),
+                arguments: tc.arguments.clone(),
+            },
+        })
+        .collect();
+    Ok(ChatMessage {
+        role,
+        content: text,
+        reasoning_content: msg.reasoning_content.clone(),
+        tool_calls,
+        tool_call_id: msg.tool_call_id.clone(),
+    })
+}
+
+fn render_deepseek_v4_prompt(
+    model: &DeepSeekV4FlashModel,
+    request: &GenerationRequest,
+    reasoning_effort: ReasoningEffort,
+) -> Result<RenderedDeepSeekV4Prompt, GenerationError> {
+    if let Some(raw_prompt) = &request.prompt {
+        let tokens = model
+            .tokenizer()
+            .encode(raw_prompt, true)
+            .map_err(|err| GenerationError::Tokenizer(err.to_string()))?;
+        if tokens.is_empty() {
+            return Err(invalid("tokenized prompt is empty"));
+        }
+        return Ok(RenderedDeepSeekV4Prompt {
+            tokens,
+            is_chat: false,
+            reasoning_effort,
+            request_starts_in_thinking: false,
+        });
+    }
+
+    let mut lowered = Vec::with_capacity(request.messages.len());
+    for msg in &request.messages {
+        lowered.push(lower_chat_message(msg)?);
+    }
+
+    let tools: Vec<ToolDefinition> = if matches!(request.tool_choice, Some(ToolChoice::None)) {
+        Vec::new()
+    } else {
+        request
+            .tools
+            .iter()
+            .map(|t| {
+                let wire = t.to_wire_json();
+                let function = wire
+                    .get("function")
+                    .cloned()
+                    .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new()));
+                ToolDefinition {
+                    tool_type: "function".to_string(),
+                    function,
+                }
+            })
+            .collect()
+    };
+
+    let encode_opts = EncodePromptOptions {
+        reasoning_effort,
+        add_generation_prompt: true,
+        add_bos: true,
+        drop_thinking: true,
+        tools,
+        response_format: None,
+    };
+    let encoded = encode_chat_prompt(&lowered, &encode_opts)
+        .map_err(|err| invalid(format!("DeepSeek-V4.1 prompt encoding failed: {err}")))?;
+    let tokens = model
+        .tokenizer()
+        .encode(&encoded.prompt, false)
+        .map_err(|err| GenerationError::Tokenizer(err.to_string()))?;
+    if tokens.is_empty() {
+        return Err(invalid("rendered chat prompt produced zero tokens"));
+    }
+
+    Ok(RenderedDeepSeekV4Prompt {
+        tokens,
+        is_chat: true,
+        reasoning_effort: encoded.reasoning_effort,
+        request_starts_in_thinking: encoded.request_starts_in_thinking,
+    })
+}
+
+fn map_model_error_ref(err: &DeepSeekV4ModelError) -> GenerationError {
+    match err {
+        DeepSeekV4ModelError::InvalidInput(msg) => invalid(msg),
+        DeepSeekV4ModelError::Tokenizer(err) => GenerationError::Tokenizer(err.to_string()),
+        other => GenerationError::Device(other.to_string()),
+    }
+}
+
+fn map_model_error(err: DeepSeekV4ModelError) -> GenerationError {
+    map_model_error_ref(&err)
+}
+
+// ---------------------------------------------------------------------------
+// Resident State & Continuous Batching Scheduler
+// ---------------------------------------------------------------------------
+
+struct PrefillingJob {
+    job: Job,
+    state: DeepSeekV4FlashState,
+    sampler: DeepSeekV4Sampler,
+    prompt_tokens: Vec<u32>,
+    cursor: usize,
+    cached_tokens: usize,
+    cache_creation_tokens: usize,
+    checkpoint_depths: Vec<usize>,
+    checkpoint_idx: usize,
+    max_new_tokens: Option<usize>,
+    ignore_eos: bool,
+    streamer: DeepSeekV4TextStreamer,
+    thinking_budget: Option<ThinkingBudgetState>,
+    pending_prefetch: Option<EngramPrefetchTicket>,
+    enqueue_seq: u64,
+    overtaken_completions: usize,
+}
+
+struct ActiveLane {
+    job: Job,
+    state: DeepSeekV4FlashState,
+    sampler: DeepSeekV4Sampler,
+    next_token: Option<u32>,
+    pending_prefetch: Option<EngramPrefetchTicket>,
+    step: u64,
+    prompt_tokens_len: usize,
+    generated_tokens: usize,
+    cached_tokens: usize,
+    cache_creation_tokens: usize,
+    max_new_tokens: Option<usize>,
+    ignore_eos: bool,
+    streamer: DeepSeekV4TextStreamer,
+    thinking_budget: Option<ThinkingBudgetState>,
+    #[cfg(feature = "acceptance")]
+    emitted_ids: Vec<u32>,
+}
+
+pub(crate) struct DeepSeekV4FlashResident {
+    model: DeepSeekV4FlashModel,
+    swa_chunk_headroom: usize,
+    free_states: Vec<DeepSeekV4FlashState>,
+    free_samplers: Vec<DeepSeekV4Sampler>,
+    prefix_cache: Option<Mutex<DeepSeekV4PrefixCache>>,
+    hotset_tracker: Option<ExpertHotsetTracker>,
+    planned_uma_bytes: u64,
+    engram_budget_bytes: usize,
+    memory_guard: MemoryGuard,
+    latency_tracker: PrefillLatencyTracker,
+    time_debt: TimeDebtController,
+    next_enqueue_seq: u64,
+    eos: BTreeSet<u32>,
+    mask_eos_on_ignore_eos: bool,
+    turn_end_id: Option<u32>,
+    assistant_turn_id: Option<u32>,
+    thinking_boundary: Option<ThinkingBoundary>,
+    startup_overrides: SamplingOverrides,
+    info: EngineInfo,
+    #[cfg(test)]
+    decode_forward_count: usize,
+}
+
+pub(crate) fn load_deepseek_v4_flash_with_pressure_and_options(
+    path: &Path,
+    config: &EngineConfig,
+    cold: Option<ColdCacheConfig>,
+    pressure: Arc<dyn MemoryPressureSource>,
+    options: EngineOpenOptions,
+) -> Result<Box<dyn Resident>, EngineError> {
+    let resident = load_deepseek_v4_flash_resident(path, config, cold, pressure, options)?;
+    Ok(Box::new(resident))
+}
+
+pub(crate) fn load_deepseek_v4_flash_resident(
+    path: &Path,
+    config: &EngineConfig,
+    cold: Option<ColdCacheConfig>,
+    pressure: Arc<dyn MemoryPressureSource>,
+    options: EngineOpenOptions,
+) -> Result<DeepSeekV4FlashResident, EngineError> {
+    // Inspect GGUF metadata + exact UMA/NVMe sizes before allocating GPU resources.
+    let shards = DeepSeekV4FlashWeights::open_shard_set(path, &config.extra_gguf_shards)
+        .map_err(|err| EngineError::Model(err.to_string()))?;
+    let ds_cfg = DeepSeekV4FlashConfig::from_shard_set(&shards)
+        .map_err(|err| EngineError::Model(err.to_string()))?;
+    let vocab_size = ds_cfg.vocab_size;
+
+    config
+        .overrides
+        .validate_banned("EngineConfig.overrides", vocab_size)
+        .map_err(|err| EngineError::InvalidConfig(err.to_string()))?;
+
+    let max_lanes = config.max_concurrency.clamp(1, GROUP_LIMIT);
+    let effective_context = config.context.min(ds_cfg.max_context_length).max(1);
+    let swa_chunk_headroom = if effective_context >= 1024 {
+        DSV4_MAX_PREFILL_CHUNK_ROWS
+    } else {
+        DEFAULT_SWA_CHUNK_HEADROOM.min(effective_context.max(1))
+    };
+
+    let backbone_weight_bytes = DeepSeekV4FlashConfig::backbone_weight_bytes(&shards);
+    let engram_nvme_bytes = DeepSeekV4FlashConfig::engram_nvme_bytes(&shards);
+    let session_bytes = ds_cfg.session_state_bytes(effective_context, swa_chunk_headroom);
+    let active_sessions_bytes =
+        usize::try_from(session_bytes.saturating_mul(max_lanes as u64)).unwrap_or(usize::MAX);
+
+    // Open device once with all DeepSeek-V4.1-Flash Metal kernels so we can read
+    // exact `recommended_max_working_set_bytes` before sizing the Engram LRU & MoeSlotPool.
+    let kernels = deepseek_v4_flash::required_deepseek_v4_flash_kernels();
+    let device = Arc::new(
+        metal::nn::Device::open(&kernels).map_err(|err| EngineError::Device(err.to_string()))?,
+    );
+    let working_set_bytes = device.recommended_max_working_set_bytes();
+
+    let weights_key = derive_deepseek_v4_weights_key(path, &config.extra_gguf_shards);
+    let cold_dir_path = cold.as_ref().map(|c| c.root.as_path()).or_else(|| {
+        config
+            .prefix_cache
+            .as_ref()
+            .and_then(|p| p.cold_dir.as_deref())
+    });
+    let startup_hotset = load_startup_hotset_profile(
+        options.expert_residency,
+        cold_dir_path,
+        &[],
+        &weights_key,
+        ds_cfg.num_layers,
+        ds_cfg.moe.num_experts,
+        ds_cfg.moe.num_experts_used,
+    );
+
+    let initial_weight_estimate = match options.expert_residency {
+        ExpertResidencyPolicy::CappedBytes(cap) => {
+            DeepSeekV4FlashConfig::non_expert_backbone_bytes(&shards)
+                .saturating_add(cap as u64)
+                .min(backbone_weight_bytes)
+        }
+        _ => backbone_weight_bytes.min(working_set_bytes.saturating_mul(3) / 4),
+    };
+    let pre_open_budgets = compute_unified_uma_budgets(
+        working_set_bytes,
+        initial_weight_estimate,
+        session_bytes,
+        max_lanes,
+        engram_nvme_bytes,
+        config.prefix_cache.as_ref(),
+    );
+
+    let open_opts = DeepSeekV4OpenOptions {
+        extra_gguf_shards: config.extra_gguf_shards.clone(),
+        engram_cache_bytes: pre_open_budgets.engram_cache_bytes,
+        engram_pread_threads: DEFAULT_ENGRAM_PREAD_THREADS,
+        tap_layers: Vec::new(),
+        max_batch_tokens: swa_chunk_headroom.max(max_lanes),
+        expert_residency: options.expert_residency,
+        fixed_non_expert_reserve_bytes: active_sessions_bytes,
+        hotset_profile: startup_hotset.clone(),
+        ..DeepSeekV4OpenOptions::default()
+    };
+
+    let model =
+        DeepSeekV4FlashModel::open_with_device(device, path, open_opts).map_err(
+            |err| match err {
+                DeepSeekV4ModelError::Gpu(g) => EngineError::Device(g.to_string()),
+                other => EngineError::Model(other.to_string()),
+            },
+        )?;
+
+    // Recompute final budgets against actual GPU-resident weights (dense trunk +
+    // `MoeSlotPool` when streamed, or full zero-copy backbone when resident).
+    let budgets = compute_unified_uma_budgets(
+        working_set_bytes,
+        model.resident_weight_bytes(),
+        session_bytes,
+        max_lanes,
+        engram_nvme_bytes,
+        config.prefix_cache.as_ref(),
+    );
+    if budgets.engram_cache_bytes < pre_open_budgets.engram_cache_bytes {
+        let _ = model.shrink_engram_cache_to_bytes(budgets.engram_cache_bytes);
+    }
+
+    if config.gpu_keepalive {
+        model
+            .device()
+            .start_gpu_keepalive()
+            .map_err(|err| EngineError::Device(err.to_string()))?;
+    }
+
+    let initial_state = model
+        .new_state_with_headroom(effective_context, swa_chunk_headroom)
+        .map_err(|err| EngineError::Device(err.to_string()))?;
+    let initial_sampler = DeepSeekV4Sampler::new(vocab_size);
+
+    // Collect stop / EOS token IDs from GGUF tokenizer metadata.
+    let tok = model.tokenizer();
+    let mut eos = BTreeSet::new();
+    if let Some(id) = tok.eos_token_id() {
+        eos.insert(id);
+    }
+    if let Some(id) = tok.eot_token_id() {
+        eos.insert(id);
+    }
+    let turn_end_id = tok.token_id(EOS_TOKEN).or_else(|| tok.eos_token_id());
+    if let Some(id) = turn_end_id {
+        eos.insert(id);
+    }
+    let assistant_turn_id = tok.token_id(ASSISTANT_TOKEN);
+
+    let open_think_id = tok.token_id(THINK_START_TOKEN);
+    let close_think_id = tok.token_id(THINK_END_TOKEN);
+    let close_inject = tok
+        .encode(&format!("\n{THINK_END_TOKEN}\n"), false)
+        .unwrap_or_default();
+    let thinking_boundary =
+        ThinkingBoundary::from_deepseek_v4_flash(open_think_id, close_think_id, close_inject);
+
+    let model_key = format!("{ARCHITECTURE}/{}", ds_cfg.num_layers);
+    let layout_key = deepseek_v4_layout_tag(&ds_cfg);
+
+    let prefix_cache = match &config.prefix_cache {
+        Some(pcfg) => {
+            let cache = match DeepSeekV4PrefixCache::open(
+                pcfg,
+                cold.as_ref(),
+                &model_key,
+                &weights_key,
+                &layout_key,
+                budgets.hot_prefix_bytes,
+                effective_context,
+            ) {
+                Ok(cache) => cache,
+                Err(DeepSeekV4PrefixOpenError::Cold(cold_err))
+                    if options.cold_dir_optional && (cold.is_some() || pcfg.cold_dir.is_some()) =>
+                {
+                    metal::log_warn!(
+                        metal::log::LogDomain::Cache,
+                        model = ARCHITECTURE,
+                        "default cold prefix cache unavailable ({cold_err}); continuing with hot tier only"
+                    );
+                    let mut fallback = pcfg.clone();
+                    fallback.cold_dir = None;
+                    fallback.cold_disk_quota = None;
+                    DeepSeekV4PrefixCache::open(
+                        &fallback,
+                        None,
+                        &model_key,
+                        &weights_key,
+                        &layout_key,
+                        budgets.hot_prefix_bytes,
+                        effective_context,
+                    )
+                    .map_err(|err| EngineError::InvalidConfig(err.to_string()))?
+                }
+                Err(DeepSeekV4PrefixOpenError::Cold(cold_err)) => {
+                    return Err(EngineError::Model(format!(
+                        "the cold tier refused an operation: {cold_err}"
+                    )));
+                }
+                Err(DeepSeekV4PrefixOpenError::InvalidConfig(msg)) => {
+                    return Err(EngineError::InvalidConfig(msg));
+                }
+            };
+            Some(Mutex::new(cache))
+        }
+        None => None,
+    };
+
+    let cold_tier_summary = prefix_cache.as_ref().and_then(|mtx| {
+        mtx.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cold_root()
+            .map(|p| p.display().to_string())
+    });
+
+    let full_attention_layers = ds_cfg.compress_ratios.iter().filter(|&&r| r != 0).count();
+    let info = EngineInfo {
+        hidden_size: ds_cfg.hidden_size,
+        num_hidden_layers: ds_cfg.num_layers,
+        full_attention_layers,
+        vocab_size,
+        context: effective_context,
+        max_context: ds_cfg.max_context_length,
+        queue_capacity: config.queue_capacity,
+        max_concurrency: max_lanes,
+        sampling: SamplingResolution::resolve(
+            &SamplingOverrides::default(),
+            &config.overrides,
+            &SamplingOverrides::default(),
+        )
+        .params,
+        eos_token_ids: eos.iter().copied().collect(),
+        device_name: model.device().name(),
+    };
+
+    let planned_uma_bytes = model
+        .resident_weight_bytes()
+        .saturating_add(session_bytes.saturating_mul(max_lanes as u64))
+        .saturating_add(budgets.engram_cache_bytes as u64)
+        .saturating_add(budgets.hot_prefix_bytes as u64);
+
+    let hotset_root = prefix_cache
+        .as_ref()
+        .and_then(|mtx| {
+            mtx.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .cold_root()
+                .map(Path::to_path_buf)
+        })
+        .or_else(|| cold_dir_path.map(Path::to_path_buf));
+    let hotset_tracker = init_hotset_tracker_and_prewarm(
+        ARCHITECTURE,
+        model.is_moe_streamed(),
+        options.expert_residency,
+        hotset_root.as_deref(),
+        &weights_key,
+        Some((
+            ds_cfg.num_layers,
+            ds_cfg.moe.num_experts,
+            ds_cfg.moe.num_experts_used,
+        )),
+        startup_hotset.as_ref(),
+        |profile| {
+            if startup_hotset.is_some() {
+                0
+            } else {
+                model.prewarm_hotset_profile(profile)
+            }
+        },
+    );
+
+    let experts_summary = match model.residency_plan().mode {
+        ExpertResidencyMode::FullResident => ExpertResidencySummary::Resident,
+        ExpertResidencyMode::Streamed {
+            resident_bytes,
+            total_expert_bytes,
+            slot_count,
+        } => ExpertResidencySummary::Streamed {
+            resident_bytes: resident_bytes as u64,
+            total_expert_bytes: total_expert_bytes as u64,
+            resident_slots: slot_count,
+            total_experts: model.residency_plan().total_experts,
+        },
+    };
+
+    let prefix_cache_summary = match &config.prefix_cache {
+        Some(pcfg) => PrefixCacheSummary::On {
+            page_size: pcfg.page_size,
+            hot_budget_bytes: budgets.hot_prefix_bytes as u64,
+            cold_tier: cold_tier_summary,
+        },
+        None => PrefixCacheSummary::Off,
+    };
+
+    StartupEntryLog {
+        device: DeviceSummary::from_device(model.device()),
+        model: ModelSummary {
+            model_type: ARCHITECTURE.to_string(),
+            topology: ModelTopology::SparseMoe,
+            context: effective_context,
+            concurrency: max_lanes,
+        },
+        precision: PrecisionSummary {
+            weight_format: detect_weight_format(path),
+            kv_format: "fp16-dsa".to_string(),
+            activation_format: "f32".to_string(),
+        },
+        prefill_acceleration: PrefillAccelerationSummary::gpu_non_dense(),
+        experts: Some(experts_summary),
+        ple: Some(format_gguf_engram_summary(
+            model.resident_weight_bytes(),
+            model.weights().engram_nvme_bytes,
+            budgets.engram_cache_bytes,
+        )),
+        speculative: SpeculativeSummary::Off {
+            reason: "no drafter".to_string(),
+        },
+        prefix_cache: prefix_cache_summary,
+    }
+    .emit();
+
+    let latency_tracker = PrefillLatencyTracker::new(DSV4_CONTENDED_DECODE_GAP_MS)
+        .with_min_contended_rows(DSV4_MIN_CONTENDED_CHUNK_ROWS);
+
+    Ok(DeepSeekV4FlashResident {
+        model,
+        swa_chunk_headroom,
+        free_states: vec![initial_state],
+        free_samplers: vec![initial_sampler],
+        prefix_cache,
+        hotset_tracker,
+        planned_uma_bytes,
+        engram_budget_bytes: budgets.engram_cache_bytes,
+        memory_guard: MemoryGuard::new(pressure),
+        latency_tracker,
+        time_debt: TimeDebtController::new(DEFAULT_DECODE_SHARE),
+        next_enqueue_seq: 0,
+        eos,
+        mask_eos_on_ignore_eos: options.mask_eos_on_ignore_eos,
+        turn_end_id,
+        assistant_turn_id,
+        thinking_boundary,
+        startup_overrides: config.overrides.clone(),
+        info,
+        #[cfg(test)]
+        decode_forward_count: 0,
+    })
+}
+
+impl DeepSeekV4FlashResident {
+    fn begin_foreground_io(&self) -> Option<ColdForegroundIoGuard> {
+        let cache_mtx = self.prefix_cache.as_ref()?;
+        let store = cache_mtx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .chunk_store()?;
+        Some(store.begin_foreground_io())
+    }
+
+    fn acquire_state(&mut self) -> Result<DeepSeekV4FlashState, GenerationError> {
+        if let Some(mut state) = self.free_states.pop() {
+            state.reset();
+            return Ok(state);
+        }
+        self.model
+            .new_state_with_headroom(self.info.context, self.swa_chunk_headroom)
+            .map_err(map_model_error)
+    }
+
+    fn acquire_sampler(&mut self) -> DeepSeekV4Sampler {
+        self.free_samplers
+            .pop()
+            .unwrap_or_else(|| DeepSeekV4Sampler::new(self.info.vocab_size))
+    }
+
+    fn recycle(&mut self, mut state: DeepSeekV4FlashState, sampler: DeepSeekV4Sampler) {
+        state.reset();
+        self.free_states.push(state);
+        self.free_samplers.push(sampler);
+    }
+
+    fn admit_job(&mut self, job: Job, allow_blocking_cold_wait: bool) -> Option<PrefillingJob> {
+        job.mark_started();
+        if job.is_cancelled() {
+            job.finish(Outcome::new(FinishReason::Cancelled, 0, 0, None));
+            return None;
+        }
+        let reasoning_effort = match job.request.validate_for_deepseek_v4_flash() {
+            Ok(effort) => effort,
+            Err(err) => {
+                job.fail(err);
+                return None;
+            }
+        };
+        if let Err(err) = job
+            .request
+            .sampling
+            .validate_banned("GenerationRequest.sampling", self.info.vocab_size)
+        {
+            job.fail(err);
+            return None;
+        }
+
+        let rendered = match render_deepseek_v4_prompt(&self.model, &job.request, reasoning_effort)
+        {
+            Ok(r) => r,
+            Err(err) => {
+                job.fail(err);
+                return None;
+            }
+        };
+        let prompt_tokens = rendered.tokens;
+        if prompt_tokens.len() >= self.info.context {
+            job.fail(GenerationError::PromptTooLong {
+                prompt_tokens: prompt_tokens.len(),
+                context: self.info.context,
+            });
+            return None;
+        }
+        job.mark_admitted();
+
+        let resolved = SamplingResolution::resolve(
+            &job.request.sampling,
+            &self.startup_overrides,
+            &SamplingOverrides::default(),
+        );
+        let sampler_params = to_sampler_params(resolved.params);
+        let seed = resolve_sampling_seed(job.request.seed);
+
+        let mut state = match self.acquire_state() {
+            Ok(s) => s,
+            Err(err) => {
+                job.fail(err);
+                return None;
+            }
+        };
+        let mut sampler = self.acquire_sampler();
+        let mut banned_set: BTreeSet<u32> = resolved.banned_tokens.into_iter().collect();
+        if self.mask_eos_on_ignore_eos && job.request.ignore_eos {
+            banned_set.extend(self.eos.iter().copied());
+        }
+        sampler.reset(sampler_params, banned_set, seed);
+        for &tok in &prompt_tokens {
+            sampler.push_history(tok);
+        }
+
+        let mut cached_tokens = 0usize;
+        let mut checkpoint_depths = Vec::new();
+        if let Some(cache_mtx) = &self.prefix_cache {
+            let mut cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
+            let page_size = cache.page_size;
+            if let Some((depth, snap)) =
+                cache.match_longest_with_cold_wait(&prompt_tokens, allow_blocking_cold_wait)
+            {
+                if self
+                    .model
+                    .restore_prefix_snapshot(&mut state, &snap)
+                    .is_ok()
+                {
+                    cached_tokens = depth;
+                } else {
+                    state.reset();
+                }
+            }
+            checkpoint_depths = plan_deepseek_v4_checkpoint_depths(
+                &prompt_tokens,
+                self.turn_end_id,
+                self.assistant_turn_id,
+                cached_tokens,
+                page_size,
+            );
+        }
+
+        // Launch non-blocking Engram prefetch for the first uncached prefill chunk immediately!
+        let first_end = prompt_tokens
+            .len()
+            .min(cached_tokens + state.swa_max_chunk_tokens());
+        let pending_prefetch = self.model.prefetch_engram_tokens(
+            &prompt_tokens[cached_tokens..first_end],
+            state.engram_history(),
+        );
+
+        let thinking_budget = self.thinking_boundary.as_ref().and_then(|boundary| {
+            let effective_enable = match rendered.reasoning_effort {
+                ReasoningEffort::Disabled => Some(false),
+                ReasoningEffort::Numeric(_) => job.request.enable_thinking,
+            };
+            if let Some(budget) = job.request.thinking_budget {
+                Some(ThinkingBudgetState::new(
+                    boundary.clone(),
+                    budget,
+                    rendered.request_starts_in_thinking,
+                ))
+            } else {
+                boundary.build_budget_state(
+                    rendered.is_chat,
+                    effective_enable,
+                    None,
+                    &prompt_tokens,
+                )
+            }
+        });
+
+        let stops = job.request.stop.clone().unwrap_or_default();
+        Some(PrefillingJob {
+            max_new_tokens: job.request.max_tokens.map(|m| m as usize),
+            ignore_eos: job.request.ignore_eos,
+            streamer: DeepSeekV4TextStreamer::new(stops),
+            job,
+            state,
+            sampler,
+            cursor: cached_tokens,
+            prompt_tokens,
+            cached_tokens,
+            cache_creation_tokens: 0,
+            checkpoint_depths,
+            checkpoint_idx: 0,
+            thinking_budget,
+            pending_prefetch,
+            enqueue_seq: {
+                let seq = self.next_enqueue_seq;
+                self.next_enqueue_seq = self.next_enqueue_seq.saturating_add(1);
+                seq
+            },
+            overtaken_completions: 0,
+        })
+    }
+
+    fn build_next_engram_history(
+        state_history: &[i32],
+        prompt_tokens: &[u32],
+        end: usize,
+    ) -> Vec<i32> {
+        let mut next_hist = Vec::with_capacity(3);
+        if end < 3 {
+            let need = (3 - end).min(state_history.len());
+            next_hist.extend_from_slice(&state_history[state_history.len() - need..]);
+        }
+        let start = end.saturating_sub(3);
+        for &tk in &prompt_tokens[start..end] {
+            next_hist.push(i32::try_from(tk).unwrap_or(-1));
+        }
+        next_hist
+    }
+
+    /// Execute one chunked prefill step for `pre` using EWMA chunk sizing and
+    /// cross-chunk Engram prefetch overlap. Promotes to `ActiveLane` when done.
+    fn step_prefill(
+        &mut self,
+        mut pre: PrefillingJob,
+        has_active_decode: bool,
+        intake: &ContinuousIntake<'_>,
+    ) -> Option<Result<ActiveLane, PrefillingJob>> {
+        let prompt_len = pre.prompt_tokens.len();
+        if pre.job.is_cancelled() {
+            if let Some(ticket) = pre.pending_prefetch.take() {
+                let _ = ticket.wait();
+            }
+            let events = Arc::clone(&pre.job.events);
+            pre.job
+                .finish(Outcome::new(FinishReason::Cancelled, prompt_len, 0, None));
+            intake.forget_job(&events);
+            self.recycle(pre.state, pre.sampler);
+            return None;
+        }
+
+        let swa_cap = pre.state.swa_max_chunk_tokens().max(1);
+        let next_ckpt = pre
+            .checkpoint_depths
+            .get(pre.checkpoint_idx)
+            .copied()
+            .filter(|&d| d > pre.cursor && d < prompt_len);
+        let chunk_rows = plan_contended_prefill_chunk_rows(
+            &self.latency_tracker,
+            pre.cursor,
+            prompt_len,
+            next_ckpt,
+            None,
+            DSV4_MIN_CONTENDED_CHUNK_ROWS.min(swa_cap),
+            swa_cap,
+            has_active_decode,
+        )
+        .max(1);
+
+        // Honor any intermediate checkpoint boundary that falls inside this chunk
+        // so snapshots capture exact state at planned depths (including `pos % 2 == 1`
+        // and `pos % 8 == 3`).
+        let mut target_end = prompt_len.min(pre.cursor + chunk_rows);
+        if let Some(next_ckpt_depth) = next_ckpt {
+            if next_ckpt_depth < target_end {
+                target_end = next_ckpt_depth;
+            }
+        }
+        let is_final_chunk = target_end == prompt_len;
+        let slice = &pre.prompt_tokens[pre.cursor..target_end];
+
+        // Await any in-flight Engram prefetch for THIS chunk, then overlap
+        // prefetch for the NEXT chunk while the GPU runs this chunk!
+        if let Some(ticket) = pre.pending_prefetch.take() {
+            let _ = ticket.wait();
+        }
+        if !is_final_chunk {
+            let next_end = prompt_len.min(target_end + swa_cap);
+            let next_hist = Self::build_next_engram_history(
+                pre.state.engram_history(),
+                &pre.prompt_tokens,
+                target_end,
+            );
+            pre.pending_prefetch = self
+                .model
+                .prefetch_engram_tokens(&pre.prompt_tokens[target_end..next_end], &next_hist);
+        }
+
+        let kv_start = pre.state.seq_len();
+        let t0 = Instant::now();
+        let fg_guard = self.begin_foreground_io();
+
+        let step_res = if !is_final_chunk {
+            let mut lanes = [(&mut pre.state, slice)];
+            self.model
+                .forward_batch(&mut lanes, DeepSeekV4LogitMode::LastTokenPerLane)
+        } else {
+            // Final prefill chunk: check immediate budget==0 closure injection.
+            let immediate_inject = pre
+                .thinking_budget
+                .as_mut()
+                .filter(|b| b.has_pending_close())
+                .map(ThinkingBudgetState::take_pending_close)
+                .unwrap_or_default();
+
+            if !immediate_inject.is_empty() {
+                if pre.cursor + slice.len() + immediate_inject.len() > self.info.context {
+                    drop(fg_guard);
+                    let events = Arc::clone(&pre.job.events);
+                    pre.job.finish(
+                        Outcome::new(FinishReason::ContextFull, prompt_len, 0, None)
+                            .with_cache_usage(pre.cached_tokens, pre.cache_creation_tokens),
+                    );
+                    intake.forget_job(&events);
+                    self.recycle(pre.state, pre.sampler);
+                    return None;
+                }
+                // Run prompt slice first, then feed injected close tokens.
+                // `immediate_inject` tokens are pushed to sampler history once inside
+                // `finalize_prefill_to_lane` via `emit_generated_token` before sampling
+                // `first_out.logits`.
+                let mut lanes = [(&mut pre.state, slice)];
+                let r1 = self
+                    .model
+                    .forward_batch(&mut lanes, DeepSeekV4LogitMode::LastTokenPerLane);
+                match r1 {
+                    Ok(_) => {
+                        let mut inject_lanes = [(&mut pre.state, immediate_inject.as_slice())];
+                        let r2 = self.model.forward_batch(
+                            &mut inject_lanes,
+                            DeepSeekV4LogitMode::LastTokenPerLane,
+                        );
+                        drop(fg_guard);
+                        let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+                        self.latency_tracker.observe_at_kv(
+                            slice.len() + immediate_inject.len(),
+                            kv_start,
+                            elapsed_ms,
+                        );
+                        if has_active_decode {
+                            self.time_debt.record_contended_prefill(elapsed_ms);
+                        }
+                        return self.finalize_prefill_to_lane(pre, r2, immediate_inject, intake);
+                    }
+                    Err(err) => Err(err),
+                }
+            } else {
+                let mut lanes = [(&mut pre.state, slice)];
+                self.model
+                    .forward_batch(&mut lanes, DeepSeekV4LogitMode::LastTokenPerLane)
+            }
+        };
+        drop(fg_guard);
+
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+        self.latency_tracker
+            .observe_at_kv(slice.len(), kv_start, elapsed_ms);
+        if has_active_decode {
+            self.time_debt.record_contended_prefill(elapsed_ms);
+        }
+
+        if !is_final_chunk {
+            if let Err(err) = step_res {
+                if let Some(ticket) = pre.pending_prefetch.take() {
+                    let _ = ticket.wait();
+                }
+                let events = Arc::clone(&pre.job.events);
+                pre.job.fail(map_model_error(err));
+                intake.forget_job(&events);
+                self.recycle(pre.state, pre.sampler);
+                return None;
+            }
+            pre.cursor = target_end;
+            self.capture_reached_checkpoints(&mut pre);
+            // If only the final 1 token remains after capturing `final_depth = prompt_len - 1`,
+            // complete it immediately rather than returning to `prefill_queue` where `time_debt`
+            // could starve a 99.9%-complete prompt behind 15+ decode rounds.
+            if pre.cursor + 1 == prompt_len {
+                return self.step_prefill(pre, has_active_decode, intake);
+            }
+            return Some(Err(pre));
+        }
+
+        self.finalize_prefill_to_lane(pre, step_res, Vec::new(), intake)
+    }
+
+    fn capture_reached_checkpoints(&self, pre: &mut PrefillingJob) {
+        let Some(cache_mtx) = &self.prefix_cache else {
+            return;
+        };
+        while let Some(&depth) = pre.checkpoint_depths.get(pre.checkpoint_idx) {
+            if depth > pre.state.seq_len() {
+                break;
+            }
+            pre.checkpoint_idx += 1;
+            if depth != pre.state.seq_len() {
+                continue;
+            }
+            if let Ok(snap) = self.model.capture_prefix_snapshot(&pre.state) {
+                let mut cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
+                if cache.insert(pre.prompt_tokens[..depth].to_vec(), Arc::new(snap)) {
+                    pre.cache_creation_tokens = depth.saturating_sub(pre.cached_tokens);
+                }
+            }
+        }
+    }
+
+    fn finalize_prefill_to_lane(
+        &mut self,
+        mut pre: PrefillingJob,
+        step_res: Result<Vec<deepseek_v4_flash::DeepSeekV4ForwardOutput>, DeepSeekV4ModelError>,
+        immediate_inject: Vec<u32>,
+        intake: &ContinuousIntake<'_>,
+    ) -> Option<Result<ActiveLane, PrefillingJob>> {
+        let mut outputs = match step_res {
+            Ok(v) => v,
+            Err(err) => {
+                if let Some(ticket) = pre.pending_prefetch.take() {
+                    let _ = ticket.wait();
+                }
+                let events = Arc::clone(&pre.job.events);
+                pre.job.fail(map_model_error(err));
+                intake.forget_job(&events);
+                self.recycle(pre.state, pre.sampler);
+                return None;
+            }
+        };
+        let first_out = outputs.remove(0);
+
+        let mut lane = ActiveLane {
+            job: pre.job,
+            state: pre.state,
+            sampler: pre.sampler,
+            next_token: None,
+            pending_prefetch: None,
+            step: 1,
+            prompt_tokens_len: pre.prompt_tokens.len(),
+            generated_tokens: 0,
+            cached_tokens: pre.cached_tokens,
+            cache_creation_tokens: pre.cache_creation_tokens,
+            max_new_tokens: pre.max_new_tokens,
+            ignore_eos: pre.ignore_eos,
+            streamer: pre.streamer,
+            thinking_budget: pre.thinking_budget,
+            #[cfg(feature = "acceptance")]
+            emitted_ids: Vec::new(),
+        };
+
+        for &inj_tok in &immediate_inject {
+            if let Some(done) = self.emit_generated_token(&mut lane, inj_tok, false, true) {
+                self.finish_lane(lane, done, intake);
+                return None;
+            }
+        }
+
+        let first_tok = match lane.sampler.sample(&first_out.logits, 0) {
+            Ok(tok) => tok,
+            Err(err) => {
+                let events = Arc::clone(&lane.job.events);
+                lane.job.fail(err);
+                intake.forget_job(&events);
+                self.recycle(lane.state, lane.sampler);
+                return None;
+            }
+        };
+
+        if let Some(done) = self.emit_generated_token(&mut lane, first_tok, true, true) {
+            self.finish_lane(lane, done, intake);
+            return None;
+        }
+
+        if let Some(next_tok) = lane.next_token {
+            lane.pending_prefetch = self
+                .model
+                .prefetch_engram_tokens(&[next_tok], lane.state.engram_history());
+        }
+        Some(Ok(lane))
+    }
+
+    fn emit_generated_token(
+        &mut self,
+        lane: &mut ActiveLane,
+        tok: u32,
+        observe_budget: bool,
+        check_context_full: bool,
+    ) -> Option<(FinishReason, Option<String>)> {
+        if lane.job.is_cancelled() {
+            return Some((FinishReason::Cancelled, None));
+        }
+        if !lane.ignore_eos && self.eos.contains(&tok) {
+            return Some((FinishReason::Eos, None));
+        }
+
+        lane.generated_tokens += 1;
+        lane.sampler.push_history(tok);
+        #[cfg(feature = "acceptance")]
+        lane.emitted_ids.push(tok);
+
+        let piece_bytes = self
+            .model
+            .tokenizer()
+            .decode_bytes(&[tok], true)
+            .unwrap_or_default();
+        let (emit_opt, status) = lane.streamer.push_bytes(&piece_bytes);
+        match status {
+            StreamPushOutcome::StopMatched {
+                emit_before_stop,
+                matched_stop,
+            } => {
+                if !emit_before_stop.is_empty() && !lane.job.send_chunk(emit_before_stop) {
+                    return Some((FinishReason::Cancelled, None));
+                }
+                return Some((FinishReason::StopString, Some(matched_stop)));
+            }
+            StreamPushOutcome::Continue => {
+                if let Some(chunk) = emit_opt {
+                    if !chunk.is_empty() && !lane.job.send_chunk(chunk) {
+                        return Some((FinishReason::Cancelled, None));
+                    }
+                }
+            }
+        }
+
+        if let Some(max_new) = lane.max_new_tokens {
+            if lane.generated_tokens >= max_new {
+                return Some((FinishReason::MaxTokens, None));
+            }
+        }
+        if check_context_full && lane.state.seq_len() + 1 >= self.info.context {
+            return Some((FinishReason::ContextFull, None));
+        }
+
+        if observe_budget {
+            let triggered = lane
+                .thinking_budget
+                .as_mut()
+                .is_some_and(|b| b.observe_token(tok) == ThinkingStepOutcome::TriggerClose);
+            if triggered {
+                let inject = lane
+                    .thinking_budget
+                    .as_mut()
+                    .map(ThinkingBudgetState::take_pending_close)
+                    .unwrap_or_default();
+                if !inject.is_empty() {
+                    return self.inject_thinking_closure(lane, tok, &inject);
+                }
+            }
+        }
+
+        lane.next_token = Some(tok);
+        None
+    }
+
+    fn inject_thinking_closure(
+        &mut self,
+        lane: &mut ActiveLane,
+        prev_tok: u32,
+        inject: &[u32],
+    ) -> Option<(FinishReason, Option<String>)> {
+        let max_fit = self.info.context.saturating_sub(lane.state.seq_len() + 1);
+        if max_fit == 0 {
+            return Some((FinishReason::ContextFull, None));
+        }
+        let take_inj = inject.len().min(max_fit);
+        let mut feed = Vec::with_capacity(1 + take_inj);
+        feed.push(prev_tok);
+        feed.extend_from_slice(&inject[..take_inj]);
+
+        for &itok in &inject[..take_inj] {
+            if let Some(done) = self.emit_generated_token(lane, itok, false, true) {
+                return Some(done);
+            }
+        }
+
+        let step = lane.step;
+        lane.step += 1;
+        let fg_guard = self.begin_foreground_io();
+        let mut lanes = [(&mut lane.state, feed.as_slice())];
+        let res = self
+            .model
+            .forward_batch(&mut lanes, DeepSeekV4LogitMode::LastTokenPerLane);
+        drop(fg_guard);
+        match res {
+            Ok(mut out) => {
+                let row = out.remove(0);
+                match lane.sampler.sample(&row.logits, step) {
+                    Ok(next_tok) => self.emit_generated_token(lane, next_tok, false, true),
+                    Err(err) => {
+                        lane.job.fail(err);
+                        Some((FinishReason::Cancelled, None))
+                    }
+                }
+            }
+            Err(err) => {
+                lane.job.fail(map_model_error(err));
+                Some((FinishReason::Cancelled, None))
+            }
+        }
+    }
+
+    fn finish_lane(
+        &mut self,
+        mut lane: ActiveLane,
+        reason_and_stop: (FinishReason, Option<String>),
+        intake: &ContinuousIntake<'_>,
+    ) {
+        if let Some(ticket) = lane.pending_prefetch.take() {
+            let _ = ticket.wait();
+        }
+        let (reason, stop_string) = reason_and_stop;
+        if reason != FinishReason::Cancelled && reason != FinishReason::StopString {
+            if let Some(tail) = lane.streamer.flush_remaining() {
+                if !tail.is_empty() {
+                    let _ = lane.job.send_chunk(tail);
+                }
+            }
+        }
+        let events = Arc::clone(&lane.job.events);
+        #[allow(unused_mut)]
+        let mut outcome = Outcome::new(
+            reason,
+            lane.prompt_tokens_len,
+            lane.generated_tokens,
+            stop_string,
+        )
+        .with_cache_usage(lane.cached_tokens, lane.cache_creation_tokens);
+        #[cfg(feature = "acceptance")]
+        {
+            outcome.token_ids = Some(lane.emitted_ids);
+        }
+        lane.job.finish(outcome);
+        intake.forget_job(&events);
+        self.recycle(lane.state, lane.sampler);
+    }
+
+    /// Advance all active decode lanes (`c = 1..=8`) in a single batched GPU
+    /// forward step with non-blocking cross-step Engram prefetch overlap.
+    fn step_decode_lanes(
+        &mut self,
+        active_lanes: &mut Vec<ActiveLane>,
+        intake: &ContinuousIntake<'_>,
+    ) {
+        // Retire cancelled lanes before launching a GPU step.
+        let mut i = active_lanes.len();
+        while i > 0 {
+            i -= 1;
+            if active_lanes[i].job.is_cancelled() || active_lanes[i].next_token.is_none() {
+                let lane = active_lanes.remove(i);
+                self.finish_lane(lane, (FinishReason::Cancelled, None), intake);
+            }
+        }
+        if active_lanes.is_empty() {
+            return;
+        }
+
+        let num_lanes = active_lanes.len().min(GROUP_LIMIT);
+        let mut tok_slices: Vec<[u32; 1]> = Vec::with_capacity(num_lanes);
+        let mut steps: Vec<u64> = Vec::with_capacity(num_lanes);
+        for lane in active_lanes[..num_lanes].iter_mut() {
+            if let Some(ticket) = lane.pending_prefetch.take() {
+                let _ = ticket.wait();
+            }
+            let tok = lane.next_token.expect("checked Some above");
+            tok_slices.push([tok]);
+            steps.push(lane.step);
+            lane.step += 1;
+        }
+
+        let t0 = Instant::now();
+        let fg_guard = self.begin_foreground_io();
+        let batch_res = {
+            let mut batch: Vec<(&mut DeepSeekV4FlashState, &[u32])> = Vec::with_capacity(num_lanes);
+            for (lane, tok_arr) in active_lanes[..num_lanes].iter_mut().zip(tok_slices.iter()) {
+                batch.push((&mut lane.state, &tok_arr[..]));
+            }
+            self.model
+                .forward_batch(&mut batch, DeepSeekV4LogitMode::LastTokenPerLane)
+        };
+        drop(fg_guard);
+
+        let round_ms = t0.elapsed().as_secs_f64() * 1e3;
+        self.latency_tracker.observe_decode_round_ms(round_ms);
+        self.time_debt.record_decode_round(round_ms);
+        #[cfg(test)]
+        {
+            self.decode_forward_count += 1;
+        }
+
+        let outputs = match batch_res {
+            Ok(v) => v,
+            Err(err) => {
+                for _ in 0..num_lanes {
+                    let lane = active_lanes.remove(0);
+                    let events = Arc::clone(&lane.job.events);
+                    lane.job.fail(map_model_error_ref(&err));
+                    intake.forget_job(&events);
+                    self.recycle(lane.state, lane.sampler);
+                }
+                return;
+            }
+        };
+
+        let mut drawn: Vec<(usize, Result<u32, GenerationError>)> = Vec::with_capacity(num_lanes);
+        for (idx, (out, step)) in outputs.iter().zip(steps.iter()).enumerate() {
+            let res = active_lanes[idx].sampler.sample(&out.logits, *step);
+            drawn.push((idx, res));
+        }
+
+        // Process in reverse index order so `remove(idx)` preserves earlier indices.
+        for (idx, res) in drawn.into_iter().rev() {
+            match res {
+                Ok(tok) => {
+                    let maybe_done =
+                        self.emit_generated_token(&mut active_lanes[idx], tok, true, true);
+                    if let Some(done_reason) = maybe_done {
+                        let lane = active_lanes.remove(idx);
+                        self.finish_lane(lane, done_reason, intake);
+                    } else if let Some(next_tok) = active_lanes[idx].next_token {
+                        active_lanes[idx].pending_prefetch = self.model.prefetch_engram_tokens(
+                            &[next_tok],
+                            active_lanes[idx].state.engram_history(),
+                        );
+                    }
+                }
+                Err(err) => {
+                    let lane = active_lanes.remove(idx);
+                    let events = Arc::clone(&lane.job.events);
+                    lane.job.fail(err);
+                    intake.forget_job(&events);
+                    self.recycle(lane.state, lane.sampler);
+                }
+            }
+        }
+    }
+
+    fn current_engram_resident_bytes(&self) -> usize {
+        let Some(store) = self.model.engram_store() else {
+            return 0;
+        };
+        let row_bytes = store.tensor().row_bytes;
+        self.model
+            .engram_cache_stats()
+            .map_or(0, |st| st.len.saturating_mul(row_bytes))
+    }
+
+    fn shed_under_pressure(&mut self, level: MemoryPressureLevel) {
+        let (prefix_fraction, is_critical) = match level {
+            MemoryPressureLevel::Normal => return,
+            MemoryPressureLevel::Warn => (0.5, false),
+            MemoryPressureLevel::Critical => (1.0, true),
+        };
+        if let Some(cache_mtx) = &self.prefix_cache {
+            let mut cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
+            cache.evict_fraction(prefix_fraction);
+        }
+        if is_critical {
+            self.model.clear_engram_cache();
+            self.free_states.truncate(1);
+            self.free_samplers.truncate(1);
+        } else {
+            let current_engram = self.current_engram_resident_bytes();
+            let target_evict = current_engram / 2;
+            if target_evict > 0 {
+                let _ = self.model.evict_engram_cache_bytes(target_evict);
+            }
+        }
+    }
+}
+
+impl Drop for DeepSeekV4FlashResident {
+    fn drop(&mut self) {
+        let routed = self.model.streamed_routed_tokens();
+        let model = &self.model;
+        maybe_save_hotset(
+            &mut self.hotset_tracker,
+            ARCHITECTURE,
+            routed,
+            true,
+            |digest, _tokens| model.export_hotset_profile(digest),
+        );
+    }
+}
+
+impl Resident for DeepSeekV4FlashResident {
+    fn info(&self) -> EngineInfo {
+        self.info.clone()
+    }
+
+    fn planned_uma_bytes(&self) -> Option<u64> {
+        Some(self.planned_uma_bytes)
+    }
+
+    fn is_lpm_enabled(&self) -> bool {
+        self.prefix_cache.is_some()
+    }
+
+    fn prefix_affinity(&self, request: &GenerationRequest) -> PrefixAffinity {
+        let Some(cache_mtx) = &self.prefix_cache else {
+            return PrefixAffinity::default();
+        };
+        let Ok(effort) = request.resolve_deepseek_v4_reasoning_effort() else {
+            return PrefixAffinity::default();
+        };
+        let Ok(rendered) = render_deepseek_v4_prompt(&self.model, request, effort) else {
+            return PrefixAffinity::default();
+        };
+        let cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
+        cache.probe_affinity(&rendered.tokens)
+    }
+
+    fn on_memory_pressure(&mut self) {
+        let (prefix_live, prefix_budget) = if let Some(cache_mtx) = &self.prefix_cache {
+            let mut cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
+            cache.poll_cold(cold_unix_ms());
+            (cache.live_bytes() as u64, cache.hot_budget_bytes() as u64)
+        } else {
+            (0, 0)
+        };
+        let engram_live = self.current_engram_resident_bytes() as u64;
+        let engram_budget = self.engram_budget_bytes as u64;
+        let combined_budget = prefix_budget.saturating_add(engram_budget);
+        let hot_stats = if combined_budget > 0 {
+            Some(HotCacheStats {
+                live_bytes: prefix_live.saturating_add(engram_live),
+                hot_bytes: combined_budget,
+            })
+        } else {
+            None
+        };
+        if let Some(level) = self.memory_guard.should_shed(hot_stats) {
+            self.shed_under_pressure(level);
+        }
+    }
+
+    fn run(&mut self, job: Job) {
+        let mut intake = ContinuousIntake::empty();
+        self.run_continuous(vec![job], &mut intake);
+    }
+
+    fn run_group(&mut self, jobs: Vec<Job>) {
+        let mut intake = ContinuousIntake::empty();
+        self.run_continuous(jobs, &mut intake);
+    }
+
+    fn run_continuous(&mut self, first_batch: Vec<Job>, intake: &mut ContinuousIntake<'_>) {
+        let max_concurrency = self.info.max_concurrency.clamp(1, GROUP_LIMIT);
+        let mut prefill_queue: Vec<PrefillingJob> = Vec::new();
+        let mut active_lanes: Vec<ActiveLane> = Vec::with_capacity(max_concurrency);
+
+        for job in first_batch {
+            let events = Arc::clone(&job.events);
+            match self.admit_job(job, true) {
+                Some(pre) => prefill_queue.push(pre),
+                None => intake.forget_job(&events),
+            }
+        }
+
+        while !prefill_queue.is_empty() || !active_lanes.is_empty() {
+            self.on_memory_pressure();
+
+            let occupied = prefill_queue.len() + active_lanes.len();
+            if occupied < max_concurrency {
+                let newly_admitted = intake.try_admit(self, max_concurrency - occupied);
+                let allow_blocking_cold = active_lanes.is_empty();
+                for job in newly_admitted {
+                    let events = Arc::clone(&job.events);
+                    match self.admit_job(job, allow_blocking_cold) {
+                        Some(pre) => prefill_queue.push(pre),
+                        None => intake.forget_job(&events),
+                    }
+                }
+            }
+
+            self.time_debt.drop_if_uncontended(!active_lanes.is_empty());
+            let can_prefill = !prefill_queue.is_empty()
+                && (active_lanes.is_empty() || !self.time_debt.owes_decode());
+            if can_prefill {
+                let candidates: Vec<PrefillCandidate> = prefill_queue
+                    .iter()
+                    .enumerate()
+                    .map(|(slot_index, p)| PrefillCandidate {
+                        slot_index,
+                        remaining_rows: p.prompt_tokens.len().saturating_sub(p.cursor),
+                        enqueue_seq: p.enqueue_seq,
+                        overtaken_count: p.overtaken_completions,
+                        is_visual_leader: false,
+                    })
+                    .collect();
+                if let Some(chosen_idx) = select_next_prefill_slot(&candidates, 2) {
+                    let pre = prefill_queue.remove(chosen_idx);
+                    let has_decode = !active_lanes.is_empty();
+                    match self.step_prefill(pre, has_decode, intake) {
+                        Some(Ok(lane)) => {
+                            for waiting in &mut prefill_queue {
+                                waiting.overtaken_completions =
+                                    waiting.overtaken_completions.saturating_add(1);
+                            }
+                            active_lanes.push(lane);
+                        }
+                        Some(Err(still_prefilling)) => {
+                            prefill_queue
+                                .insert(chosen_idx.min(prefill_queue.len()), still_prefilling);
+                        }
+                        None => {}
+                    }
+                }
+            }
+
+            if !active_lanes.is_empty() {
+                self.step_decode_lanes(&mut active_lanes, intake);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn decode_forwards(&self) -> usize {
+        self.decode_forward_count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(feature = "device-tests")]
+    use crate::engine::Engine;
+    use crate::engine::{detect_model_family, ModelFamily};
+    #[cfg(feature = "device-tests")]
+    use crate::memory_guard::MemoryPressureLevel;
+    #[cfg(feature = "device-tests")]
+    use crate::stream::{Stream, StreamEvent};
+    #[cfg(feature = "device-tests")]
+    use std::sync::atomic::AtomicU8;
+
+    // -----------------------------------------------------------------------
+    // Unit Tests (Device-Free)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn streamer_holds_partial_utf8_and_cross_token_stops() {
+        let mut st = DeepSeekV4TextStreamer::new(vec!["</stop>".to_string()]);
+        let (c1, o1) = st.push_bytes(&[b'A', 0xE4, 0xB8]);
+        assert!(matches!(o1, StreamPushOutcome::Continue));
+        assert_eq!(c1.as_deref(), Some("A"));
+
+        let (c2, o2) = st.push_bytes(&[0xAD, b'<', b'/']);
+        assert!(matches!(o2, StreamPushOutcome::Continue));
+        assert_eq!(c2.as_deref(), Some("中"));
+
+        let (c3, o3) = st.push_bytes(b"stop>trailing");
+        assert!(c3.is_none());
+        match o3 {
+            StreamPushOutcome::StopMatched {
+                emit_before_stop,
+                matched_stop,
+            } => {
+                assert_eq!(emit_before_stop, "");
+                assert_eq!(matched_stop, "</stop>");
+            }
+            StreamPushOutcome::Continue => panic!("expected stop match"),
+        }
+    }
+
+    #[test]
+    fn unified_uma_budget_partitions_engram_and_prefix_cache_within_headroom() {
+        let gib = 1024u64 * 1024 * 1024;
+        let pcfg = PrefixCacheConfig {
+            page_size: 32,
+            gdn_chunk: 1,
+            hot_bytes: 0,
+            ttl_ms: 60_000,
+            admission_total_bytes: 16 * gib,
+            admission_session_bytes: 8 * gib,
+            salt: "test".to_string(),
+            cold_dir: None,
+            cold_disk_quota: None,
+        };
+        let b = compute_unified_uma_budgets(
+            64 * gib,          // working set
+            40 * gib,          // backbone weights in UMA
+            256 * 1024 * 1024, // per-session state
+            8,                 // max concurrency (2 GiB active sessions)
+            18 * gib,          // external NVMe Engram (NOT subtracted from UMA!)
+            Some(&pcfg),
+        );
+        assert_eq!(b.uma_remaining_bytes as u64, 22 * gib);
+        assert_eq!(b.engram_cache_bytes, DEFAULT_ENGRAM_CACHE_BYTES);
+        assert!(b.hot_prefix_bytes > 0);
+        assert!(b.engram_cache_bytes + b.hot_prefix_bytes <= b.uma_remaining_bytes);
+
+        // No external Engram -> zero Engram cache budget.
+        let b_no_engram =
+            compute_unified_uma_budgets(64 * gib, 40 * gib, 256 * 1024 * 1024, 4, 0, Some(&pcfg));
+        assert_eq!(b_no_engram.engram_cache_bytes, 0);
+    }
+
+    #[test]
+    fn manifest_codec_roundtrip_and_corrupt_rejection() {
+        let manifest = ColdSnapshotManifest {
+            seq_len: 131,
+            total_bytes: 300_000,
+            chunks: vec![
+                ColdChunkRef {
+                    id: [0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00],
+                    len: 262_144,
+                },
+                ColdChunkRef {
+                    id: [0x0102_0304_0506_0708, 0x090a_0b0c_0d0e_0f10],
+                    len: 37_856,
+                },
+            ],
+        };
+        let bytes = manifest.to_bytes();
+        let decoded = ColdSnapshotManifest::from_bytes(&bytes).expect("valid manifest");
+        assert_eq!(decoded, manifest);
+
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] ^= 0xff;
+        assert!(ColdSnapshotManifest::from_bytes(&bad_magic).is_err());
+
+        assert!(ColdSnapshotManifest::from_bytes(&bytes[..12]).is_err());
+    }
+
+    #[test]
+    fn cold_chunk_store_foreground_guard_and_crc_invalidation() {
+        let dir = TempDir::new("chunk-store");
+        let store = DeepSeekV4ColdChunkStore::open(dir.path.clone(), 4 * 1024 * 1024).unwrap();
+        assert!(!store.is_foreground_io_active());
+        {
+            let _guard = store.begin_foreground_io();
+            assert!(store.is_foreground_io_active());
+        }
+        assert!(!store.is_foreground_io_active());
+
+        let payload = vec![0x5a; 4096];
+        let id = hash_chunk_id_128(&payload);
+        let protected = HashSet::from([id]);
+        assert!(store.ensure_persisted(id, &payload, &protected).unwrap());
+        assert!(!store.ensure_persisted(id, &payload, &protected).unwrap());
+        assert_eq!(store.load_chunk(id, payload.len()).unwrap(), payload);
+
+        // Corrupt a byte in the `.dsv4c` file -> CRC32C check fails & invalidates file.
+        let chunk_file = store.chunk_path(id);
+        let mut raw = fs::read(&chunk_file).unwrap();
+        raw[64] ^= 0xff;
+        fs::write(&chunk_file, &raw).unwrap();
+        assert!(store.load_chunk(id, payload.len()).is_err());
+        assert!(!chunk_file.exists(), "corrupt chunk must be invalidated");
+    }
+
+    fn make_dummy_prefix_snapshot(
+        seq_len: usize,
+        payload_len: usize,
+        fill: u8,
+    ) -> Arc<DeepSeekV4PrefixSnapshot> {
+        let payload: Vec<u8> = (0..payload_len)
+            .map(|i| {
+                fill.wrapping_add((i % 251) as u8)
+                    .wrapping_add((i / COLD_CHUNK_PAYLOAD_BYTES) as u8)
+            })
+            .collect();
+        Arc::new(DeepSeekV4PrefixSnapshot {
+            seq_len,
+            num_layers: 1,
+            head_dim: 64,
+            idx_key_len: 32,
+            sliding_window: 128,
+            swa_ring_capacity: 128,
+            swa_kv_bytes: vec![payload],
+            comp_sources: Vec::new(),
+            engram_history: vec![1, 2, 3],
+        })
+    }
+
+    #[test]
+    fn prefix_cache_insert_hot_only_preserves_intermediate_branch_checkpoints() {
+        let pcfg = PrefixCacheConfig {
+            page_size: 16,
+            gdn_chunk: 1,
+            hot_bytes: 1024 * 1024,
+            ttl_ms: 60_000,
+            admission_total_bytes: 4 * 1024 * 1024,
+            admission_session_bytes: 1024 * 1024,
+            salt: "branch-checkpoints".to_string(),
+            cold_dir: None,
+            cold_disk_quota: None,
+        };
+        let mut cache = DeepSeekV4PrefixCache::open(
+            &pcfg,
+            None,
+            "deepseek41/6",
+            "weights-key",
+            "layout-key",
+            1024 * 1024,
+            512,
+        )
+        .unwrap();
+
+        let d1 = 16usize;
+        let d2 = 48usize;
+        let base_chain: Vec<u32> = (1..=64u32).collect();
+        let snap_d1 = make_dummy_prefix_snapshot(d1, 4096, 0x11);
+        let snap_d2 = make_dummy_prefix_snapshot(d2, 4096, 0x22);
+        let now = Instant::now();
+
+        assert!(cache.insert_hot_only(base_chain[..d1].to_vec(), Arc::clone(&snap_d1), now));
+        assert!(cache.insert_hot_only(base_chain[..d2].to_vec(), Arc::clone(&snap_d2), now));
+        assert_eq!(
+            cache.entries.len(),
+            2,
+            "inserting deeper checkpoint d2 must keep intermediate ancestor checkpoint d1 hot"
+        );
+
+        // Diverging sibling branch sharing `tokens[..d1]` hits `d1` in both probe and match.
+        let mut sibling_branch = base_chain[..d1].to_vec();
+        sibling_branch.extend(1000..1032u32);
+        assert_eq!(cache.probe_affinity(&sibling_branch).matched_tokens, d1);
+        let (matched_depth, matched_snap) = cache
+            .match_longest(&sibling_branch)
+            .expect("diverging sibling branch must hit intermediate checkpoint d1");
+        assert_eq!(matched_depth, d1);
+        assert_eq!(matched_snap.seq_len, d1);
+
+        // Continuation along `base_chain` still hits the deeper checkpoint `d2`.
+        assert_eq!(cache.probe_affinity(&base_chain).matched_tokens, d2);
+        let (deep_depth, _) = cache
+            .match_longest(&base_chain)
+            .expect("continuation must hit deeper checkpoint d2");
+        assert_eq!(deep_depth, d2);
+
+        // Re-inserting exact duplicate `d1` replaces only that entry (no duplicate growth).
+        let snap_d1_dup = make_dummy_prefix_snapshot(d1, 4096, 0x33);
+        assert!(cache.insert_hot_only(base_chain[..d1].to_vec(), snap_d1_dup, now));
+        assert_eq!(cache.entries.len(), 2);
+    }
+
+    #[test]
+    fn plan_deepseek_v4_checkpoint_depths_emits_stable_tail_before_assistant_header() {
+        let eos_id = 1u32;
+        let asst_id = 2u32;
+        let think_id = 3u32;
+
+        // Long single-turn prompt ending with `<｜Assistant｜><think>`:
+        // stable tail must land at `assistant_idx - 1` so tail-appended
+        // user follow-ups reuse ~100% of the prompt instead of falling back
+        // to the prior 512-token stride.
+        let mut long_prompt: Vec<u32> = (100..3098u32).collect();
+        let asst_idx = long_prompt.len();
+        long_prompt.push(asst_id);
+        long_prompt.push(think_id);
+        let depths =
+            plan_deepseek_v4_checkpoint_depths(&long_prompt, Some(eos_id), Some(asst_id), 0, 32);
+        assert!(
+            depths.contains(&(asst_idx - 1)),
+            "expected stable_tail {} before assistant header, got {depths:?}",
+            asst_idx - 1
+        );
+        assert_eq!(depths.last(), Some(&(long_prompt.len() - 1)));
+
+        // Short prompt (< 64 tokens): skips stable_tail so single-chunk decode keeps only final_depth.
+        let mut short_prompt: Vec<u32> = (100..130u32).collect();
+        short_prompt.push(asst_id);
+        short_prompt.push(think_id);
+        let short_depths =
+            plan_deepseek_v4_checkpoint_depths(&short_prompt, Some(eos_id), Some(asst_id), 0, 32);
+        assert_eq!(short_depths, vec![short_prompt.len() - 1]);
+    }
+
+    #[test]
+    fn cold_background_writer_is_non_blocking_yields_to_foreground_io_and_flushes_on_drop() {
+        let cold_dir = TempDir::new("bg-writer-yield");
+        let pcfg = PrefixCacheConfig {
+            page_size: 16,
+            gdn_chunk: 1,
+            hot_bytes: 8 * 1024 * 1024,
+            ttl_ms: 60_000,
+            admission_total_bytes: 32 * 1024 * 1024,
+            admission_session_bytes: 8 * 1024 * 1024,
+            salt: "bg-writer-test".to_string(),
+            cold_dir: Some(cold_dir.path.clone()),
+            cold_disk_quota: Some(64 * 1024 * 1024),
+        };
+        let depth = 16usize;
+        let tokens: Vec<u32> = (10..26u32).collect();
+        let query_tokens: Vec<u32> = (10..28u32).collect();
+        // Multi-chunk snapshot (> 3 * 256 KiB) so the background writer performs
+        // multiple `.dsv4c` chunk writes while foreground I/O is held.
+        let payload_len = COLD_CHUNK_PAYLOAD_BYTES * 3 + 4096;
+        let snap = make_dummy_prefix_snapshot(depth, payload_len, 0x5c);
+
+        {
+            let mut cache = DeepSeekV4PrefixCache::open(
+                &pcfg,
+                None,
+                "deepseek41/6",
+                "bg-weights",
+                "bg-layout",
+                8 * 1024 * 1024,
+                512,
+            )
+            .unwrap();
+            let store = cache.chunk_store().expect("cold chunk store");
+
+            // Hold foreground I/O on the resident thread while queueing cold persist.
+            let fg_guard = store.begin_foreground_io();
+            assert!(store.is_foreground_io_active());
+
+            let t0 = Instant::now();
+            cache.persist_to_cold_async(&tokens, &snap);
+            let enqueue_elapsed = t0.elapsed();
+            assert!(
+                enqueue_elapsed < COLD_CHUNK_FOREGROUND_YIELD * 3,
+                "persist_to_cold_async must return immediately without inline multi-chunk sleep ({enqueue_elapsed:?})"
+            );
+
+            // Wait while STILL holding `fg_guard` until the background writer
+            // genuinely observes `is_foreground_io_active() == true` and persists to ColdTier.
+            let mut persisted = false;
+            for _ in 0..500 {
+                cache.poll_cold(cold_unix_ms());
+                if cache.cold.as_ref().is_some_and(|s| {
+                    s.tier.counters().persisted >= 1 && s.tier.pending_entries() == 0
+                }) {
+                    persisted = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let yields = store.foreground_yield_count();
+            drop(fg_guard);
+
+            assert!(
+                persisted,
+                "background writer must complete ColdTier persist"
+            );
+            assert!(
+                yields >= 4,
+                "background writer must observe is_foreground_io_active() == true for every written chunk (got {yields})"
+            );
+
+            // Queue a second distinct prefix right before `Drop` without polling so
+            // `Drop::shutdown_cold` must drain the background writer and flush ColdTier cleanly.
+            let tokens2: Vec<u32> = (100..116u32).collect();
+            let snap2 = make_dummy_prefix_snapshot(depth, 4096, 0x7e);
+            cache.persist_to_cold_async(&tokens2, &snap2);
+        }
+
+        // Reopen fresh cache and verify BOTH persisted entries survived clean `Drop` flush.
+        let mut reopened = DeepSeekV4PrefixCache::open(
+            &pcfg,
+            None,
+            "deepseek41/6",
+            "bg-weights",
+            "bg-layout",
+            8 * 1024 * 1024,
+            512,
+        )
+        .unwrap();
+        let (d1, restored1) = reopened
+            .match_longest(&query_tokens)
+            .expect("first background-persisted prefix must restore after restart");
+        assert_eq!(d1, depth);
+        assert_eq!(*restored1, *snap);
+
+        let query_tokens2: Vec<u32> = (100..118u32).collect();
+        let (d2, restored2) = reopened
+            .match_longest(&query_tokens2)
+            .expect("second prefix queued immediately before Drop must be drained and persisted");
+        assert_eq!(d2, depth);
+        assert_eq!(restored2.swa_kv_bytes[0].len(), 4096);
+    }
+
+    // -----------------------------------------------------------------------
+    // Deterministic Synthetic 6-Layer Multi-Shard GGUF Fixture Builder
+    // -----------------------------------------------------------------------
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "genie-engine-dsv41-{tag}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Self(seed | 1)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0
+        }
+
+        fn next_f32(&mut self, scale: f32) -> f32 {
+            let unit = ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32);
+            (unit * 2.0 - 1.0) * scale
+        }
+    }
+
+    fn f32_to_f16_bits(value: f32) -> u16 {
+        let bits = value.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let abs = bits & 0x7FFF_FFFF;
+        if abs > 0x7F80_0000 {
+            return sign | 0x7E00;
+        }
+        if abs >= 0x477F_F000 {
+            return sign | 0x7C00;
+        }
+        if abs < 0x3880_0000 {
+            return sign;
+        }
+        let exp16 = (((abs >> 23) as i32) - 112) as u32;
+        let mant23 = abs & 0x007F_FFFF;
+        let rem = mant23 & 0x1FFF;
+        let mut out = (exp16 << 10) | (mant23 >> 13);
+        if rem > 0x1000 || (rem == 0x1000 && (out & 1) != 0) {
+            out += 1;
+        }
+        sign | (out as u16)
+    }
+
+    enum KvVal {
+        U16(u16),
+        U32(u32),
+        I32(i32),
+        F32(f32),
+        Bool(bool),
+        Str(String),
+        ArrU32(Vec<u32>),
+        ArrI32(Vec<i32>),
+        ArrU64(Vec<u64>),
+        ArrStr(Vec<String>),
+    }
+
+    fn write_gguf_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn write_kv(buf: &mut Vec<u8>, key: &str, val: &KvVal) {
+        write_gguf_str(buf, key);
+        match val {
+            KvVal::U16(v) => {
+                buf.extend_from_slice(&2u32.to_le_bytes());
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            KvVal::U32(v) => {
+                buf.extend_from_slice(&4u32.to_le_bytes());
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            KvVal::I32(v) => {
+                buf.extend_from_slice(&5u32.to_le_bytes());
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            KvVal::F32(v) => {
+                buf.extend_from_slice(&6u32.to_le_bytes());
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            KvVal::Bool(v) => {
+                buf.extend_from_slice(&7u32.to_le_bytes());
+                buf.push(u8::from(*v));
+            }
+            KvVal::Str(s) => {
+                buf.extend_from_slice(&8u32.to_le_bytes());
+                write_gguf_str(buf, s);
+            }
+            KvVal::ArrU32(v) => {
+                buf.extend_from_slice(&9u32.to_le_bytes());
+                buf.extend_from_slice(&4u32.to_le_bytes());
+                buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                for x in v {
+                    buf.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            KvVal::ArrI32(v) => {
+                buf.extend_from_slice(&9u32.to_le_bytes());
+                buf.extend_from_slice(&5u32.to_le_bytes());
+                buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                for x in v {
+                    buf.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            KvVal::ArrU64(v) => {
+                buf.extend_from_slice(&9u32.to_le_bytes());
+                buf.extend_from_slice(&10u32.to_le_bytes());
+                buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                for x in v {
+                    buf.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            KvVal::ArrStr(v) => {
+                buf.extend_from_slice(&9u32.to_le_bytes());
+                buf.extend_from_slice(&8u32.to_le_bytes());
+                buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                for s in v {
+                    write_gguf_str(buf, s);
+                }
+            }
+        }
+    }
+
+    const GGML_TYPE_F32: u32 = 0;
+    const GGML_TYPE_Q8_0: u32 = 8;
+    const GGML_TYPE_Q5_K: u32 = 13;
+    const GGML_TYPE_IQ2_XXS: u32 = 16;
+    const GGML_TYPE_IQ4_NL: u32 = 20;
+    const GGML_TYPE_IQ1_M: u32 = 29;
+    const PLE_TENSOR_NAME: &str = "per_layer_token_embd.weight";
+
+    struct TensorEntry {
+        name: String,
+        dims: Vec<u64>,
+        ggml_type: u32,
+        data: Vec<u8>,
+    }
+
+    fn write_gguf_file(path: &Path, kvs: &[(&str, KvVal)], tensors: &[TensorEntry]) {
+        let alignment: usize = 32;
+        let mut header = Vec::new();
+        header.extend_from_slice(b"GGUF");
+        header.extend_from_slice(&3u32.to_le_bytes());
+        header.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        header.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+        for (k, v) in kvs {
+            write_kv(&mut header, k, v);
+        }
+
+        let mut rel_offset = 0usize;
+        let mut offsets = Vec::with_capacity(tensors.len());
+        for t in tensors {
+            let aligned = rel_offset.div_ceil(alignment) * alignment;
+            offsets.push(aligned);
+            rel_offset = aligned + t.data.len();
+        }
+
+        for (t, &off) in tensors.iter().zip(offsets.iter()) {
+            write_gguf_str(&mut header, &t.name);
+            header.extend_from_slice(&(t.dims.len() as u32).to_le_bytes());
+            for &d in &t.dims {
+                header.extend_from_slice(&d.to_le_bytes());
+            }
+            header.extend_from_slice(&t.ggml_type.to_le_bytes());
+            header.extend_from_slice(&(off as u64).to_le_bytes());
+        }
+
+        let data_start = header.len().div_ceil(alignment) * alignment;
+        header.resize(data_start, 0);
+
+        let mut file = File::create(path).expect("create synthetic GGUF");
+        file.write_all(&header).expect("write GGUF header");
+        let mut cursor = 0usize;
+        for (t, &off) in tensors.iter().zip(offsets.iter()) {
+            if off > cursor {
+                file.write_all(&vec![0u8; off - cursor]).unwrap();
+                cursor = off;
+            }
+            file.write_all(&t.data).unwrap();
+            cursor += t.data.len();
+        }
+    }
+
+    fn gen_f32(rng: &mut Rng, count: usize, scale: f32, bias: f32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(count * 4);
+        for _ in 0..count {
+            out.extend_from_slice(&(rng.next_f32(scale) + bias).to_le_bytes());
+        }
+        out
+    }
+
+    fn gen_q8_0(rng: &mut Rng, rows: usize, cols: usize, scale: f32) -> Vec<u8> {
+        let nblk = rows * (cols / 32);
+        let mut out = Vec::with_capacity(nblk * 34);
+        let d_bits = f32_to_f16_bits(scale / 64.0).to_le_bytes();
+        for _ in 0..nblk {
+            out.extend_from_slice(&d_bits);
+            for _ in 0..32 {
+                let q = ((rng.next_u64() & 0x7F) as i8).wrapping_sub(64);
+                out.push(q as u8);
+            }
+        }
+        out
+    }
+
+    fn gen_q5_k(rng: &mut Rng, rows: usize, cols: usize, scale: f32) -> Vec<u8> {
+        let nblk = rows * (cols / 256);
+        let mut out = Vec::with_capacity(nblk * 176);
+        let d_bits = f32_to_f16_bits(scale / 32.0).to_le_bytes();
+        let dmin_bits = f32_to_f16_bits(scale / 64.0).to_le_bytes();
+        for _ in 0..nblk {
+            out.extend_from_slice(&d_bits);
+            out.extend_from_slice(&dmin_bits);
+            for _ in 0..12 {
+                out.push(((rng.next_u64() & 0x07) + 1) as u8);
+            }
+            for _ in 0..160 {
+                out.push((rng.next_u64() & 0xFF) as u8);
+            }
+        }
+        out
+    }
+
+    fn gen_iq1_m(rng: &mut Rng, experts: usize, rows: usize, cols: usize, scale: f32) -> Vec<u8> {
+        let nblk = experts * rows * (cols / 256);
+        let mut out = Vec::with_capacity(nblk * 56);
+        let d_bits = f32_to_f16_bits(scale);
+        let sc0 = ((d_bits & 0x000F) << 12) | 0x0249;
+        let sc1 = ((d_bits & 0x00F0) << 8) | 0x0249;
+        let sc2 = ((d_bits & 0x0F00) << 4) | 0x0249;
+        let sc3 = (d_bits & 0xF000) | 0x0249;
+        for _ in 0..nblk {
+            for _ in 0..48 {
+                out.push((rng.next_u64() & 0xFF) as u8);
+            }
+            out.extend_from_slice(&sc0.to_le_bytes());
+            out.extend_from_slice(&sc1.to_le_bytes());
+            out.extend_from_slice(&sc2.to_le_bytes());
+            out.extend_from_slice(&sc3.to_le_bytes());
+        }
+        out
+    }
+
+    fn gen_iq2_xxs(rng: &mut Rng, experts: usize, rows: usize, cols: usize, scale: f32) -> Vec<u8> {
+        let nblk = experts * rows * (cols / 256);
+        let mut out = Vec::with_capacity(nblk * 66);
+        let d_bits = f32_to_f16_bits(scale).to_le_bytes();
+        for _ in 0..nblk {
+            out.extend_from_slice(&d_bits);
+            for _ in 0..64 {
+                out.push((rng.next_u64() & 0xFF) as u8);
+            }
+        }
+        out
+    }
+
+    fn gen_iq4_nl(rng: &mut Rng, rows: usize, cols: usize, scale: f32) -> Vec<u8> {
+        let nblk = rows * (cols / 32);
+        let mut out = Vec::with_capacity(nblk * 18);
+        let d_bits = f32_to_f16_bits(scale / 64.0).to_le_bytes();
+        for _ in 0..nblk {
+            out.extend_from_slice(&d_bits);
+            for _ in 0..16 {
+                out.push((rng.next_u64() & 0xFF) as u8);
+            }
+        }
+        out
+    }
+
+    struct SynthFixturePaths {
+        shard1_path: PathBuf,
+        #[cfg(feature = "device-tests")]
+        ple_path: PathBuf,
+    }
+
+    /// Build a deterministic 6-layer multi-shard DeepSeek-V4.1-Flash GGUF
+    /// fixture (2 backbone shards + 1 standalone `IQ4_NL` PLE shard) with full
+    /// byte-fallback + DeepSeek-V4.1 control tokens.
+    ///
+    /// If `ple_out_dir` is `Some(other)`, the PLE shard is written to `other`
+    /// under a custom filename so sibling auto-discovery cannot find it and
+    /// `EngineConfig.extra_gguf_shards` must supply it explicitly.
+    fn build_synthetic_6l_fixture(dir: &Path, ple_out_dir: Option<&Path>) -> SynthFixturePaths {
+        let mut rng = Rng::new(0xD504_8888);
+
+        // 6 special control tokens + 256 byte-fallback tokens = 262 vocab tokens
+        let mut vocab_tokens = Vec::with_capacity(262);
+        let mut token_types = Vec::with_capacity(262);
+        for special in [
+            deepseek_v4_flash::BOS_TOKEN,
+            deepseek_v4_flash::EOS_TOKEN,
+            deepseek_v4_flash::USER_TOKEN,
+            deepseek_v4_flash::ASSISTANT_TOKEN,
+            deepseek_v4_flash::THINK_START_TOKEN,
+            deepseek_v4_flash::THINK_END_TOKEN,
+        ] {
+            vocab_tokens.push(special.to_owned());
+            token_types.push(3i32); // CONTROL
+        }
+        for b in 0u8..=255u8 {
+            vocab_tokens.push(format!("<0x{b:02X}>"));
+            token_types.push(6i32); // BYTE
+        }
+        let vocab = vocab_tokens.len();
+
+        let hidden = 256usize;
+        let num_layers = 6usize;
+        let n_head = 8usize;
+        let head_dim = 64usize;
+        let rotary_dim = 32usize;
+        let q_rank = 256usize;
+        let swa = 128usize;
+        let o_groups = 4usize;
+        let o_rank = 64usize;
+        let group_in = (n_head * head_dim) / o_groups;
+        let idx_nh = 4usize;
+        let idx_hd = 32usize;
+        let idx_top_k = 16usize;
+        let cand_src = 4i32;
+        let cand_topk_blocks = 8usize;
+        let cand_bs = 8usize;
+        let hc_mult = 4usize;
+        let hc_dim = hc_mult * hidden;
+        let hc_mix_dim = 24usize;
+        let n_exp = 8usize;
+        let n_exp_used = 2usize;
+        let exp_ff = 256usize;
+        let ple_layers: Vec<u32> = vec![1, 4];
+        let ple_ngram = 4usize;
+        let ple_heads_per_ngram = 8usize;
+        let ple_n_heads = (ple_ngram - 1) * ple_heads_per_ngram;
+        let ple_head_dim = 256usize;
+
+        let small_primes: [u64; 24] = [
+            17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103,
+            107, 109, 113,
+        ];
+        let mut head_offsets = Vec::with_capacity(48);
+        let mut head_vocab_sizes = Vec::with_capacity(48);
+        let mut total_ple_rows = 0u64;
+        for _ in 0..2 {
+            for &p in &small_primes {
+                head_offsets.push(total_ple_rows);
+                head_vocab_sizes.push(p);
+                total_ple_rows += p;
+            }
+        }
+        let layer_multipliers: Vec<u64> = vec![101, 211, 307, 401, 503, 601, 701, 809];
+        let token_map: Vec<i32> = (0..vocab as i32).collect();
+
+        let mut shard1_tensors = Vec::new();
+        let mut shard2_tensors = Vec::new();
+
+        shard1_tensors.push(TensorEntry {
+            name: "token_embd.weight".to_owned(),
+            dims: vec![hidden as u64, vocab as u64],
+            ggml_type: GGML_TYPE_Q8_0,
+            data: gen_q8_0(&mut rng, vocab, hidden, 0.25),
+        });
+        shard1_tensors.push(TensorEntry {
+            name: "output_norm.weight".to_owned(),
+            dims: vec![hidden as u64],
+            ggml_type: GGML_TYPE_F32,
+            data: gen_f32(&mut rng, hidden, 0.05, 1.0),
+        });
+        shard1_tensors.push(TensorEntry {
+            name: "output.weight".to_owned(),
+            dims: vec![hidden as u64, vocab as u64],
+            ggml_type: GGML_TYPE_Q5_K,
+            data: gen_q5_k(&mut rng, vocab, hidden, 0.15),
+        });
+
+        let compress_ratios: [u32; 6] = [0, 0, 2, 2, 1, 1];
+        let kv_sources: [u32; 2] = [2, 4];
+        let idx_sources: [u32; 3] = [2, 4, 5];
+
+        for (i, &ratio) in compress_ratios.iter().enumerate() {
+            let dst = if i < 3 {
+                &mut shard1_tensors
+            } else {
+                &mut shard2_tensors
+            };
+
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.hc_attn_fn.weight"),
+                dims: vec![hc_dim as u64, hc_mix_dim as u64],
+                ggml_type: GGML_TYPE_Q8_0,
+                data: gen_q8_0(&mut rng, hc_mix_dim, hc_dim, 0.08),
+            });
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.hc_attn_base.weight"),
+                dims: vec![hc_mix_dim as u64],
+                ggml_type: GGML_TYPE_F32,
+                data: gen_f32(&mut rng, hc_mix_dim, 0.1, 0.0),
+            });
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.hc_attn_scale.weight"),
+                dims: vec![3],
+                ggml_type: GGML_TYPE_F32,
+                data: gen_f32(&mut rng, 3, 0.05, 0.1),
+            });
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.hc_ffn_fn.weight"),
+                dims: vec![hc_dim as u64, hc_mix_dim as u64],
+                ggml_type: GGML_TYPE_Q8_0,
+                data: gen_q8_0(&mut rng, hc_mix_dim, hc_dim, 0.08),
+            });
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.hc_ffn_base.weight"),
+                dims: vec![hc_mix_dim as u64],
+                ggml_type: GGML_TYPE_F32,
+                data: gen_f32(&mut rng, hc_mix_dim, 0.1, 0.0),
+            });
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.hc_ffn_scale.weight"),
+                dims: vec![3],
+                ggml_type: GGML_TYPE_F32,
+                data: gen_f32(&mut rng, 3, 0.05, 0.1),
+            });
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.attn_norm.weight"),
+                dims: vec![hidden as u64],
+                ggml_type: GGML_TYPE_F32,
+                data: gen_f32(&mut rng, hidden, 0.05, 1.0),
+            });
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.attn_sinks.weight"),
+                dims: vec![n_head as u64],
+                ggml_type: GGML_TYPE_F32,
+                data: gen_f32(&mut rng, n_head, 0.2, 0.0),
+            });
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.attn_q_a.weight"),
+                dims: vec![hidden as u64, q_rank as u64],
+                ggml_type: GGML_TYPE_Q5_K,
+                data: gen_q5_k(&mut rng, q_rank, hidden, 0.12),
+            });
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.attn_q_a_norm.weight"),
+                dims: vec![q_rank as u64],
+                ggml_type: GGML_TYPE_F32,
+                data: gen_f32(&mut rng, q_rank, 0.05, 1.0),
+            });
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.attn_q_b.weight"),
+                dims: vec![q_rank as u64, (n_head * head_dim) as u64],
+                ggml_type: GGML_TYPE_Q8_0,
+                data: gen_q8_0(&mut rng, n_head * head_dim, q_rank, 0.12),
+            });
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.attn_kv.weight"),
+                dims: vec![hidden as u64, head_dim as u64],
+                ggml_type: GGML_TYPE_Q8_0,
+                data: gen_q8_0(&mut rng, head_dim, hidden, 0.12),
+            });
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.attn_kv_a_norm.weight"),
+                dims: vec![head_dim as u64],
+                ggml_type: GGML_TYPE_F32,
+                data: gen_f32(&mut rng, head_dim, 0.05, 1.0),
+            });
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.attn_output_a.weight"),
+                dims: vec![group_in as u64, (o_groups * o_rank) as u64],
+                ggml_type: GGML_TYPE_Q8_0,
+                data: gen_q8_0(&mut rng, o_groups * o_rank, group_in, 0.12),
+            });
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.attn_output_b.weight"),
+                dims: vec![(o_groups * o_rank) as u64, hidden as u64],
+                ggml_type: GGML_TYPE_Q5_K,
+                data: gen_q5_k(&mut rng, hidden, o_groups * o_rank, 0.12),
+            });
+
+            if kv_sources.contains(&(i as u32)) {
+                dst.push(TensorEntry {
+                    name: format!("blk.{i}.attn_compressor_kv.weight"),
+                    dims: vec![hidden as u64, head_dim as u64],
+                    ggml_type: GGML_TYPE_Q8_0,
+                    data: gen_q8_0(&mut rng, head_dim, hidden, 0.12),
+                });
+                dst.push(TensorEntry {
+                    name: format!("blk.{i}.attn_compressor_norm.weight"),
+                    dims: vec![head_dim as u64],
+                    ggml_type: GGML_TYPE_F32,
+                    data: gen_f32(&mut rng, head_dim, 0.05, 1.0),
+                });
+                if ratio > 1 {
+                    dst.push(TensorEntry {
+                        name: format!("blk.{i}.attn_compressor_gate.weight"),
+                        dims: vec![hidden as u64, head_dim as u64],
+                        ggml_type: GGML_TYPE_Q8_0,
+                        data: gen_q8_0(&mut rng, head_dim, hidden, 0.12),
+                    });
+                }
+                dst.push(TensorEntry {
+                    name: format!("blk.{i}.indexer.attn_k.weight"),
+                    dims: vec![head_dim as u64, idx_hd as u64],
+                    ggml_type: GGML_TYPE_Q8_0,
+                    data: gen_q8_0(&mut rng, idx_hd, head_dim, 0.12),
+                });
+                dst.push(TensorEntry {
+                    name: format!("blk.{i}.indexer.k_norm.weight"),
+                    dims: vec![idx_hd as u64],
+                    ggml_type: GGML_TYPE_F32,
+                    data: gen_f32(&mut rng, idx_hd, 0.05, 1.0),
+                });
+            }
+
+            if idx_sources.contains(&(i as u32)) {
+                dst.push(TensorEntry {
+                    name: format!("blk.{i}.indexer.attn_q_b.weight"),
+                    dims: vec![q_rank as u64, (idx_nh * idx_hd) as u64],
+                    ggml_type: GGML_TYPE_Q8_0,
+                    data: gen_q8_0(&mut rng, idx_nh * idx_hd, q_rank, 0.12),
+                });
+                dst.push(TensorEntry {
+                    name: format!("blk.{i}.indexer.proj.weight"),
+                    dims: vec![hidden as u64, idx_nh as u64],
+                    ggml_type: GGML_TYPE_F32,
+                    data: gen_f32(&mut rng, idx_nh * hidden, 0.15, 0.0),
+                });
+            }
+
+            if ple_layers.contains(&(i as u32)) {
+                let concat_w = ple_n_heads * ple_head_dim;
+                dst.push(TensorEntry {
+                    name: format!("blk.{i}.engram_kv.weight"),
+                    dims: vec![concat_w as u64, ((hc_mult + 1) * hidden) as u64],
+                    ggml_type: GGML_TYPE_Q8_0,
+                    data: gen_q8_0(&mut rng, (hc_mult + 1) * hidden, concat_w, 0.04),
+                });
+                dst.push(TensorEntry {
+                    name: format!("blk.{i}.engram_gate.weight"),
+                    dims: vec![hidden as u64, hc_mult as u64],
+                    ggml_type: GGML_TYPE_F32,
+                    data: gen_f32(&mut rng, hc_mult * hidden, 0.1, 1.0),
+                });
+            }
+
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.ffn_norm.weight"),
+                dims: vec![hidden as u64],
+                ggml_type: GGML_TYPE_F32,
+                data: gen_f32(&mut rng, hidden, 0.05, 1.0),
+            });
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.ffn_gate_inp.weight"),
+                dims: vec![hidden as u64, n_exp as u64],
+                ggml_type: GGML_TYPE_F32,
+                data: gen_f32(&mut rng, n_exp * hidden, 0.15, 0.0),
+            });
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.exp_probs_b.bias"),
+                dims: vec![n_exp as u64],
+                ggml_type: GGML_TYPE_F32,
+                data: gen_f32(&mut rng, n_exp, 0.05, 0.0),
+            });
+
+            if i % 2 == 0 {
+                dst.push(TensorEntry {
+                    name: format!("blk.{i}.ffn_gate_exps.weight"),
+                    dims: vec![hidden as u64, exp_ff as u64, n_exp as u64],
+                    ggml_type: GGML_TYPE_IQ1_M,
+                    data: gen_iq1_m(&mut rng, n_exp, exp_ff, hidden, 0.02),
+                });
+                dst.push(TensorEntry {
+                    name: format!("blk.{i}.ffn_up_exps.weight"),
+                    dims: vec![hidden as u64, exp_ff as u64, n_exp as u64],
+                    ggml_type: GGML_TYPE_IQ1_M,
+                    data: gen_iq1_m(&mut rng, n_exp, exp_ff, hidden, 0.02),
+                });
+                dst.push(TensorEntry {
+                    name: format!("blk.{i}.ffn_down_exps.weight"),
+                    dims: vec![exp_ff as u64, hidden as u64, n_exp as u64],
+                    ggml_type: GGML_TYPE_IQ1_M,
+                    data: gen_iq1_m(&mut rng, n_exp, hidden, exp_ff, 0.02),
+                });
+            } else {
+                dst.push(TensorEntry {
+                    name: format!("blk.{i}.ffn_gate_exps.weight"),
+                    dims: vec![hidden as u64, exp_ff as u64, n_exp as u64],
+                    ggml_type: GGML_TYPE_IQ2_XXS,
+                    data: gen_iq2_xxs(&mut rng, n_exp, exp_ff, hidden, 0.02),
+                });
+                dst.push(TensorEntry {
+                    name: format!("blk.{i}.ffn_up_exps.weight"),
+                    dims: vec![hidden as u64, exp_ff as u64, n_exp as u64],
+                    ggml_type: GGML_TYPE_IQ2_XXS,
+                    data: gen_iq2_xxs(&mut rng, n_exp, exp_ff, hidden, 0.02),
+                });
+                dst.push(TensorEntry {
+                    name: format!("blk.{i}.ffn_down_exps.weight"),
+                    dims: vec![exp_ff as u64, hidden as u64, n_exp as u64],
+                    ggml_type: GGML_TYPE_IQ2_XXS,
+                    data: gen_iq2_xxs(&mut rng, n_exp, hidden, exp_ff, 0.02),
+                });
+            }
+
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.ffn_gate_shexp.weight"),
+                dims: vec![hidden as u64, exp_ff as u64],
+                ggml_type: GGML_TYPE_Q8_0,
+                data: gen_q8_0(&mut rng, exp_ff, hidden, 0.1),
+            });
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.ffn_up_shexp.weight"),
+                dims: vec![hidden as u64, exp_ff as u64],
+                ggml_type: GGML_TYPE_Q8_0,
+                data: gen_q8_0(&mut rng, exp_ff, hidden, 0.1),
+            });
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.ffn_down_shexp.weight"),
+                dims: vec![exp_ff as u64, hidden as u64],
+                ggml_type: GGML_TYPE_Q5_K,
+                data: gen_q5_k(&mut rng, hidden, exp_ff, 0.1),
+            });
+        }
+
+        let total_backbone_tensors = (shard1_tensors.len() + shard2_tensors.len()) as i32;
+        let shard1_kvs = vec![
+            ("general.architecture", KvVal::Str("deepseek41".to_owned())),
+            ("general.alignment", KvVal::U32(32)),
+            ("split.no", KvVal::U16(0)),
+            ("split.count", KvVal::U16(2)),
+            ("split.tensors.count", KvVal::I32(total_backbone_tensors)),
+            ("deepseek41.context_length", KvVal::U32(512)),
+            ("deepseek41.embedding_length", KvVal::U32(hidden as u32)),
+            ("deepseek41.block_count", KvVal::U32(num_layers as u32)),
+            ("deepseek41.feed_forward_length", KvVal::U32(0)),
+            ("deepseek41.attention.head_count", KvVal::U32(n_head as u32)),
+            ("deepseek41.attention.head_count_kv", KvVal::U32(1)),
+            (
+                "deepseek41.attention.key_length",
+                KvVal::U32(head_dim as u32),
+            ),
+            (
+                "deepseek41.attention.value_length",
+                KvVal::U32(head_dim as u32),
+            ),
+            (
+                "deepseek41.attention.layer_norm_rms_epsilon",
+                KvVal::F32(1e-20),
+            ),
+            (
+                "deepseek41.attention.q_lora_rank",
+                KvVal::U32(q_rank as u32),
+            ),
+            (
+                "deepseek41.attention.sliding_window",
+                KvVal::U32(swa as u32),
+            ),
+            (
+                "deepseek41.attention.output_group_count",
+                KvVal::U32(o_groups as u32),
+            ),
+            (
+                "deepseek41.attention.output_lora_rank",
+                KvVal::U32(o_rank as u32),
+            ),
+            (
+                "deepseek41.attention.compress_ratios",
+                KvVal::ArrU32(compress_ratios.to_vec()),
+            ),
+            (
+                "deepseek41.attention.compress_rope_freq_base",
+                KvVal::F32(100_000.0),
+            ),
+            (
+                "deepseek41.attention.kv_source_layers",
+                KvVal::ArrU32(kv_sources.to_vec()),
+            ),
+            (
+                "deepseek41.attention.indexer.head_count",
+                KvVal::U32(idx_nh as u32),
+            ),
+            (
+                "deepseek41.attention.indexer.key_length",
+                KvVal::U32(idx_hd as u32),
+            ),
+            (
+                "deepseek41.attention.indexer.top_k",
+                KvVal::U32(idx_top_k as u32),
+            ),
+            (
+                "deepseek41.attention.indexer.source_layers",
+                KvVal::ArrU32(idx_sources.to_vec()),
+            ),
+            (
+                "deepseek41.attention.indexer.candidate_source_layer",
+                KvVal::I32(cand_src),
+            ),
+            (
+                "deepseek41.attention.indexer.candidate_top_k_blocks",
+                KvVal::U32(cand_topk_blocks as u32),
+            ),
+            (
+                "deepseek41.attention.indexer.candidate_block_size",
+                KvVal::U32(cand_bs as u32),
+            ),
+            (
+                "deepseek41.hyper_connection.count",
+                KvVal::U32(hc_mult as u32),
+            ),
+            (
+                "deepseek41.hyper_connection.sinkhorn_iterations",
+                KvVal::U32(20),
+            ),
+            ("deepseek41.hyper_connection.epsilon", KvVal::F32(1e-6)),
+            ("deepseek41.hash_layer_count", KvVal::U32(0)),
+            ("deepseek41.expert_count", KvVal::U32(n_exp as u32)),
+            (
+                "deepseek41.expert_used_count",
+                KvVal::U32(n_exp_used as u32),
+            ),
+            (
+                "deepseek41.expert_feed_forward_length",
+                KvVal::U32(exp_ff as u32),
+            ),
+            ("deepseek41.expert_shared_count", KvVal::U32(1)),
+            ("deepseek41.expert_gating_func", KvVal::U32(4)),
+            ("deepseek41.expert_weights_norm", KvVal::Bool(true)),
+            ("deepseek41.expert_weights_scale", KvVal::F32(1.5)),
+            ("deepseek41.expert_group_count", KvVal::U32(2)),
+            ("deepseek41.expert_group_used_count", KvVal::U32(1)),
+            ("deepseek41.swiglu_clamp_exp", KvVal::F32(10.0)),
+            ("deepseek41.swiglu_clamp_shexp", KvVal::F32(10.0)),
+            (
+                "deepseek41.rope.dimension_count",
+                KvVal::U32(rotary_dim as u32),
+            ),
+            ("deepseek41.rope.freq_base", KvVal::F32(10_000.0)),
+            (
+                "deepseek41.rope.scaling.type",
+                KvVal::Str("yarn".to_owned()),
+            ),
+            ("deepseek41.rope.scaling.factor", KvVal::F32(4.0)),
+            (
+                "deepseek41.rope.scaling.original_context_length",
+                KvVal::U32(128),
+            ),
+            ("deepseek41.rope.scaling.finetuned", KvVal::Bool(true)),
+            ("deepseek41.rope.scaling.yarn_ext_factor", KvVal::F32(1.0)),
+            ("deepseek41.rope.scaling.yarn_attn_factor", KvVal::F32(1.0)),
+            ("deepseek41.rope.scaling.yarn_beta_fast", KvVal::F32(32.0)),
+            ("deepseek41.rope.scaling.yarn_beta_slow", KvVal::F32(1.0)),
+            ("deepseek41.ple.layers", KvVal::ArrU32(ple_layers)),
+            ("deepseek41.ple.ngram_size", KvVal::U32(ple_ngram as u32)),
+            (
+                "deepseek41.ple.heads_per_ngram",
+                KvVal::U32(ple_heads_per_ngram as u32),
+            ),
+            (
+                "deepseek41.embedding_length_per_layer_input",
+                KvVal::U32(ple_head_dim as u32),
+            ),
+            (
+                "deepseek41.ple.layer_multipliers",
+                KvVal::ArrU64(layer_multipliers),
+            ),
+            ("deepseek41.ple.head_offsets", KvVal::ArrU64(head_offsets)),
+            (
+                "deepseek41.ple.head_vocab_sizes",
+                KvVal::ArrU64(head_vocab_sizes),
+            ),
+            ("deepseek41.engram.pad_token_id", KvVal::U32(0)),
+            ("deepseek41.engram.token_map", KvVal::ArrI32(token_map)),
+            ("tokenizer.ggml.model", KvVal::Str("gpt2".to_owned())),
+            ("tokenizer.ggml.pre", KvVal::Str("deepseek-v3".to_owned())),
+            ("tokenizer.ggml.tokens", KvVal::ArrStr(vocab_tokens)),
+            ("tokenizer.ggml.merges", KvVal::ArrStr(Vec::new())),
+            ("tokenizer.ggml.token_type", KvVal::ArrI32(token_types)),
+            ("tokenizer.ggml.bos_token_id", KvVal::U32(0)),
+            ("tokenizer.ggml.eos_token_id", KvVal::U32(1)),
+            ("tokenizer.ggml.add_bos_token", KvVal::Bool(true)),
+            ("tokenizer.ggml.add_eos_token", KvVal::Bool(false)),
+        ];
+        let shard2_kvs = vec![
+            ("general.alignment", KvVal::U32(32)),
+            ("split.no", KvVal::U16(1)),
+            ("split.count", KvVal::U16(2)),
+            ("split.tensors.count", KvVal::I32(total_backbone_tensors)),
+        ];
+
+        let shard1_path = dir.join("dsv41-synth-00001-of-00002.gguf");
+        let shard2_path = dir.join("dsv41-synth-00002-of-00002.gguf");
+        write_gguf_file(&shard1_path, &shard1_kvs, &shard1_tensors);
+        write_gguf_file(&shard2_path, &shard2_kvs, &shard2_tensors);
+
+        let ple_path = match ple_out_dir {
+            Some(other) => other.join("custom-ple-table.gguf"),
+            None => dir.join("Engram-IQ4_NL.gguf"),
+        };
+        let ple_tensor = TensorEntry {
+            name: PLE_TENSOR_NAME.to_owned(),
+            dims: vec![ple_head_dim as u64, total_ple_rows],
+            ggml_type: GGML_TYPE_IQ4_NL,
+            data: gen_iq4_nl(&mut rng, total_ple_rows as usize, ple_head_dim, 0.2),
+        };
+        write_gguf_file(
+            &ple_path,
+            &[("general.alignment", KvVal::U32(32))],
+            &[ple_tensor],
+        );
+
+        SynthFixturePaths {
+            shard1_path,
+            #[cfg(feature = "device-tests")]
+            ple_path,
+        }
+    }
+
+    #[cfg(feature = "device-tests")]
+    fn base_greedy_config(
+        max_concurrency: usize,
+        prefix_cache: Option<PrefixCacheConfig>,
+        extra_gguf_shards: Vec<PathBuf>,
+    ) -> EngineConfig {
+        EngineConfig {
+            context: 512,
+            queue_capacity: 16,
+            max_concurrency,
+            ignore_model_generation_config: true,
+            overrides: SamplingOverrides {
+                temperature: Some(0.0),
+                ..Default::default()
+            },
+            prefix_cache,
+            speculative: None,
+            disable_ane_accelerate: true,
+            kv_format: metal::kv_pool::KvFormat::Bf16,
+            activation_format: metal::nn::ActivationFormat::Bf16,
+            kv_pool_bytes: None,
+            gpu_keepalive: false,
+            max_images: crate::config::DEFAULT_MAX_IMAGES,
+            extra_gguf_shards,
+        }
+    }
+
+    #[cfg(feature = "device-tests")]
+    fn collect_stream(stream: Stream) -> Result<(String, Outcome), GenerationError> {
+        let mut text = String::new();
+        while let Some(ev) = stream.next_event() {
+            match ev {
+                StreamEvent::Chunk { text: chunk } => text.push_str(&chunk),
+                StreamEvent::Done(outcome) => return Ok((text, outcome)),
+                StreamEvent::Failed(err) => return Err(err),
+            }
+        }
+        panic!("stream ended without terminal event");
+    }
+
+    #[cfg(feature = "device-tests")]
+    struct MockPressureSource {
+        level: AtomicU8,
+    }
+
+    #[cfg(feature = "device-tests")]
+    impl MockPressureSource {
+        fn new(initial: MemoryPressureLevel) -> Self {
+            let v = match initial {
+                MemoryPressureLevel::Normal => 1,
+                MemoryPressureLevel::Warn => 2,
+                MemoryPressureLevel::Critical => 4,
+            };
+            Self {
+                level: AtomicU8::new(v),
+            }
+        }
+
+        fn set(&self, lvl: MemoryPressureLevel) {
+            let v = match lvl {
+                MemoryPressureLevel::Normal => 1,
+                MemoryPressureLevel::Warn => 2,
+                MemoryPressureLevel::Critical => 4,
+            };
+            self.level.store(v, Ordering::Release);
+        }
+    }
+
+    #[cfg(feature = "device-tests")]
+    impl MemoryPressureSource for MockPressureSource {
+        fn level(&self) -> MemoryPressureLevel {
+            MemoryPressureLevel::from_macos_raw(u32::from(self.level.load(Ordering::Acquire)))
+        }
+    }
+
+    #[cfg(feature = "device-tests")]
+    fn find_files_with_ext(root: &Path, ext: &str) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().and_then(|e| e.to_str()) == Some(ext) {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(feature = "device-tests")]
+    fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
+        assert_eq!(a.len(), b.len());
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let (xf, yf) = (f64::from(x), f64::from(y));
+            dot += xf * yf;
+            na += xf * xf;
+            nb += yf * yf;
+        }
+        dot / (na.sqrt() * nb.sqrt())
+    }
+
+    #[cfg(feature = "device-tests")]
+    fn argmax(logits: &[f32]) -> usize {
+        logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap()
+    }
+
+    #[test]
+    fn detects_deepseek_v4_flash_gguf_file_and_dir_without_config_json() {
+        let dir = TempDir::new("detect");
+        let paths = build_synthetic_6l_fixture(&dir.path, None);
+
+        assert!(!dir.path.join("config.json").exists());
+        assert!(is_deepseek_v4_flash_path(&dir.path));
+        assert!(is_deepseek_v4_flash_directory(&dir.path));
+        assert!(is_deepseek_v4_flash_path(&paths.shard1_path));
+        assert_eq!(detect_model_family(&dir.path), ModelFamily::DeepSeekV4Flash);
+        assert_eq!(
+            detect_model_family(&paths.shard1_path),
+            ModelFamily::DeepSeekV4Flash
+        );
+
+        let empty = TempDir::new("empty");
+        assert!(!is_deepseek_v4_flash_path(&empty.path));
+        assert_eq!(detect_model_family(&empty.path), ModelFamily::Qwen3_5);
+    }
+
+    // -----------------------------------------------------------------------
+    // Synthetic 6-Layer Mini-GGUF GPU Integration Tests (Device Required)
+    // -----------------------------------------------------------------------
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn deepseek_v4_flash_engine_open_extra_shards_streaming_and_reasoning_effort() {
+        let model_dir = TempDir::new("open-extra");
+        let ple_dir = TempDir::new("ple-separate");
+        let paths = build_synthetic_6l_fixture(&model_dir.path, Some(&ple_dir.path));
+
+        // 1. Open via shard-1 `.gguf` file + explicit `EngineConfig.extra_gguf_shards`!
+        let cfg = base_greedy_config(2, None, vec![paths.ple_path.clone()]);
+        let engine = Engine::open(&paths.shard1_path, cfg)
+            .expect("Engine::open must load GGUF file + extra_gguf_shards");
+        let info = engine.info();
+        assert_eq!(info.num_hidden_layers, 6);
+        assert_eq!(info.hidden_size, 256);
+        assert_eq!(info.vocab_size, 262);
+        assert!(engine.planned_uma_bytes().is_some_and(|b| b > 0));
+
+        // 2. Chat requests with numeric reasoning_effort (`1..=100`, aliases, `0`/`off`, default 75).
+        for effort in [
+            None,
+            Some("75"),
+            Some("42"),
+            Some("low"),
+            Some("xhigh"),
+            Some("0"),
+            Some("off"),
+        ] {
+            let mut req = GenerationRequest::from_user("hello world");
+            req.reasoning_effort = effort.map(str::to_string);
+            req.max_tokens = Some(4);
+            req.ignore_eos = true;
+            let (text, outcome) = collect_stream(engine.submit(req).unwrap())
+                .unwrap_or_else(|e| panic!("effort={effort:?} failed: {e}"));
+            assert_eq!(outcome.finish_reason, FinishReason::MaxTokens);
+            assert_eq!(outcome.generated_tokens, 4);
+            assert!(!text.is_empty(), "effort={effort:?} must stream text");
+        }
+
+        // Default `None` must equal explicit `"75"` (and alias `"high"`).
+        let run_chat = |effort: Option<&str>| {
+            let mut req = GenerationRequest::from_user("deterministic effort check");
+            req.reasoning_effort = effort.map(str::to_string);
+            req.max_tokens = Some(5);
+            req.ignore_eos = true;
+            collect_stream(engine.submit(req).unwrap()).unwrap()
+        };
+        let (txt_default, out_default) = run_chat(None);
+        let (txt_75, out_75) = run_chat(Some("75"));
+        let (txt_high, out_high) = run_chat(Some("high"));
+        assert_eq!(txt_default, txt_75);
+        assert_eq!(txt_default, txt_high);
+        assert_eq!(out_default.prompt_tokens, out_75.prompt_tokens);
+        assert_eq!(out_default.prompt_tokens, out_high.prompt_tokens);
+
+        // 3. Invalid reasoning_effort and conflicting enable_thinking must fail with InvalidRequest.
+        for bad in ["101", "50.0", "-1", "bogus"] {
+            let mut req = GenerationRequest::from_user("hi");
+            req.reasoning_effort = Some(bad.to_string());
+            let err = collect_stream(engine.submit(req).unwrap()).expect_err("must reject");
+            assert!(
+                matches!(err, GenerationError::InvalidRequest(_)),
+                "bad={bad}: got {err:?}"
+            );
+        }
+        let mut conflict = GenerationRequest::from_user("hi");
+        conflict.enable_thinking = Some(false);
+        conflict.reasoning_effort = Some("50".to_string());
+        let err = collect_stream(engine.submit(conflict).unwrap()).expect_err("must reject");
+        assert!(matches!(err, GenerationError::InvalidRequest(_)));
+
+        engine.shutdown();
+
+        // 4. Auto-discovered sibling PLE shard via directory path (no `extra_gguf_shards`).
+        let auto_dir = TempDir::new("open-auto-ple");
+        let _auto_paths = build_synthetic_6l_fixture(&auto_dir.path, None);
+        let auto_engine = Engine::open(&auto_dir.path, base_greedy_config(2, None, Vec::new()))
+            .expect("Engine::open must auto-discover sibling Engram-IQ4_NL.gguf");
+        let mut req = GenerationRequest::from_user("auto ple");
+        req.max_tokens = Some(3);
+        req.ignore_eos = true;
+        let (_, out) = collect_stream(auto_engine.submit(req).unwrap()).unwrap();
+        assert_eq!(out.generated_tokens, 3);
+        auto_engine.shutdown();
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn deepseek_v4_flash_continuous_batching_c4_greedy_parity_vs_c1() {
+        let dir = TempDir::new("batch-c4");
+        let _paths = build_synthetic_6l_fixture(&dir.path, None);
+
+        let prompts = [
+            "alpha beta gamma delta",
+            "the quick brown fox jumps",
+            "0123456789 rust metal gpu",
+            "deepseek v4 flash batch parity",
+        ];
+
+        // Baseline `c = 1` sequential outputs.
+        let eng_c1 = Engine::open(&dir.path, base_greedy_config(1, None, Vec::new()))
+            .expect("open c=1 engine");
+        let mut baseline = Vec::new();
+        for p in prompts {
+            let mut req = GenerationRequest::from_prompt(p);
+            req.max_tokens = Some(6);
+            req.ignore_eos = true;
+            let (text, out) = collect_stream(eng_c1.submit(req).unwrap()).unwrap();
+            assert_eq!(out.generated_tokens, 6);
+            baseline.push(text);
+        }
+        eng_c1.shutdown();
+
+        // Concurrent `c = 4` batched outputs.
+        let eng_c4 = Engine::open(&dir.path, base_greedy_config(4, None, Vec::new()))
+            .expect("open c=4 engine");
+        let streams: Vec<Stream> = prompts
+            .iter()
+            .map(|p| {
+                let mut req = GenerationRequest::from_prompt(*p);
+                req.max_tokens = Some(6);
+                req.ignore_eos = true;
+                eng_c4.submit(req).unwrap()
+            })
+            .collect();
+        for (idx, stream) in streams.into_iter().enumerate() {
+            let (text, out) = collect_stream(stream).unwrap();
+            assert_eq!(out.generated_tokens, 6);
+            assert_eq!(
+                text, baseline[idx],
+                "c=4 batched output must match c=1 greedy baseline for prompt {idx}"
+            );
+        }
+        eng_c4.shutdown();
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn deepseek_v4_flash_prefix_cache_cold_tier_restart_and_odd_partial_block_parity() {
+        let model_dir = TempDir::new("prefix-parity");
+        let cold_dir = TempDir::new("prefix-cold");
+        let paths = build_synthetic_6l_fixture(&model_dir.path, None);
+
+        // Prompt A has length 132 bytes -> with BOS = 133 tokens, OR let's verify
+        // exact token counts directly with the GGUF tokenizer!
+        // With 1-token-per-byte fallback + 1 BOS token:
+        // - 131 ASCII bytes => 1 + 131 = 132 tokens => cached prefix depth = 131!
+        //   Notice: `131 % 2 == 1` (odd `ratio = 2` compressor carry) AND
+        //           `131 % 8 == 3` (partial `L20` candidate block) AND `131 > 128` (SWA boundary)!
+        // - 11 ASCII bytes  => 1 + 11  = 12  tokens => cached prefix depth = 11!
+        //   Notice: `11 % 2 == 1` AND `11 % 8 == 3`!
+        let prompt_131: String = (0..131).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+        let prompt_11: String = "abcdefghijk".to_string();
+        let rival_131: String = (0..131).map(|i| (b'A' + (i % 26) as u8) as char).collect();
+
+        // Part A: Direct token + logit parity across cold prefill, RAM replay,
+        // hot-evicted ColdTier restore, and simulated process restart at BOTH
+        // `pos = 131` (`131 % 2 == 1`, `131 % 8 == 3`) AND `pos = 11` (`11 % 2 == 1`, `11 % 8 == 3`)!
+        {
+            let model =
+                DeepSeekV4FlashModel::open(&paths.shard1_path, DeepSeekV4OpenOptions::default())
+                    .expect("open model");
+            let toks_132 = model.tokenizer().encode(&prompt_131, true).unwrap();
+            assert_eq!(toks_132.len(), 132);
+            let toks_12 = model.tokenizer().encode(&prompt_11, true).unwrap();
+            assert_eq!(toks_12.len(), 12);
+            let rival_132 = model.tokenizer().encode(&rival_131, true).unwrap();
+            assert_eq!(rival_132.len(), 132);
+
+            for (label, full_toks) in [("pos131", &toks_132), ("pos11", &toks_12)] {
+                let split = full_toks.len() - 1;
+                assert_eq!(split % 2, 1, "{label}: must test pos % 2 == 1");
+                assert_eq!(split % 8, 3, "{label}: must test pos % 8 == 3");
+
+                // (a) Cold prefill baseline: prefill prefix + decode final token + 4 more greedy tokens.
+                let mut cold_state = model.new_state(512).unwrap();
+                let cold_out = model
+                    .prefill(
+                        &mut cold_state,
+                        full_toks,
+                        32,
+                        DeepSeekV4LogitMode::LastTokenPerLane,
+                    )
+                    .unwrap();
+                let cold_first_logits = cold_out.logits.clone();
+                let mut cold_gen = vec![argmax(&cold_first_logits) as u32];
+                for _ in 0..4 {
+                    let next = model
+                        .decode_step(&mut cold_state, *cold_gen.last().unwrap())
+                        .unwrap();
+                    cold_gen.push(argmax(&next.logits) as u32);
+                }
+
+                // Build snapshot at exact `split` (`pos % 2 == 1` and `pos % 8 == 3`).
+                let mut snap_state = model.new_state(512).unwrap();
+                let _ = model
+                    .prefill(
+                        &mut snap_state,
+                        &full_toks[..split],
+                        32,
+                        DeepSeekV4LogitMode::LastTokenPerLane,
+                    )
+                    .unwrap();
+                assert_eq!(snap_state.seq_len(), split);
+                assert_eq!(snap_state.partial_candidate_block_fill(), 3);
+                let snap = Arc::new(model.capture_prefix_snapshot(&snap_state).unwrap());
+
+                // Build rival snapshot to force hot RAM eviction of `snap`!
+                let mut rival_state = model.new_state(512).unwrap();
+                let _ = model
+                    .prefill(
+                        &mut rival_state,
+                        &rival_132[..131],
+                        32,
+                        DeepSeekV4LogitMode::LastTokenPerLane,
+                    )
+                    .unwrap();
+                let rival_snap = Arc::new(model.capture_prefix_snapshot(&rival_state).unwrap());
+
+                let case_cold_dir = TempDir::new(&format!("cold-{label}"));
+                // Hot budget fits ONE snapshot (not both!) so inserting rival evicts `snap` from RAM!
+                let hot_budget = snap.payload_bytes().max(rival_snap.payload_bytes()) + 1024;
+                let pcfg = PrefixCacheConfig {
+                    page_size: 16,
+                    gdn_chunk: 1,
+                    hot_bytes: hot_budget as u64,
+                    ttl_ms: 60_000,
+                    admission_total_bytes: (hot_budget * 8) as u64,
+                    admission_session_bytes: (hot_budget * 4) as u64,
+                    salt: format!("parity-{label}"),
+                    cold_dir: Some(case_cold_dir.path.clone()),
+                    cold_disk_quota: Some(64 * 1024 * 1024),
+                };
+                let layout = deepseek_v4_layout_tag(model.config());
+                let weights_key = derive_deepseek_v4_weights_key(&paths.shard1_path, &[]);
+
+                let verify_restored = |stage: &str, restored_snap: &DeepSeekV4PrefixSnapshot| {
+                    let mut st = model.new_state(512).unwrap();
+                    model
+                        .restore_prefix_snapshot(&mut st, restored_snap)
+                        .unwrap();
+                    assert_eq!(st.seq_len(), split);
+                    assert_eq!(st.partial_candidate_block_fill(), 3);
+                    let out = model.decode_step(&mut st, full_toks[split]).unwrap();
+                    let cos = cosine_similarity(&cold_first_logits, &out.logits);
+                    assert!(
+                        cos >= 0.99999,
+                        "{label} {stage}: logit cosine similarity {cos} < 0.99999"
+                    );
+                    let mut gen = vec![argmax(&out.logits) as u32];
+                    for _ in 0..4 {
+                        let next = model.decode_step(&mut st, *gen.last().unwrap()).unwrap();
+                        gen.push(argmax(&next.logits) as u32);
+                    }
+                    assert_eq!(
+                        gen, cold_gen,
+                        "{label} {stage}: 100% greedy token parity failed"
+                    );
+                };
+
+                {
+                    let mut cache = DeepSeekV4PrefixCache::open(
+                        &pcfg,
+                        None,
+                        "deepseek41/6",
+                        &weights_key,
+                        &layout,
+                        hot_budget,
+                        512,
+                    )
+                    .unwrap();
+                    assert!(cache.insert(full_toks[..split].to_vec(), Arc::clone(&snap)));
+                    // Wait for ColdTier persistence.
+                    for _ in 0..500 {
+                        cache.poll_cold(cold_unix_ms());
+                        if cache.cold.as_ref().is_some_and(|s| {
+                            s.tier.counters().persisted >= 1 && s.tier.pending_entries() == 0
+                        }) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    assert!(
+                        cache.cold.as_ref().unwrap().tier.counters().persisted >= 1,
+                        "{label}: snapshot must persist to ColdTier"
+                    );
+
+                    // (b) RAM radix prefix replay.
+                    let (ram_depth, ram_snap) = cache.match_longest(full_toks).expect("RAM hit");
+                    assert_eq!(ram_depth, split);
+                    verify_restored("RAM replay", &ram_snap);
+
+                    // Evict `snap` from hot RAM by inserting rival!
+                    assert!(cache.insert(rival_132[..131].to_vec(), Arc::clone(&rival_snap)));
+                    assert_eq!(cache.entries.len(), 1);
+                    assert_eq!(cache.entries[0].tokens, &rival_132[..131]);
+
+                    // (c) Hot-evicted NVMe ColdTier restore!
+                    let (cold_depth, cold_snap) = cache
+                        .match_longest(full_toks)
+                        .expect("hot-evicted ColdTier restore must hit");
+                    assert_eq!(cold_depth, split);
+                    verify_restored("ColdTier restore", &cold_snap);
+                    // Drop `cache` to test clean `Drop` flush!
+                }
+
+                // (d) Simulated process restart recovery: fresh cache on same `cold_dir`.
+                let mut reopened = DeepSeekV4PrefixCache::open(
+                    &pcfg,
+                    None,
+                    "deepseek41/6",
+                    &weights_key,
+                    &layout,
+                    hot_budget,
+                    512,
+                )
+                .unwrap();
+                assert!(reopened.entries.is_empty());
+                // Non-blocking mode (`allow_blocking_cold_wait = false`) must recover the
+                // snapshot purely via async enqueue + non-blocking polls without ever
+                // falling back to the blocking wait path.
+                let mut nb_hit = None;
+                let mut attempts = 0usize;
+                for _ in 0..200 {
+                    attempts += 1;
+                    nb_hit = reopened.match_longest_with_cold_wait(full_toks, false);
+                    if nb_hit.is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let (restart_depth, restart_snap) = nb_hit.unwrap_or_else(|| {
+                    panic!(
+                        "non-blocking cold match must recover from ColdTier after {attempts} polls"
+                    )
+                });
+                assert_eq!(restart_depth, split);
+                verify_restored("process restart", &restart_snap);
+            }
+        }
+
+        // Part B: End-to-end `Engine::open` parity across cold -> RAM hit -> restart ColdTier hit.
+        let pcfg = PrefixCacheConfig {
+            page_size: 16,
+            gdn_chunk: 1,
+            hot_bytes: 16 * 1024 * 1024,
+            ttl_ms: 60_000,
+            admission_total_bytes: 64 * 1024 * 1024,
+            admission_session_bytes: 32 * 1024 * 1024,
+            salt: "e2e-restart".to_string(),
+            cold_dir: Some(cold_dir.path.clone()),
+            cold_disk_quota: Some(64 * 1024 * 1024),
+        };
+        let run_prompt = |eng: &Engine, prompt: &str| {
+            let mut req = GenerationRequest::from_prompt(prompt);
+            req.max_tokens = Some(5);
+            req.ignore_eos = true;
+            collect_stream(eng.submit(req).unwrap()).unwrap()
+        };
+
+        let (cold_text, cold_out) = {
+            let eng = Engine::open(
+                &model_dir.path,
+                base_greedy_config(2, Some(pcfg.clone()), Vec::new()),
+            )
+            .expect("open engine with cold tier");
+            let (t1, o1) = run_prompt(&eng, &prompt_131);
+            assert_eq!(o1.cached_tokens, 0);
+            assert_eq!(o1.cache_creation_tokens, 131);
+
+            let (t2, o2) = run_prompt(&eng, &prompt_131);
+            assert_eq!(o2.cached_tokens, 131);
+            assert_eq!(t2, t1, "RAM prefix replay must match cold prefill 100%");
+            eng.shutdown();
+            (t1, o1)
+        };
+        assert_eq!(cold_out.generated_tokens, 5);
+
+        // Restart fresh Engine against same `cold_dir`: must hit ColdTier at depth 131!
+        let eng2 = Engine::open(
+            &model_dir.path,
+            base_greedy_config(2, Some(pcfg), Vec::new()),
+        )
+        .expect("reopen engine after simulated restart");
+        let (restart_text, restart_out) = run_prompt(&eng2, &prompt_131);
+        assert_eq!(
+            restart_out.cached_tokens, 131,
+            "restarted Engine must adopt depth=131 (pos%2==1, pos%8==3) from ColdTier"
+        );
+        assert_eq!(
+            restart_text, cold_text,
+            "restarted Engine ColdTier restore must match cold prefill 100%"
+        );
+        eng2.shutdown();
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn deepseek_v4_flash_corrupt_crc_and_mismatched_namespace_fail_open() {
+        let model_dir = TempDir::new("failopen-model");
+        let cold_dir = TempDir::new("failopen-cold");
+        let _paths = build_synthetic_6l_fixture(&model_dir.path, None);
+        let prompt: String = (0..131).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+
+        let make_pcfg = |salt: &str| PrefixCacheConfig {
+            page_size: 16,
+            gdn_chunk: 1,
+            hot_bytes: 16 * 1024 * 1024,
+            ttl_ms: 60_000,
+            admission_total_bytes: 64 * 1024 * 1024,
+            admission_session_bytes: 32 * 1024 * 1024,
+            salt: salt.to_string(),
+            cold_dir: Some(cold_dir.path.clone()),
+            cold_disk_quota: Some(64 * 1024 * 1024),
+        };
+        let run_prompt = |eng: &Engine| {
+            let mut req = GenerationRequest::from_prompt(prompt.as_str());
+            req.max_tokens = Some(4);
+            req.ignore_eos = true;
+            collect_stream(eng.submit(req).unwrap()).unwrap()
+        };
+
+        // 1. Seed ColdTier cleanly.
+        let baseline_text = {
+            let eng = Engine::open(
+                &model_dir.path,
+                base_greedy_config(1, Some(make_pcfg("ns-v1")), Vec::new()),
+            )
+            .unwrap();
+            let (text, out) = run_prompt(&eng);
+            assert_eq!(out.cache_creation_tokens, 131);
+            eng.shutdown();
+            text
+        };
+
+        // 2. Mismatched `NamespaceDigest` (different salt) -> clean miss & exact cold prefill!
+        {
+            let eng = Engine::open(
+                &model_dir.path,
+                base_greedy_config(1, Some(make_pcfg("ns-v2-different")), Vec::new()),
+            )
+            .unwrap();
+            let (text, out) = run_prompt(&eng);
+            assert_eq!(
+                out.cached_tokens, 0,
+                "mismatched NamespaceDigest must never adopt another namespace's state"
+            );
+            assert_eq!(text, baseline_text);
+            eng.shutdown();
+        }
+
+        // 3. Corrupt `.dsv4c` immutable chunk CRC32C -> fails open cleanly to cold prefill!
+        let chunks = find_files_with_ext(&cold_dir.path, "dsv4c");
+        assert!(!chunks.is_empty(), "expected persisted .dsv4c chunk files");
+        for chunk in &chunks {
+            let mut raw = fs::read(chunk).unwrap();
+            let mid = raw.len() / 2;
+            raw[mid] ^= 0xff;
+            fs::write(chunk, &raw).unwrap();
+        }
+        {
+            let eng = Engine::open(
+                &model_dir.path,
+                base_greedy_config(1, Some(make_pcfg("ns-v1")), Vec::new()),
+            )
+            .unwrap();
+            let (text, out) = run_prompt(&eng);
+            assert_eq!(
+                out.cached_tokens, 0,
+                "corrupt .dsv4c chunk CRC32C must fail open as a clean miss"
+            );
+            assert_eq!(text, baseline_text);
+            eng.shutdown();
+        }
+
+        // 4. Corrupt `.pay` outer ColdTier CRC32C -> fails open cleanly to cold prefill!
+        let pays = find_files_with_ext(&cold_dir.path, "pay");
+        assert!(!pays.is_empty(), "expected persisted ColdTier .pay files");
+        for pay in &pays {
+            let mut raw = fs::read(pay).unwrap();
+            let mid = raw.len() / 2;
+            raw[mid] ^= 0xff;
+            fs::write(pay, &raw).unwrap();
+        }
+        {
+            let eng = Engine::open(
+                &model_dir.path,
+                base_greedy_config(1, Some(make_pcfg("ns-v1")), Vec::new()),
+            )
+            .unwrap();
+            let (text, out) = run_prompt(&eng);
+            assert_eq!(
+                out.cached_tokens, 0,
+                "corrupt ColdTier .pay CRC32C must fail open as a clean miss"
+            );
+            assert_eq!(text, baseline_text);
+            eng.shutdown();
+        }
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn deepseek_v4_flash_unified_uma_and_engram_clock_lru_pressure_shedding() {
+        let model_dir = TempDir::new("pressure");
+        let _paths = build_synthetic_6l_fixture(&model_dir.path, None);
+        let pressure = Arc::new(MockPressureSource::new(MemoryPressureLevel::Normal));
+
+        let pcfg = PrefixCacheConfig {
+            page_size: 16,
+            gdn_chunk: 1,
+            hot_bytes: 8 * 1024 * 1024,
+            ttl_ms: 60_000,
+            admission_total_bytes: 16 * 1024 * 1024,
+            admission_session_bytes: 8 * 1024 * 1024,
+            salt: "pressure-test".to_string(),
+            cold_dir: None,
+            cold_disk_quota: None,
+        };
+        let cfg = base_greedy_config(2, Some(pcfg), Vec::new());
+
+        let mut resident = load_deepseek_v4_flash_resident(
+            &model_dir.path,
+            &cfg,
+            None,
+            Arc::clone(&pressure) as Arc<dyn MemoryPressureSource>,
+            EngineOpenOptions::default(),
+        )
+        .expect("load resident with mock pressure");
+        // Lower rearm cooldown for deterministic test transitions.
+        resident.memory_guard =
+            MemoryGuard::new(Arc::clone(&pressure) as Arc<dyn MemoryPressureSource>)
+                .with_rearm_interval(Duration::from_millis(1))
+                .with_warn_rearm_interval(Duration::from_millis(1));
+
+        // Populate BOTH hot RAM prefix cache (2 divergent prompts) AND host `IQ4_NL` Engram Clock-LRU!
+        let run_resident_job = |res: &mut DeepSeekV4FlashResident, prompt: &str| {
+            let mut req = GenerationRequest::from_prompt(prompt);
+            req.max_tokens = Some(2);
+            req.ignore_eos = true;
+            let cancel = crate::stream::Cancel::new();
+            let events = Arc::new(crate::stream::EventQueue::new(64, cancel.clone()));
+            let stream = Stream::new(Arc::clone(&events), cancel.clone());
+            res.run(Job {
+                request: req,
+                events,
+                cancel,
+            });
+            collect_stream(stream).expect("resident job must succeed")
+        };
+
+        let p1: String = (0..64).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+        let p2: String = (0..64).map(|i| (b'A' + (i % 26) as u8) as char).collect();
+        let _ = run_resident_job(&mut resident, &p1);
+        let _ = run_resident_job(&mut resident, &p2);
+
+        let prefix_before = resident
+            .prefix_cache
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .live_bytes();
+        let engram_before = resident.current_engram_resident_bytes();
+        assert!(prefix_before > 0, "hot prefix cache must be populated");
+        assert!(
+            engram_before > 0,
+            "IQ4_NL Engram Clock-LRU must be populated"
+        );
+
+        // Force `Warn` shed directly via `shed_under_pressure` / `on_memory_pressure`:
+        // Note `hot_bytes` is much larger than our tiny 6L snapshot, so tighten
+        // `hot_budget_bytes` to match actual populated bytes so `warn_floor_held`
+        // does not skip the Warn edge!
+        {
+            let mut cache = resident.prefix_cache.as_ref().unwrap().lock().unwrap();
+            cache.hot_budget_bytes = prefix_before;
+        }
+        resident.engram_budget_bytes = engram_before;
+
+        pressure.set(MemoryPressureLevel::Warn);
+        resident.on_memory_pressure();
+
+        let prefix_after_warn = resident
+            .prefix_cache
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .live_bytes();
+        let engram_after_warn = resident.current_engram_resident_bytes();
+        assert!(
+            prefix_after_warn < prefix_before,
+            "Warn must trim hot prefix cache ({prefix_after_warn} < {prefix_before})"
+        );
+        assert!(
+            engram_after_warn < engram_before,
+            "Warn must shrink IQ4_NL Engram Clock-LRU ({engram_after_warn} < {engram_before})"
+        );
+
+        // Escalate to `Critical`: BOTH caches must shed completely to 0, while
+        // preserving `IQ4_NL` Engram Clock-LRU capacity for future refill!
+        pressure.set(MemoryPressureLevel::Critical);
+        resident.on_memory_pressure();
+
+        let prefix_after_crit = resident
+            .prefix_cache
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .live_bytes();
+        let engram_after_crit = resident.current_engram_resident_bytes();
+        let engram_stats_after_crit = resident
+            .model
+            .engram_cache_stats()
+            .expect("engram stats after Critical");
+        assert_eq!(prefix_after_crit, 0, "Critical must clear hot prefix cache");
+        assert_eq!(
+            engram_after_crit, 0,
+            "Critical must clear IQ4_NL Engram Clock-LRU"
+        );
+        assert_eq!(engram_stats_after_crit.len, 0);
+        assert!(
+            engram_stats_after_crit.capacity > 0,
+            "Critical shed must preserve IQ4_NL Engram Clock-LRU capacity for recovery"
+        );
+        let hits_at_crit = engram_stats_after_crit.hits;
+
+        // Return to `Normal` and issue new tokens: the Engram Clock-LRU must
+        // refill cleanly and record fresh cache hits (`len > 0`, `hits > 0`).
+        pressure.set(MemoryPressureLevel::Normal);
+        resident.on_memory_pressure();
+        let _ = run_resident_job(&mut resident, &p1);
+        let p1_followup = format!("{p1}xyz");
+        let _ = run_resident_job(&mut resident, &p1_followup);
+
+        let engram_stats_refilled = resident
+            .model
+            .engram_cache_stats()
+            .expect("engram stats after recovery");
+        assert!(
+            engram_stats_refilled.len > 0,
+            "Engram Clock-LRU must refill after returning from Critical to Normal"
+        );
+        assert!(
+            engram_stats_refilled.hits > hits_at_crit && engram_stats_refilled.hits > 0,
+            "Engram Clock-LRU must record new cache hits after recovery (before={hits_at_crit}, after={})",
+            engram_stats_refilled.hits
+        );
+
+        // Also verify `Engine::open_with_pressure_source` refuses submissions under Critical.
+        let pressure2 = Arc::new(MockPressureSource::new(MemoryPressureLevel::Normal));
+        let eng = Engine::open_with_pressure_source(
+            &model_dir.path,
+            base_greedy_config(1, None, Vec::new()),
+            Arc::clone(&pressure2) as Arc<dyn MemoryPressureSource>,
+        )
+        .unwrap();
+        pressure2.set(MemoryPressureLevel::Critical);
+        assert!(matches!(
+            eng.submit(GenerationRequest::from_user("blocked")),
+            Err(EngineError::Overloaded(_))
+        ));
+        eng.shutdown();
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn thinking_budget_zero_immediate_inject_pushes_sampler_history_once() {
+        let model_dir = TempDir::new("thinking-budget-zero-history");
+        let _paths = build_synthetic_6l_fixture(&model_dir.path, None);
+        let cfg = base_greedy_config(1, None, Vec::new());
+        let pressure = Arc::new(MockPressureSource::new(MemoryPressureLevel::Normal));
+        let mut resident = load_deepseek_v4_flash_resident(
+            &model_dir.path,
+            &cfg,
+            None,
+            pressure as Arc<dyn MemoryPressureSource>,
+            EngineOpenOptions::default(),
+        )
+        .expect("open synthetic DeepSeekV4FlashResident");
+        let boundary = resident
+            .thinking_boundary
+            .as_ref()
+            .expect("synthetic fixture must have thinking boundary");
+        let close_toks = ThinkingBudgetState::new(boundary.clone(), 0, true).take_pending_close();
+        assert!(!close_toks.is_empty());
+
+        let mut req = GenerationRequest::from_user("hello");
+        req.thinking_budget = Some(0);
+        req.max_tokens = Some(close_toks.len() as u32);
+        req.ignore_eos = true;
+        req.sampling.suffix_repetition_length = Some(SUFFIX_REPETITION_ALL);
+        let rendered_prompt = render_deepseek_v4_prompt(
+            &resident.model,
+            &req,
+            req.validate_for_deepseek_v4_flash().unwrap(),
+        )
+        .unwrap();
+        let cancel = crate::stream::Cancel::new();
+        let events = Arc::new(crate::stream::EventQueue::new(64, cancel.clone()));
+        let stream = Stream::new(Arc::clone(&events), cancel.clone());
+        resident.run(Job {
+            request: req,
+            events,
+            cancel,
+        });
+        let (_text, outcome) = collect_stream(stream).expect("thinking_budget=0 job must succeed");
+        assert_eq!(outcome.generated_tokens, close_toks.len());
+
+        let sampler = resident
+            .free_samplers
+            .last()
+            .expect("recycled sampler must remain in pool");
+        for &tok in &close_toks {
+            let prompt_hits = rendered_prompt.tokens.iter().filter(|&&t| t == tok).count() as u32;
+            let inject_hits = close_toks.iter().filter(|&&t| t == tok).count() as u32;
+            let expected = prompt_hits + inject_hits;
+            let count = sampler.counts[tok as usize];
+            assert_eq!(
+                count, expected,
+                "immediate_inject close token {tok} must be pushed to sampler history once per occurrence (expected {expected}, got {count})"
+            );
+        }
+    }
+}

@@ -35,12 +35,26 @@ pub const ENGRAM_ROW_DIM: usize = 96;
 /// Default maximum N-gram order (`3` => bigram + trigram).
 pub const DEFAULT_ENGRAM_NGRAM_SIZE: usize = 3;
 
+/// Maximum supported N-gram order (`4` => bigram + trigram + 4-gram).
+pub const MAX_ENGRAM_NGRAM_SIZE: usize = 4;
+
 /// Default head count per N-gram order (`8` bigram + `8` trigram = `16` heads).
 pub const DEFAULT_ENGRAM_HEADS_PER_NGRAM: usize = 8;
 
 /// Default total Engram heads per module (`16`).
 pub const DEFAULT_ENGRAM_HEADS: usize =
     (DEFAULT_ENGRAM_NGRAM_SIZE - 1) * DEFAULT_ENGRAM_HEADS_PER_NGRAM;
+
+/// Elements per GGML `IQ4_NL` quantization block (`QK4_NL`).
+pub const IQ4_NL_BLOCK_VALUES: usize = 32;
+
+/// Encoded byte size per GGML `IQ4_NL` block (`2 B` FP16 scale + `16 B` packed 4-bit nibbles).
+pub const IQ4_NL_BLOCK_BYTES: usize = 18;
+
+/// MIT-derived GGML non-linear 4-bit lookup table (`kvalues_iq4nl`).
+pub const KVALUES_IQ4_NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
 
 /// Errors produced by Engram hashing, caching, and CPU apply helpers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +77,14 @@ pub enum EngramError {
         index: usize,
         len: usize,
     },
+    /// Requested table row exceeded table height.
+    RowOutOfBounds {
+        table_index: usize,
+        row: u64,
+        num_rows: u64,
+    },
+    /// Backing raw-row source I/O failure.
+    Io { reason: String },
     /// Tree parent index was not `< 0` or strictly `< node`.
     InvalidTreeParent { node: usize, parent: i32 },
     /// Underlying RMSNorm error.
@@ -91,6 +113,15 @@ impl fmt::Display for EngramError {
                     "Engram {field} index {index} out of bounds 0..{len}"
                 )
             }
+            Self::RowOutOfBounds {
+                table_index,
+                row,
+                num_rows,
+            } => write!(
+                formatter,
+                "Engram row {row} out of bounds 0..{num_rows} for table {table_index}"
+            ),
+            Self::Io { reason } => write!(formatter, "Engram raw source I/O error: {reason}"),
             Self::InvalidTreeParent { node, parent } => write!(
                 formatter,
                 "Engram tree node {node} has invalid parent index {parent} (expected < 0 or < {node})"
@@ -708,6 +739,496 @@ pub fn mask_engram_valid_token_id(
     Ok(())
 }
 
+/// Controls how dead or out-of-range history positions affect longer N-gram shifts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EngramHistoryPolicy {
+    /// Each shift `s` independently substitutes `pad_cid` when dead (legacy `hy4_flash` 3-gram behavior).
+    Independent,
+    /// Once shift `s` is dead/missing, every longer shift `> s` is also blocked to `pad_cid`
+    /// (matches `deepseek41.cpp` `engram_hash`).
+    #[default]
+    CascadeBlocked,
+}
+
+fn validate_ngram_size(ngram_size: usize) -> Result<(), EngramError> {
+    if !(2..=MAX_ENGRAM_NGRAM_SIZE).contains(&ngram_size) {
+        return Err(EngramError::InvalidParameter("ngram_size must be in 2..=4"));
+    }
+    Ok(())
+}
+
+fn validate_head_primes_and_offsets(
+    head_primes: &[u64],
+    head_offsets: &[u64],
+    expected_heads: usize,
+) -> Result<(), EngramError> {
+    if head_primes.len() != expected_heads {
+        return Err(EngramError::ShapeMismatch {
+            field: "head_primes",
+            expected: expected_heads,
+            actual: head_primes.len(),
+        });
+    }
+    if head_offsets.len() != expected_heads {
+        return Err(EngramError::ShapeMismatch {
+            field: "head_offsets",
+            expected: expected_heads,
+            actual: head_offsets.len(),
+        });
+    }
+    for (&p, &off) in head_primes.iter().zip(head_offsets.iter()) {
+        if p == 0 {
+            return Err(EngramError::InvalidParameter("head prime must be non-zero"));
+        }
+        off.checked_add(p).ok_or(EngramError::SizeOverflow)?;
+    }
+    Ok(())
+}
+
+fn build_sequential_head_offsets(
+    head_primes: &[u64],
+    base_offset: u64,
+) -> Result<Vec<u64>, EngramError> {
+    let mut head_offsets = Vec::with_capacity(head_primes.len());
+    let mut cursor = base_offset;
+    for &p in head_primes {
+        if p == 0 {
+            return Err(EngramError::InvalidParameter("head prime must be non-zero"));
+        }
+        head_offsets.push(cursor);
+        cursor = cursor.checked_add(p).ok_or(EngramError::SizeOverflow)?;
+    }
+    Ok(head_offsets)
+}
+
+/// Generalized per-module Engram hash parameters supporting `2..=4`-gram orders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngramNgramModuleSpec {
+    /// Maximum N-gram order for this module (`2`, `3`, or `4`).
+    pub ngram_size: usize,
+    /// Rolling-XOR multipliers (`multipliers[..ngram_size]` are active).
+    pub multipliers: [u64; MAX_ENGRAM_NGRAM_SIZE],
+    /// Modulo primes for each head (`(ngram_size - 1) * heads_per_ngram`).
+    pub head_primes: Vec<u64>,
+    /// Row offsets added after `% head_primes[h]`.
+    pub head_offsets: Vec<u64>,
+}
+
+impl EngramNgramModuleSpec {
+    /// Construct a generalized module spec from explicit `multipliers`, `head_primes`, and `head_offsets`.
+    pub fn new(
+        ngram_size: usize,
+        multipliers: &[u64],
+        head_primes: Vec<u64>,
+        head_offsets: Vec<u64>,
+    ) -> Result<Self, EngramError> {
+        validate_ngram_size(ngram_size)?;
+        if multipliers.len() != ngram_size {
+            return Err(EngramError::ShapeMismatch {
+                field: "multipliers",
+                expected: ngram_size,
+                actual: multipliers.len(),
+            });
+        }
+        let orders = ngram_size - 1;
+        if head_primes.is_empty() || !head_primes.len().is_multiple_of(orders) {
+            return Err(EngramError::InvalidParameter(
+                "head_primes must be non-empty and divisible by (ngram_size - 1)",
+            ));
+        }
+        validate_head_primes_and_offsets(&head_primes, &head_offsets, head_primes.len())?;
+        let mut packed = [0u64; MAX_ENGRAM_NGRAM_SIZE];
+        packed[..ngram_size].copy_from_slice(multipliers);
+        Ok(Self {
+            ngram_size,
+            multipliers: packed,
+            head_primes,
+            head_offsets,
+        })
+    }
+
+    /// Construct a generalized module spec by deriving its deterministic PRNG multipliers
+    /// and accumulating `head_offsets` sequentially starting at `base_offset`.
+    pub fn from_head_primes(
+        engram_seed: u64,
+        layer_id_1based: u64,
+        compressed_vocab_size: usize,
+        ngram_size: usize,
+        head_primes: Vec<u64>,
+        base_offset: u64,
+    ) -> Result<Self, EngramError> {
+        validate_ngram_size(ngram_size)?;
+        let orders = ngram_size - 1;
+        if head_primes.is_empty() || !head_primes.len().is_multiple_of(orders) {
+            return Err(EngramError::InvalidParameter(
+                "head_primes must be non-empty and divisible by (ngram_size - 1)",
+            ));
+        }
+        let head_offsets = build_sequential_head_offsets(&head_primes, base_offset)?;
+        let mults = derive_engram_multipliers(
+            engram_seed,
+            layer_id_1based,
+            compressed_vocab_size,
+            ngram_size,
+        )?;
+        Self::new(ngram_size, &mults, head_primes, head_offsets)
+    }
+
+    /// Promote a legacy 3-gram [`EngramModuleSpec`] into a generalized module spec.
+    pub fn from_module_spec(spec: &EngramModuleSpec) -> Self {
+        let mut multipliers = [0u64; MAX_ENGRAM_NGRAM_SIZE];
+        multipliers[..DEFAULT_ENGRAM_NGRAM_SIZE].copy_from_slice(&spec.multipliers);
+        Self {
+            ngram_size: DEFAULT_ENGRAM_NGRAM_SIZE,
+            multipliers,
+            head_primes: spec.head_primes.clone(),
+            head_offsets: spec.head_offsets.clone(),
+        }
+    }
+
+    /// Active rolling-XOR multipliers (`len == self.ngram_size`).
+    pub fn active_multipliers(&self) -> &[u64] {
+        &self.multipliers[..self.ngram_size]
+    }
+
+    /// Total rows spanned by this module (`sum(head_primes)`).
+    pub fn total_rows(&self) -> Result<u64, EngramError> {
+        self.head_primes
+            .iter()
+            .try_fold(0u64, |acc, &p| acc.checked_add(p))
+            .ok_or(EngramError::SizeOverflow)
+    }
+
+    /// Validate N-gram order, prime counts, and offset bounds.
+    pub fn validate(
+        &self,
+        expected_ngram_size: usize,
+        expected_heads: usize,
+    ) -> Result<(), EngramError> {
+        validate_ngram_size(self.ngram_size)?;
+        if self.ngram_size != expected_ngram_size {
+            return Err(EngramError::InvalidParameter(
+                "module ngram_size disagrees with hasher ngram_size",
+            ));
+        }
+        validate_head_primes_and_offsets(&self.head_primes, &self.head_offsets, expected_heads)
+    }
+}
+
+/// Generalized deterministic N-gram Engram hasher supporting `2..=4`-gram orders
+/// (3-token history and up to 4 rolling-XOR multipliers), configurable token-compression
+/// mapping, per-head prime moduli, and speculative tree verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngramNgramHasher {
+    token_map: Vec<i32>,
+    pad_token_id: i32,
+    pad_cid: u64,
+    ngram_size: usize,
+    heads_per_ngram: usize,
+    history_policy: EngramHistoryPolicy,
+    modules: Vec<EngramNgramModuleSpec>,
+}
+
+impl EngramNgramHasher {
+    /// Construct a validated generalized Engram hasher with [`EngramHistoryPolicy::CascadeBlocked`].
+    pub fn new(
+        token_map: Vec<i32>,
+        pad_token_id: i32,
+        ngram_size: usize,
+        heads_per_ngram: usize,
+        modules: Vec<EngramNgramModuleSpec>,
+    ) -> Result<Self, EngramError> {
+        validate_ngram_size(ngram_size)?;
+        if token_map.is_empty() {
+            return Err(EngramError::ZeroDimension("token_map"));
+        }
+        if heads_per_ngram == 0 {
+            return Err(EngramError::ZeroDimension("heads_per_ngram"));
+        }
+        if modules.is_empty() {
+            return Err(EngramError::ZeroDimension("modules"));
+        }
+        let pad_idx = usize::try_from(pad_token_id).map_err(|_| {
+            EngramError::InvalidParameter("pad_token_id must be non-negative and within token_map")
+        })?;
+        let pad_raw = *token_map
+            .get(pad_idx)
+            .ok_or(EngramError::IndexOutOfBounds {
+                field: "pad_token_id",
+                index: pad_idx,
+                len: token_map.len(),
+            })?;
+        if pad_raw < 0 {
+            return Err(EngramError::InvalidParameter(
+                "token_map[pad_token_id] must be non-negative",
+            ));
+        }
+        let num_heads = (ngram_size - 1)
+            .checked_mul(heads_per_ngram)
+            .ok_or(EngramError::SizeOverflow)?;
+        for spec in &modules {
+            spec.validate(ngram_size, num_heads)?;
+        }
+        Ok(Self {
+            token_map,
+            pad_token_id,
+            pad_cid: pad_raw as u64,
+            ngram_size,
+            heads_per_ngram,
+            history_policy: EngramHistoryPolicy::CascadeBlocked,
+            modules,
+        })
+    }
+
+    /// Select how dead or out-of-range historical tokens propagate across longer shifts.
+    pub const fn with_history_policy(mut self, policy: EngramHistoryPolicy) -> Self {
+        self.history_policy = policy;
+        self
+    }
+
+    /// Compressed pad token ID (`token_map[pad_token_id]`).
+    pub const fn pad_cid(&self) -> u64 {
+        self.pad_cid
+    }
+
+    /// Raw `pad_token_id`.
+    pub const fn pad_token_id(&self) -> i32 {
+        self.pad_token_id
+    }
+
+    /// Maximum N-gram order (`2`, `3`, or `4`).
+    pub const fn ngram_size(&self) -> usize {
+        self.ngram_size
+    }
+
+    /// Number of prior history tokens required (`ngram_size - 1`, up to `3`).
+    pub const fn history_len(&self) -> usize {
+        self.ngram_size - 1
+    }
+
+    /// Heads per N-gram order.
+    pub const fn heads_per_ngram(&self) -> usize {
+        self.heads_per_ngram
+    }
+
+    /// Total heads per module (`(ngram_size - 1) * heads_per_ngram`).
+    pub const fn num_heads(&self) -> usize {
+        (self.ngram_size - 1) * self.heads_per_ngram
+    }
+
+    /// History dead-token propagation policy.
+    pub const fn history_policy(&self) -> EngramHistoryPolicy {
+        self.history_policy
+    }
+
+    /// Number of Engram modules.
+    pub fn module_count(&self) -> usize {
+        self.modules.len()
+    }
+
+    /// Borrow a module's hash specification.
+    pub fn module_spec(&self, module_idx: usize) -> Option<&EngramNgramModuleSpec> {
+        self.modules.get(module_idx)
+    }
+
+    /// Map a raw token ID through `token_map`, returning `None` for out-of-range
+    /// or negative (dead) entries.
+    #[inline]
+    pub fn map_token(&self, token_id: i32) -> Option<u64> {
+        let idx = usize::try_from(token_id).ok()?;
+        let cid = *self.token_map.get(idx)?;
+        (cid >= 0).then_some(cid as u64)
+    }
+
+    #[inline]
+    fn write_ngram_heads(
+        &self,
+        spec: &EngramNgramModuleSpec,
+        cids: &[Option<u64>; MAX_ENGRAM_NGRAM_SIZE],
+        row_ids: &mut [u64],
+        valid: &mut [u8],
+    ) {
+        let dead = cids[0].is_none();
+        let mut blocked = dead;
+        let mut toks = [self.pad_cid; MAX_ENGRAM_NGRAM_SIZE];
+        toks[0] = if dead {
+            self.pad_cid
+        } else {
+            cids[0].unwrap_or(self.pad_cid)
+        };
+        for (tok_slot, &c) in toks[..self.ngram_size]
+            .iter_mut()
+            .zip(cids[..self.ngram_size].iter())
+            .skip(1)
+        {
+            match self.history_policy {
+                EngramHistoryPolicy::CascadeBlocked => {
+                    blocked = blocked || c.is_none();
+                    *tok_slot = if blocked {
+                        self.pad_cid
+                    } else {
+                        c.unwrap_or(self.pad_cid)
+                    };
+                }
+                EngramHistoryPolicy::Independent => {
+                    *tok_slot = c.unwrap_or(self.pad_cid);
+                }
+            }
+        }
+
+        let mut rolling = toks[0].wrapping_mul(spec.multipliers[0]);
+        for (o_idx, (&tok, &mult)) in toks[1..self.ngram_size]
+            .iter()
+            .zip(spec.multipliers[1..self.ngram_size].iter())
+            .enumerate()
+        {
+            rolling ^= tok.wrapping_mul(mult);
+            let base_col = o_idx * self.heads_per_ngram;
+            for (dst, (&prime, &offset)) in row_ids[base_col..base_col + self.heads_per_ngram]
+                .iter_mut()
+                .zip(
+                    spec.head_primes[base_col..base_col + self.heads_per_ngram]
+                        .iter()
+                        .zip(spec.head_offsets[base_col..base_col + self.heads_per_ngram].iter()),
+                )
+            {
+                *dst = (rolling % prime).wrapping_add(offset);
+            }
+        }
+        valid.fill(u8::from(!dead));
+    }
+
+    /// Hash `tokens[start..end]` for `module_idx`, reading up to `ngram_size - 1` prior tokens.
+    pub fn hash_tokens(
+        &self,
+        module_idx: usize,
+        tokens: &[i32],
+        start: usize,
+        end: usize,
+        row_ids_out: &mut [u64],
+        valid_out: &mut [u8],
+    ) -> Result<(), EngramError> {
+        let spec = self
+            .modules
+            .get(module_idx)
+            .ok_or(EngramError::IndexOutOfBounds {
+                field: "module_idx",
+                index: module_idx,
+                len: self.modules.len(),
+            })?;
+        if start > end || end > tokens.len() {
+            return Err(EngramError::IndexOutOfBounds {
+                field: "token_range",
+                index: end,
+                len: tokens.len(),
+            });
+        }
+        let count = end - start;
+        let num_heads = self.num_heads();
+        let expected = count
+            .checked_mul(num_heads)
+            .ok_or(EngramError::SizeOverflow)?;
+        check_len("row_ids_out", expected, row_ids_out.len())?;
+        check_len("valid_out", expected, valid_out.len())?;
+
+        for (local_idx, pos) in (start..end).enumerate() {
+            let mut cids = [None; MAX_ENGRAM_NGRAM_SIZE];
+            cids[0] = self.map_token(tokens[pos]);
+            for (s, slot) in cids.iter_mut().enumerate().take(self.ngram_size).skip(1) {
+                *slot = pos.checked_sub(s).and_then(|j| self.map_token(tokens[j]));
+            }
+            let base = local_idx * num_heads;
+            self.write_ngram_heads(
+                spec,
+                &cids,
+                &mut row_ids_out[base..base + num_heads],
+                &mut valid_out[base..base + num_heads],
+            );
+        }
+        Ok(())
+    }
+
+    /// Tree-aware N-gram hashing up to `max_ngram <= 4` rooted at `prefix_len` inside `prefix_tokens`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hash_tree(
+        &self,
+        module_idx: usize,
+        prefix_tokens: &[i32],
+        prefix_len: usize,
+        tree_tokens: &[i32],
+        tree_parents: &[i32],
+        row_ids_out: &mut [u64],
+        valid_out: &mut [u8],
+    ) -> Result<(), EngramError> {
+        let spec = self
+            .modules
+            .get(module_idx)
+            .ok_or(EngramError::IndexOutOfBounds {
+                field: "module_idx",
+                index: module_idx,
+                len: self.modules.len(),
+            })?;
+        if prefix_len > prefix_tokens.len() {
+            return Err(EngramError::IndexOutOfBounds {
+                field: "prefix_len",
+                index: prefix_len,
+                len: prefix_tokens.len(),
+            });
+        }
+        let count = tree_tokens.len();
+        check_len("tree_parents", count, tree_parents.len())?;
+        let num_heads = self.num_heads();
+        let expected = count
+            .checked_mul(num_heads)
+            .ok_or(EngramError::SizeOverflow)?;
+        check_len("row_ids_out", expected, row_ids_out.len())?;
+        check_len("valid_out", expected, valid_out.len())?;
+
+        for (node, &parent) in tree_parents.iter().enumerate() {
+            if parent >= 0 && (parent as usize) >= node {
+                return Err(EngramError::InvalidTreeParent { node, parent });
+            }
+        }
+
+        let prefix_cid = |offset_back: usize| -> Option<u64> {
+            prefix_len
+                .checked_sub(offset_back)
+                .and_then(|pos| self.map_token(prefix_tokens[pos]))
+        };
+
+        for i in 0..count {
+            let mut cids = [None; MAX_ENGRAM_NGRAM_SIZE];
+            cids[0] = self.map_token(tree_tokens[i]);
+            let mut cur_node = i as i32;
+            let mut prefix_back = 0usize;
+            for cid_slot in cids.iter_mut().take(self.ngram_size).skip(1) {
+                if cur_node >= 0 {
+                    let parent = tree_parents[cur_node as usize];
+                    if parent >= 0 {
+                        *cid_slot = self.map_token(tree_tokens[parent as usize]);
+                        cur_node = parent;
+                    } else {
+                        cur_node = -1;
+                        prefix_back = 1;
+                        *cid_slot = prefix_cid(1);
+                    }
+                } else {
+                    prefix_back += 1;
+                    *cid_slot = prefix_cid(prefix_back);
+                }
+            }
+            let base = i * num_heads;
+            self.write_ngram_heads(
+                spec,
+                &cids,
+                &mut row_ids_out[base..base + num_heads],
+                &mut valid_out[base..base + num_heads],
+            );
+        }
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 3. Bounded Host-RAM Clock LRU Cache for `(module, row_id) -> [u16; 96]`
 // ---------------------------------------------------------------------------
@@ -908,6 +1429,399 @@ impl EngramClockCache {
         self.misses = 0;
         self.evictions = 0;
     }
+}
+
+/// Abstract row-level reader for external Engram embedding tables storing
+/// arbitrary fixed-width raw byte rows (such as `144 B` `IQ4_NL` `dim = 256`
+/// alongside `192 B` BF16 `dim = 96`).
+pub trait RawEngramRowSource: Send + Sync {
+    /// Number of declared Engram tables.
+    fn table_count(&self) -> usize;
+
+    /// Transformer layer ID bound to `table_index`.
+    fn table_layer(&self, table_index: usize) -> Result<usize, EngramError>;
+
+    /// Embedding vector width (`dim`, e.g. `96` or `256`) for `table_index`.
+    fn table_dim(&self, table_index: usize) -> Result<usize, EngramError>;
+
+    /// Total row count in `table_index`.
+    fn table_rows(&self, table_index: usize) -> Result<u64, EngramError>;
+
+    /// Encoded byte width per row (`144` bytes for `IQ4_NL` `dim = 256`,
+    /// `192` bytes for BF16 `dim = 96`).
+    fn row_bytes(&self, table_index: usize) -> Result<usize, EngramError>;
+
+    /// Read one row into `dst` (which must have length `row_bytes(table_index)`).
+    fn read_row_raw(&self, table_index: usize, row: u64, dst: &mut [u8])
+        -> Result<(), EngramError>;
+}
+
+/// Conservative per-slot host-RAM footprint for a fixed-width raw-byte row cache.
+pub const fn raw_engram_cache_slot_bytes(row_bytes: usize) -> usize {
+    row_bytes + size_of::<Option<EngramRowKey>>() + size_of::<bool>() + 32
+}
+
+/// Bounded host-RAM Clock (second-chance) LRU cache storing arbitrary fixed-width
+/// raw byte rows (`row_bytes`, e.g. `144 B` `IQ4_NL` rows) with `O(1)` lookup
+/// and dynamic memory-pressure trimming.
+#[derive(Debug, Clone)]
+pub struct RawEngramClockCache {
+    capacity: usize,
+    row_bytes: usize,
+    keys: Vec<Option<EngramRowKey>>,
+    referenced: Vec<bool>,
+    data: Vec<u8>,
+    index: HashMap<EngramRowKey, usize>,
+    free_slots: Vec<usize>,
+    next_fresh_slot: usize,
+    hand: usize,
+    len: usize,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+impl RawEngramClockCache {
+    /// Allocate a Clock LRU cache holding at most `capacity` rows of `row_bytes` each.
+    ///
+    /// `capacity == 0` disables caching cleanly (`row_bytes` must still be non-zero).
+    pub fn new(capacity: usize, row_bytes: usize) -> Result<Self, EngramError> {
+        if row_bytes == 0 {
+            return Err(EngramError::ZeroDimension("row_bytes"));
+        }
+        let data_len = capacity
+            .checked_mul(row_bytes)
+            .ok_or(EngramError::SizeOverflow)?;
+        Ok(Self {
+            capacity,
+            row_bytes,
+            keys: vec![None; capacity],
+            referenced: vec![false; capacity],
+            data: vec![0u8; data_len],
+            index: HashMap::with_capacity(capacity),
+            free_slots: Vec::new(),
+            next_fresh_slot: 0,
+            hand: 0,
+            len: 0,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        })
+    }
+
+    /// Allocate a Clock LRU cache sized to stay within `max_bytes` of host RAM.
+    pub fn with_byte_budget(max_bytes: usize, row_bytes: usize) -> Result<Self, EngramError> {
+        if row_bytes == 0 {
+            return Err(EngramError::ZeroDimension("row_bytes"));
+        }
+        let slot_b = raw_engram_cache_slot_bytes(row_bytes);
+        Self::new(max_bytes / slot_b, row_bytes)
+    }
+
+    /// Maximum cached rows.
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Encoded byte width of each cached row.
+    pub const fn row_bytes(&self) -> usize {
+        self.row_bytes
+    }
+
+    /// Conservative per-slot host-RAM footprint in bytes.
+    pub const fn slot_bytes(&self) -> usize {
+        raw_engram_cache_slot_bytes(self.row_bytes)
+    }
+
+    /// Currently resident cached rows (`<= capacity`).
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether no rows are cached.
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Estimated host-RAM budget in bytes for the configured capacity.
+    pub const fn estimated_bytes(&self) -> usize {
+        self.capacity.saturating_mul(self.slot_bytes())
+    }
+
+    /// Total raw payload bytes currently resident (`len * row_bytes`).
+    pub const fn resident_payload_bytes(&self) -> usize {
+        self.len.saturating_mul(self.row_bytes)
+    }
+
+    #[inline]
+    fn slot_range(&self, slot: usize) -> std::ops::Range<usize> {
+        let start = slot * self.row_bytes;
+        start..start + self.row_bytes
+    }
+
+    /// Look up `key`, marking its Clock reference bit and updating hit/miss stats.
+    pub fn get(&mut self, key: EngramRowKey) -> Option<&[u8]> {
+        if let Some(&slot) = self.index.get(&key) {
+            self.referenced[slot] = true;
+            self.hits = self.hits.saturating_add(1);
+            let range = self.slot_range(slot);
+            Some(&self.data[range])
+        } else {
+            self.misses = self.misses.saturating_add(1);
+            None
+        }
+    }
+
+    /// Look up `key`, copying its raw row into `dst` on a cache hit.
+    pub fn get_into(&mut self, key: EngramRowKey, dst: &mut [u8]) -> Result<bool, EngramError> {
+        check_len("dst", self.row_bytes, dst.len())?;
+        if let Some(row) = self.get(key) {
+            dst.copy_from_slice(row);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Inspect `key` without modifying reference bits or hit/miss statistics.
+    pub fn peek(&self, key: EngramRowKey) -> Option<&[u8]> {
+        let &slot = self.index.get(&key)?;
+        Some(&self.data[self.slot_range(slot)])
+    }
+
+    fn evict_one_clock(&mut self) -> Option<(usize, EngramRowKey)> {
+        if self.len == 0 || self.capacity == 0 {
+            return None;
+        }
+        loop {
+            let slot = self.hand;
+            self.hand += 1;
+            if self.hand == self.capacity {
+                self.hand = 0;
+            }
+            if self.keys[slot].is_none() {
+                continue;
+            }
+            if self.referenced[slot] {
+                self.referenced[slot] = false;
+                continue;
+            }
+            let old_key = self.keys[slot].take()?;
+            self.index.remove(&old_key);
+            self.len -= 1;
+            self.evictions = self.evictions.saturating_add(1);
+            return Some((slot, old_key));
+        }
+    }
+
+    /// Insert or refresh `(key, row)` under bounded Clock eviction.
+    ///
+    /// Returns the evicted key if an existing entry was replaced.
+    pub fn insert(
+        &mut self,
+        key: EngramRowKey,
+        row: &[u8],
+    ) -> Result<Option<EngramRowKey>, EngramError> {
+        check_len("row", self.row_bytes, row.len())?;
+        if self.capacity == 0 {
+            return Ok(None);
+        }
+        if let Some(&slot) = self.index.get(&key) {
+            let range = self.slot_range(slot);
+            self.data[range].copy_from_slice(row);
+            self.referenced[slot] = true;
+            return Ok(None);
+        }
+        if let Some(slot) = self.free_slots.pop() {
+            let range = self.slot_range(slot);
+            self.data[range].copy_from_slice(row);
+            self.keys[slot] = Some(key);
+            self.referenced[slot] = true;
+            self.index.insert(key, slot);
+            self.len += 1;
+            return Ok(None);
+        }
+        if self.next_fresh_slot < self.capacity {
+            let slot = self.next_fresh_slot;
+            self.next_fresh_slot += 1;
+            let range = self.slot_range(slot);
+            self.data[range].copy_from_slice(row);
+            self.keys[slot] = Some(key);
+            self.referenced[slot] = true;
+            self.index.insert(key, slot);
+            self.len += 1;
+            return Ok(None);
+        }
+
+        let Some((slot, evicted)) = self.evict_one_clock() else {
+            return Ok(None);
+        };
+        let range = self.slot_range(slot);
+        self.data[range].copy_from_slice(row);
+        self.keys[slot] = Some(key);
+        self.referenced[slot] = true;
+        self.index.insert(key, slot);
+        self.len += 1;
+        Ok(Some(evicted))
+    }
+
+    /// Evict enough resident rows (in Clock second-chance order) to free at least
+    /// `bytes_to_free` of raw payload bytes, returning the payload bytes evicted.
+    pub fn evict_bytes(&mut self, bytes_to_free: usize) -> usize {
+        if bytes_to_free == 0 || self.len == 0 {
+            return 0;
+        }
+        let target_rows = bytes_to_free.div_ceil(self.row_bytes).min(self.len);
+        let mut evicted_rows = 0usize;
+        while evicted_rows < target_rows {
+            let Some((slot, _)) = self.evict_one_clock() else {
+                break;
+            };
+            self.free_slots.push(slot);
+            evicted_rows += 1;
+        }
+        evicted_rows * self.row_bytes
+    }
+
+    /// Shrink cache capacity to fit within `max_bytes` of estimated host RAM,
+    /// evicting excess rows in Clock order and releasing backing storage.
+    ///
+    /// Returns the reduction in [`Self::estimated_bytes`].
+    pub fn shrink_to_bytes(&mut self, max_bytes: usize) -> usize {
+        let slot_b = self.slot_bytes();
+        let target_capacity = max_bytes / slot_b;
+        if target_capacity >= self.capacity {
+            return 0;
+        }
+        let old_estimated = self.estimated_bytes();
+        while self.len > target_capacity {
+            if self.evict_one_clock().is_none() {
+                break;
+            }
+        }
+        // Compact surviving entries into 0..self.len so backing buffers can shrink.
+        let mut write_slot = 0usize;
+        for read_slot in 0..self.capacity {
+            if let Some(key) = self.keys[read_slot].take() {
+                let ref_bit = self.referenced[read_slot];
+                if write_slot != read_slot {
+                    let src_start = read_slot * self.row_bytes;
+                    let dst_start = write_slot * self.row_bytes;
+                    self.data
+                        .copy_within(src_start..src_start + self.row_bytes, dst_start);
+                }
+                self.keys[write_slot] = Some(key);
+                self.referenced[write_slot] = ref_bit;
+                self.index.insert(key, write_slot);
+                write_slot += 1;
+            }
+        }
+        debug_assert_eq!(write_slot, self.len);
+        self.capacity = target_capacity;
+        self.next_fresh_slot = self.len;
+        self.free_slots.clear();
+        self.hand = 0;
+
+        self.keys.truncate(target_capacity);
+        self.keys.shrink_to_fit();
+        self.referenced.truncate(target_capacity);
+        self.referenced.shrink_to_fit();
+        self.data.truncate(target_capacity * self.row_bytes);
+        self.data.shrink_to_fit();
+        self.index.shrink_to_fit();
+
+        old_estimated - self.estimated_bytes()
+    }
+
+    /// Evict all resident entries while retaining allocated storage.
+    pub fn clear(&mut self) {
+        self.keys.fill(None);
+        self.referenced.fill(false);
+        self.index.clear();
+        self.free_slots.clear();
+        self.next_fresh_slot = 0;
+        self.hand = 0;
+        self.len = 0;
+    }
+
+    /// Snapshot current hit/miss/eviction counters.
+    pub const fn stats(&self) -> EngramCacheStats {
+        EngramCacheStats {
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+            len: self.len,
+            capacity: self.capacity,
+        }
+    }
+
+    /// Reset hit/miss/eviction counters without modifying cached rows.
+    pub fn reset_stats(&mut self) {
+        self.hits = 0;
+        self.misses = 0;
+        self.evictions = 0;
+    }
+}
+
+/// Convert one IEEE 754 `f16` bit pattern (`u16`) to `f32`.
+#[inline]
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let frac = u32::from(bits & 0x03FF);
+    let out_bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut m = frac;
+            let mut e = 127 - 14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((m & 0x03FF) << 13)
+        }
+    } else if exp == 31 {
+        sign | (0xFF << 23) | (frac << 13)
+    } else {
+        sign | ((exp + 127 - 15) << 23) | (frac << 13)
+    };
+    f32::from_bits(out_bits)
+}
+
+/// Dequantize one GGML `IQ4_NL` row (`18 B / 32` values, e.g. `144 B / 256` values)
+/// into `out` (`f32`) using the MIT-derived [`KVALUES_IQ4_NL`] lookup table.
+pub fn dequant_iq4_nl_row(raw: &[u8], out: &mut [f32]) -> Result<(), EngramError> {
+    if out.is_empty() {
+        return Err(EngramError::ZeroDimension("out"));
+    }
+    if !out.len().is_multiple_of(IQ4_NL_BLOCK_VALUES) {
+        return Err(EngramError::InvalidParameter(
+            "IQ4_NL output length must be a multiple of 32",
+        ));
+    }
+    let num_blocks = out.len() / IQ4_NL_BLOCK_VALUES;
+    let expected_bytes = num_blocks
+        .checked_mul(IQ4_NL_BLOCK_BYTES)
+        .ok_or(EngramError::SizeOverflow)?;
+    check_len("raw", expected_bytes, raw.len())?;
+
+    for (block_idx, dst) in out
+        .as_chunks_mut::<IQ4_NL_BLOCK_VALUES>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let off = block_idx * IQ4_NL_BLOCK_BYTES;
+        let d = f16_to_f32(u16::from_le_bytes([raw[off], raw[off + 1]]));
+        let qs = &raw[off + 2..off + IQ4_NL_BLOCK_BYTES];
+        for j in 0..16 {
+            let byte = qs[j];
+            dst[j] = d * f32::from(KVALUES_IQ4_NL[usize::from(byte & 0x0F)]);
+            dst[j + 16] = d * f32::from(KVALUES_IQ4_NL[usize::from(byte >> 4)]);
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1731,6 +2645,434 @@ mod tests {
             Err(EngramError::IndexOutOfBounds {
                 field: "module_idx",
                 ..
+            })
+        ));
+    }
+
+    #[test]
+    fn ngram4_hashing_determinism_history_padding_and_cascade_blocking() {
+        // 4-gram DeepSeek-V4.1 style hashing: 3 orders (2, 3, 4) x 8 heads = 24 heads/module.
+        let token_map = vec![10, 20, 30, -1, 40, 4, 50, 60];
+        let primes = vec![
+            101, 103, 107, 109, 113, 127, 131, 137, // 2-gram (8 heads)
+            139, 149, 151, 157, 163, 167, 173, 179, // 3-gram (8 heads)
+            181, 191, 193, 197, 199, 211, 223, 227, // 4-gram (8 heads)
+        ];
+        let spec4 =
+            EngramNgramModuleSpec::from_head_primes(0, 2, 99_092, 4, primes.clone(), 500).unwrap();
+        assert_eq!(spec4.ngram_size, 4);
+        assert_eq!(spec4.active_multipliers().len(), 4);
+        assert_eq!(
+            spec4.active_multipliers(),
+            derive_engram_multipliers(0, 2, 99_092, 4)
+                .unwrap()
+                .as_slice()
+        );
+
+        let hasher4 = EngramNgramHasher::new(token_map.clone(), 5, 4, 8, vec![spec4.clone()])
+            .unwrap()
+            .with_history_policy(EngramHistoryPolicy::CascadeBlocked);
+        assert_eq!(hasher4.ngram_size(), 4);
+        assert_eq!(hasher4.history_len(), 3);
+        assert_eq!(hasher4.num_heads(), 24);
+        assert_eq!(hasher4.pad_cid(), 4);
+
+        // Sequence: [0 (10), 1 (20), 6 (50), 7 (60), 3 (DEAD), 2 (30), 4 (40), 99 (OOB->DEAD)]
+        let tokens = [0i32, 1, 6, 7, 3, 2, 4, 99];
+        let mut row_ids = vec![0u64; tokens.len() * 24];
+        let mut valid = vec![0u8; tokens.len() * 24];
+        hasher4
+            .hash_tokens(0, &tokens, 0, tokens.len(), &mut row_ids, &mut valid)
+            .unwrap();
+
+        let cids = [
+            Some(10u64),
+            Some(20),
+            Some(50),
+            Some(60),
+            None,
+            Some(30),
+            Some(40),
+            None,
+        ];
+        let m = spec4.active_multipliers();
+        for i in 0..tokens.len() {
+            let dead = cids[i].is_none();
+            let mut blocked = dead;
+            let mut toks = [4u64; 4];
+            toks[0] = if blocked { 4 } else { cids[i].unwrap() };
+            for (s, slot) in toks.iter_mut().enumerate().skip(1) {
+                let c = i.checked_sub(s).and_then(|j| cids[j]);
+                blocked = blocked || c.is_none();
+                *slot = if blocked { 4 } else { c.unwrap() };
+            }
+            let mut rolling = toks[0].wrapping_mul(m[0]);
+            for o in 1..4 {
+                rolling ^= toks[o].wrapping_mul(m[o]);
+                for h in 0..8 {
+                    let col = (o - 1) * 8 + h;
+                    assert_eq!(
+                        row_ids[i * 24 + col],
+                        rolling % primes[col] + spec4.head_offsets[col],
+                        "mismatch at pos={i} order={} head={h}",
+                        o + 1
+                    );
+                }
+            }
+            let want_v = u8::from(!dead);
+            assert!(valid[i * 24..(i + 1) * 24].iter().all(|&v| v == want_v));
+        }
+
+        // At pos=6 (token 4, cid 40): pos-1=5 (cid 30), pos-2=4 (DEAD), pos-3=3 (cid 60).
+        // Under CascadeBlocked, shift 3 MUST also be padded to 4!
+        let mut sub_ids = vec![0u64; 3 * 24];
+        let mut sub_valid = vec![0u8; 3 * 24];
+        hasher4
+            .hash_tokens(0, &tokens, 4, 7, &mut sub_ids, &mut sub_valid)
+            .unwrap();
+        assert_eq!(&sub_ids, &row_ids[4 * 24..7 * 24]);
+        assert_eq!(&sub_valid, &valid[4 * 24..7 * 24]);
+
+        // Tree hashing with 3-token history matches linear sequence on every branch.
+        let prefix = [0i32, 1, 6];
+        let tree_tokens = [7i32, 2, 4, 3];
+        let tree_parents = [-1i32, 0, 1, 0];
+        let mut tree_ids = vec![0u64; 4 * 24];
+        let mut tree_valid = vec![0u8; 4 * 24];
+        hasher4
+            .hash_tree(
+                0,
+                &prefix,
+                3,
+                &tree_tokens,
+                &tree_parents,
+                &mut tree_ids,
+                &mut tree_valid,
+            )
+            .unwrap();
+        let branches: [Vec<i32>; 4] = [
+            vec![0, 1, 6, 7],
+            vec![0, 1, 6, 7, 2],
+            vec![0, 1, 6, 7, 2, 4],
+            vec![0, 1, 6, 7, 3],
+        ];
+        for (node, path) in branches.iter().enumerate() {
+            let mut lin_ids = vec![0u64; 24];
+            let mut lin_valid = vec![0u8; 24];
+            let last = path.len() - 1;
+            hasher4
+                .hash_tokens(0, path, last, last + 1, &mut lin_ids, &mut lin_valid)
+                .unwrap();
+            assert_eq!(&tree_ids[node * 24..(node + 1) * 24], &lin_ids[..]);
+            assert_eq!(&tree_valid[node * 24..(node + 1) * 24], &lin_valid[..]);
+        }
+
+        // 2-gram support (1 order x 4 heads).
+        let spec2 =
+            EngramNgramModuleSpec::from_head_primes(3, 1, 64, 2, vec![17, 19, 23, 29], 0).unwrap();
+        let hasher2 = EngramNgramHasher::new(token_map.clone(), 5, 2, 4, vec![spec2]).unwrap();
+        assert_eq!(hasher2.num_heads(), 4);
+        let mut ids2 = vec![0u64; 2 * 4];
+        let mut valid2 = vec![0u8; 2 * 4];
+        hasher2
+            .hash_tokens(0, &[0, 1], 0, 2, &mut ids2, &mut valid2)
+            .unwrap();
+        assert!(valid2.iter().all(|&v| v == 1));
+
+        // 3-gram with Independent policy matches existing EngramHasher bit-for-bit.
+        let primes3 = primes[..16].to_vec();
+        let legacy_spec =
+            EngramModuleSpec::from_head_primes(9, 12, 64, primes3.clone(), 100).unwrap();
+        let legacy_hasher = EngramHasher::new(token_map.clone(), 5, 8, vec![legacy_spec]).unwrap();
+        let gen_spec3 =
+            EngramNgramModuleSpec::from_head_primes(9, 12, 64, 3, primes3, 100).unwrap();
+        let gen_hasher3 = EngramNgramHasher::new(token_map, 5, 3, 8, vec![gen_spec3])
+            .unwrap()
+            .with_history_policy(EngramHistoryPolicy::Independent);
+        let mut leg_ids = vec![0u64; tokens.len() * 16];
+        let mut leg_valid = vec![0u8; tokens.len() * 16];
+        let mut gen_ids = vec![0u64; tokens.len() * 16];
+        let mut gen_valid = vec![0u8; tokens.len() * 16];
+        legacy_hasher
+            .hash_tokens(0, &tokens, 0, tokens.len(), &mut leg_ids, &mut leg_valid)
+            .unwrap();
+        gen_hasher3
+            .hash_tokens(0, &tokens, 0, tokens.len(), &mut gen_ids, &mut gen_valid)
+            .unwrap();
+        assert_eq!(leg_ids, gen_ids);
+        assert_eq!(leg_valid, gen_valid);
+
+        // Invalid ngram sizes (1, 5) must fail cleanly.
+        assert!(matches!(
+            EngramNgramModuleSpec::from_head_primes(0, 1, 64, 1, vec![17], 0),
+            Err(EngramError::InvalidParameter(_))
+        ));
+        assert!(matches!(
+            EngramNgramModuleSpec::from_head_primes(0, 1, 64, 5, vec![17; 16], 0),
+            Err(EngramError::InvalidParameter(_))
+        ));
+    }
+
+    struct MockRawSource {
+        layers: [usize; 2],
+        dims: [usize; 2],
+        row_bytes: [usize; 2],
+        rows: [u64; 2],
+    }
+
+    impl RawEngramRowSource for MockRawSource {
+        fn table_count(&self) -> usize {
+            2
+        }
+
+        fn table_layer(&self, table_index: usize) -> Result<usize, EngramError> {
+            self.layers
+                .get(table_index)
+                .copied()
+                .ok_or(EngramError::IndexOutOfBounds {
+                    field: "table_index",
+                    index: table_index,
+                    len: 2,
+                })
+        }
+
+        fn table_dim(&self, table_index: usize) -> Result<usize, EngramError> {
+            self.dims
+                .get(table_index)
+                .copied()
+                .ok_or(EngramError::IndexOutOfBounds {
+                    field: "table_index",
+                    index: table_index,
+                    len: 2,
+                })
+        }
+
+        fn table_rows(&self, table_index: usize) -> Result<u64, EngramError> {
+            self.rows
+                .get(table_index)
+                .copied()
+                .ok_or(EngramError::IndexOutOfBounds {
+                    field: "table_index",
+                    index: table_index,
+                    len: 2,
+                })
+        }
+
+        fn row_bytes(&self, table_index: usize) -> Result<usize, EngramError> {
+            self.row_bytes
+                .get(table_index)
+                .copied()
+                .ok_or(EngramError::IndexOutOfBounds {
+                    field: "table_index",
+                    index: table_index,
+                    len: 2,
+                })
+        }
+
+        fn read_row_raw(
+            &self,
+            table_index: usize,
+            row: u64,
+            dst: &mut [u8],
+        ) -> Result<(), EngramError> {
+            let expected = self.row_bytes(table_index)?;
+            let num_rows = self.table_rows(table_index)?;
+            if dst.len() != expected {
+                return Err(EngramError::ShapeMismatch {
+                    field: "dst",
+                    expected,
+                    actual: dst.len(),
+                });
+            }
+            if row >= num_rows {
+                return Err(EngramError::RowOutOfBounds {
+                    table_index,
+                    row,
+                    num_rows,
+                });
+            }
+            for (i, b) in dst.iter_mut().enumerate() {
+                *b = ((row as usize + table_index * 17 + i) & 0xFF) as u8;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn raw_engram_clock_cache_144b_hits_misses_eviction_and_pressure_shrink() {
+        let src = MockRawSource {
+            layers: [1, 14],
+            dims: [256, 96],
+            row_bytes: [144, 192],
+            rows: [100, 100],
+        };
+        assert_eq!(src.table_count(), 2);
+        assert_eq!(src.row_bytes(0).unwrap(), 144);
+        assert_eq!(src.row_bytes(1).unwrap(), 192);
+        let mut row144 = [0u8; 144];
+        src.read_row_raw(0, 7, &mut row144).unwrap();
+        assert_eq!(row144[0], 7);
+        assert_eq!(row144[143], 150);
+        assert!(matches!(
+            src.read_row_raw(0, 100, &mut row144),
+            Err(EngramError::RowOutOfBounds { .. })
+        ));
+
+        let make_row = |tag: u8| -> [u8; 144] {
+            let mut buf = [0u8; 144];
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = tag.wrapping_add(i as u8);
+            }
+            buf
+        };
+
+        assert_eq!(
+            RawEngramClockCache::new(4, 0).unwrap_err(),
+            EngramError::ZeroDimension("row_bytes")
+        );
+
+        let mut cache = RawEngramClockCache::new(4, 144).unwrap();
+        assert_eq!(cache.row_bytes(), 144);
+        assert_eq!(cache.capacity(), 4);
+
+        let k0 = EngramRowKey::new(0, 0);
+        let k1 = EngramRowKey::new(0, 1);
+        let k2 = EngramRowKey::new(1, 2);
+        let k3 = EngramRowKey::new(1, 3);
+        let k4 = EngramRowKey::new(0, 4);
+
+        assert_eq!(cache.insert(k0, &make_row(10)).unwrap(), None);
+        assert_eq!(cache.insert(k1, &make_row(20)).unwrap(), None);
+        assert_eq!(cache.insert(k2, &make_row(30)).unwrap(), None);
+        assert_eq!(cache.insert(k3, &make_row(40)).unwrap(), None);
+        assert_eq!(cache.len(), 4);
+
+        // Wrong row length must fail cleanly.
+        assert!(matches!(
+            cache.insert(k4, &[0u8; 143]),
+            Err(EngramError::ShapeMismatch {
+                field: "row",
+                expected: 144,
+                actual: 143
+            })
+        ));
+
+        // Miss + Hit tracking.
+        assert!(cache.get(k4).is_none());
+        let mut out = [0u8; 144];
+        assert!(cache.get_into(k1, &mut out).unwrap());
+        assert_eq!(out, make_row(20));
+        assert_eq!(cache.stats().hits, 1);
+        assert_eq!(cache.stats().misses, 1);
+
+        // First Clock eviction sweep clears referenced bits and evicts k0 (slot 0).
+        assert_eq!(cache.insert(k4, &make_row(50)).unwrap(), Some(k0));
+        assert!(cache.peek(k0).is_none());
+        assert_eq!(cache.peek(k4), Some(make_row(50).as_slice()));
+
+        // Touch k2 so it gets a second chance when evict_bytes frees 2 rows (288 bytes).
+        assert!(cache.get(k2).is_some());
+        let freed = cache.evict_bytes(288);
+        assert_eq!(freed, 288);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.peek(k2).is_some());
+
+        // Re-insert into freed slots without triggering extra eviction.
+        let ev_before = cache.stats().evictions;
+        assert_eq!(cache.insert(k0, &make_row(11)).unwrap(), None);
+        assert_eq!(cache.stats().evictions, ev_before);
+        assert_eq!(cache.len(), 3);
+
+        // Dynamic UMA pressure shrink down to 2 slots worth of bytes.
+        let slot_b = cache.slot_bytes();
+        let shrunk = cache.shrink_to_bytes(slot_b * 2);
+        assert_eq!(shrunk, slot_b * 2);
+        assert_eq!(cache.capacity(), 2);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.estimated_bytes() <= slot_b * 2);
+
+        // Zero-byte shrink disables cache cleanly without panic.
+        cache.shrink_to_bytes(0);
+        assert_eq!(cache.capacity(), 0);
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.insert(k0, &make_row(11)).unwrap(), None);
+    }
+
+    #[test]
+    fn dequant_iq4_nl_row_matches_hand_computed_values_and_144b_layout() {
+        // 1 block (18 bytes -> 32 f32 values) with d = 0.5 (FP16 0x3800) and known nibble indices.
+        let mut block = [0u8; 18];
+        block[0..2].copy_from_slice(&0x3800u16.to_le_bytes()); // d = 0.5
+        for j in 0..16 {
+            let lo = j as u8; // kvalues_iq4nl[j] goes to out[j]
+            let hi = (15 - j) as u8; // kvalues_iq4nl[15 - j] goes to out[j + 16]
+            block[2 + j] = lo | (hi << 4);
+        }
+        let mut out32 = [0.0f32; 32];
+        dequant_iq4_nl_row(&block, &mut out32).unwrap();
+        for j in 0..16 {
+            assert_eq!(out32[j], 0.5 * f32::from(KVALUES_IQ4_NL[j]));
+            assert_eq!(out32[j + 16], 0.5 * f32::from(KVALUES_IQ4_NL[15 - j]));
+        }
+
+        // Full 144 B / 256-value row with varied FP16 scales including negative (-2.0 = 0xC000)
+        // and subnormal (0x0001 = 2^-24).
+        let scales: [u16; 8] = [
+            0x3C00, // 1.0
+            0xC000, // -2.0
+            0x3800, // 0.5
+            0x0000, // +0.0
+            0x3400, // 0.25
+            0xBC00, // -1.0
+            0x0001, // 2^-24 (subnormal)
+            0x4000, // 2.0
+        ];
+        let mut raw144 = [0u8; 144];
+        for (b, &sc) in scales.iter().enumerate() {
+            let off = b * 18;
+            raw144[off..off + 2].copy_from_slice(&sc.to_le_bytes());
+            for j in 0..16 {
+                let lo = ((b * 3 + j) & 0x0F) as u8;
+                let hi = ((b * 5 + j + 1) & 0x0F) as u8;
+                raw144[off + 2 + j] = lo | (hi << 4);
+            }
+        }
+        let mut out256 = [0.0f32; 256];
+        dequant_iq4_nl_row(&raw144, &mut out256).unwrap();
+        let expected_scales = [
+            1.0f32,
+            -2.0,
+            0.5,
+            0.0,
+            0.25,
+            -1.0,
+            f32::from_bits(0x3380_0000), // 2^-24
+            2.0,
+        ];
+        for (b, &d) in expected_scales.iter().enumerate() {
+            for j in 0..16 {
+                let lo = (b * 3 + j) & 0x0F;
+                let hi = (b * 5 + j + 1) & 0x0F;
+                assert_eq!(out256[b * 32 + j], d * f32::from(KVALUES_IQ4_NL[lo]));
+                assert_eq!(out256[b * 32 + j + 16], d * f32::from(KVALUES_IQ4_NL[hi]));
+            }
+        }
+
+        // Reject invalid element counts and raw byte lengths.
+        assert_eq!(
+            dequant_iq4_nl_row(&[], &mut []),
+            Err(EngramError::ZeroDimension("out"))
+        );
+        assert!(matches!(
+            dequant_iq4_nl_row(&block, &mut [0.0; 31]),
+            Err(EngramError::InvalidParameter(_))
+        ));
+        assert!(matches!(
+            dequant_iq4_nl_row(&[0u8; 17], &mut out32),
+            Err(EngramError::ShapeMismatch {
+                field: "raw",
+                expected: 18,
+                actual: 17
             })
         ));
     }

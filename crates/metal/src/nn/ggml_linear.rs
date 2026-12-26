@@ -1,0 +1,1033 @@
+//! GGML dense linear projections (`Q8_0`, `Q5_K`), `N`-paneled FP16 tiled
+//! dequantization feeding `f16_matmul_mma_tiled`, and embedding gather.
+//!
+//! All GGML weight tensors live inside whole-shard `MAP_PRIVATE` Metal buffers
+//! addressed via `device const uchar*` and 64-bit `u64` byte offsets so
+//! `% 4 == 2` row strides (e.g. `Q8_0` `K = 288 -> 306 B/row`) and non-zero
+//! shard offsets execute cleanly without misaligned `buffer_view` binds.
+
+#![forbid(unsafe_code)]
+
+use std::mem::size_of;
+
+use super::{
+    Buffer, Encoder, GpuError, F16_MATMUL_MMA_TILED_KERNEL, MMA_F32_TO_F16_KERNEL,
+    Q4_HALF_MMA_WIDE_LANES,
+};
+
+pub use crate::metallib::{
+    GGML_DEQUANT_KERNELS, GGML_DEQUANT_KERNEL_STEM, GGML_LINEAR_KERNELS, GGML_LINEAR_KERNEL_STEM,
+};
+
+// ---------------------------------------------------------------------------
+// Kernel name constants (1:1 with `nn_ggml_dequant.metal` & `nn_ggml_linear.metal`)
+// ---------------------------------------------------------------------------
+
+/// `Q8_0` `N`-paneled column-tiled `[N_panel / 64, K, 64]` FP16 dequantization kernel.
+pub const GGML_Q8_0_DEQUANT_F16_TILED_KERNEL: &str = "ggml_q8_0_dequant_f16_tiled";
+
+/// `Q5_K` `N`-paneled column-tiled `[N_panel / 64, K, 64]` FP16 dequantization kernel.
+pub const GGML_Q5_K_DEQUANT_F16_TILED_KERNEL: &str = "ggml_q5_k_dequant_f16_tiled";
+
+/// `Q8_0` single-token / small-row FP32 decode GEMV (`_r1`).
+pub const GGML_Q8_0_F32_GEMV_R1_KERNEL: &str = "ggml_q8_0_f32_gemv_r1";
+
+/// `Q5_K` single-token / small-row FP32 decode GEMV (`_r1`).
+pub const GGML_Q5_K_F32_GEMV_R1_KERNEL: &str = "ggml_q5_k_f32_gemv_r1";
+
+/// `Q8_0` small-batch (`2 <= M <= 4`) weight-sharing FP32 GEMV (`_r4`).
+pub const GGML_Q8_0_F32_GEMV_R4_KERNEL: &str = "ggml_q8_0_f32_gemv_r4";
+
+/// `Q5_K` small-batch (`2 <= M <= 4`) weight-sharing FP32 GEMV (`_r4`).
+pub const GGML_Q5_K_F32_GEMV_R4_KERNEL: &str = "ggml_q5_k_f32_gemv_r4";
+
+/// `Q8_0` small-batch (`5 <= M <= 8`) FP16-staged skinny HMMA (`_r8`).
+pub const GGML_Q8_0_F16_SKINNY_R8_KERNEL: &str = "ggml_q8_0_f16_skinny_r8";
+
+/// `Q5_K` small-batch (`5 <= M <= 8`) FP16-staged skinny HMMA (`_r8`).
+pub const GGML_Q5_K_F16_SKINNY_R8_KERNEL: &str = "ggml_q5_k_f16_skinny_r8";
+
+/// `Q8_0` direct `64x64x32` FP16-staged HMMA (`9 <= M < 320` and `N % 64 != 0`).
+pub const GGML_Q8_0_F16_MATMUL_M64_KERNEL: &str = "ggml_q8_0_f16_matmul_m64";
+
+/// `Q5_K` direct `64x64x32` FP16-staged HMMA (`9 <= M < 320` and `N % 64 != 0`).
+pub const GGML_Q5_K_F16_MATMUL_M64_KERNEL: &str = "ggml_q5_k_f16_matmul_m64";
+
+/// `Q8_0` embedding gather writing FP32 rows.
+pub const GGML_Q8_0_EMBED_GATHER_F32_KERNEL: &str = "ggml_q8_0_embed_gather_f32";
+
+/// `Q5_K` embedding gather writing FP32 rows.
+pub const GGML_Q5_K_EMBED_GATHER_F32_KERNEL: &str = "ggml_q5_k_embed_gather_f32";
+
+// ---------------------------------------------------------------------------
+// Block geometry & panel capacity constants
+// ---------------------------------------------------------------------------
+
+/// Elements per `Q8_0` block (`QK8_0`).
+pub const GGML_Q8_0_BLOCK_ELEMS: usize = 32;
+/// Byte size of one `Q8_0` block (`2 B half d + 32 B i8 qs`).
+pub const GGML_Q8_0_BLOCK_BYTES: usize = 34;
+
+/// Elements per `Q5_K` super-block (`QK_K`).
+pub const GGML_Q5_K_BLOCK_ELEMS: usize = 256;
+/// Byte size of one `Q5_K` super-block (`2 B d + 2 B dmin + 12 B scales + 32 B qh + 128 B qs`).
+pub const GGML_Q5_K_BLOCK_BYTES: usize = 176;
+
+/// Minimum row count where two-pass `N`-paneled FP16 tiled dequantization +
+/// `f16_matmul_mma_tiled` activates (`M >= 320`, matching Apple8 Roofline crossover).
+pub const GGML_TILED_DEQUANT_MIN_ROWS: usize = 320;
+
+/// Maximum output columns per transient FP16 dequant panel (`<= 16,384` cols).
+/// At `K = 5120`, `16,384 * 5,120 * 2 B = 160 MiB`, fitting inside Genie's
+/// reusable `~180 MiB` FP16 scratch buffer.
+pub const GGML_MAX_PANEL_COLS: usize = 16_384;
+
+/// Maximum FP16 scratch bytes consumed by a single `N`-panel (`160 MiB`).
+pub const GGML_MAX_PANEL_BYTES: usize = 160 * 1024 * 1024;
+
+/// Column tile granularity required by `ggml_*_dequant_f16_tiled` and
+/// `f16_matmul_mma_tiled`.
+pub const GGML_TILE_COLS: usize = 64;
+
+const GGML_DEQUANT_LANES: usize = 128;
+const GGML_GEMV_LANES: usize = 128;
+const GGML_SKINNY_LANES: usize = 128;
+const GGML_M64_LANES: usize = 128;
+const GGML_EMBED_Q8_LANES: usize = 128;
+const GGML_EMBED_Q5_LANES: usize = 256;
+const GGML_F32_TO_F16_LANES: usize = 256;
+
+// ---------------------------------------------------------------------------
+// 1:1 `#[repr(C)]` Metal constant-buffer parameter structs (`<= 128 B`)
+// ---------------------------------------------------------------------------
+
+metal_params! {
+    /// Constant-buffer parameters for `ggml_{q8_0,q5_k}_dequant_f16_tiled`.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct GgmlDequantParams {
+        pub byte_offset_lo: u32,
+        pub byte_offset_hi: u32,
+        pub n_panel: u32,
+        pub k: u32,
+        pub start_row: u32,
+        pub reserved0: u32,
+        pub reserved1: u32,
+        pub reserved2: u32,
+    }
+}
+
+metal_params! {
+    /// Constant-buffer parameters for `ggml_{q8_0,q5_k}_{f32_gemv_r1,f16_skinny_r8,f16_matmul_m64}`.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct GgmlLinearParams {
+        pub byte_offset_lo: u32,
+        pub byte_offset_hi: u32,
+        pub rows: u32,
+        pub out_features: u32,
+        pub in_features: u32,
+        pub start_row: u32,
+        pub out_stride: u32,
+        pub reserved0: u32,
+    }
+}
+
+metal_params! {
+    /// Constant-buffer parameters for `ggml_{q8_0,q5_k}_embed_gather_f32`.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct GgmlEmbedParams {
+        pub byte_offset_lo: u32,
+        pub byte_offset_hi: u32,
+        pub token_count: u32,
+        pub hidden_size: u32,
+        pub vocab_size: u32,
+        pub reserved0: u32,
+        pub reserved1: u32,
+        pub reserved2: u32,
+    }
+}
+
+const _: () = {
+    assert!(size_of::<GgmlDequantParams>() == 32);
+    assert!(size_of::<GgmlDequantParams>() <= 128);
+    assert!(size_of::<GgmlLinearParams>() == 32);
+    assert!(size_of::<GgmlLinearParams>() <= 128);
+    assert!(size_of::<GgmlEmbedParams>() == 32);
+    assert!(size_of::<GgmlEmbedParams>() <= 128);
+};
+
+const fn split_u64(value: u64) -> (u32, u32) {
+    (value as u32, (value >> 32) as u32)
+}
+
+// ---------------------------------------------------------------------------
+// Public weight, shape, scratch, and backend types
+// ---------------------------------------------------------------------------
+
+/// Supported GGML dense block-quantized weight formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GgmlWeightFormat {
+    /// GGML `Q8_0` (`32` elements / `34 B` block: `f16 d + i8[32]`).
+    Q8_0,
+    /// GGML `Q5_K` (`256` elements / `176 B` super-block).
+    Q5K,
+}
+
+impl GgmlWeightFormat {
+    /// Every supported GGML dense linear format in canonical order.
+    pub const ALL: [GgmlWeightFormat; 2] = [Self::Q8_0, Self::Q5K];
+
+    /// Short human-readable label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Q8_0 => "ggml_q8_0",
+            Self::Q5K => "ggml_q5_k",
+        }
+    }
+
+    /// Number of quantized elements per block.
+    pub const fn block_elems(self) -> usize {
+        match self {
+            Self::Q8_0 => GGML_Q8_0_BLOCK_ELEMS,
+            Self::Q5K => GGML_Q5_K_BLOCK_ELEMS,
+        }
+    }
+
+    /// Byte size of one quantized block.
+    pub const fn block_bytes(self) -> usize {
+        match self {
+            Self::Q8_0 => GGML_Q8_0_BLOCK_BYTES,
+            Self::Q5K => GGML_Q5_K_BLOCK_BYTES,
+        }
+    }
+
+    /// Exact byte stride of one weight row of `in_features` elements.
+    pub fn row_bytes(self, in_features: usize) -> Result<usize, GpuError> {
+        let block_elems = self.block_elems();
+        if in_features == 0 || !in_features.is_multiple_of(block_elems) {
+            return Err(GpuError::Encode(format!(
+                "{} requires non-zero in_features divisible by {block_elems}, got {in_features}",
+                self.as_str()
+            )));
+        }
+        (in_features / block_elems)
+            .checked_mul(self.block_bytes())
+            .ok_or_else(|| GpuError::Encode("GGML row byte stride overflow".into()))
+    }
+
+    /// Exact byte size of a `[rows, in_features]` GGML weight matrix.
+    pub fn tensor_bytes(self, out_features: usize, in_features: usize) -> Result<usize, GpuError> {
+        if out_features == 0 {
+            return Err(GpuError::Encode(format!(
+                "{} requires non-zero out_features",
+                self.as_str()
+            )));
+        }
+        let row_bytes = self.row_bytes(in_features)?;
+        out_features
+            .checked_mul(row_bytes)
+            .ok_or_else(|| GpuError::Encode("GGML tensor byte size overflow".into()))
+    }
+}
+
+/// Borrowed GGML dense weight tensor inside a whole-shard Metal buffer.
+#[derive(Debug, Clone, Copy)]
+pub struct GgmlWeight<'a> {
+    pub format: GgmlWeightFormat,
+    /// Whole-shard (or standalone) Metal buffer holding raw GGML bytes.
+    pub buffer: &'a Buffer,
+    /// 2-byte-aligned 64-bit byte offset of this tensor inside `buffer`.
+    pub byte_offset: u64,
+}
+
+impl<'a> GgmlWeight<'a> {
+    /// Construct a GGML weight view with an explicit 64-bit byte offset.
+    pub const fn new(format: GgmlWeightFormat, buffer: &'a Buffer, byte_offset: u64) -> Self {
+        Self {
+            format,
+            buffer,
+            byte_offset,
+        }
+    }
+
+    fn validate_bounds(&self, total_rows: usize, in_features: usize) -> Result<(), GpuError> {
+        if !self.byte_offset.is_multiple_of(size_of::<u16>() as u64) {
+            return Err(GpuError::Encode(format!(
+                "{} weight byte_offset {} must be 2-byte aligned",
+                self.format.as_str(),
+                self.byte_offset
+            )));
+        }
+        let needed = self.format.tensor_bytes(total_rows, in_features)? as u64;
+        let end = self
+            .byte_offset
+            .checked_add(needed)
+            .ok_or_else(|| GpuError::Encode("GGML weight byte range overflow".into()))?;
+        if end > self.buffer.len() as u64 {
+            return Err(GpuError::Encode(format!(
+                "{} weight buffer too small: len={} < byte_offset({}) + needed({needed})",
+                self.format.as_str(),
+                self.buffer.len(),
+                self.byte_offset
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Shape of one GGML dense 2D linear projection `[rows, in_features] x [out_features, in_features]^T`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GgmlLinearShape {
+    pub rows: usize,
+    pub out_features: usize,
+    pub in_features: usize,
+}
+
+impl GgmlLinearShape {
+    /// Construct and validate a GGML dense linear shape.
+    pub fn new(
+        format: GgmlWeightFormat,
+        rows: usize,
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<Self, GpuError> {
+        if rows == 0 || out_features == 0 {
+            return Err(GpuError::Encode(format!(
+                "{} linear projection requires non-zero rows ({rows}) and out_features ({out_features})",
+                format.as_str()
+            )));
+        }
+        let _ = format.row_bytes(in_features)?;
+        Ok(Self {
+            rows,
+            out_features,
+            in_features,
+        })
+    }
+}
+
+/// Scratch buffers provided to [`encode_ggml_linear`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct GgmlLinearScratch<'a> {
+    /// FP16 activation buffer `[rows, in_features]` (`rows * in_features * 2 B`).
+    /// Required when `rows >= 2`.
+    pub x_half: Option<&'a Buffer>,
+    /// Transient FP16 column-tiled weight scratch (`<= 160 MiB`, `<= 16,384` cols/panel)
+    /// used when `rows >= 320` and `encoder.supports_f16_matmul_mma_tiled()`.
+    pub w_tiled: Option<&'a Buffer>,
+}
+
+/// Concrete GPU backend executed for a GGML dense linear projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GgmlLinearBackend {
+    Q8_0GemvR1,
+    Q8_0GemvR4,
+    Q8_0SkinnyR8,
+    Q8_0MatmulM64,
+    Q8_0TiledF16,
+    Q5KGemvR1,
+    Q5KGemvR4,
+    Q5KSkinnyR8,
+    Q5KMatmulM64,
+    Q5KTiledF16,
+}
+
+/// Compute the maximum 64-column-aligned `N`-panel width that fits in
+/// `min(scratch_bytes, GGML_MAX_PANEL_BYTES)` and `<= GGML_MAX_PANEL_COLS`.
+///
+/// Returns `0` when `in_features == 0` or `scratch_bytes` cannot hold even one
+/// 64-column FP16 panel (`64 * in_features * 2 B`).
+pub fn ggml_panel_cols(out_features: usize, in_features: usize, scratch_bytes: usize) -> usize {
+    if out_features < GGML_TILE_COLS || in_features == 0 {
+        return 0;
+    }
+    let Some(bytes_per_col) = in_features.checked_mul(size_of::<u16>()) else {
+        return 0;
+    };
+    let budget = scratch_bytes.min(GGML_MAX_PANEL_BYTES);
+    let max_cols = budget / bytes_per_col;
+    let aligned = (max_cols / GGML_TILE_COLS) * GGML_TILE_COLS;
+    aligned
+        .min(GGML_MAX_PANEL_COLS)
+        .min((out_features / GGML_TILE_COLS) * GGML_TILE_COLS)
+}
+
+/// Convert `[rows, in_features]` FP32 activations into FP16 using
+/// [`MMA_F32_TO_F16_KERNEL`] (supports any `in_features % 4 == 0`, including
+/// `Q8_0` `K = 288`).
+pub fn encode_ggml_f32_to_f16(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    in_features: usize,
+    x_f32: &Buffer,
+    x_half: &Buffer,
+) -> Result<(), GpuError> {
+    if rows == 0 || in_features == 0 || !in_features.is_multiple_of(4) {
+        return Err(GpuError::Encode(format!(
+            "ggml f32_to_f16 requires non-zero rows and in_features % 4 == 0, got ({rows}, {in_features})"
+        )));
+    }
+    let total_elems = rows
+        .checked_mul(in_features)
+        .ok_or_else(|| GpuError::Encode("ggml f32_to_f16 element count overflow".into()))?;
+    let count4 = total_elems / 4;
+    let count4_u32 = u32::try_from(count4)
+        .map_err(|_| GpuError::Encode("ggml f32_to_f16 count4 exceeds u32".into()))?;
+    let req_f32 = total_elems
+        .checked_mul(size_of::<f32>())
+        .ok_or_else(|| GpuError::Encode("ggml f32_to_f16 f32 size overflow".into()))?;
+    let req_f16 = total_elems
+        .checked_mul(size_of::<u16>())
+        .ok_or_else(|| GpuError::Encode("ggml f32_to_f16 f16 size overflow".into()))?;
+
+    if !x_f32.span.start.is_multiple_of(size_of::<[f32; 4]>()) || x_f32.len() < req_f32 {
+        return Err(GpuError::Encode(format!(
+            "ggml f32_to_f16 x_f32 invalid (len={}, offset={}, needed={req_f32})",
+            x_f32.len(),
+            x_f32.span.start
+        )));
+    }
+    if !x_half.span.start.is_multiple_of(size_of::<[u16; 8]>()) || x_half.len() < req_f16 {
+        return Err(GpuError::Encode(format!(
+            "ggml f32_to_f16 x_half invalid (len={}, offset={}, needed={req_f16})",
+            x_half.len(),
+            x_half.span.start
+        )));
+    }
+
+    encoder.bind(0, x_f32);
+    encoder.bind(1, x_half);
+    encoder.set_u32(2, count4_u32);
+    let groups = count4.div_ceil(GGML_F32_TO_F16_LANES * 2);
+    encoder.dispatch_threadgroups(MMA_F32_TO_F16_KERNEL, groups, 1, GGML_F32_TO_F16_LANES)
+}
+
+/// Dequantize one 64-column-aligned `N`-panel `[start_row .. start_row + n_panel, in_features]`
+/// of a `Q8_0` or `Q5_K` weight matrix into column-tiled `[n_panel / 64, in_features, 64]`
+/// FP16 tiles consumed directly by [`F16_MATMUL_MMA_TILED_KERNEL`].
+pub fn encode_ggml_dequant_f16_panel(
+    encoder: &Encoder<'_>,
+    weight: GgmlWeight<'_>,
+    n_panel: usize,
+    in_features: usize,
+    start_row: usize,
+    out_tiled: &Buffer,
+) -> Result<(), GpuError> {
+    if n_panel == 0 || !n_panel.is_multiple_of(GGML_TILE_COLS) || n_panel > GGML_MAX_PANEL_COLS {
+        return Err(GpuError::Encode(format!(
+            "ggml_dequant_f16_panel requires 64-aligned 0 < n_panel <= {GGML_MAX_PANEL_COLS}, got {n_panel}"
+        )));
+    }
+    let total_rows = start_row
+        .checked_add(n_panel)
+        .ok_or_else(|| GpuError::Encode("ggml_dequant_f16_panel row range overflow".into()))?;
+    weight.validate_bounds(total_rows, in_features)?;
+
+    let req_out = n_panel
+        .checked_mul(in_features)
+        .and_then(|e| e.checked_mul(size_of::<u16>()))
+        .ok_or_else(|| GpuError::Encode("ggml_dequant_f16_panel out_tiled overflow".into()))?;
+    if !out_tiled.span.start.is_multiple_of(size_of::<[u16; 8]>()) || out_tiled.len() < req_out {
+        return Err(GpuError::Encode(format!(
+            "ggml_dequant_f16_panel out_tiled invalid (len={}, offset={}, needed={req_out})",
+            out_tiled.len(),
+            out_tiled.span.start
+        )));
+    }
+
+    let (byte_offset_lo, byte_offset_hi) = split_u64(weight.byte_offset);
+    let params = GgmlDequantParams {
+        byte_offset_lo,
+        byte_offset_hi,
+        n_panel: u32::try_from(n_panel)
+            .map_err(|_| GpuError::Encode("ggml_dequant_f16_panel n_panel exceeds u32".into()))?,
+        k: u32::try_from(in_features)
+            .map_err(|_| GpuError::Encode("ggml_dequant_f16_panel k exceeds u32".into()))?,
+        start_row: u32::try_from(start_row)
+            .map_err(|_| GpuError::Encode("ggml_dequant_f16_panel start_row exceeds u32".into()))?,
+        reserved0: 0,
+        reserved1: 0,
+        reserved2: 0,
+    };
+
+    encoder.bind(0, weight.buffer);
+    encoder.bind(1, out_tiled);
+    encoder.set_bytes(2, params.as_bytes());
+
+    let (kernel, grid_y) = match weight.format {
+        GgmlWeightFormat::Q8_0 => (
+            GGML_Q8_0_DEQUANT_F16_TILED_KERNEL,
+            in_features / GGML_Q8_0_BLOCK_ELEMS,
+        ),
+        GgmlWeightFormat::Q5K => (GGML_Q5_K_DEQUANT_F16_TILED_KERNEL, in_features / 64),
+    };
+    encoder.dispatch_threadgroups(kernel, n_panel / GGML_TILE_COLS, grid_y, GGML_DEQUANT_LANES)
+}
+
+struct TiledPanelShape {
+    rows: usize,
+    panel_cols: usize,
+    in_features: usize,
+    out_stride: usize,
+}
+
+fn encode_f16_matmul_mma_tiled_panel(
+    encoder: &Encoder<'_>,
+    panel: TiledPanelShape,
+    x_half: &Buffer,
+    w_tiled: &Buffer,
+    out_panel: &Buffer,
+) -> Result<(), GpuError> {
+    let TiledPanelShape {
+        rows,
+        panel_cols,
+        in_features,
+        out_stride,
+    } = panel;
+    if rows == 0
+        || panel_cols == 0
+        || !panel_cols.is_multiple_of(GGML_TILE_COLS)
+        || in_features == 0
+        || !in_features.is_multiple_of(32)
+    {
+        return Err(GpuError::Encode(format!(
+            "f16_matmul_mma_tiled_panel invalid shape (rows={rows}, panel_cols={panel_cols}, k={in_features})"
+        )));
+    }
+    let req_x = rows
+        .checked_mul(in_features)
+        .and_then(|e| e.checked_mul(size_of::<u16>()))
+        .ok_or_else(|| GpuError::Encode("f16_matmul_mma_tiled_panel x_half overflow".into()))?;
+    let req_w = panel_cols
+        .checked_mul(in_features)
+        .and_then(|e| e.checked_mul(size_of::<u16>()))
+        .ok_or_else(|| GpuError::Encode("f16_matmul_mma_tiled_panel w_tiled overflow".into()))?;
+    let req_out = (rows - 1)
+        .checked_mul(out_stride)
+        .and_then(|e| e.checked_add(panel_cols))
+        .and_then(|e| e.checked_mul(size_of::<f32>()))
+        .ok_or_else(|| GpuError::Encode("f16_matmul_mma_tiled_panel out overflow".into()))?;
+    let out_align = if out_stride.is_multiple_of(2) {
+        size_of::<[f32; 2]>()
+    } else {
+        size_of::<f32>()
+    };
+    for (buf, align, needed, label) in [
+        (x_half, size_of::<[u16; 8]>(), req_x, "x_half"),
+        (w_tiled, size_of::<[u16; 8]>(), req_w, "w_tiled"),
+        (out_panel, out_align, req_out, "out_panel"),
+    ] {
+        if !buf.span.start.is_multiple_of(align) || buf.len() < needed {
+            return Err(GpuError::Encode(format!(
+                "f16_matmul_mma_tiled_panel {label} invalid (len={}, offset={}, needed={needed})",
+                buf.len(),
+                buf.span.start
+            )));
+        }
+    }
+    let dims_w = if out_stride == panel_cols {
+        0u32
+    } else {
+        u32::try_from(out_stride)
+            .map_err(|_| GpuError::Encode("f16_matmul_mma_tiled_panel stride exceeds u32".into()))?
+    };
+    encoder.bind(0, x_half);
+    encoder.bind(1, w_tiled);
+    encoder.bind(2, out_panel);
+    encoder.set_u32x4(
+        3,
+        [rows as u32, panel_cols as u32, in_features as u32, dims_w],
+    );
+    encoder.dispatch_threadgroups(
+        F16_MATMUL_MMA_TILED_KERNEL,
+        panel_cols / GGML_TILE_COLS,
+        rows.div_ceil(GGML_TILE_COLS),
+        Q4_HALF_MMA_WIDE_LANES,
+    )
+}
+
+fn encode_ggml_direct_kernel(
+    encoder: &Encoder<'_>,
+    kernel: &'static str,
+    x_buf: &Buffer,
+    weight: GgmlWeight<'_>,
+    out_buf: &Buffer,
+    params: GgmlLinearParams,
+    dispatch: (usize, usize, usize),
+) -> Result<(), GpuError> {
+    let (grid_x, grid_y, threads) = dispatch;
+    encoder.bind(0, x_buf);
+    encoder.bind(1, weight.buffer);
+    encoder.bind(2, out_buf);
+    encoder.set_bytes(3, params.as_bytes());
+    encoder.dispatch_threadgroups(kernel, grid_x, grid_y, threads)
+}
+
+fn validate_out_buffer(out_f32: &Buffer, rows: usize, out_features: usize) -> Result<(), GpuError> {
+    let req_out = rows
+        .checked_mul(out_features)
+        .and_then(|e| e.checked_mul(size_of::<f32>()))
+        .ok_or_else(|| GpuError::Encode("ggml linear out byte size overflow".into()))?;
+    let out_align = if out_features.is_multiple_of(2) {
+        size_of::<[f32; 2]>()
+    } else {
+        size_of::<f32>()
+    };
+    if !out_f32.span.start.is_multiple_of(out_align) || out_f32.len() < req_out {
+        return Err(GpuError::Encode(format!(
+            "ggml linear out buffer invalid (len={}, offset={}, align={out_align}, needed={req_out})",
+            out_f32.len(),
+            out_f32.span.start
+        )));
+    }
+    Ok(())
+}
+
+/// Encode a GGML dense linear projection on pre-converted FP16 activations
+/// `x_half` (`[rows, in_features]`) into FP32 `out_f32` (`[rows, out_features]`).
+///
+/// Automatically selects:
+/// - `rows >= 320` + `supports_f16_matmul_mma_tiled()` + `w_tiled_scratch`
+///   capable of `>= 64` columns -> `N`-paneled (`<= 16,384` cols, `<= 160 MiB`)
+///   `ggml_*_dequant_f16_tiled` + `f16_matmul_mma_tiled` across full 64-col
+///   panels, plus direct `_m64` for any remaining `< 64` unaligned tail cols.
+/// - `rows >= 9` (or unaligned / no tiled scratch) -> direct `64x64x32` HMMA (`_m64`).
+/// - `1 <= rows <= 8` -> small-batch skinny HMMA (`_r8`).
+pub fn encode_ggml_linear_f16(
+    encoder: &Encoder<'_>,
+    shape: GgmlLinearShape,
+    x_half: &Buffer,
+    weight: GgmlWeight<'_>,
+    out_f32: &Buffer,
+    w_tiled_scratch: Option<&Buffer>,
+) -> Result<GgmlLinearBackend, GpuError> {
+    let shape = GgmlLinearShape::new(
+        weight.format,
+        shape.rows,
+        shape.out_features,
+        shape.in_features,
+    )?;
+    weight.validate_bounds(shape.out_features, shape.in_features)?;
+    validate_out_buffer(out_f32, shape.rows, shape.out_features)?;
+
+    let req_x_half = shape
+        .rows
+        .checked_mul(shape.in_features)
+        .and_then(|e| e.checked_mul(size_of::<u16>()))
+        .ok_or_else(|| GpuError::Encode("ggml linear x_half size overflow".into()))?;
+    if !x_half.span.start.is_multiple_of(size_of::<[u16; 8]>()) || x_half.len() < req_x_half {
+        return Err(GpuError::Encode(format!(
+            "ggml linear x_half invalid (len={}, offset={}, needed={req_x_half})",
+            x_half.len(),
+            x_half.span.start
+        )));
+    }
+
+    let (byte_offset_lo, byte_offset_hi) = split_u64(weight.byte_offset);
+    let rows_u32 = u32::try_from(shape.rows)
+        .map_err(|_| GpuError::Encode("ggml linear rows exceeds u32".into()))?;
+    let out_u32 = u32::try_from(shape.out_features)
+        .map_err(|_| GpuError::Encode("ggml linear out_features exceeds u32".into()))?;
+    let in_u32 = u32::try_from(shape.in_features)
+        .map_err(|_| GpuError::Encode("ggml linear in_features exceeds u32".into()))?;
+
+    // Wide-M (`M >= 320`): N-paneled transient FP16 dequant -> `f16_matmul_mma_tiled`.
+    if shape.rows >= GGML_TILED_DEQUANT_MIN_ROWS && encoder.supports_f16_matmul_mma_tiled() {
+        if let Some(w_tiled) = w_tiled_scratch {
+            let panel_cols = ggml_panel_cols(shape.out_features, shape.in_features, w_tiled.len());
+            if panel_cols >= GGML_TILE_COLS {
+                let aligned_n = (shape.out_features / GGML_TILE_COLS) * GGML_TILE_COLS;
+                let tail_n = shape.out_features - aligned_n;
+
+                let mut start_row = 0usize;
+                while start_row < aligned_n {
+                    let this_panel = (aligned_n - start_row).min(panel_cols);
+                    encode_ggml_dequant_f16_panel(
+                        encoder,
+                        weight,
+                        this_panel,
+                        shape.in_features,
+                        start_row,
+                        w_tiled,
+                    )?;
+                    let byte_off = start_row * size_of::<f32>();
+                    let out_panel = out_f32.byte_slice(byte_off, out_f32.len() - byte_off)?;
+                    encode_f16_matmul_mma_tiled_panel(
+                        encoder,
+                        TiledPanelShape {
+                            rows: shape.rows,
+                            panel_cols: this_panel,
+                            in_features: shape.in_features,
+                            out_stride: shape.out_features,
+                        },
+                        x_half,
+                        w_tiled,
+                        &out_panel,
+                    )?;
+                    start_row += this_panel;
+                }
+
+                if tail_n > 0 {
+                    let byte_off = aligned_n * size_of::<f32>();
+                    let out_tail = out_f32.byte_slice(byte_off, out_f32.len() - byte_off)?;
+                    let tail_params = GgmlLinearParams {
+                        byte_offset_lo,
+                        byte_offset_hi,
+                        rows: rows_u32,
+                        out_features: tail_n as u32,
+                        in_features: in_u32,
+                        start_row: aligned_n as u32,
+                        out_stride: out_u32,
+                        reserved0: 0,
+                    };
+                    let m64_kernel = match weight.format {
+                        GgmlWeightFormat::Q8_0 => GGML_Q8_0_F16_MATMUL_M64_KERNEL,
+                        GgmlWeightFormat::Q5K => GGML_Q5_K_F16_MATMUL_M64_KERNEL,
+                    };
+                    encode_ggml_direct_kernel(
+                        encoder,
+                        m64_kernel,
+                        x_half,
+                        weight,
+                        &out_tail,
+                        tail_params,
+                        (
+                            tail_n.div_ceil(GGML_TILE_COLS),
+                            shape.rows.div_ceil(GGML_TILE_COLS),
+                            GGML_M64_LANES,
+                        ),
+                    )?;
+                }
+
+                return Ok(match weight.format {
+                    GgmlWeightFormat::Q8_0 => GgmlLinearBackend::Q8_0TiledF16,
+                    GgmlWeightFormat::Q5K => GgmlLinearBackend::Q5KTiledF16,
+                });
+            }
+        }
+    }
+
+    let params = GgmlLinearParams {
+        byte_offset_lo,
+        byte_offset_hi,
+        rows: rows_u32,
+        out_features: out_u32,
+        in_features: in_u32,
+        start_row: 0,
+        out_stride: out_u32,
+        reserved0: 0,
+    };
+
+    if shape.rows <= 8 {
+        let (kernel, backend) = match weight.format {
+            GgmlWeightFormat::Q8_0 => (
+                GGML_Q8_0_F16_SKINNY_R8_KERNEL,
+                GgmlLinearBackend::Q8_0SkinnyR8,
+            ),
+            GgmlWeightFormat::Q5K => (
+                GGML_Q5_K_F16_SKINNY_R8_KERNEL,
+                GgmlLinearBackend::Q5KSkinnyR8,
+            ),
+        };
+        encode_ggml_direct_kernel(
+            encoder,
+            kernel,
+            x_half,
+            weight,
+            out_f32,
+            params,
+            (
+                shape.out_features.div_ceil(16),
+                shape.rows.div_ceil(8),
+                GGML_SKINNY_LANES,
+            ),
+        )?;
+        Ok(backend)
+    } else {
+        let (kernel, backend) = match weight.format {
+            GgmlWeightFormat::Q8_0 => (
+                GGML_Q8_0_F16_MATMUL_M64_KERNEL,
+                GgmlLinearBackend::Q8_0MatmulM64,
+            ),
+            GgmlWeightFormat::Q5K => (
+                GGML_Q5_K_F16_MATMUL_M64_KERNEL,
+                GgmlLinearBackend::Q5KMatmulM64,
+            ),
+        };
+        encode_ggml_direct_kernel(
+            encoder,
+            kernel,
+            x_half,
+            weight,
+            out_f32,
+            params,
+            (
+                shape.out_features.div_ceil(GGML_TILE_COLS),
+                shape.rows.div_ceil(GGML_TILE_COLS),
+                GGML_M64_LANES,
+            ),
+        )?;
+        Ok(backend)
+    }
+}
+
+/// Encode a GGML dense linear projection on FP32 activations `x_f32`
+/// (`[rows, in_features]`) into FP32 `out_f32` (`[rows, out_features]`).
+///
+/// Dispatch regimes:
+/// - `M == 1`: FP32 decode GEMV (`ggml_{q8_0,q5_k}_f32_gemv_r1`), zero scratch required.
+/// - `2 <= M <= 8`: `mma_f32_to_f16` -> skinny HMMA (`ggml_{q8_0,q5_k}_f16_skinny_r8`).
+/// - `9 <= M < 320` (or unaligned / no tiled scratch): `mma_f32_to_f16` ->
+///   direct `64x64x32` HMMA (`ggml_{q8_0,q5_k}_f16_matmul_m64`).
+/// - `M >= 320` (with `supports_f16_matmul_mma_tiled()` and `w_tiled` scratch):
+///   `mma_f32_to_f16` -> `N`-paneled `ggml_{q8_0,q5_k}_dequant_f16_tiled` ->
+///   `f16_matmul_mma_tiled` (with automatic `_m64` tail for `N % 64 != 0`).
+pub fn encode_ggml_linear(
+    encoder: &Encoder<'_>,
+    shape: GgmlLinearShape,
+    x_f32: &Buffer,
+    weight: GgmlWeight<'_>,
+    out_f32: &Buffer,
+    scratch: GgmlLinearScratch<'_>,
+) -> Result<GgmlLinearBackend, GpuError> {
+    let shape = GgmlLinearShape::new(
+        weight.format,
+        shape.rows,
+        shape.out_features,
+        shape.in_features,
+    )?;
+    weight.validate_bounds(shape.out_features, shape.in_features)?;
+    validate_out_buffer(out_f32, shape.rows, shape.out_features)?;
+
+    let req_x_f32 = shape
+        .rows
+        .checked_mul(shape.in_features)
+        .and_then(|e| e.checked_mul(size_of::<f32>()))
+        .ok_or_else(|| GpuError::Encode("ggml linear x_f32 size overflow".into()))?;
+    if !x_f32.span.start.is_multiple_of(size_of::<[f32; 4]>()) || x_f32.len() < req_x_f32 {
+        return Err(GpuError::Encode(format!(
+            "ggml linear x_f32 invalid (len={}, offset={}, needed={req_x_f32})",
+            x_f32.len(),
+            x_f32.span.start
+        )));
+    }
+
+    if shape.rows <= 4 {
+        let (byte_offset_lo, byte_offset_hi) = split_u64(weight.byte_offset);
+        let params = GgmlLinearParams {
+            byte_offset_lo,
+            byte_offset_hi,
+            rows: shape.rows as u32,
+            out_features: u32::try_from(shape.out_features)
+                .map_err(|_| GpuError::Encode("ggml linear out_features exceeds u32".into()))?,
+            in_features: u32::try_from(shape.in_features)
+                .map_err(|_| GpuError::Encode("ggml linear in_features exceeds u32".into()))?,
+            start_row: 0,
+            out_stride: shape.out_features as u32,
+            reserved0: 0,
+        };
+        let (kernel, backend, cols_per_tg, grid_y) = match (weight.format, shape.rows) {
+            (GgmlWeightFormat::Q8_0, 1) => (
+                GGML_Q8_0_F32_GEMV_R1_KERNEL,
+                GgmlLinearBackend::Q8_0GemvR1,
+                8,
+                1,
+            ),
+            (GgmlWeightFormat::Q8_0, _) => (
+                GGML_Q8_0_F32_GEMV_R4_KERNEL,
+                GgmlLinearBackend::Q8_0GemvR4,
+                8,
+                1,
+            ),
+            (GgmlWeightFormat::Q5K, 1) => (
+                GGML_Q5_K_F32_GEMV_R1_KERNEL,
+                GgmlLinearBackend::Q5KGemvR1,
+                16,
+                1,
+            ),
+            // Q5_K keeps the low-VGPR `_r1` schedule across `grid.y = rows` so Apple8
+            // SLC/L2 shares super-blocks across concurrent lanes without VGPR spilling.
+            (GgmlWeightFormat::Q5K, _) => (
+                GGML_Q5_K_F32_GEMV_R1_KERNEL,
+                GgmlLinearBackend::Q5KGemvR4,
+                16,
+                shape.rows,
+            ),
+        };
+        encode_ggml_direct_kernel(
+            encoder,
+            kernel,
+            x_f32,
+            weight,
+            out_f32,
+            params,
+            (
+                shape.out_features.div_ceil(cols_per_tg),
+                grid_y,
+                GGML_GEMV_LANES,
+            ),
+        )?;
+        return Ok(backend);
+    }
+
+    let x_half = scratch.x_half.ok_or_else(|| {
+        GpuError::Encode("ggml linear with rows >= 5 requires scratch.x_half buffer".into())
+    })?;
+    encode_ggml_f32_to_f16(encoder, shape.rows, shape.in_features, x_f32, x_half)?;
+    encode_ggml_linear_f16(encoder, shape, x_half, weight, out_f32, scratch.w_tiled)
+}
+
+/// Encode batched grouped `Q5_K` FP32 GEMV (`[rows, num_groups, in_features]`
+/// -> `[rows, num_groups, out_features]`) for `1 <= rows <= 4` in a single GPU
+/// dispatch along `grid.z` with zero transposes.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_ggml_q5_k_grouped_gemv(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    num_groups: usize,
+    out_features: usize,
+    in_features: usize,
+    x_f32: &Buffer,
+    weight: GgmlWeight<'_>,
+    out_f32: &Buffer,
+) -> Result<(), GpuError> {
+    if rows == 0 || rows > 4 || num_groups == 0 || weight.format != GgmlWeightFormat::Q5K {
+        return Err(GpuError::Encode(
+            "encode_ggml_q5_k_grouped_gemv requires 1 <= rows <= 4, num_groups >= 1, and Q5_K weight"
+                .into(),
+        ));
+    }
+    let _ = GgmlLinearShape::new(GgmlWeightFormat::Q5K, rows, out_features, in_features)?;
+    let total_w_rows = num_groups
+        .checked_mul(out_features)
+        .ok_or_else(|| GpuError::Encode("grouped Q5_K out_features overflow".into()))?;
+    weight.validate_bounds(total_w_rows, in_features)?;
+    let total_io_rows = rows
+        .checked_mul(num_groups)
+        .ok_or_else(|| GpuError::Encode("grouped Q5_K io rows overflow".into()))?;
+    validate_out_buffer(out_f32, total_io_rows, out_features)?;
+    let req_x = total_io_rows
+        .checked_mul(in_features)
+        .and_then(|e| e.checked_mul(size_of::<f32>()))
+        .ok_or_else(|| GpuError::Encode("grouped Q5_K x_f32 size overflow".into()))?;
+    if !x_f32.span.start.is_multiple_of(size_of::<[f32; 4]>()) || x_f32.len() < req_x {
+        return Err(GpuError::Encode(format!(
+            "grouped Q5_K x_f32 invalid (len={}, offset={}, needed={req_x})",
+            x_f32.len(),
+            x_f32.span.start
+        )));
+    }
+    let (byte_offset_lo, byte_offset_hi) = split_u64(weight.byte_offset);
+    let params = GgmlLinearParams {
+        byte_offset_lo,
+        byte_offset_hi,
+        rows: rows as u32,
+        out_features: u32::try_from(out_features)
+            .map_err(|_| GpuError::Encode("grouped Q5_K out_features exceeds u32".into()))?,
+        in_features: u32::try_from(in_features)
+            .map_err(|_| GpuError::Encode("grouped Q5_K in_features exceeds u32".into()))?,
+        start_row: 0,
+        out_stride: out_features as u32,
+        reserved0: u32::try_from(num_groups)
+            .map_err(|_| GpuError::Encode("grouped Q5_K num_groups exceeds u32".into()))?,
+    };
+    encoder.bind(0, x_f32);
+    encoder.bind(1, weight.buffer);
+    encoder.bind(2, out_f32);
+    encoder.set_bytes(3, params.as_bytes());
+    encoder.dispatch_threadgroups_3d(
+        GGML_Q5_K_F32_GEMV_R1_KERNEL,
+        out_features.div_ceil(16),
+        rows,
+        num_groups,
+        GGML_GEMV_LANES,
+    )
+}
+
+/// Encode batched grouped `Q5_K` single-token GEMV (`[1, num_groups, in_features]`
+/// -> `[1, num_groups, out_features]`) in a single GPU dispatch along `grid.z`.
+pub fn encode_ggml_q5_k_grouped_gemv_r1(
+    encoder: &Encoder<'_>,
+    num_groups: usize,
+    out_features: usize,
+    in_features: usize,
+    x_f32: &Buffer,
+    weight: GgmlWeight<'_>,
+    out_f32: &Buffer,
+) -> Result<(), GpuError> {
+    encode_ggml_q5_k_grouped_gemv(
+        encoder,
+        1,
+        num_groups,
+        out_features,
+        in_features,
+        x_f32,
+        weight,
+        out_f32,
+    )
+}
+
+/// Encode a GGML embedding gather reading `token_ids` (`[token_count]` `u32`)
+/// and dequantizing into FP32 rows `out_f32` (`[token_count, hidden_size]`).
+pub fn encode_ggml_embed_gather(
+    encoder: &Encoder<'_>,
+    weight: GgmlWeight<'_>,
+    token_ids: &Buffer,
+    out_f32: &Buffer,
+    token_count: usize,
+    hidden_size: usize,
+    vocab_size: usize,
+) -> Result<(), GpuError> {
+    if token_count == 0 || vocab_size == 0 {
+        return Err(GpuError::Encode(format!(
+            "ggml embed gather requires non-zero token_count ({token_count}) and vocab_size ({vocab_size})"
+        )));
+    }
+    weight.validate_bounds(vocab_size, hidden_size)?;
+    validate_out_buffer(out_f32, token_count, hidden_size)?;
+
+    let req_ids = token_count
+        .checked_mul(size_of::<u32>())
+        .ok_or_else(|| GpuError::Encode("ggml embed gather token_ids size overflow".into()))?;
+    if !token_ids.span.start.is_multiple_of(size_of::<u32>()) || token_ids.len() < req_ids {
+        return Err(GpuError::Encode(format!(
+            "ggml embed gather token_ids invalid (len={}, offset={}, needed={req_ids})",
+            token_ids.len(),
+            token_ids.span.start
+        )));
+    }
+
+    let (byte_offset_lo, byte_offset_hi) = split_u64(weight.byte_offset);
+    let params = GgmlEmbedParams {
+        byte_offset_lo,
+        byte_offset_hi,
+        token_count: u32::try_from(token_count)
+            .map_err(|_| GpuError::Encode("ggml embed gather token_count exceeds u32".into()))?,
+        hidden_size: u32::try_from(hidden_size)
+            .map_err(|_| GpuError::Encode("ggml embed gather hidden_size exceeds u32".into()))?,
+        vocab_size: u32::try_from(vocab_size)
+            .map_err(|_| GpuError::Encode("ggml embed gather vocab_size exceeds u32".into()))?,
+        reserved0: 0,
+        reserved1: 0,
+        reserved2: 0,
+    };
+
+    encoder.bind(0, weight.buffer);
+    encoder.bind(1, token_ids);
+    encoder.bind(2, out_f32);
+    encoder.set_bytes(3, params.as_bytes());
+
+    match weight.format {
+        GgmlWeightFormat::Q8_0 => encoder.dispatch_threadgroups(
+            GGML_Q8_0_EMBED_GATHER_F32_KERNEL,
+            hidden_size.div_ceil(GGML_EMBED_Q8_LANES),
+            token_count,
+            GGML_EMBED_Q8_LANES,
+        ),
+        GgmlWeightFormat::Q5K => encoder.dispatch_threadgroups(
+            GGML_Q5_K_EMBED_GATHER_F32_KERNEL,
+            hidden_size / GGML_Q5_K_BLOCK_ELEMS,
+            token_count,
+            GGML_EMBED_Q5_LANES,
+        ),
+    }
+}

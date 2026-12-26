@@ -331,25 +331,15 @@ fn parse_reasoning(
             budget_tokens,
         });
     }
-    let effort = effort_val.as_str().ok_or_else(|| {
-        ApiError::invalid_value(
+    let (enable_thinking, effort) = output_format
+        .normalize_reasoning_effort_value(
+            effort_val,
             "reasoning.effort",
-            "'reasoning.effort' must be a string".into(),
+            false,
+            crate::parsers::EffortValidationPolicy::TolerateUnknownNonNumericOnLegacy,
         )
-    })?;
-    let (enable_thinking, effort) = match output_format.normalize_reasoning_effort(effort) {
-        Some((et, norm)) => (et, norm.map(str::to_string)),
-        None if output_format == crate::parsers::OutputFormat::MuseGlimmer => {
-            return Err(ApiError::invalid_value(
-                "reasoning.effort",
-                format!(
-                    "'reasoning.effort' must be one of {}; the current model supports no other values",
-                    output_format.reasoning_efforts().join(", ")
-                ),
-            ));
-        }
-        None => (None, None),
-    };
+        .map(|(et, norm)| (et, norm.map(str::to_string)))
+        .map_err(|detail| ApiError::invalid_value("reasoning.effort", detail))?;
     Ok(ParsedReasoning {
         enable_thinking,
         effort,
@@ -2013,5 +2003,68 @@ mod tests {
         .unwrap_err();
         assert_eq!(bad_enc.status, 400);
         assert_eq!(bad_enc.param.as_deref(), Some("input[0].encrypted_content"));
+    }
+
+    #[test]
+    fn responses_deepseek_v4_numeric_and_alias_reasoning_effort() {
+        let limits = Limits::default();
+        let parse_ds = |effort_json: &str| {
+            let body =
+                format!(r#"{{"model":"m","reasoning":{{"effort":{effort_json}}},"input":"hi"}}"#);
+            parse_responses_request_for_format(
+                body.as_bytes(),
+                "m",
+                &limits,
+                crate::parsers::OutputFormat::DeepSeekV4,
+            )
+        };
+
+        for (raw, exp_et, exp_effort) in [
+            ("50", None, Some("50")),
+            ("\"75\"", None, Some("75")),
+            ("\"low\"", None, Some("25")),
+            ("\"medium\"", None, Some("50")),
+            ("\"high\"", None, Some("75")),
+            ("\"xhigh\"", None, Some("90")),
+            ("\"max\"", None, Some("100")),
+            ("0", Some(false), None),
+            ("\"0\"", Some(false), None),
+            ("\"off\"", Some(false), None),
+            ("\"none\"", Some(false), None),
+        ] {
+            let req = parse_ds(raw).unwrap();
+            assert_eq!(req.enable_thinking, exp_et, "raw={raw}");
+            assert_eq!(req.reasoning_effort.as_deref(), exp_effort, "raw={raw}");
+        }
+
+        for bad in [
+            "50.5",
+            "50.0",
+            "\"50.5\"",
+            "-1",
+            "\"-1\"",
+            "101",
+            "\"101\"",
+            "true",
+            "[]",
+            "\"turbo\"",
+        ] {
+            let err = parse_ds(bad).unwrap_err();
+            assert_eq!(err.status, 400, "bad={bad}");
+            assert_eq!(err.param.as_deref(), Some("reasoning.effort"));
+        }
+
+        // Non-DeepSeekV4 rejects numeric values.
+        for val in ["50", "\"50\""] {
+            let body = format!(r#"{{"model":"m","reasoning":{{"effort":{val}}},"input":"hi"}}"#);
+            let err = parse_responses_request_for_format(
+                body.as_bytes(),
+                "m",
+                &limits,
+                crate::parsers::OutputFormat::QwenXml,
+            )
+            .unwrap_err();
+            assert_eq!(err.status, 400, "val={val}");
+        }
     }
 }

@@ -1019,6 +1019,40 @@ pub const MOE_SPLIT_GROUPED_KERNELS: &[&str] = &[
     "moe_grouped_f32_w2_u8",
 ];
 
+// ---- BEGIN T4 ADDITIVE BLOCK: GGML IQ1/IQ2 MoE Kernels ----
+
+/// The file stem whose sidecar declares the GGML IQ1/IQ2 MoE kernels.
+pub const GGML_MOE_KERNEL_STEM: &str = "nn_ggml_moe";
+
+/// The MSL functions committed unconditionally in `nn_ggml_moe.metal`.
+pub const GGML_MOE_KERNELS: &[&str] = &[
+    "pre_clamped_swiglu_f32",
+    "ggml_moe_scan_m64",
+    "ggml_moe_scan_m64_e512",
+    "ggml_moe_gemv_gate_up_iq1s_f32_r16",
+    "ggml_moe_gemv_gate_up_iq1m_f32_r16",
+    "ggml_moe_gemv_gate_up_iq2xxs_f32_r16",
+    "ggml_moe_gemv_gate_up_iq2xs_f32_r16",
+    "ggml_moe_gemv_gate_up_iq2s_f32_r16",
+    "ggml_moe_gemv_down_iq1s_f32_r16",
+    "ggml_moe_gemv_down_iq1m_f32_r16",
+    "ggml_moe_gemv_down_iq2xxs_f32_r16",
+    "ggml_moe_gemv_down_iq2xs_f32_r16",
+    "ggml_moe_gemv_down_iq2s_f32_r16",
+    "ggml_moe_grouped_gate_up_iq1s_f16_bk32_constlut_m64",
+    "ggml_moe_grouped_gate_up_iq1m_f16_bk32_constlut_m64",
+    "ggml_moe_grouped_gate_up_iq2xxs_f16_bk32_constlut_m64",
+    "ggml_moe_grouped_gate_up_iq2xs_f16_bk32_constlut_m64",
+    "ggml_moe_grouped_gate_up_iq2s_f16_bk32_constlut_m64",
+    "ggml_moe_grouped_down_iq1s_f16_bk32_constlut_m64",
+    "ggml_moe_grouped_down_iq1m_f16_bk32_constlut_m64",
+    "ggml_moe_grouped_down_iq2xxs_f16_bk32_constlut_m64",
+    "ggml_moe_grouped_down_iq2xs_f16_bk32_constlut_m64",
+    "ggml_moe_grouped_down_iq2s_f16_bk32_constlut_m64",
+];
+
+// ---- END T4 ADDITIVE BLOCK ----
+
 /// The file stem whose sidecar declares the Block-32 Walsh-Hadamard (FWHT32)
 /// online incoherence kernels.
 pub const FWHT32_KERNEL_STEM: &str = "nn_fwht32";
@@ -1167,6 +1201,27 @@ pub use crate::nn::swa_attn::{
     SWA_RING_ATTN_TREE_SPLIT_TENSOR_HD128_BF16_KERNEL, SWA_RING_ATTN_TREE_TENSOR_HD128_BF16_KERNEL,
 };
 
+// --- Additive hybrid SWA+compressed-KV, two-level GPU DSA, and Sinkhorn-20 mHC / direct Engram kernels ---
+pub use crate::nn::dsa::{
+    DSA_TWOLEVEL_BLOCK_TOPK_KERNEL, DSA_TWOLEVEL_FINE_TOPK_KERNEL,
+    DSA_TWOLEVEL_SCORE_CANDIDATES_F16K_KERNEL, DSA_TWOLEVEL_SCORE_CANDIDATES_F32K_KERNEL,
+    DSA_TWOLEVEL_SCORE_F16K_KERNEL, DSA_TWOLEVEL_SCORE_F32K_KERNEL,
+    DSA_TWOLEVEL_SELECT_CANDIDATES_KERNEL, TWOLEVEL_DSA_KERNELS,
+};
+pub use crate::nn::ihc_engram::{
+    ENGRAM_DIRECT_GATE_APPLY_KERNEL, IQ4_NL_UNPACK_ROWS_F16_KERNEL, IQ4_NL_UNPACK_ROWS_F32_KERNEL,
+    MHC_DIRECT_ENGRAM_KERNELS, MHC_POST_COMBINE_KERNEL, MHC_PRE_COLLAPSE_KERNEL,
+    MHC_SINKHORN_MIXES_KERNEL, MHC_STREAM_MEAN_KERNEL,
+};
+pub use crate::nn::mla::{
+    GROUPED_LINEAR_BF16_KERNEL, GROUPED_LINEAR_F16_KERNEL, GROUPED_LINEAR_F32_KERNEL,
+    HYBRID_KV_ATTN_F16_KERNEL, HYBRID_KV_ATTN_F32_KERNEL, HYBRID_KV_MLA_KERNELS,
+    KV_COMPRESS_GATED_POOL2_F16_KERNEL, KV_COMPRESS_GATED_POOL2_F32_KERNEL,
+    KV_COMPRESS_SAVE_CARRY_F32_KERNEL, ROPE_TRAILING_YARN_F16_KERNEL,
+    ROPE_TRAILING_YARN_F32_KERNEL, TRANSPOSE_GTD_TO_TGD_F32_KERNEL,
+    TRANSPOSE_TGD_TO_GTD_F32_KERNEL,
+};
+
 /// The file stem whose sidecar declares the GPU sampling and verification kernels (`sampling.metal`).
 pub const SAMPLING_KERNEL_STEM: &str = "sampling";
 
@@ -1175,6 +1230,36 @@ pub const RESPONSE_VERIFY_KERNEL_FUNCTIONS: &[&str] = &[
     "sample_response_penalties_f32",
     "sample_verify_entropy_partial_f32",
     "sample_verify_entropy_final_f32",
+];
+
+// ---------------------------------------------------------------------------
+// GGML dense dequantization & linear kernels (isolated additive block)
+// ---------------------------------------------------------------------------
+
+/// The file stem whose sidecar declares GGML dense FP16-tiled dequantization
+/// kernels (`nn_ggml_dequant.metal`).
+pub const GGML_DEQUANT_KERNEL_STEM: &str = "nn_ggml_dequant";
+
+/// The MSL functions committed unconditionally in `nn_ggml_dequant.metal`.
+pub const GGML_DEQUANT_KERNELS: &[&str] =
+    &["ggml_q8_0_dequant_f16_tiled", "ggml_q5_k_dequant_f16_tiled"];
+
+/// The file stem whose sidecar declares GGML dense linear and embedding gather
+/// kernels (`nn_ggml_linear.metal`).
+pub const GGML_LINEAR_KERNEL_STEM: &str = "nn_ggml_linear";
+
+/// The MSL functions committed unconditionally in `nn_ggml_linear.metal`.
+pub const GGML_LINEAR_KERNELS: &[&str] = &[
+    "ggml_q8_0_f32_gemv_r1",
+    "ggml_q5_k_f32_gemv_r1",
+    "ggml_q8_0_f32_gemv_r4",
+    "ggml_q5_k_f32_gemv_r4",
+    "ggml_q8_0_f16_skinny_r8",
+    "ggml_q5_k_f16_skinny_r8",
+    "ggml_q8_0_f16_matmul_m64",
+    "ggml_q5_k_f16_matmul_m64",
+    "ggml_q8_0_embed_gather_f32",
+    "ggml_q5_k_embed_gather_f32",
 ];
 
 /// The GPU families the selection table declares for one kernel.
@@ -1710,6 +1795,9 @@ mod tests {
                 "MOE_SPLIT_GROUPED_KERNELS",
                 super::MOE_SPLIT_GROUPED_KERNELS,
             ),
+            // ---- BEGIN T4 ADDITIVE BLOCK: GGML_MOE_KERNELS check ----
+            ("GGML_MOE_KERNELS", super::GGML_MOE_KERNELS),
+            // ---- END T4 ADDITIVE BLOCK ----
             ("FWHT32_KERNEL_FUNCTIONS", super::FWHT32_KERNEL_FUNCTIONS),
             (
                 "GDN_TREE_KERNEL_FUNCTIONS",
@@ -1762,6 +1850,8 @@ mod tests {
             ("NORM_QK_KERNELS", super::NORM_QK_KERNELS),
             ("SWA_ATTN_KERNELS", super::SWA_ATTN_KERNELS),
             ("SWA_ATTN_TENSOR_KERNELS", super::SWA_ATTN_TENSOR_KERNELS),
+            ("GGML_DEQUANT_KERNELS", super::GGML_DEQUANT_KERNELS),
+            ("GGML_LINEAR_KERNELS", super::GGML_LINEAR_KERNELS),
         ];
 
         for &(table_name, kernels) in tables {
@@ -2347,6 +2437,30 @@ mod tests {
             assert!(
                 !super::TENSOR_KERNEL_FUNCTIONS.contains(&kernel),
                 "Metal 3.1 kernel {kernel:?} must not be listed in TENSOR_KERNEL_FUNCTIONS"
+            );
+        }
+    }
+
+    #[test]
+    fn ggml_dense_sidecars_are_universal_and_outside_tensor_library() {
+        for stem in [
+            super::GGML_DEQUANT_KERNEL_STEM,
+            super::GGML_LINEAR_KERNEL_STEM,
+        ] {
+            for family in ["apple7", "apple8", "apple9", "apple10", "apple11", "mac2"] {
+                assert!(
+                    kernel_serves_family(stem, family),
+                    "universal stem {stem} must serve {family}"
+                );
+            }
+        }
+        for &kernel in super::GGML_DEQUANT_KERNELS
+            .iter()
+            .chain(super::GGML_LINEAR_KERNELS.iter())
+        {
+            assert!(
+                !super::TENSOR_KERNEL_FUNCTIONS.contains(&kernel),
+                "Metal 3.1 GGML kernel {kernel:?} must not be listed in TENSOR_KERNEL_FUNCTIONS"
             );
         }
     }

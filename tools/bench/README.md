@@ -11,7 +11,7 @@ $BENCH_HOME/
 ├── models/
 │   └── <model>/
 │       ├── mlx/                    # Shared by genie, mlx-lm, and mlx-dspark (skipped if present)
-│       ├── gguf/                   # Shared by llama.cpp and splash (skipped if present)
+│       ├── gguf/                   # Shared by llama.cpp, splash, and GGUF-only genie models (incl. split shards + root Engram PLE)
 │       ├── uzu/                    # Used by uzu (bundled target + speculator)
 │       ├── genie/                  # Optional converted Q4G64 override for genie
 │       ├── dflash2-bf16/           # Shared DFlash2 drafter for genie, mlx-dspark, and splash
@@ -113,6 +113,18 @@ python3 tools/bench/run.py \
   --eval-concurrency 4 \
   --eval-seed 42
 
+# DeepSeek-V4.1-Flash-1214 (IQ1_M primary / IQ2_XXS secondary, 5 split shards + root Engram-IQ4_NL.gguf) AgentX c=2 131K vs llama.cpp
+python3 tools/bench/run.py \
+  --model deepseek-v4.1-flash-iq1m \
+  --engines genie,llama.cpp \
+  --speculative-mode off \
+  --agentx \
+  --agentx-duration 900 \
+  --agentx-concurrency 2 \
+  --align-concurrency \
+  --skip-build \
+  --no-update
+
 # Dry-run planned build, download, and server commands
 python3 tools/bench/run.py \
   --models qwen3.8-27b,qwen3.5-9b \
@@ -147,6 +159,7 @@ Eval datasets are downloaded on demand into `$BENCH_HOME/datasets/<suite>/` usin
 | `mmmu-pro` | Multimodal vision-reasoning 10-option multiple choice (`A–J`, `image_url` data URLs, Parquet) | configurable | [`MMMU/MMMU_Pro`](https://huggingface.co/datasets/MMMU/MMMU_Pro/tree/0d7426df4ccb3d8704a992fe6850abee7c262127) (`0d7426df`) | pinned |
 | `math500` | Competition math (`\boxed{...}` / symbolic & numeric equivalence) | `500` | [`HuggingFaceH4/MATH-500`](https://huggingface.co/datasets/HuggingFaceH4/MATH-500/blob/6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be/test.jsonl) (`6e4ed1a2`) | `35dc4108...` |
 | `aime2024` | Olympiad integer math (AIME 2024 exact integer / LaTeX match) | `30` | [`QwenLM/Qwen2.5-Math`](https://github.com/QwenLM/Qwen2.5-Math/blob/a45202bd16f1ec06f433442dc1152d0074773465/evaluation/data/aime24/test.jsonl) (`a45202bd`) | `af2b8bd2...` |
+| `aime2025` | Olympiad integer math (AIME 2025 exact integer / LaTeX match) | `30` | [`math-ai/aime25`](https://huggingface.co/datasets/math-ai/aime25/blob/563bb8404243c5f09de6ec262f2db674fe5bce9b/test.jsonl) (`563bb840`) | `b4e273c0...` |
 | `gpqa-diamond` | Science multiple-choice (`\boxed{...}` / `Answer: <LETTER>`, Parquet) | Full Parquet | [`fingertap/GPQA-Diamond`](https://huggingface.co/datasets/fingertap/GPQA-Diamond/blob/68be7564497676e07a77a042fdb587deb88c51c3/test/gpqa_diamond.parquet) (`68be7564`) | `fdd6e951...` |
 | `zebralogic` | Logic grid puzzles (`grid_mode` JSON/Markdown grid & cell-level exact match, Parquet) | Full Parquet | [`WildEval/ZebraLogic`](https://huggingface.co/datasets/WildEval/ZebraLogic/blob/0a473f5a0054835754ed156d5a79c6ce27178bb1/grid_mode/test-00000-of-00001.parquet) (`0a473f5a`) | `545cd5cc...` |
 | `workflow-evals` | Batched `(case_id, node_id)` calibrated `noul` / `choice` / `score` accuracy (micro & macro), KL from gold, Brier, ECE, per-workflow breakdown, & NaN/Inf checks (`POST /v1/systemone`, zero-third-party-dep ZSTD `CODEC_ZSTD = 6` Parquet reader) | `705` cases / `1,372` nodes (`13,104` decisions) | `typesafeAI/evalsafe-invoice-processing` (`6beeb2d2`), `typesafeAI/evalsafe-customer-service` (`b1342f5a`), `typesafeAI/evalsafe-security-incidents` (`fbe1ea5c`), `typesafeAI/evalsafe-agent-trace-observability` (`86355409`) | `416db987...`, `06fdb2f4...`, `2de7a62c...`, `4faad8d1...` |
@@ -168,7 +181,7 @@ Key controls and guardrails for dataset eval suites:
 ## Sampling & Config Alignment
 
 - **8K suites (`prefill`, `decode`, `cached`, `concurrent`, `multiturn`, `vision`)**: every request sends `"temperature": 0.0` (greedy argmax), verified by lossless `Greedy Match` against each model's `genie` baseline.
-- **AgentX (`--agentx`, `128K`, `c = 2`)**: `reproduce.sh` passes identical stochastic sampling parameters (`--agentx-temperature 0.6 --agentx-top-p 0.95 --agentx-top-k 20 --agentx-seed 42`, forwarded as `--extra-inputs '{"temperature":0.6,"top_p":0.95,"top_k":20,"seed":42}'` alongside AIPerf's `ignore_eos=true` and `--random-seed 42`) and aligned server concurrency (`--align-concurrency --concurrency 2`) to every engine.
+- **AgentX (`--agentx`, `128K` / `131K`, `c = 2`)**: `reproduce.sh` passes identical stochastic sampling parameters (`--agentx-temperature 0.6 --agentx-top-p 0.95 --agentx-top-k 20 --agentx-seed 42`, forwarded as `--extra-inputs '{"temperature":0.6,"top_p":0.95,"top_k":20,"seed":42}'` alongside AIPerf's `ignore_eos=true` and `--random-seed 42`) and aligned server concurrency (`--align-concurrency --concurrency 2`) to every engine. For GGUF-only multi-shard models (`deepseek-v4.1-flash-iq1m` primary and `deepseek-v4.1-flash-iq2xxs` secondary from `ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF`), `tools/bench` resolves all 5 split shards plus root `DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf`, launching `genie serve --model <shard-1.gguf> --ple <engram.gguf>` against `llama-server -m <shard-1.gguf> --ple <engram.gguf> --lazy-mode auto` (for example on an Apple M2 Ultra 60-core `apple8`, 192 GiB UMA host).
 - **Symmetric config matrix (`--profile native|genie|splash|uzu`)**: bare engine names always denote factory defaults (`--profile native`); aligned arms use `--profile <engine>` and are labeled `(<engine> config)` (for example `--profile splash` for `genie+dflash2 (splash config)`, `--profile genie` for `splash+dflash2 (genie config)`, and `--profile uzu` for same-model `uzu` checkpoint pure-GPU PK). Run `python3 tools/bench/run.py --list-profiles` to print the full table.
 
 ## Measured Metrics

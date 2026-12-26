@@ -794,7 +794,47 @@ impl KernelFamily {
             | "f32_to_f16"
             | "conv2d_pw_k1s1_f32"
             | "swiglu_bias_to_f16"
-            | "conv1d_dilated_dense_f32" => Self::Matmul,
+            | "conv1d_dilated_dense_f32"
+            | "ggml_q8_0_dequant_f16_tiled"
+            | "ggml_q5_k_dequant_f16_tiled"
+            | "ggml_q8_0_f32_gemv_r1"
+            | "ggml_q5_k_f32_gemv_r1"
+            | "ggml_q8_0_f32_gemv_r4"
+            | "ggml_q5_k_f32_gemv_r4"
+            | "ggml_q8_0_f16_skinny_r8"
+            | "ggml_q5_k_f16_skinny_r8"
+            | "ggml_q8_0_f16_matmul_m64"
+            | "ggml_q5_k_f16_matmul_m64"
+            | "ggml_q8_0_embed_gather_f32"
+            | "ggml_q5_k_embed_gather_f32"
+            | "pre_clamped_swiglu_f32"
+            | "ggml_moe_scan_m64"
+            | "ggml_moe_scan_m64_e512"
+            | "ggml_moe_gemv_gate_up_iq1s_f32_r16"
+            | "ggml_moe_gemv_gate_up_iq1m_f32_r16"
+            | "ggml_moe_gemv_gate_up_iq2xxs_f32_r16"
+            | "ggml_moe_gemv_gate_up_iq2xs_f32_r16"
+            | "ggml_moe_gemv_gate_up_iq2s_f32_r16"
+            | "ggml_moe_gemv_down_iq1s_f32_r16"
+            | "ggml_moe_gemv_down_iq1m_f32_r16"
+            | "ggml_moe_gemv_down_iq2xxs_f32_r16"
+            | "ggml_moe_gemv_down_iq2xs_f32_r16"
+            | "ggml_moe_gemv_down_iq2s_f32_r16"
+            | "ggml_moe_grouped_gate_up_iq1s_f16_bk32_constlut_m64"
+            | "ggml_moe_grouped_gate_up_iq1m_f16_bk32_constlut_m64"
+            | "ggml_moe_grouped_gate_up_iq2xxs_f16_bk32_constlut_m64"
+            | "ggml_moe_grouped_gate_up_iq2xs_f16_bk32_constlut_m64"
+            | "ggml_moe_grouped_gate_up_iq2s_f16_bk32_constlut_m64"
+            | "ggml_moe_grouped_down_iq1s_f16_bk32_constlut_m64"
+            | "ggml_moe_grouped_down_iq1m_f16_bk32_constlut_m64"
+            | "ggml_moe_grouped_down_iq2xxs_f16_bk32_constlut_m64"
+            | "ggml_moe_grouped_down_iq2xs_f16_bk32_constlut_m64"
+            | "ggml_moe_grouped_down_iq2s_f16_bk32_constlut_m64"
+            | "grouped_linear_f32_f32"
+            | "grouped_linear_f16_f32"
+            | "grouped_linear_bf16_f32"
+            | "transpose_tgd_to_gtd_f32"
+            | "transpose_gtd_to_tgd_f32" => Self::Matmul,
             "attention"
             | "attention_gqa"
             | "attention_split"
@@ -1073,7 +1113,21 @@ impl KernelFamily {
             | "swa_ring_attn_tree_tensor_hd128_bf16"
             | "swa_ring_attn_tree_split_tensor_hd128_bf16"
             | "swa_ring_attn_split_combine_f32"
-            | "swa_ring_attn_split_combine_to_f16" => Self::Attention,
+            | "swa_ring_attn_split_combine_to_f16"
+            | "rope_trailing_yarn_f32"
+            | "rope_trailing_yarn_f16"
+            | "kv_compress_gated_pool2_f32"
+            | "kv_compress_gated_pool2_f16"
+            | "kv_compress_save_carry_f32"
+            | "hybrid_kv_attn_f16"
+            | "hybrid_kv_attn_f32"
+            | "dsa_twolevel_score_f16k_f32"
+            | "dsa_twolevel_score_f32k_f32"
+            | "dsa_twolevel_block_topk_i32"
+            | "dsa_twolevel_fine_topk_i32"
+            | "dsa_twolevel_score_candidates_f16k_f32"
+            | "dsa_twolevel_score_candidates_f32k_f32"
+            | "dsa_twolevel_select_candidates_i32" => Self::Attention,
             "gdn_step"
             | "gdn_step_deferred"
             | "gdn_step_tree_deferred"
@@ -1159,7 +1213,14 @@ impl KernelFamily {
             | "swiglu_bf16_to_f16"
             | "swiglu_bf16_to_f16_g64"
             | "swiglu_concat_bf16_to_f16_g64"
-            | "swiglu_concat_bf16_gated_to_f16_g64" => Self::GatedDelta,
+            | "swiglu_concat_bf16_gated_to_f16_g64"
+            | "mhc_sinkhorn_mixes_f32"
+            | "mhc_pre_collapse_f32"
+            | "mhc_stream_mean_f32"
+            | "mhc_post_combine_f32"
+            | "iq4_nl_unpack_rows_f32"
+            | "iq4_nl_unpack_rows_f16"
+            | "engram_direct_gate_apply_f32" => Self::GatedDelta,
             "draft_select_tree_gpu"
             | "draft_select_tree_pool_rows"
             | "pack_gpu_tree_verify_inputs"
@@ -2624,6 +2685,89 @@ mod tests {
                 KernelFamily::classify(kernel),
                 KernelFamily::Attention,
                 "{kernel} must classify as KernelFamily::Attention"
+            );
+        }
+    }
+
+    #[test]
+    fn wave1_ggml_hybrid_kv_twolevel_dsa_and_mhc_engram_kernels_never_classify_other() {
+        let wave1_slices: &[(&str, &[&str])] = &[
+            (
+                "GGML_DEQUANT_KERNELS",
+                crate::metallib::GGML_DEQUANT_KERNELS,
+            ),
+            ("GGML_LINEAR_KERNELS", crate::metallib::GGML_LINEAR_KERNELS),
+            ("GGML_MOE_KERNELS", crate::metallib::GGML_MOE_KERNELS),
+            (
+                "HYBRID_KV_MLA_KERNELS",
+                crate::metallib::HYBRID_KV_MLA_KERNELS,
+            ),
+            (
+                "TWOLEVEL_DSA_KERNELS",
+                crate::metallib::TWOLEVEL_DSA_KERNELS,
+            ),
+            (
+                "MHC_DIRECT_ENGRAM_KERNELS",
+                crate::metallib::MHC_DIRECT_ENGRAM_KERNELS,
+            ),
+        ];
+
+        let mut total_count = 0usize;
+        for &(slice_name, kernels) in wave1_slices {
+            for &kernel in kernels {
+                total_count += 1;
+                let family = KernelFamily::classify(kernel);
+                assert_ne!(
+                    family,
+                    KernelFamily::Other,
+                    "{slice_name} kernel '{kernel}' fell through to KernelFamily::Other"
+                );
+            }
+        }
+        assert_eq!(
+            total_count, 61,
+            "expected all 61 GGML/hybrid-KV/DSA/mHC kernels across the 6 kernel slices"
+        );
+
+        for &kernel in crate::metallib::GGML_DEQUANT_KERNELS
+            .iter()
+            .chain(crate::metallib::GGML_LINEAR_KERNELS.iter())
+            .chain(crate::metallib::GGML_MOE_KERNELS.iter())
+        {
+            assert_eq!(
+                KernelFamily::classify(kernel),
+                KernelFamily::Matmul,
+                "{kernel} must classify as KernelFamily::Matmul"
+            );
+        }
+
+        for &kernel in crate::metallib::HYBRID_KV_MLA_KERNELS {
+            let expected =
+                if kernel.starts_with("grouped_linear_") || kernel.starts_with("transpose_") {
+                    KernelFamily::Matmul
+                } else {
+                    KernelFamily::Attention
+                };
+            assert_eq!(
+                KernelFamily::classify(kernel),
+                expected,
+                "{kernel} must classify as {expected:?}"
+            );
+        }
+
+        for &kernel in crate::metallib::TWOLEVEL_DSA_KERNELS {
+            assert_eq!(
+                KernelFamily::classify(kernel),
+                KernelFamily::Attention,
+                "{kernel} must classify as KernelFamily::Attention"
+            );
+        }
+
+        for &kernel in crate::metallib::MHC_DIRECT_ENGRAM_KERNELS {
+            assert_eq!(
+                KernelFamily::classify(kernel),
+                KernelFamily::GatedDelta,
+                "{kernel} must classify as KernelFamily::GatedDelta"
             );
         }
     }

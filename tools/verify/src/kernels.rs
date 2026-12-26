@@ -60,6 +60,7 @@ mod bd_gdn_coreset_suites;
 mod conformer_suites;
 mod cross_attn_suites;
 mod gated_hc_suites;
+mod ggml_suites;
 mod hc_bf16_suites;
 mod metal4_tree_suites;
 mod mla_moe_suites;
@@ -105,6 +106,9 @@ pub const KERNEL_SUITES: &[&str] = &[
     "bd_gdn_coreset_verify",
     "conformer_asr",
     "sandwich_norm_swa_attn",
+    "ggml_dense_linear",
+    "ggml_moe_iq_and_router",
+    "hybrid_kv_twolevel_dsa_mhc_engram",
 ];
 
 /// Full JSON report emitted by `genie-verify kernels`.
@@ -286,6 +290,11 @@ fn run_one_suite(name: &str, inject_perturbation: bool) -> SuiteResult {
         "conformer_asr" => conformer_suites::verify_conformer_asr(inject_perturbation),
         "sandwich_norm_swa_attn" => {
             sandwich_swa_suites::verify_sandwich_norm_swa_attn(inject_perturbation)
+        }
+        "ggml_dense_linear" => ggml_suites::verify_ggml_dense_linear(inject_perturbation),
+        "ggml_moe_iq_and_router" => ggml_suites::verify_ggml_moe_iq_and_router(inject_perturbation),
+        "hybrid_kv_twolevel_dsa_mhc_engram" => {
+            ggml_suites::verify_hybrid_kv_twolevel_dsa_mhc_engram(inject_perturbation)
         }
         other => Err(format!("unknown suite '{other}'")),
     };
@@ -7652,5 +7661,56 @@ mod w4a8_verify_tests {
         let min_subnormal = f32::from_bits((127 - 24) << 23);
         assert_eq!(f32_to_f16_bits_exact_verify(min_subnormal), 0x0001);
         assert_eq!(f32_to_f16_bits_exact_verify(-min_subnormal), 0x8001);
+    }
+
+    #[test]
+    fn ggml_dense_linear_gate_passes_clean_and_rejects_perturbed_output() {
+        let report =
+            run_suites(&["ggml_dense_linear"], false).expect("ggml_dense_linear clean report");
+        assert!(
+            report.passed,
+            "clean ggml_dense_linear suite must pass: {:?}",
+            report.results
+        );
+        let neg = run_suites(&["ggml_dense_linear"], true)
+            .expect("ggml_dense_linear negative control report");
+        assert!(
+            !neg.passed,
+            "negative control perturbation on ggml_dense_linear must be rejected"
+        );
+    }
+
+    #[test]
+    fn ggml_moe_iq_and_router_gate_passes_clean_and_rejects_perturbed_output() {
+        let report = run_suites(&["ggml_moe_iq_and_router"], false)
+            .expect("ggml_moe_iq_and_router clean report");
+        assert!(
+            report.passed,
+            "clean ggml_moe_iq_and_router suite must pass: {:?}",
+            report.results
+        );
+        let neg = run_suites(&["ggml_moe_iq_and_router"], true)
+            .expect("ggml_moe_iq_and_router negative control report");
+        assert!(
+            !neg.passed,
+            "negative control perturbation on ggml_moe_iq_and_router must be rejected"
+        );
+    }
+
+    #[test]
+    fn hybrid_kv_twolevel_dsa_mhc_engram_gate_passes_clean_and_rejects_perturbed_output() {
+        let report = run_suites(&["hybrid_kv_twolevel_dsa_mhc_engram"], false)
+            .expect("hybrid_kv_twolevel_dsa_mhc_engram clean report");
+        assert!(
+            report.passed,
+            "clean hybrid_kv_twolevel_dsa_mhc_engram suite must pass: {:?}",
+            report.results
+        );
+        let neg = run_suites(&["hybrid_kv_twolevel_dsa_mhc_engram"], true)
+            .expect("hybrid_kv_twolevel_dsa_mhc_engram negative control report");
+        assert!(
+            !neg.passed,
+            "negative control perturbation on hybrid_kv_twolevel_dsa_mhc_engram must be rejected"
+        );
     }
 }

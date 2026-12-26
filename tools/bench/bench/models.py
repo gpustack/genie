@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import time
@@ -92,6 +93,138 @@ def is_gguf_ready(directory: Path, filename: str) -> bool:
     return target.is_file() and target.stat().st_size > 0
 
 
+_GGUF_SPLIT_RE = re.compile(r"^(?P<prefix>.+)-(?P<no>\d+)-of-(?P<total>\d+)\.gguf$", re.IGNORECASE)
+_PLE_TOKEN_RE = re.compile(r"(?:^|[^a-z0-9])(?:engram|ple)(?:[^a-z0-9]|$)")
+
+
+def _is_auxiliary_gguf(path: Path, ple_file: str = "") -> bool:
+    name_low = path.name.lower()
+    if "mmproj" in name_low:
+        return True
+    if ple_file and path.name == Path(ple_file).name:
+        return True
+    if not ple_file and _PLE_TOKEN_RE.search(name_low) and not _GGUF_SPLIT_RE.match(path.name):
+        return True
+    return False
+
+
+def list_gguf_shards(
+    directory: Path,
+    pattern: str = "*.gguf",
+    *,
+    ple_file: str = "",
+) -> list[Path]:
+    """Return non-empty GGUF backbone files under `directory` matching `pattern`."""
+
+    if not directory.is_dir():
+        return []
+    matches = sorted(
+        p
+        for p in directory.glob(pattern)
+        if p.is_file() and p.stat().st_size > 0 and not _is_auxiliary_gguf(p, ple_file)
+    )
+    return matches
+
+
+def find_gguf_shard1(
+    directory: Path,
+    pattern: str = "*.gguf",
+    *,
+    ple_file: str = "",
+) -> Path | None:
+    """Resolve shard 1 (`-00001-of-`) of a complete multi-shard or single-file GGUF set."""
+
+    matches = list_gguf_shards(directory, pattern, ple_file=ple_file)
+    if not matches:
+        return None
+
+    by_name = {p: _GGUF_SPLIT_RE.match(p.name) for p in matches}
+    for candidate in matches:
+        m = by_name[candidate]
+        if m is None:
+            continue
+        shard_no = int(m.group("no"))
+        total_str = m.group("total")
+        total = int(total_str)
+        if shard_no != 1 or total < 1:
+            continue
+        width = len(m.group("no"))
+        prefix = m.group("prefix")
+        parent = candidate.parent
+        all_present = True
+        for idx in range(1, total + 1):
+            shard_path = parent / f"{prefix}-{idx:0{width}d}-of-{total_str}.gguf"
+            if not (shard_path.is_file() and shard_path.stat().st_size > 0):
+                all_present = False
+                break
+        if all_present:
+            return candidate
+
+    if len(matches) == 1 and by_name[matches[0]] is None:
+        return matches[0]
+    return None
+
+
+def find_ple_sibling(
+    model_path: Path,
+    model: ModelSpec | None = None,
+    *,
+    dry_run: bool = False,
+) -> Path | None:
+    """Locate an auxiliary/root PLE/Engram GGUF beside or one directory above `model_path`."""
+
+    is_file_like = model_path.is_file() or model_path.suffix.lower() == ".gguf"
+    candidate_dirs = (
+        [model_path.parent, model_path.parent.parent]
+        if is_file_like
+        else [model_path, model_path.parent]
+    )
+
+    ple_name = model.ple_file if model is not None else ""
+    if ple_name:
+        for d in candidate_dirs:
+            cand = d / ple_name
+            if cand.is_file() and cand.stat().st_size > 0:
+                return cand
+        if dry_run:
+            include = model.gguf_include if model is not None else ""
+            if "/" in include:
+                subdir = include.split("/", 1)[0]
+                if is_file_like and model_path.parent.name == subdir:
+                    return model_path.parent.parent / ple_name
+                if not is_file_like and model_path.name == subdir:
+                    return model_path.parent / ple_name
+            base_dir = model_path.parent if is_file_like else model_path
+            return base_dir / ple_name
+        return None
+
+    for d in candidate_dirs:
+        if not d.is_dir():
+            continue
+        candidates = sorted(
+            p
+            for p in d.glob("*.gguf")
+            if p.is_file()
+            and p.stat().st_size > 0
+            and "mmproj" not in p.name.lower()
+            and ("engram" in p.name.lower() or "ple" in p.name.lower())
+            and _GGUF_SPLIT_RE.match(p.name) is None
+        )
+        if len(candidates) == 1:
+            return candidates[0]
+    return None
+
+
+def _dry_run_gguf_target(dest: Path, model: ModelSpec) -> Path:
+    if model.gguf_file:
+        return dest / model.gguf_file
+    include = model.gguf_include or "*.gguf"
+    if "/" in include:
+        subdir = include.split("/", 1)[0]
+        return dest / subdir / f"{model.key}-00001-of-00005.gguf"
+    return dest / f"{model.key}-00001-of-00005.gguf"
+
+
 def is_mlx_ready(directory: Path) -> bool:
     return (
         (directory / "config.json").is_file()
@@ -128,18 +261,90 @@ def is_dflash2_gguf_ready(directory: Path, filename: str) -> bool:
 
 
 def ensure_gguf(config: BenchConfig, model: ModelSpec) -> Path | None:
-    if not model.gguf_repo or not model.gguf_file:
+    if not model.gguf_repo or (not model.gguf_file and not model.gguf_include):
         print(f"[models] no upstream GGUF configured for {model.key}; GGUF engine arm will be skipped")
         return None
     dest = config.paths.model_format_dir("gguf", model.key)
+
+    def _ple_ready(directory: Path) -> bool:
+        return not model.ple_file or is_gguf_ready(directory, model.ple_file)
+
+    if model.gguf_include:
+        cached_shard1 = find_gguf_shard1(dest, model.gguf_include, ple_file=model.ple_file)
+        if cached_shard1 is not None and _ple_ready(dest):
+            print(f"[models] reuse cached multi-shard GGUF: {cached_shard1}")
+            return cached_shard1
+
+        for snap in _hf_snapshot_candidates(model.gguf_repo):
+            snap_shard1 = find_gguf_shard1(snap, model.gguf_include, ple_file=model.ple_file)
+            if snap_shard1 is not None and _ple_ready(snap):
+                shards = list_gguf_shards(snap, model.gguf_include, ple_file=model.ple_file)
+                linked_shard1 = snap_shard1
+                for shard in shards:
+                    rel = shard.relative_to(snap)
+                    res = _link_hf_snapshot(dest / rel, shard, dry_run=config.dry_run)
+                    if shard == snap_shard1:
+                        linked_shard1 = res
+                if model.ple_file:
+                    _link_hf_snapshot(
+                        dest / model.ple_file,
+                        snap / model.ple_file,
+                        dry_run=config.dry_run,
+                    )
+                if not config.dry_run:
+                    linked_ready = find_gguf_shard1(dest, model.gguf_include, ple_file=model.ple_file)
+                    if linked_ready is None or not _ple_ready(dest):
+                        print(
+                            f"[models] warning: could not materialize all HF cache links under {dest}; "
+                            f"using snapshot path directly: {snap_shard1}"
+                        )
+                print(f"[models] reuse cached multi-shard GGUF from HF Hub cache: {linked_shard1}")
+                return linked_shard1
+
+        cli = _hf_cli(dry_run=config.dry_run)
+        if cli is None:
+            raise RuntimeError(
+                "Neither `hf` nor `huggingface-cli` was found on PATH. "
+                "Install huggingface_hub (`uv tool install huggingface_hub`) or pass "
+                "--model-dir genie=/path/to/shard-1.gguf / --model-dir llama.cpp=/path/to/shard-1.gguf."
+            )
+        if not config.dry_run:
+            dest.mkdir(parents=True, exist_ok=True)
+        cmd = [*cli, model.gguf_repo, "--include", model.gguf_include]
+        if model.ple_file:
+            cmd.extend(["--include", model.ple_file])
+        cmd.extend(["--local-dir", str(dest)])
+        _run(cmd, dry_run=config.dry_run)
+        if config.dry_run:
+            return _dry_run_gguf_target(dest, model)
+        resolved_shard1 = find_gguf_shard1(dest, model.gguf_include, ple_file=model.ple_file)
+        if resolved_shard1 is None or not _ple_ready(dest):
+            raise RuntimeError(
+                f"multi-shard GGUF download completed but required files matching "
+                f"{model.gguf_include!r} (and ple={model.ple_file!r}) are missing in {dest}"
+            )
+        _write_marker(
+            dest,
+            {
+                "format": "gguf",
+                "repo": model.gguf_repo,
+                "include": model.gguf_include,
+                "file": str(resolved_shard1.relative_to(dest)),
+                "ple_file": model.ple_file,
+            },
+        )
+        return resolved_shard1
+
     target = dest / model.gguf_file
-    if is_gguf_ready(dest, model.gguf_file):
+    if is_gguf_ready(dest, model.gguf_file) and _ple_ready(dest):
         print(f"[models] reuse cached GGUF: {target}")
         return target
 
     for snap in _hf_snapshot_candidates(model.gguf_repo):
-        if is_gguf_ready(snap, model.gguf_file):
+        if is_gguf_ready(snap, model.gguf_file) and _ple_ready(snap):
             linked = _link_hf_snapshot(target, snap / model.gguf_file, dry_run=config.dry_run)
+            if model.ple_file:
+                _link_hf_snapshot(dest / model.ple_file, snap / model.ple_file, dry_run=config.dry_run)
             print(f"[models] reuse cached GGUF from HF Hub cache: {linked}")
             return linked
 
@@ -152,14 +357,25 @@ def ensure_gguf(config: BenchConfig, model: ModelSpec) -> Path | None:
         )
     if not config.dry_run:
         dest.mkdir(parents=True, exist_ok=True)
+    files_to_fetch = [model.gguf_file]
+    if model.ple_file:
+        files_to_fetch.append(model.ple_file)
     _run(
-        [*cli, model.gguf_repo, model.gguf_file, "--local-dir", str(dest)],
+        [*cli, model.gguf_repo, *files_to_fetch, "--local-dir", str(dest)],
         dry_run=config.dry_run,
     )
     if not config.dry_run:
-        if not is_gguf_ready(dest, model.gguf_file):
+        if not is_gguf_ready(dest, model.gguf_file) or not _ple_ready(dest):
             raise RuntimeError(f"GGUF download completed but {target} is missing or empty")
-        _write_marker(dest, {"format": "gguf", "repo": model.gguf_repo, "file": model.gguf_file})
+        _write_marker(
+            dest,
+            {
+                "format": "gguf",
+                "repo": model.gguf_repo,
+                "file": model.gguf_file,
+                "ple_file": model.ple_file,
+            },
+        )
     return target
 
 
@@ -277,6 +493,12 @@ def ensure_genie(config: BenchConfig, model: ModelSpec) -> Path:
     if is_genie_ready(alt_genie):
         print(f"[models] reuse cached Genie Q4G64 model: {alt_genie}")
         return alt_genie
+
+    if not model.mlx_repo and model.gguf_repo:
+        gguf_path = ensure_gguf(config, model)
+        if gguf_path is not None:
+            print(f"[models] genie using GGUF checkpoint: {gguf_path}")
+            return gguf_path
 
     # Genie loads mlx-community 4-bit (group 64) checkpoints directly, so reuse
     # or download the shared MLX directory instead of converting HF BF16 weights.
@@ -688,6 +910,14 @@ def prepare_models(
                 config.paths.model_format_dir("genie", active_model.key)
             ):
                 path = memo_by_fmt["mlx"]
+            elif (
+                not active_model.mlx_repo
+                and not config.mlx_variant
+                and active_model.gguf_repo
+                and "gguf" in memo_by_fmt
+                and not is_genie_ready(config.paths.model_format_dir("genie", active_model.key))
+            ):
+                path = memo_by_fmt["gguf"]
             else:
                 path = ensure_genie(config, active_model)
                 if path is not None and (
@@ -695,6 +925,8 @@ def prepare_models(
                     or (is_mlx_ready(path) and not is_genie_ready(path))
                 ):
                     memo_by_fmt["mlx"] = path
+                elif path is not None and not active_model.mlx_repo and path.suffix.lower() == ".gguf":
+                    memo_by_fmt["gguf"] = path
         elif fmt == "uzu":
             path = ensure_uzu(config, active_model, built_bins.get("uzu"))
         elif fmt == "strata":

@@ -116,6 +116,7 @@ fn run(directory: &Path, prompt: &str, max_tokens: u32) -> engine::Outcome {
             kv_pool_bytes: None,
             gpu_keepalive: false,
             max_images: engine::DEFAULT_MAX_IMAGES,
+            extra_gguf_shards: Vec::new(),
         },
     )
     .expect("the fixture opens");
@@ -192,6 +193,7 @@ fn apple8_mlp_sampled_ids() {
         kv_pool_bytes: None,
         gpu_keepalive: false,
         max_images: engine::DEFAULT_MAX_IMAGES,
+        extra_gguf_shards: Vec::new(),
     };
     let resident = Engine::open_with_mlp(Path::new(&target), config, mode).unwrap();
     let mut request = GenerationRequest::from_user("Explain in detail how an asynchronous runtime schedules tasks across worker threads. Include work stealing, wakeups, timer wheels, and implementation tradeoffs. Write at least five paragraphs.");
