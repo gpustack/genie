@@ -33,6 +33,7 @@ spec = { path = "../spec" }
 # The Neural Engine lane of the prefill's feed-forward, behind `--ane-prefill`.
 ane = { path = "../models/ane", features = ["ane-prefill"] }
 hf-hub = { version = "1.0", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde_json = "1.0.154"
 server = { path = "../server" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }

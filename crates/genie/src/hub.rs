@@ -25,17 +25,60 @@ pub const HF_HUB_CACHE_ENV: &str = "HF_HUB_CACHE";
 /// Environment variable overriding the root Hugging Face home directory (`$HF_HOME/hub`).
 pub const HF_HOME_ENV: &str = "HF_HOME";
 
+/// Environment variable overriding the zero-progress download stall timeout in seconds.
+pub const HF_STALL_TIMEOUT_ENV: &str = "GENIE_HF_STALL_TIMEOUT_SECS";
+
 /// Minimum interval between in-place TTY progress bar refreshes.
 const TTY_PROGRESS_INTERVAL: Duration = Duration::from_millis(120);
 
 /// Minimum interval between non-TTY stderr progress log lines when bytes advance.
 const NON_TTY_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Interval at which an in-flight download re-checks its cancel flag.
+/// Interval at which an in-flight download re-checks its cancel flag and stall watchdog.
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Longest wait for a canceled download's runtime to join its worker and blocking threads.
+/// Longest wait for a canceled or stalled download's runtime to join its worker and blocking threads.
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default zero-progress timeout before treating an active shard download as stalled.
+const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Bounded delay before retrying a stalled or transiently failed file transfer.
+const DEFAULT_RETRY_DELAY: Duration = Duration::from_secs(2);
+
+/// TCP/TLS connect timeout for resumable HTTP Range fallback requests.
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum wait when acquiring a per-blob HF cache lock file (matches `hf-hub`).
+const CACHE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum Xet download attempts (initial + fresh-session retries) per file before
+/// falling back to resumable HTTP Range transfer.
+const DEFAULT_MAX_XET_ATTEMPTS: usize = 2;
+
+/// Maximum resumable HTTP Range attempts per file during fallback or stall recovery.
+const DEFAULT_MAX_HTTP_ATTEMPTS: usize = 3;
+
+/// Maximum relative redirects followed during a fallback `HEAD` metadata probe.
+const MAX_RELATIVE_REDIRECTS: usize = 10;
+
+/// Environment variable overriding the Hugging Face authentication token.
+const HF_TOKEN_ENV: &str = "HF_TOKEN";
+
+/// Environment variable pointing to a file containing the Hugging Face auth token.
+const HF_TOKEN_PATH_ENV: &str = "HF_TOKEN_PATH";
+
+/// Environment variable disabling implicit Hugging Face token resolution.
+const HF_HUB_DISABLE_IMPLICIT_TOKEN_ENV: &str = "HF_HUB_DISABLE_IMPLICIT_TOKEN";
+
+/// XDG cache root used by `hf-hub` when `HF_HOME` is unset.
+const XDG_CACHE_HOME_ENV: &str = "XDG_CACHE_HOME";
+
+/// Hugging Face response header carrying the linked LFS/Xet object ETag.
+const LINKED_ETAG_HEADER: &str = "x-linked-etag";
+
+/// Hugging Face response header carrying the linked LFS/Xet payload byte length.
+const LINKED_SIZE_HEADER: &str = "x-linked-size";
 
 /// Heartbeat interval on non-TTY stderr while waiting for the next Xet chunk.
 const NON_TTY_STALL_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
@@ -573,6 +616,48 @@ fn sum_blobs_dir_bytes(blobs_dir: &std::path::Path) -> u64 {
     total
 }
 
+fn sum_incomplete_blobs_bytes(blobs_dir: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(blobs_dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_incomplete = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".incomplete"));
+        if !is_incomplete {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+fn probe_file_incomplete_bytes(
+    blobs_dir: &Path,
+    expected_etag: Option<&str>,
+    allow_dir_fallback: bool,
+) -> u64 {
+    if let Some(etag) = expected_etag {
+        let path = blobs_dir.join(format!("{etag}.incomplete"));
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.is_file() {
+                return meta.len();
+            }
+        }
+    }
+    if allow_dir_fallback {
+        return sum_incomplete_blobs_bytes(blobs_dir);
+    }
+    0
+}
+
 fn is_commit_hash(revision: &str) -> bool {
     revision.len() == 40 && revision.chars().all(|c| c.is_ascii_hexdigit())
 }
@@ -691,6 +776,7 @@ struct PlannedRepoFile {
     path: String,
     size_bytes: u64,
     is_xet: bool,
+    expected_etag: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -752,6 +838,7 @@ fn plan_snapshot_download(snapshot_root: &Path, files: &[PlannedRepoFile]) -> Sn
                 path: file.path.clone(),
                 size_bytes: effective_size,
                 is_xet: file.is_xet,
+                expected_etag: file.expected_etag.clone(),
             });
         } else {
             pending_bytes = pending_bytes.saturating_add(file.size_bytes);
@@ -1176,6 +1263,46 @@ impl HfProgressReporter {
         }
     }
 
+    /// Reset an in-flight file's progress accounting when a stalled attempt is
+    /// restarted from byte 0 so live progress and non-TTY logging resume from
+    /// the fresh transfer instead of appearing frozen at the stalled watermark.
+    fn reset_file_progress(&self, filename: &str) {
+        let now = Instant::now();
+        let total_files = self.total_files.load(Ordering::Acquire);
+        let current_blobs = self
+            .blobs_dir
+            .as_deref()
+            .map(sum_blobs_dir_bytes)
+            .unwrap_or(0);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.file_bytes.insert(filename.to_string(), 0);
+            guard.active_file_rates.remove(filename);
+            guard.last_rate_bps = None;
+            guard.initial_blobs_bytes = current_blobs;
+            guard.disk_delta_bytes = 0;
+            guard.last_disk_probe_at = Some(now);
+            let snap = guard.snapshot(total_files, now);
+            guard.last_logged_completed = snap.completed_bytes;
+        }
+    }
+
+    /// Emit a standalone status or warning line without colliding with an
+    /// active in-place TTY progress bar.
+    fn emit_status(&self, level: metal::log::LogLevel, message: &str) {
+        if self.is_tty {
+            if let Ok(mut guard) = self.state.lock() {
+                if guard.tty_line_active {
+                    let mut stderr = std::io::stderr().lock();
+                    let _ = writeln!(stderr);
+                    let _ = stderr.flush();
+                    guard.tty_line_active = false;
+                }
+            }
+        }
+        self.emit_log(level, message);
+        self.notify_observer(message, false);
+    }
+
     fn emit_log(&self, level: metal::log::LogLevel, message: &str) {
         metal::log::emit(
             level,
@@ -1513,16 +1640,149 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// Sets a shared [`AtomicBool`] when dropped so an isolated background worker
+/// thread stops immediately if the awaiting async task is canceled or dropped.
+struct AbortFlagOnDrop(Arc<AtomicBool>);
+
+impl Drop for AbortFlagOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Bounded stall-detection, retry, and fallback policy for per-file HF transfers.
+#[derive(Debug, Clone, Copy)]
+struct FileDownloadPolicy {
+    stall_timeout: Duration,
+    poll_interval: Duration,
+    disk_probe_interval: Duration,
+    max_xet_attempts: usize,
+    max_http_attempts: usize,
+    retry_delay: Duration,
+    attempt_shutdown_timeout: Duration,
+    hf_client_retry_max_attempts: Option<usize>,
+}
+
+impl FileDownloadPolicy {
+    fn from_env() -> Self {
+        Self::from_env_with(&|key| std::env::var(key).ok())
+    }
+
+    fn from_env_with(env: &impl Fn(&str) -> Option<String>) -> Self {
+        let stall_timeout = env(HF_STALL_TIMEOUT_ENV)
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|secs| *secs > 0)
+            .map(Duration::from_secs)
+            .unwrap_or(DEFAULT_STALL_TIMEOUT);
+        Self {
+            stall_timeout,
+            poll_interval: CANCEL_POLL_INTERVAL,
+            disk_probe_interval: DISK_PROBE_INTERVAL,
+            max_xet_attempts: DEFAULT_MAX_XET_ATTEMPTS,
+            max_http_attempts: DEFAULT_MAX_HTTP_ATTEMPTS,
+            retry_delay: DEFAULT_RETRY_DELAY,
+            attempt_shutdown_timeout: RUNTIME_SHUTDOWN_TIMEOUT,
+            hf_client_retry_max_attempts: None,
+        }
+    }
+}
+
+/// Tracks forward byte progress for one single-file download attempt so the
+/// stall watchdog only resets when bytes actually advance (either via the
+/// `hf-hub` progress bridge or via `.incomplete` file growth on disk).
+struct AttemptProgressTracker {
+    started_at: Instant,
+    reported_bytes: AtomicU64,
+    disk_bytes: AtomicU64,
+    last_activity_ms: AtomicU64,
+}
+
+impl AttemptProgressTracker {
+    fn new(initial_disk_bytes: u64) -> Self {
+        Self {
+            started_at: Instant::now(),
+            reported_bytes: AtomicU64::new(0),
+            disk_bytes: AtomicU64::new(initial_disk_bytes),
+            last_activity_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn touch(&self, now: Instant) {
+        let elapsed_ms = now
+            .saturating_duration_since(self.started_at)
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+        self.last_activity_ms
+            .fetch_max(elapsed_ms, Ordering::AcqRel);
+    }
+
+    fn record_reported_bytes(&self, bytes: u64) {
+        self.record_reported_bytes_at(bytes, Instant::now());
+    }
+
+    fn record_reported_bytes_at(&self, bytes: u64, now: Instant) {
+        let prev = self.reported_bytes.fetch_max(bytes, Ordering::AcqRel);
+        if bytes > prev {
+            self.touch(now);
+        }
+    }
+
+    fn record_disk_probe(&self, current_bytes: u64, now: Instant) {
+        let prev = self.disk_bytes.load(Ordering::Acquire);
+        if current_bytes > prev {
+            self.disk_bytes.store(current_bytes, Ordering::Release);
+            self.touch(now);
+        } else if current_bytes < prev {
+            // Reopened/truncated `.incomplete` file: lower baseline without
+            // treating truncation as forward network progress.
+            self.disk_bytes.store(current_bytes, Ordering::Release);
+        }
+    }
+
+    fn stalled_for(&self, now: Instant) -> Duration {
+        let elapsed_ms = now
+            .saturating_duration_since(self.started_at)
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+        let last_ms = self.last_activity_ms.load(Ordering::Acquire);
+        Duration::from_millis(elapsed_ms.saturating_sub(last_ms))
+    }
+
+    fn bytes_observed(&self) -> u64 {
+        self.reported_bytes
+            .load(Ordering::Acquire)
+            .max(self.disk_bytes.load(Ordering::Acquire))
+    }
+}
+
 /// Bridges per-file `hf-hub` `download_file()` events into the shared
-/// snapshot-wide [`HfProgressReporter`].
+/// snapshot-wide [`HfProgressReporter`] and optional per-attempt stall tracker.
 struct FileProgressBridge {
     reporter: Arc<HfProgressReporter>,
     filename: String,
+    tracker: Option<Arc<AttemptProgressTracker>>,
 }
 
 impl FileProgressBridge {
+    #[cfg(test)]
     fn new(reporter: Arc<HfProgressReporter>, filename: String) -> Self {
-        Self { reporter, filename }
+        Self {
+            reporter,
+            filename,
+            tracker: None,
+        }
+    }
+
+    fn with_tracker(
+        reporter: Arc<HfProgressReporter>,
+        filename: String,
+        tracker: Arc<AttemptProgressTracker>,
+    ) -> Self {
+        Self {
+            reporter,
+            filename,
+            tracker: Some(tracker),
+        }
     }
 }
 
@@ -1541,6 +1801,9 @@ impl ProgressHandler for FileProgressBridge {
                 total_bytes,
                 bytes_per_sec,
             } => {
+                if let Some(tracker) = &self.tracker {
+                    tracker.record_reported_bytes(*bytes_completed);
+                }
                 self.reporter.record_file_aggregate(
                     &self.filename,
                     *bytes_completed,
@@ -1550,6 +1813,9 @@ impl ProgressHandler for FileProgressBridge {
             }
             DownloadEvent::Progress { files } => {
                 for file in files {
+                    if let Some(tracker) = &self.tracker {
+                        tracker.record_reported_bytes(file.bytes_completed);
+                    }
                     self.reporter.record_file_progress(
                         &self.filename,
                         file.bytes_completed,
@@ -1563,6 +1829,1264 @@ impl ProgressHandler for FileProgressBridge {
                 // returns `Ok` (after rename + symlink creation finish).
             }
         }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AttemptOutcome {
+    Completed(PathBuf),
+    Stalled {
+        bytes_transferred: u64,
+        stalled_for: Duration,
+    },
+    Failed {
+        detail: String,
+        permanent: bool,
+    },
+    Canceled,
+}
+
+fn is_permanent_hf_error(err: &hf_hub::HFError) -> bool {
+    matches!(
+        err,
+        hf_hub::HFError::AuthRequired { .. }
+            | hf_hub::HFError::Forbidden { .. }
+            | hf_hub::HFError::RepoNotFound { .. }
+            | hf_hub::HFError::RevisionNotFound { .. }
+            | hf_hub::HFError::EntryNotFound { .. }
+    )
+}
+
+fn is_permanent_http_status(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED
+            | reqwest::StatusCode::FORBIDDEN
+            | reqwest::StatusCode::NOT_FOUND
+            | reqwest::StatusCode::GONE
+    )
+}
+
+fn format_stall_duration(duration: Duration) -> String {
+    if duration >= Duration::from_secs(1) {
+        format!("{}s", duration.as_secs())
+    } else {
+        format!("{}ms", duration.as_millis())
+    }
+}
+
+fn is_canceled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::SeqCst))
+}
+
+async fn sleep_cancelable(
+    duration: Duration,
+    poll_interval: Duration,
+    cancel: Option<&AtomicBool>,
+) -> bool {
+    if duration.is_zero() {
+        return !is_canceled(cancel);
+    }
+    let deadline = Instant::now() + duration;
+    let step = poll_interval.max(Duration::from_millis(10));
+    loop {
+        if is_canceled(cancel) {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        tokio::time::sleep((deadline - now).min(step)).await;
+    }
+}
+
+/// Percent-encode a Git revision segment using RFC 3986 unreserved characters
+/// (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`), matching `hf-hub::client::encode_ref`.
+fn percent_encode_ref(revision: &str) -> String {
+    let mut out = String::with_capacity(revision.len());
+    for byte in revision.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn build_resolve_url(
+    endpoint: &str,
+    spec: &HfRepoSpec,
+    revision: &str,
+    filename: &str,
+) -> Result<reqwest::Url, String> {
+    let base = format!(
+        "{}/{}/resolve/{}",
+        endpoint.trim_end_matches('/'),
+        spec.repo_id(),
+        percent_encode_ref(revision),
+    );
+    let mut url =
+        reqwest::Url::parse(&base).map_err(|err| format!("invalid Hub URL '{base}': {err}"))?;
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|()| format!("URL '{base}' cannot be a base"))?;
+        for seg in filename.split('/').filter(|s| !s.is_empty()) {
+            segments.push(seg);
+        }
+    }
+    Ok(url)
+}
+
+fn resolve_hf_token_with(env: &impl Fn(&str) -> Option<String>) -> Option<String> {
+    if env(HF_HUB_DISABLE_IMPLICIT_TOKEN_ENV).is_some_and(|val| !val.trim().is_empty()) {
+        return None;
+    }
+    if let Some(token) = env(HF_TOKEN_ENV).filter(|val| !val.trim().is_empty()) {
+        return Some(token.trim().to_string());
+    }
+    if let Some(path) = env(HF_TOKEN_PATH_ENV).filter(|val| !val.trim().is_empty()) {
+        if let Ok(token) = std::fs::read_to_string(path.trim()) {
+            let trimmed = token.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    let hf_home = env(HF_HOME_ENV)
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env(XDG_CACHE_HOME_ENV)
+                .filter(|v| !v.trim().is_empty())
+                .map(|xdg| PathBuf::from(xdg).join("huggingface"))
+        })
+        .or_else(|| {
+            env("HOME")
+                .filter(|v| !v.trim().is_empty())
+                .map(|home| PathBuf::from(home).join(".cache").join("huggingface"))
+        })?;
+    let token_path = hf_home.join("token");
+    std::fs::read_to_string(token_path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_hf_token() -> Option<String> {
+    resolve_hf_token_with(&|key| std::env::var(key).ok())
+}
+
+fn build_auth_headers(token: Option<&str>) -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(tok) = token {
+        if let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {tok}")) {
+            headers.insert(reqwest::header::AUTHORIZATION, val);
+        }
+    }
+    headers
+}
+
+fn extract_normalized_etag(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let raw = headers
+        .get(LINKED_ETAG_HEADER)
+        .or_else(|| headers.get(reqwest::header::ETAG))
+        .and_then(|v| v.to_str().ok())?;
+    let normalized = raw.strip_prefix("W/").unwrap_or(raw);
+    let trimmed = normalized.trim_matches('"');
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn extract_content_size(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(LINKED_SIZE_HEADER)
+        .or_else(|| headers.get(reqwest::header::CONTENT_LENGTH))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+}
+
+fn is_relative_redirect_location(location: &str) -> bool {
+    reqwest::Url::parse(location).is_err() && !location.starts_with("//")
+}
+
+struct BlobLockGuard {
+    _file: std::fs::File,
+}
+
+async fn acquire_blob_lock(
+    cache_dir: &Path,
+    spec: &HfRepoSpec,
+    etag: &str,
+    poll_interval: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<BlobLockGuard, AttemptOutcome> {
+    let lock_path = cache_dir
+        .join(".locks")
+        .join(repo_folder_name(spec))
+        .join(format!("{etag}.lock"));
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| AttemptOutcome::Failed {
+            detail: format!("failed to create lock dir '{}': {err}", parent.display()),
+            permanent: false,
+        })?;
+    }
+    let file = std::fs::File::create(&lock_path).map_err(|err| AttemptOutcome::Failed {
+        detail: format!("failed to open lock file '{}': {err}", lock_path.display()),
+        permanent: false,
+    })?;
+    let deadline = Instant::now() + CACHE_LOCK_TIMEOUT;
+    let step = poll_interval.min(Duration::from_millis(50));
+    loop {
+        if is_canceled(cancel) {
+            return Err(AttemptOutcome::Canceled);
+        }
+        match file.try_lock() {
+            Ok(()) => return Ok(BlobLockGuard { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err(AttemptOutcome::Failed {
+                        detail: format!(
+                            "timed out waiting for HF cache lock '{}'",
+                            lock_path.display()
+                        ),
+                        permanent: false,
+                    });
+                }
+                tokio::time::sleep(step).await;
+            }
+            Err(std::fs::TryLockError::Error(err)) => {
+                return Err(AttemptOutcome::Failed {
+                    detail: format!("failed to lock '{}': {err}", lock_path.display()),
+                    permanent: false,
+                });
+            }
+        }
+    }
+}
+
+/// Create the standard HF Hub relative symlink `snapshots/<commit>/<filename>`
+/// pointing to `blobs/<etag>` (matching `hf-hub`'s `create_pointer_symlink`).
+fn create_snapshot_pointer_symlink(
+    cache_dir: &Path,
+    spec: &HfRepoSpec,
+    commit_hash: &str,
+    filename: &str,
+    etag: &str,
+) -> std::io::Result<PathBuf> {
+    let pointer = repo_snapshot_dir(cache_dir, spec, commit_hash).join(filename);
+    if let Some(parent) = pointer.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let sub_depth = Path::new(filename)
+        .parent()
+        .map(|parent| {
+            parent
+                .components()
+                .filter(|c| matches!(c, std::path::Component::Normal(_)))
+                .count()
+        })
+        .unwrap_or(0);
+    let mut relative = PathBuf::new();
+    for _ in 0..(sub_depth + 2) {
+        relative.push("..");
+    }
+    relative.push("blobs");
+    relative.push(etag);
+
+    let _ = std::fs::remove_file(&pointer);
+    #[cfg(unix)]
+    {
+        match std::os::unix::fs::symlink(&relative, &pointer) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let blob = repo_blobs_dir_in(cache_dir, spec).join(etag);
+        match std::fs::copy(&blob, &pointer) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(pointer)
+}
+
+fn validate_and_commit_downloaded_file(
+    downloaded_path: &Path,
+    file: &PlannedRepoFile,
+    spec_label: &str,
+    reporter: &HfProgressReporter,
+) -> Result<(), HfDownloadError> {
+    let disk_size = std::fs::metadata(downloaded_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    if file.size_bytes > 0 && disk_size != file.size_bytes {
+        // Guard against truncated transfers or non-2xx HTTP error bodies
+        // written by `hf-hub`'s non-Xet GET path: remove the corrupt symlink
+        // and backing blob so retry re-fetches.
+        let blob_target = std::fs::canonicalize(downloaded_path).ok();
+        let _ = std::fs::remove_file(downloaded_path);
+        if let Some(blob_path) = blob_target {
+            let _ = std::fs::remove_file(blob_path);
+        }
+        return Err(HfDownloadError::DownloadFailed {
+            spec: spec_label.to_string(),
+            detail: format!(
+                "downloaded '{}' has unexpected size ({disk_size} bytes, expected {} bytes)",
+                file.path, file.size_bytes
+            ),
+        });
+    }
+    reporter.mark_file_complete(&file.path, file.size_bytes.max(disk_size));
+    Ok(())
+}
+
+/// Run a single `hf-hub` `download_file()` attempt on an isolated multi-thread
+/// tokio runtime and fresh [`HFClient`] (thus a fresh `XetSession` bound to
+/// that runtime).
+///
+/// Dropping a `hf-hub` Xet future inside a shared runtime leaves its spawned
+/// background reconstruction tasks running and writing to `.incomplete`.
+/// Running each Xet attempt on an isolated runtime guarantees that on stall or
+/// cancellation, `shutdown_timeout()` tears down every hung Xet task, closes
+/// stalled CAS sockets, and releases `.incomplete` / `.lock` descriptors before
+/// any retry or HTTP fallback begins.
+#[allow(clippy::too_many_arguments)]
+async fn run_isolated_hf_hub_attempt(
+    endpoint: String,
+    cache_dir: PathBuf,
+    cache_enabled: bool,
+    spec: HfRepoSpec,
+    commit_hash: String,
+    file: PlannedRepoFile,
+    reporter: Arc<HfProgressReporter>,
+    allow_dir_disk_fallback: bool,
+    policy: FileDownloadPolicy,
+    cancel: Option<Arc<AtomicBool>>,
+) -> AttemptOutcome {
+    if is_canceled(cancel.as_deref()) {
+        return AttemptOutcome::Canceled;
+    }
+
+    let abort_flag = Arc::new(AtomicBool::new(false));
+    let _abort_guard = AbortFlagOnDrop(Arc::clone(&abort_flag));
+    let thread_abort = Arc::clone(&abort_flag);
+    let thread_cancel = cancel;
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+
+    let worker_threads = if file.size_bytes >= XET_XORB_BYTES {
+        std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4)
+    } else {
+        2
+    };
+
+    let spawn_res = std::thread::Builder::new()
+        .name("genie-hf-xet".to_string())
+        .spawn(move || {
+            let outcome = run_isolated_hf_hub_attempt_sync(
+                &endpoint,
+                &cache_dir,
+                cache_enabled,
+                &spec,
+                &commit_hash,
+                &file,
+                reporter,
+                allow_dir_disk_fallback,
+                policy,
+                worker_threads,
+                thread_cancel.as_deref(),
+                thread_abort.as_ref(),
+            );
+            let _ = done_tx.send(outcome);
+        });
+
+    if let Err(err) = spawn_res {
+        return AttemptOutcome::Failed {
+            detail: format!("failed to spawn isolated HF download thread: {err}"),
+            permanent: false,
+        };
+    }
+
+    match done_rx.await {
+        Ok(outcome) => outcome,
+        Err(_) => AttemptOutcome::Failed {
+            detail: "isolated HF download thread ended without a result".to_string(),
+            permanent: false,
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_isolated_hf_hub_attempt_sync(
+    endpoint: &str,
+    cache_dir: &Path,
+    cache_enabled: bool,
+    spec: &HfRepoSpec,
+    commit_hash: &str,
+    file: &PlannedRepoFile,
+    reporter: Arc<HfProgressReporter>,
+    allow_dir_disk_fallback: bool,
+    policy: FileDownloadPolicy,
+    worker_threads: usize,
+    cancel: Option<&AtomicBool>,
+    abort_flag: &AtomicBool,
+) -> AttemptOutcome {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            return AttemptOutcome::Failed {
+                detail: format!("failed to start isolated HF attempt runtime: {err}"),
+                permanent: false,
+            };
+        }
+    };
+
+    let mut client_builder = HFClient::builder()
+        .endpoint(endpoint)
+        .cache_dir(cache_dir)
+        .cache_enabled(cache_enabled);
+    if let Some(max_retries) = policy.hf_client_retry_max_attempts {
+        client_builder = client_builder.retry_max_attempts(max_retries);
+    }
+    let fresh_client = match client_builder.build() {
+        Ok(c) => c,
+        Err(err) => {
+            runtime.shutdown_timeout(policy.attempt_shutdown_timeout);
+            return AttemptOutcome::Failed {
+                detail: format!("failed to build fresh HF client: {err}"),
+                permanent: false,
+            };
+        }
+    };
+
+    let blobs_dir = repo_blobs_dir_in(cache_dir, spec);
+    let initial_disk = probe_file_incomplete_bytes(
+        &blobs_dir,
+        file.expected_etag.as_deref(),
+        allow_dir_disk_fallback,
+    );
+    let tracker = Arc::new(AttemptProgressTracker::new(initial_disk));
+    let bridge = Arc::new(FileProgressBridge::with_tracker(
+        reporter,
+        file.path.clone(),
+        Arc::clone(&tracker),
+    ));
+
+    let repo = fresh_client.model(spec.owner(), spec.repo_name());
+    let filename = file.path.clone();
+    let rev = commit_hash.to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+
+    let task = runtime.spawn(async move {
+        let res = repo
+            .download_file()
+            .filename(filename)
+            .revision(rev)
+            .progress(bridge)
+            .send()
+            .await;
+        let _ = tx.send(res);
+    });
+
+    let mut last_disk_probe_at = Instant::now();
+    let poll_step = policy.poll_interval.max(Duration::from_millis(10));
+    let outcome = loop {
+        if is_canceled(cancel) || abort_flag.load(Ordering::SeqCst) {
+            break AttemptOutcome::Canceled;
+        }
+        match rx.recv_timeout(poll_step) {
+            Ok(Ok(path)) => break AttemptOutcome::Completed(path),
+            Ok(Err(err)) => {
+                break AttemptOutcome::Failed {
+                    permanent: is_permanent_hf_error(&err),
+                    detail: err.to_string(),
+                };
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                break AttemptOutcome::Failed {
+                    detail: "download attempt task terminated unexpectedly".to_string(),
+                    permanent: false,
+                };
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let now = Instant::now();
+                if now.duration_since(last_disk_probe_at) >= policy.disk_probe_interval {
+                    last_disk_probe_at = now;
+                    let disk_bytes = probe_file_incomplete_bytes(
+                        &blobs_dir,
+                        file.expected_etag.as_deref(),
+                        allow_dir_disk_fallback,
+                    );
+                    tracker.record_disk_probe(disk_bytes, now);
+                }
+                let stalled_for = tracker.stalled_for(now);
+                if stalled_for >= policy.stall_timeout {
+                    break AttemptOutcome::Stalled {
+                        bytes_transferred: tracker.bytes_observed(),
+                        stalled_for,
+                    };
+                }
+            }
+        }
+    };
+
+    task.abort();
+    runtime.shutdown_timeout(policy.attempt_shutdown_timeout);
+    outcome
+}
+
+/// Run a non-Xet `hf-hub` `download_file()` attempt directly on the current
+/// runtime under a stall + cancel watchdog. Dropping the future closes the
+/// underlying `reqwest` TCP stream and releases the `.lock` file immediately.
+#[allow(clippy::too_many_arguments)]
+async fn run_direct_hf_hub_attempt(
+    repo: hf_hub::repository::HFRepository<hf_hub::repository::RepoTypeModel>,
+    blobs_dir: PathBuf,
+    commit_hash: String,
+    file: &PlannedRepoFile,
+    reporter: Arc<HfProgressReporter>,
+    allow_dir_disk_fallback: bool,
+    policy: FileDownloadPolicy,
+    cancel: Option<&AtomicBool>,
+) -> AttemptOutcome {
+    if is_canceled(cancel) {
+        return AttemptOutcome::Canceled;
+    }
+
+    let initial_disk = probe_file_incomplete_bytes(
+        &blobs_dir,
+        file.expected_etag.as_deref(),
+        allow_dir_disk_fallback,
+    );
+    let tracker = Arc::new(AttemptProgressTracker::new(initial_disk));
+    let bridge = Arc::new(FileProgressBridge::with_tracker(
+        reporter,
+        file.path.clone(),
+        Arc::clone(&tracker),
+    ));
+
+    let download_fut = repo
+        .download_file()
+        .filename(file.path.clone())
+        .revision(commit_hash)
+        .progress(bridge)
+        .send();
+    tokio::pin!(download_fut);
+
+    let poll_step = policy.poll_interval.max(Duration::from_millis(10));
+    let mut ticker = tokio::time::interval(poll_step);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+    let mut last_disk_probe_at = Instant::now();
+
+    loop {
+        tokio::select! {
+            biased;
+            res = &mut download_fut => {
+                return match res {
+                    Ok(path) => AttemptOutcome::Completed(path),
+                    Err(err) => AttemptOutcome::Failed {
+                        permanent: is_permanent_hf_error(&err),
+                        detail: err.to_string(),
+                    },
+                };
+            }
+            _ = ticker.tick() => {
+                if is_canceled(cancel) {
+                    return AttemptOutcome::Canceled;
+                }
+                let now = Instant::now();
+                if now.duration_since(last_disk_probe_at) >= policy.disk_probe_interval {
+                    last_disk_probe_at = now;
+                    let disk_bytes = probe_file_incomplete_bytes(
+                        &blobs_dir,
+                        file.expected_etag.as_deref(),
+                        allow_dir_disk_fallback,
+                    );
+                    tracker.record_disk_probe(disk_bytes, now);
+                }
+                let stalled_for = tracker.stalled_for(now);
+                if stalled_for >= policy.stall_timeout {
+                    return AttemptOutcome::Stalled {
+                        bytes_transferred: tracker.bytes_observed(),
+                        stalled_for,
+                    };
+                }
+            }
+        }
+    }
+}
+
+struct HttpHeadMetadata {
+    etag: String,
+    expected_size: u64,
+}
+
+async fn resolve_http_fallback_metadata(
+    resolve_url: &reqwest::Url,
+    token: Option<&str>,
+    file: &PlannedRepoFile,
+    policy: FileDownloadPolicy,
+    cancel: Option<&AtomicBool>,
+) -> Result<HttpHeadMetadata, AttemptOutcome> {
+    let no_redirect_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .read_timeout(policy.stall_timeout)
+        .user_agent(format!("genie/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|err| AttemptOutcome::Failed {
+            detail: format!("failed to build HTTP fallback HEAD client: {err}"),
+            permanent: false,
+        })?;
+
+    let auth_headers = build_auth_headers(token);
+    let mut url = resolve_url.clone();
+    let poll_step = policy.poll_interval.max(Duration::from_millis(10));
+
+    for _ in 0..=MAX_RELATIVE_REDIRECTS {
+        if is_canceled(cancel) {
+            return Err(AttemptOutcome::Canceled);
+        }
+        let req_fut = no_redirect_client
+            .head(url.clone())
+            .headers(auth_headers.clone())
+            .send();
+        tokio::pin!(req_fut);
+        let started = Instant::now();
+        let mut ticker = tokio::time::interval(poll_step);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+
+        let response = loop {
+            tokio::select! {
+                biased;
+                res = &mut req_fut => {
+                    break res.map_err(|err| AttemptOutcome::Failed {
+                        detail: format!("HTTP fallback HEAD failed: {err}"),
+                        permanent: false,
+                    })?;
+                }
+                _ = ticker.tick() => {
+                    if is_canceled(cancel) {
+                        return Err(AttemptOutcome::Canceled);
+                    }
+                    let elapsed = Instant::now().saturating_duration_since(started);
+                    if elapsed >= policy.stall_timeout {
+                        return Err(AttemptOutcome::Stalled {
+                            bytes_transferred: 0,
+                            stalled_for: elapsed,
+                        });
+                    }
+                }
+            }
+        };
+
+        let status = response.status();
+        if status.is_redirection() {
+            if let Some(location) = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            {
+                if is_relative_redirect_location(location) {
+                    url = url.join(location).map_err(|err| AttemptOutcome::Failed {
+                        detail: format!("invalid relative redirect '{location}': {err}"),
+                        permanent: false,
+                    })?;
+                    continue;
+                }
+            }
+        }
+
+        if !status.is_success() && !status.is_redirection() {
+            return Err(AttemptOutcome::Failed {
+                detail: format!("HTTP fallback HEAD returned status {status}"),
+                permanent: is_permanent_http_status(status),
+            });
+        }
+
+        let etag = extract_normalized_etag(response.headers())
+            .or_else(|| file.expected_etag.clone())
+            .ok_or_else(|| AttemptOutcome::Failed {
+                detail: format!("missing ETag header for '{}'", file.path),
+                permanent: false,
+            })?;
+        let expected_size = extract_content_size(response.headers())
+            .filter(|sz| *sz > 0)
+            .unwrap_or(file.size_bytes);
+        return Ok(HttpHeadMetadata {
+            etag,
+            expected_size,
+        });
+    }
+
+    Err(AttemptOutcome::Failed {
+        detail: "too many relative redirects during HTTP fallback HEAD".to_string(),
+        permanent: false,
+    })
+}
+
+/// Atomically rename `.incomplete` to `blobs/<etag>` and create the standard
+/// relative `snapshots/<commit>/<path>` symlink.
+fn commit_incomplete_blob_to_snapshot(
+    incomplete_path: &Path,
+    blob_path: &Path,
+    cache_dir: &Path,
+    spec: &HfRepoSpec,
+    commit_hash: &str,
+    filename: &str,
+    etag: &str,
+) -> AttemptOutcome {
+    if let Err(err) = std::fs::rename(incomplete_path, blob_path) {
+        return AttemptOutcome::Failed {
+            detail: format!(
+                "failed to commit '{}' to '{}': {err}",
+                incomplete_path.display(),
+                blob_path.display()
+            ),
+            permanent: false,
+        };
+    }
+    match create_snapshot_pointer_symlink(cache_dir, spec, commit_hash, filename, etag) {
+        Ok(pointer) => AttemptOutcome::Completed(pointer),
+        Err(err) => AttemptOutcome::Failed {
+            detail: format!("failed to create snapshot symlink for '{filename}': {err}"),
+            permanent: false,
+        },
+    }
+}
+
+/// Download one file directly over resumable HTTP `Range` requests, bypassing
+/// Xet and committing atomically into the standard HF Hub cache layout
+/// (`blobs/<etag>` + relative `snapshots/<commit>/<path>` symlink).
+#[allow(clippy::too_many_arguments)]
+async fn download_file_via_http_range(
+    endpoint: &str,
+    cache_dir: &Path,
+    spec: &HfRepoSpec,
+    commit_hash: &str,
+    file: &PlannedRepoFile,
+    reporter: &HfProgressReporter,
+    policy: FileDownloadPolicy,
+    cancel: Option<&AtomicBool>,
+) -> AttemptOutcome {
+    if is_canceled(cancel) {
+        return AttemptOutcome::Canceled;
+    }
+
+    let resolve_url = match build_resolve_url(endpoint, spec, commit_hash, &file.path) {
+        Ok(url) => url,
+        Err(detail) => {
+            return AttemptOutcome::Failed {
+                detail,
+                permanent: true,
+            };
+        }
+    };
+    let token = resolve_hf_token();
+
+    let head =
+        match resolve_http_fallback_metadata(&resolve_url, token.as_deref(), file, policy, cancel)
+            .await
+        {
+            Ok(meta) => meta,
+            Err(outcome) => return outcome,
+        };
+
+    let blob_path = repo_blobs_dir_in(cache_dir, spec).join(&head.etag);
+    if let Some(parent) = blob_path.parent() {
+        if let Err(err) = std::fs::create_dir_all(parent) {
+            return AttemptOutcome::Failed {
+                detail: format!("failed to create blobs dir '{}': {err}", parent.display()),
+                permanent: false,
+            };
+        }
+    }
+
+    let _lock =
+        match acquire_blob_lock(cache_dir, spec, &head.etag, policy.poll_interval, cancel).await {
+            Ok(lock) => lock,
+            Err(outcome) => return outcome,
+        };
+
+    // If another attempt or concurrent run already committed the verified blob,
+    // link it immediately.
+    if blob_path.is_file() {
+        let existing_len = std::fs::metadata(&blob_path).map(|m| m.len()).unwrap_or(0);
+        if head.expected_size == 0 || existing_len == head.expected_size {
+            return match create_snapshot_pointer_symlink(
+                cache_dir,
+                spec,
+                commit_hash,
+                &file.path,
+                &head.etag,
+            ) {
+                Ok(pointer) => AttemptOutcome::Completed(pointer),
+                Err(err) => AttemptOutcome::Failed {
+                    detail: format!("failed to link cached blob for '{}': {err}", file.path),
+                    permanent: false,
+                },
+            };
+        }
+    }
+
+    let incomplete_path = PathBuf::from(format!("{}.incomplete", blob_path.display()));
+    // Discard any partial `.incomplete` left behind by a killed Xet or prior
+    // non-range transfer before starting our own sequentially-flushed HTTP Range
+    // stream so byte offsets are 100% trustworthy across HTTP retries.
+    let _ = std::fs::remove_file(&incomplete_path);
+    reporter.reset_file_progress(&file.path);
+
+    let max_attempts = policy.max_http_attempts.max(1);
+    let poll_step = policy.poll_interval.max(Duration::from_millis(10));
+    let mut last_error = String::new();
+
+    for attempt in 1..=max_attempts {
+        if is_canceled(cancel) {
+            return AttemptOutcome::Canceled;
+        }
+        if attempt > 1 && !sleep_cancelable(policy.retry_delay, policy.poll_interval, cancel).await
+        {
+            return AttemptOutcome::Canceled;
+        }
+
+        let mut resume_offset = std::fs::metadata(&incomplete_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if head.expected_size > 0 && resume_offset > head.expected_size {
+            let _ = std::fs::remove_file(&incomplete_path);
+            reporter.reset_file_progress(&file.path);
+            resume_offset = 0;
+        }
+        if head.expected_size > 0 && resume_offset == head.expected_size {
+            return commit_incomplete_blob_to_snapshot(
+                &incomplete_path,
+                &blob_path,
+                cache_dir,
+                spec,
+                commit_hash,
+                &file.path,
+                &head.etag,
+            );
+        }
+
+        if attempt > 1 {
+            let msg = if resume_offset > 0 {
+                format!(
+                    "retrying HTTP download for {} from {} (attempt {attempt}/{max_attempts})",
+                    file.path,
+                    format_bytes(resume_offset),
+                )
+            } else {
+                format!(
+                    "retrying HTTP download for {} (attempt {attempt}/{max_attempts})",
+                    file.path,
+                )
+            };
+            reporter.emit_status(metal::log::LogLevel::Warn, &msg);
+        }
+
+        let http_client = match reqwest::Client::builder()
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
+            .read_timeout(policy.stall_timeout)
+            .user_agent(format!("genie/{}", env!("CARGO_PKG_VERSION")))
+            .build()
+        {
+            Ok(c) => c,
+            Err(err) => {
+                last_error = format!("failed to build HTTP fallback client: {err}");
+                continue;
+            }
+        };
+
+        let mut req = http_client
+            .get(resolve_url.clone())
+            .headers(build_auth_headers(token.as_deref()));
+        if resume_offset > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={resume_offset}-"));
+        }
+
+        let send_fut = req.send();
+        tokio::pin!(send_fut);
+        let send_started = Instant::now();
+        let mut ticker = tokio::time::interval(poll_step);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+
+        let mut response = match loop {
+            tokio::select! {
+                biased;
+                res = &mut send_fut => break Ok(res),
+                _ = ticker.tick() => {
+                    if is_canceled(cancel) {
+                        return AttemptOutcome::Canceled;
+                    }
+                    let elapsed = Instant::now().saturating_duration_since(send_started);
+                    if elapsed >= policy.stall_timeout {
+                        break Err(format!(
+                            "HTTP fallback response headers stalled for {}",
+                            format_stall_duration(elapsed),
+                        ));
+                    }
+                }
+            }
+        } {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(err)) => {
+                last_error = format!("HTTP fallback GET failed: {err}");
+                continue;
+            }
+            Err(stall_msg) => {
+                last_error = stall_msg;
+                continue;
+            }
+        };
+
+        let status = response.status();
+        let (mut out_file, mut written): (std::fs::File, u64) = if resume_offset > 0
+            && status == reqwest::StatusCode::PARTIAL_CONTENT
+        {
+            let valid_range = response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .is_none_or(|cr| cr.starts_with(&format!("bytes {resume_offset}-")));
+            if !valid_range {
+                last_error = format!(
+                        "HTTP fallback server returned unexpected Content-Range for offset {resume_offset}"
+                    );
+                let _ = std::fs::remove_file(&incomplete_path);
+                reporter.reset_file_progress(&file.path);
+                continue;
+            }
+            match std::fs::OpenOptions::new()
+                .append(true)
+                .open(&incomplete_path)
+            {
+                Ok(f) => (f, resume_offset),
+                Err(err) => {
+                    return AttemptOutcome::Failed {
+                        detail: format!(
+                            "failed to reopen '{}' for resume: {err}",
+                            incomplete_path.display()
+                        ),
+                        permanent: false,
+                    };
+                }
+            }
+        } else if status == reqwest::StatusCode::OK {
+            if resume_offset > 0 {
+                reporter.reset_file_progress(&file.path);
+            }
+            match std::fs::File::create(&incomplete_path) {
+                Ok(f) => (f, 0),
+                Err(err) => {
+                    return AttemptOutcome::Failed {
+                        detail: format!("failed to create '{}': {err}", incomplete_path.display()),
+                        permanent: false,
+                    };
+                }
+            }
+        } else if resume_offset > 0 && status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            if head.expected_size > 0 && resume_offset == head.expected_size {
+                return commit_incomplete_blob_to_snapshot(
+                    &incomplete_path,
+                    &blob_path,
+                    cache_dir,
+                    spec,
+                    commit_hash,
+                    &file.path,
+                    &head.etag,
+                );
+            }
+            let _ = std::fs::remove_file(&incomplete_path);
+            reporter.reset_file_progress(&file.path);
+            last_error = format!("HTTP 416 Range Not Satisfiable at offset {resume_offset}");
+            continue;
+        } else {
+            let detail = format!("HTTP fallback GET returned status {status}");
+            if is_permanent_http_status(status) {
+                return AttemptOutcome::Failed {
+                    detail,
+                    permanent: true,
+                };
+            }
+            last_error = detail;
+            continue;
+        };
+
+        let expected_total = if head.expected_size > 0 {
+            head.expected_size
+        } else {
+            response
+                .content_length()
+                .map(|len| written.saturating_add(len))
+                .unwrap_or(0)
+        };
+        reporter.record_file_started(&file.path, expected_total);
+
+        let stream_started = Instant::now();
+        let stream_start_offset = written;
+        let mut last_chunk_at = Instant::now();
+        let mut chunk_ticker = tokio::time::interval(poll_step);
+        chunk_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        chunk_ticker.tick().await;
+
+        let stream_complete = loop {
+            let chunk_fut = response.chunk();
+            tokio::pin!(chunk_fut);
+            let next_chunk = loop {
+                tokio::select! {
+                    biased;
+                    res = &mut chunk_fut => break Ok(res),
+                    _ = chunk_ticker.tick() => {
+                        if is_canceled(cancel) {
+                            let _ = out_file.flush();
+                            return AttemptOutcome::Canceled;
+                        }
+                        let stalled = Instant::now().saturating_duration_since(last_chunk_at);
+                        if stalled >= policy.stall_timeout {
+                            break Err(stalled);
+                        }
+                    }
+                }
+            };
+
+            match next_chunk {
+                Ok(Ok(Some(chunk))) => {
+                    if !chunk.is_empty() {
+                        if let Err(err) = out_file.write_all(&chunk) {
+                            return AttemptOutcome::Failed {
+                                detail: format!(
+                                    "failed to write '{}': {err}",
+                                    incomplete_path.display()
+                                ),
+                                permanent: false,
+                            };
+                        }
+                        written = written.saturating_add(chunk.len() as u64);
+                        last_chunk_at = Instant::now();
+                        let elapsed_secs = last_chunk_at
+                            .saturating_duration_since(stream_started)
+                            .as_secs_f64();
+                        let rate = (elapsed_secs > 0.1).then(|| {
+                            written.saturating_sub(stream_start_offset) as f64 / elapsed_secs
+                        });
+                        reporter.record_file_aggregate(&file.path, written, expected_total, rate);
+                    }
+                }
+                Ok(Ok(None)) => {
+                    if let Err(err) = out_file.flush() {
+                        return AttemptOutcome::Failed {
+                            detail: format!(
+                                "failed to flush '{}': {err}",
+                                incomplete_path.display()
+                            ),
+                            permanent: false,
+                        };
+                    }
+                    if expected_total > 0 && written < expected_total {
+                        last_error = format!(
+                            "HTTP fallback stream ended early at {written}/{expected_total} bytes"
+                        );
+                        break false;
+                    }
+                    if expected_total > 0 && written > expected_total {
+                        let _ = std::fs::remove_file(&incomplete_path);
+                        reporter.reset_file_progress(&file.path);
+                        last_error = format!(
+                            "HTTP fallback received {written} bytes (expected {expected_total})"
+                        );
+                        break false;
+                    }
+                    break true;
+                }
+                Ok(Err(err)) => {
+                    let _ = out_file.flush();
+                    last_error = format!(
+                        "HTTP fallback stream interrupted at {}: {err}",
+                        format_bytes(written),
+                    );
+                    break false;
+                }
+                Err(stalled) => {
+                    let _ = out_file.flush();
+                    last_error = format!(
+                        "HTTP fallback stalled at {} after {} with no progress",
+                        format_bytes(written),
+                        format_stall_duration(stalled),
+                    );
+                    break false;
+                }
+            }
+        };
+
+        if stream_complete {
+            return commit_incomplete_blob_to_snapshot(
+                &incomplete_path,
+                &blob_path,
+                cache_dir,
+                spec,
+                commit_hash,
+                &file.path,
+                &head.etag,
+            );
+        }
+    }
+
+    AttemptOutcome::Failed {
+        detail: if last_error.is_empty() {
+            format!("HTTP fallback exhausted {max_attempts} attempts without completing")
+        } else {
+            format!("HTTP fallback failed after {max_attempts} attempts: {last_error}")
+        },
+        permanent: false,
+    }
+}
+
+/// Orchestrate bounded Xet stall retries and automatic HTTP fallback for one
+/// file using injected attempt runners so both production I/O and deterministic
+/// unit tests exercise the exact same state machine.
+async fn execute_with_stall_recovery<XetFn, XetFut, HttpFn, HttpFut>(
+    file: &PlannedRepoFile,
+    spec_label: &str,
+    reporter: &HfProgressReporter,
+    policy: FileDownloadPolicy,
+    cancel: Option<&AtomicBool>,
+    mut run_xet_or_primary: XetFn,
+    mut run_http_fallback: HttpFn,
+) -> Result<PathBuf, HfDownloadError>
+where
+    XetFn: FnMut(usize) -> XetFut,
+    XetFut: std::future::Future<Output = AttemptOutcome>,
+    HttpFn: FnMut() -> HttpFut,
+    HttpFut: std::future::Future<Output = AttemptOutcome>,
+{
+    let primary_attempts = if file.is_xet {
+        policy.max_xet_attempts.max(1)
+    } else {
+        1
+    };
+    let mut last_primary_failure = String::new();
+
+    for attempt in 1..=primary_attempts {
+        if is_canceled(cancel) {
+            return Err(HfDownloadError::Canceled {
+                spec: spec_label.to_string(),
+            });
+        }
+        if attempt > 1 {
+            if !sleep_cancelable(policy.retry_delay, policy.poll_interval, cancel).await {
+                return Err(HfDownloadError::Canceled {
+                    spec: spec_label.to_string(),
+                });
+            }
+            reporter.reset_file_progress(&file.path);
+            let retry_msg = format!(
+                "retrying {} with fresh Xet session (attempt {attempt}/{primary_attempts})",
+                file.path,
+            );
+            reporter.emit_status(metal::log::LogLevel::Warn, &retry_msg);
+        }
+
+        match run_xet_or_primary(attempt).await {
+            AttemptOutcome::Completed(path) => return Ok(path),
+            AttemptOutcome::Canceled => {
+                return Err(HfDownloadError::Canceled {
+                    spec: spec_label.to_string(),
+                });
+            }
+            AttemptOutcome::Failed { detail, permanent } => {
+                if permanent || !file.is_xet {
+                    return Err(HfDownloadError::DownloadFailed {
+                        spec: spec_label.to_string(),
+                        detail: format!("failed to download '{}': {detail}", file.path),
+                    });
+                }
+                last_primary_failure = detail.clone();
+                let warn_msg = format!(
+                    "Xet download failed for {} (attempt {attempt}/{primary_attempts}): {detail}",
+                    file.path,
+                );
+                reporter.emit_status(metal::log::LogLevel::Warn, &warn_msg);
+            }
+            AttemptOutcome::Stalled {
+                bytes_transferred,
+                stalled_for,
+            } => {
+                let reason = format!(
+                    "stalled at {} after {} with no progress",
+                    format_bytes(bytes_transferred),
+                    format_stall_duration(stalled_for),
+                );
+                last_primary_failure = reason.clone();
+                let warn_msg = if file.is_xet {
+                    format!(
+                        "{} {reason} (Xet attempt {attempt}/{primary_attempts})",
+                        file.path,
+                    )
+                } else {
+                    format!(
+                        "{} {reason}; switching to resumable HTTP download",
+                        file.path
+                    )
+                };
+                reporter.emit_status(metal::log::LogLevel::Warn, &warn_msg);
+            }
+        }
+    }
+
+    if is_canceled(cancel) {
+        return Err(HfDownloadError::Canceled {
+            spec: spec_label.to_string(),
+        });
+    }
+
+    if file.is_xet {
+        let fallback_msg = format!(
+            "Xet stalled repeatedly on {}; falling back to resumable HTTP download",
+            file.path,
+        );
+        reporter.emit_status(metal::log::LogLevel::Warn, &fallback_msg);
+    }
+
+    match run_http_fallback().await {
+        AttemptOutcome::Completed(path) => Ok(path),
+        AttemptOutcome::Canceled => Err(HfDownloadError::Canceled {
+            spec: spec_label.to_string(),
+        }),
+        AttemptOutcome::Stalled {
+            bytes_transferred,
+            stalled_for,
+        } => Err(HfDownloadError::DownloadFailed {
+            spec: spec_label.to_string(),
+            detail: format!(
+                "failed to download '{}': stalled at {} after {} on HTTP fallback (after {})",
+                file.path,
+                format_bytes(bytes_transferred),
+                format_stall_duration(stalled_for),
+                last_primary_failure,
+            ),
+        }),
+        AttemptOutcome::Failed { detail, .. } => Err(HfDownloadError::DownloadFailed {
+            spec: spec_label.to_string(),
+            detail: format!(
+                "failed to download '{}': {detail} (after {})",
+                file.path, last_primary_failure,
+            ),
+        }),
     }
 }
 
@@ -1634,10 +3158,29 @@ async fn download_hf_repo_inner(
     spec: &HfRepoSpec,
     options: &HfDownloadOptions,
     offline: bool,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<PathBuf, HfDownloadError> {
+    download_hf_repo_inner_with_policy(
+        client,
+        spec,
+        options,
+        offline,
+        cancel,
+        FileDownloadPolicy::from_env(),
+    )
+    .await
+}
+
+async fn download_hf_repo_inner_with_policy(
+    client: &HFClient,
+    spec: &HfRepoSpec,
+    options: &HfDownloadOptions,
+    offline: bool,
+    cancel: Option<Arc<AtomicBool>>,
+    policy: FileDownloadPolicy,
 ) -> Result<PathBuf, HfDownloadError> {
     let label = spec.to_string();
-    if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+    if is_canceled(cancel.as_deref()) {
         return Err(HfDownloadError::Canceled { spec: label });
     }
     let resolving_msg = format!("resolving {label}...");
@@ -1680,7 +3223,7 @@ async fn download_hf_repo_inner(
             spec: label.clone(),
             detail: err.to_string(),
         })?;
-    if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+    if is_canceled(cancel.as_deref()) {
         return Err(HfDownloadError::Canceled { spec: label });
     }
 
@@ -1721,9 +3264,10 @@ async fn download_hf_repo_inner(
         .iter()
         .map(|(path, _)| path.clone())
         .collect();
-    let mut path_meta: HashMap<String, (u64, bool)> = HashMap::with_capacity(matched_paths.len());
+    let mut path_meta: HashMap<String, (u64, bool, Option<String>)> =
+        HashMap::with_capacity(matched_paths.len());
     for chunk in matched_paths.chunks(PATHS_INFO_BATCH_SIZE) {
-        if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        if is_canceled(cancel.as_deref()) {
             return Err(HfDownloadError::Canceled { spec: label });
         }
         let entries = repo
@@ -1739,6 +3283,7 @@ async fn download_hf_repo_inner(
         for entry in entries {
             if let RepoTreeEntry::File {
                 path,
+                oid,
                 size,
                 lfs,
                 xet_hash,
@@ -1750,7 +3295,12 @@ async fn download_hf_repo_inner(
                     .and_then(|meta| meta.size)
                     .unwrap_or(0)
                     .max(size);
-                path_meta.insert(path, (effective_size, xet_hash.is_some()));
+                let expected_etag = lfs
+                    .as_ref()
+                    .and_then(|meta| meta.sha256.clone())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| (!oid.is_empty()).then_some(oid));
+                path_meta.insert(path, (effective_size, xet_hash.is_some(), expected_etag));
             }
         }
     }
@@ -1758,15 +3308,15 @@ async fn download_hf_repo_inner(
     let planned_files: Vec<PlannedRepoFile> = matched_siblings
         .into_iter()
         .map(|(path, fallback_size)| {
-            let (size_bytes, is_xet) = path_meta
-                .get(&path)
-                .copied()
-                .map(|(sz, xet)| (sz.max(fallback_size), xet))
-                .unwrap_or((fallback_size, false));
+            let (size_bytes, is_xet, expected_etag) = path_meta
+                .remove(&path)
+                .map(|(sz, xet, etag)| (sz.max(fallback_size), xet, etag))
+                .unwrap_or((fallback_size, false, None));
             PlannedRepoFile {
                 path,
                 size_bytes,
                 is_xet,
+                expected_etag,
             }
         })
         .collect();
@@ -1798,53 +3348,105 @@ async fn download_hf_repo_inner(
             }
         }));
 
+        let endpoint = client.endpoint().to_string();
+        let cache_dir = client.cache_dir().to_path_buf();
+        let cache_enabled = client.cache_enabled();
+        let blobs_dir = repo_blobs_dir_in(&cache_dir, spec);
+
         let waves: [(&[PlannedRepoFile], usize); 3] = [
             (&plan.pending_small, MAX_SMALL_FILE_WORKERS),
             (&plan.pending_large_xet, MAX_LARGE_XET_WORKERS),
             (&plan.pending_large_http, MAX_LARGE_HTTP_WORKERS),
         ];
         for (wave_files, max_workers) in waves {
-            run_file_wave(wave_files, max_workers, cancel, &label, |file| {
+            let allow_dir_disk_fallback = max_workers == 1;
+            run_file_wave(wave_files, max_workers, cancel.as_deref(), &label, |file| {
                 let repo = repo.clone();
+                let endpoint = endpoint.clone();
+                let cache_dir = cache_dir.clone();
+                let blobs_dir = blobs_dir.clone();
+                let spec = spec.clone();
                 let commit_hash = commit_hash.clone();
                 let reporter = Arc::clone(&reporter);
                 let spec_label = label.clone();
+                let task_cancel = cancel.clone();
                 async move {
-                    let bridge =
-                        Arc::new(FileProgressBridge::new(Arc::clone(&reporter), file.path.clone()));
-                    let downloaded_path = repo
-                        .download_file()
-                        .filename(file.path.clone())
-                        .revision(commit_hash)
-                        .progress(bridge)
-                        .send()
-                        .await
-                        .map_err(|err| HfDownloadError::DownloadFailed {
-                            spec: spec_label.clone(),
-                            detail: format!("failed to download '{}': {err}", file.path),
-                        })?;
-                    let disk_size = std::fs::metadata(&downloaded_path)
-                        .map(|m| m.len())
-                        .unwrap_or(0);
-                    if file.size_bytes > 0 && disk_size != file.size_bytes {
-                        // Guard against truncated transfers or non-2xx HTTP error
-                        // bodies written by `hf-hub`'s non-Xet GET path: remove
-                        // the corrupt symlink and backing blob so retry re-fetches.
-                        let blob_target = std::fs::canonicalize(&downloaded_path).ok();
-                        let _ = std::fs::remove_file(&downloaded_path);
-                        if let Some(blob_path) = blob_target {
-                            let _ = std::fs::remove_file(blob_path);
-                        }
-                        return Err(HfDownloadError::DownloadFailed {
-                            spec: spec_label,
-                            detail: format!(
-                                "downloaded '{}' has unexpected size ({disk_size} bytes, expected {} bytes)",
-                                file.path, file.size_bytes
-                            ),
-                        });
-                    }
-                    reporter.mark_file_complete(&file.path, file.size_bytes.max(disk_size));
-                    Ok(())
+                    let downloaded_path = execute_with_stall_recovery(
+                        &file,
+                        &spec_label,
+                        &reporter,
+                        policy,
+                        task_cancel.as_deref(),
+                        |_attempt| {
+                            let repo = repo.clone();
+                            let endpoint = endpoint.clone();
+                            let cache_dir = cache_dir.clone();
+                            let blobs_dir = blobs_dir.clone();
+                            let spec = spec.clone();
+                            let commit_hash = commit_hash.clone();
+                            let file = file.clone();
+                            let reporter = Arc::clone(&reporter);
+                            let attempt_cancel = task_cancel.clone();
+                            async move {
+                                if file.is_xet {
+                                    run_isolated_hf_hub_attempt(
+                                        endpoint,
+                                        cache_dir,
+                                        cache_enabled,
+                                        spec,
+                                        commit_hash,
+                                        file,
+                                        reporter,
+                                        allow_dir_disk_fallback,
+                                        policy,
+                                        attempt_cancel,
+                                    )
+                                    .await
+                                } else {
+                                    run_direct_hf_hub_attempt(
+                                        repo,
+                                        blobs_dir,
+                                        commit_hash,
+                                        &file,
+                                        reporter,
+                                        allow_dir_disk_fallback,
+                                        policy,
+                                        attempt_cancel.as_deref(),
+                                    )
+                                    .await
+                                }
+                            }
+                        },
+                        || {
+                            let endpoint = endpoint.clone();
+                            let cache_dir = cache_dir.clone();
+                            let spec = spec.clone();
+                            let commit_hash = commit_hash.clone();
+                            let file = file.clone();
+                            let reporter = Arc::clone(&reporter);
+                            let fallback_cancel = task_cancel.clone();
+                            async move {
+                                download_file_via_http_range(
+                                    &endpoint,
+                                    &cache_dir,
+                                    &spec,
+                                    &commit_hash,
+                                    &file,
+                                    &reporter,
+                                    policy,
+                                    fallback_cancel.as_deref(),
+                                )
+                                .await
+                            }
+                        },
+                    )
+                    .await?;
+                    validate_and_commit_downloaded_file(
+                        &downloaded_path,
+                        &file,
+                        &spec_label,
+                        &reporter,
+                    )
                 }
             })
             .await?;
@@ -1918,7 +3520,7 @@ async fn download_hf_specs_async_inner(
     model_spec: Option<&HfRepoSpec>,
     drafter_spec: Option<&HfRepoSpec>,
     options: &HfDownloadOptions,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> Result<(Option<PathBuf>, Option<PathBuf>), HfDownloadError> {
     if model_spec.is_none() && drafter_spec.is_none() {
         return Ok((None, None));
@@ -1926,7 +3528,9 @@ async fn download_hf_specs_async_inner(
     let client = HFClient::new().map_err(|err| HfDownloadError::ClientInit(err.to_string()))?;
     let offline = is_hf_offline();
     let model_dir = match model_spec {
-        Some(spec) => Some(download_hf_repo_inner(&client, spec, options, offline, cancel).await?),
+        Some(spec) => {
+            Some(download_hf_repo_inner(&client, spec, options, offline, cancel.clone()).await?)
+        }
         None => None,
     };
     let drafter_dir = match drafter_spec {
@@ -2009,7 +3613,7 @@ pub fn download_hf_specs_cancelable_with_options(
             model_spec.as_ref(),
             drafter_spec.as_ref(),
             &task_options,
-            Some(task_cancel.as_ref()),
+            Some(task_cancel),
         )
         .await;
         let _ = sender.send(result);
@@ -3306,36 +4910,43 @@ mod tests {
                 path: "config.json".to_string(),
                 size_bytes: 11,
                 is_xet: false,
+                expected_etag: None,
             },
             PlannedRepoFile {
                 path: "shard-01.safetensors".to_string(),
                 size_bytes: 128,
                 is_xet: true,
+                expected_etag: None,
             },
             PlannedRepoFile {
                 path: "tokenizer.json".to_string(),
                 size_bytes: 4096,
                 is_xet: false,
+                expected_etag: None,
             },
             PlannedRepoFile {
                 path: "README.md".to_string(),
                 size_bytes: 512,
                 is_xet: false,
+                expected_etag: None,
             },
             PlannedRepoFile {
                 path: "shard-03.safetensors".to_string(),
                 size_bytes: 2 * XET_XORB_BYTES,
                 is_xet: true,
+                expected_etag: None,
             },
             PlannedRepoFile {
                 path: "shard-02.safetensors".to_string(),
                 size_bytes: XET_XORB_BYTES,
                 is_xet: true,
+                expected_etag: None,
             },
             PlannedRepoFile {
                 path: "dangling.safetensors".to_string(),
                 size_bytes: XET_XORB_BYTES + 1024,
                 is_xet: false,
+                expected_etag: None,
             },
         ];
 
@@ -3397,6 +5008,7 @@ mod tests {
                 path: format!("model-{idx:05}-of-00024.safetensors"),
                 size_bytes: 2 * gib,
                 is_xet: true,
+                expected_etag: None,
             })
             .collect();
         let pending_large_xet: Vec<PlannedRepoFile> = (19..=24)
@@ -3404,6 +5016,7 @@ mod tests {
                 path: format!("model-{idx:05}-of-00024.safetensors"),
                 size_bytes: 3 * gib,
                 is_xet: true,
+                expected_etag: None,
             })
             .collect();
         let cached_bytes = 18 * 2 * gib;
@@ -3544,16 +5157,19 @@ mod tests {
                     path: "config.json".to_string(),
                     size_bytes: 1_000,
                     is_xet: false,
+                    expected_etag: None,
                 },
                 PlannedRepoFile {
                     path: "a.safetensors".to_string(),
                     size_bytes: 4_000,
                     is_xet: true,
+                    expected_etag: None,
                 },
                 PlannedRepoFile {
                     path: "b.safetensors".to_string(),
                     size_bytes: 5_000,
                     is_xet: true,
+                    expected_etag: None,
                 },
             ],
             cached_bytes: 10_000,
@@ -3591,12 +5207,14 @@ mod tests {
                 path: "shard-1.safetensors".to_string(),
                 size_bytes: 10_240,
                 is_xet: true,
+                expected_etag: None,
             }],
             cached_bytes: 10_240,
             pending_small: vec![PlannedRepoFile {
                 path: "shard-2.safetensors".to_string(),
                 size_bytes: 10_240,
                 is_xet: true,
+                expected_etag: None,
             }],
             pending_large_xet: Vec::new(),
             pending_large_http: Vec::new(),
@@ -3715,6 +5333,25 @@ mod tests {
     struct MockHubFile {
         etag: String,
         body: Vec<u8>,
+        xet_hash: Option<String>,
+    }
+
+    impl MockHubFile {
+        fn http(etag: &str, body: Vec<u8>) -> Self {
+            Self {
+                etag: etag.to_string(),
+                body,
+                xet_hash: None,
+            }
+        }
+
+        fn xet(etag: &str, xet_hash: &str, body: Vec<u8>) -> Self {
+            Self {
+                etag: etag.to_string(),
+                body,
+                xet_hash: Some(xet_hash.to_string()),
+            }
+        }
     }
 
     struct MockHubState {
@@ -3723,9 +5360,12 @@ mod tests {
         files: HashMap<String, MockHubFile>,
         fail_get_paths: Mutex<HashSet<String>>,
         truncate_get_paths: Mutex<HashSet<String>>,
+        stall_get_remaining: Mutex<HashMap<String, usize>>,
+        stall_xet_token_remaining: Mutex<usize>,
         wait_for_path_before_get: Mutex<HashMap<String, PathBuf>>,
         cancel_after_get: Mutex<Option<(String, Arc<AtomicBool>)>>,
         requests: Mutex<Vec<(String, String)>>,
+        range_requests: Mutex<Vec<(String, String)>>,
     }
 
     struct MockHfHubServer {
@@ -3746,9 +5386,12 @@ mod tests {
                 files,
                 fail_get_paths: Mutex::new(HashSet::new()),
                 truncate_get_paths: Mutex::new(HashSet::new()),
+                stall_get_remaining: Mutex::new(HashMap::new()),
+                stall_xet_token_remaining: Mutex::new(0),
                 wait_for_path_before_get: Mutex::new(HashMap::new()),
                 cancel_after_get: Mutex::new(None),
                 requests: Mutex::new(Vec::new()),
+                range_requests: Mutex::new(Vec::new()),
             });
             let stop = Arc::new(AtomicBool::new(false));
             let thread_state = Arc::clone(&state);
@@ -3762,8 +5405,9 @@ mod tests {
                         continue;
                     };
                     let conn_state = Arc::clone(&thread_state);
+                    let conn_stop = Arc::clone(&thread_stop);
                     std::thread::spawn(move || {
-                        handle_mock_hub_connection(stream, &conn_state);
+                        handle_mock_hub_connection(stream, &conn_state, &conn_stop);
                     });
                 }
             });
@@ -3780,8 +5424,13 @@ mod tests {
             self.state.requests.lock().unwrap().clone()
         }
 
+        fn recorded_range_requests(&self) -> Vec<(String, String)> {
+            self.state.range_requests.lock().unwrap().clone()
+        }
+
         fn clear_requests(&self) {
             self.state.requests.lock().unwrap().clear();
+            self.state.range_requests.lock().unwrap().clear();
         }
     }
 
@@ -3795,7 +5444,18 @@ mod tests {
         }
     }
 
-    fn handle_mock_hub_connection(mut stream: std::net::TcpStream, state: &MockHubState) {
+    fn wait_while_stalled(stop: &AtomicBool, max_wait: Duration) {
+        let deadline = Instant::now() + max_wait;
+        while !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn handle_mock_hub_connection(
+        mut stream: std::net::TcpStream,
+        state: &MockHubState,
+        stop: &AtomicBool,
+    ) {
         use std::io::Read;
 
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -3827,10 +5487,13 @@ mod tests {
             .to_string();
 
         let mut content_length = 0usize;
+        let mut range_header: Option<String> = None;
         for line in lines {
             if let Some((k, v)) = line.split_once(':') {
                 if k.trim().eq_ignore_ascii_case("content-length") {
                     content_length = v.trim().parse().unwrap_or(0);
+                } else if k.trim().eq_ignore_ascii_case("range") {
+                    range_header = Some(v.trim().to_string());
                 }
             }
         }
@@ -3850,6 +5513,26 @@ mod tests {
 
         let api_prefix = format!("/api/models/{}", state.repo_id);
         let resolve_prefix = format!("/{}/resolve/", state.repo_id);
+
+        if method == "GET" && target_path.starts_with(&format!("{api_prefix}/xet-read-token/")) {
+            let should_stall = {
+                let mut rem = state.stall_xet_token_remaining.lock().unwrap();
+                if *rem > 0 {
+                    *rem -= 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_stall {
+                wait_while_stalled(stop, Duration::from_secs(60));
+                return;
+            }
+            let resp =
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 15\r\nConnection: close\r\n\r\nxet unavailable";
+            let _ = stream.write_all(resp.as_bytes());
+            return;
+        }
 
         if method == "GET"
             && (target_path == api_prefix
@@ -3892,12 +5575,16 @@ mod tests {
                 .iter()
                 .filter_map(|p| {
                     let f = state.files.get(p)?;
-                    Some(serde_json::json!({
+                    let mut obj = serde_json::json!({
                         "type": "file",
                         "oid": f.etag,
                         "size": f.body.len() as u64,
                         "path": p,
-                    }))
+                    });
+                    if let Some(ref xh) = f.xet_hash {
+                        obj["xetHash"] = serde_json::Value::String(xh.clone());
+                    }
+                    Some(obj)
                 })
                 .collect();
             let payload = serde_json::to_string(&entries).unwrap();
@@ -3914,8 +5601,13 @@ mod tests {
             if let Some((_rev, filename)) = rest.split_once('/') {
                 if let Some(file) = state.files.get(filename) {
                     if method == "HEAD" {
+                        let xet_hdr = file
+                            .xet_hash
+                            .as_deref()
+                            .map(|h| format!("X-Xet-Hash: {h}\r\n"))
+                            .unwrap_or_default();
                         let resp = format!(
-                            "HTTP/1.1 200 OK\r\nETag: \"{}\"\r\nX-Repo-Commit: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            "HTTP/1.1 200 OK\r\nETag: \"{}\"\r\nX-Repo-Commit: {}\r\n{xet_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n",
                             file.etag,
                             state.commit_sha,
                             file.body.len()
@@ -3924,6 +5616,13 @@ mod tests {
                         return;
                     }
                     if method == "GET" {
+                        if let Some(ref range) = range_header {
+                            state
+                                .range_requests
+                                .lock()
+                                .unwrap()
+                                .push((filename.to_string(), range.clone()));
+                        }
                         let wait_path = state
                             .wait_for_path_before_get
                             .lock()
@@ -3941,29 +5640,75 @@ mod tests {
                             let _ = stream.write_all(resp.as_bytes());
                             return;
                         }
+                        let should_stall = {
+                            let mut map = state.stall_get_remaining.lock().unwrap();
+                            if let Some(rem) = map.get_mut(filename) {
+                                if *rem > 0 {
+                                    *rem -= 1;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        };
+                        let range_start = range_header
+                            .as_deref()
+                            .and_then(|r| r.strip_prefix("bytes="))
+                            .and_then(|r| r.strip_suffix('-'))
+                            .and_then(|n| n.parse::<usize>().ok());
+                        let (start_offset, status_line, range_resp_hdr) = match range_start {
+                            Some(start) if start < file.body.len() => (
+                                start,
+                                "HTTP/1.1 206 Partial Content",
+                                format!(
+                                    "Content-Range: bytes {}-{}/{}\r\n",
+                                    start,
+                                    file.body.len() - 1,
+                                    file.body.len()
+                                ),
+                            ),
+                            _ => (0, "HTTP/1.1 200 OK", String::new()),
+                        };
+                        let slice = &file.body[start_offset..];
+                        if should_stall {
+                            let header = format!(
+                                "{status_line}\r\nETag: \"{}\"\r\nX-Repo-Commit: {}\r\n{range_resp_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                                file.etag,
+                                state.commit_sha,
+                                slice.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes());
+                            let prefix_len = (slice.len() / 2).max(1).min(slice.len());
+                            let _ = stream.write_all(&slice[..prefix_len]);
+                            let _ = stream.flush();
+                            wait_while_stalled(stop, Duration::from_secs(60));
+                            return;
+                        }
                         if state.truncate_get_paths.lock().unwrap().contains(filename) {
                             // Simulate an interrupted mid-stream transfer: advertise full
                             // Content-Length, send only a partial prefix, then drop TCP.
                             let header = format!(
-                                "HTTP/1.1 200 OK\r\nETag: \"{}\"\r\nX-Repo-Commit: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                "{status_line}\r\nETag: \"{}\"\r\nX-Repo-Commit: {}\r\n{range_resp_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n",
                                 file.etag,
                                 state.commit_sha,
-                                file.body.len()
+                                slice.len()
                             );
                             let _ = stream.write_all(header.as_bytes());
-                            let prefix_len = (file.body.len() / 4).max(1);
-                            let _ = stream.write_all(&file.body[..prefix_len]);
+                            let prefix_len = (slice.len() / 4).max(1);
+                            let _ = stream.write_all(&slice[..prefix_len]);
                             let _ = stream.flush();
                             return;
                         }
                         let header = format!(
-                            "HTTP/1.1 200 OK\r\nETag: \"{}\"\r\nX-Repo-Commit: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            "{status_line}\r\nETag: \"{}\"\r\nX-Repo-Commit: {}\r\n{range_resp_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n",
                             file.etag,
                             state.commit_sha,
-                            file.body.len()
+                            slice.len()
                         );
                         let _ = stream.write_all(header.as_bytes());
-                        let _ = stream.write_all(&file.body);
+                        let _ = stream.write_all(slice);
                         let _ = stream.flush();
                         let cancel_trigger = state.cancel_after_get.lock().unwrap().clone();
                         if let Some((trigger_file, flag)) = cancel_trigger {
@@ -3988,32 +5733,23 @@ mod tests {
         let mut files = HashMap::new();
         files.insert(
             "config.json".to_string(),
-            MockHubFile {
-                etag: "etag_cfg".to_string(),
-                body: br#"{"model_type":"demo"}"#.to_vec(),
-            },
+            MockHubFile::http("etag_cfg", br#"{"model_type":"demo"}"#.to_vec()),
         );
         files.insert(
             "model.safetensors.index.json".to_string(),
-            MockHubFile {
-                etag: "etag_idx".to_string(),
-                body: br#"{"weight_map":{"w1":"shard-1.safetensors","w2":"shard-2.safetensors"}}"#
+            MockHubFile::http(
+                "etag_idx",
+                br#"{"weight_map":{"w1":"shard-1.safetensors","w2":"shard-2.safetensors"}}"#
                     .to_vec(),
-            },
+            ),
         );
         files.insert(
             "shard-1.safetensors".to_string(),
-            MockHubFile {
-                etag: "etag_shard1".to_string(),
-                body: vec![0xA1; 2048],
-            },
+            MockHubFile::http("etag_shard1", vec![0xA1; 2048]),
         );
         files.insert(
             "shard-2.safetensors".to_string(),
-            MockHubFile {
-                etag: "etag_shard2".to_string(),
-                body: vec![0xB2; 4096],
-            },
+            MockHubFile::http("etag_shard2", vec![0xB2; 4096]),
         );
 
         let server = MockHfHubServer::start("owner/resumable", sha, files);
@@ -4176,24 +5912,15 @@ mod tests {
         let mut files = HashMap::new();
         files.insert(
             "q4/config.json".to_string(),
-            MockHubFile {
-                etag: "etag_q4_cfg".to_string(),
-                body: b"{}".to_vec(),
-            },
+            MockHubFile::http("etag_q4_cfg", b"{}".to_vec()),
         );
         files.insert(
             "q4/model.safetensors".to_string(),
-            MockHubFile {
-                etag: "etag_q4_w".to_string(),
-                body: vec![0x44; 512],
-            },
+            MockHubFile::http("etag_q4_w", vec![0x44; 512]),
         );
         files.insert(
             "q5/model.safetensors".to_string(),
-            MockHubFile {
-                etag: "etag_q5_w".to_string(),
-                body: vec![0x55; 512],
-            },
+            MockHubFile::http("etag_q5_w", vec![0x55; 512]),
         );
 
         let server = MockHfHubServer::start("owner/multi", sha, files);
@@ -4274,17 +6001,11 @@ mod tests {
         let mut files = HashMap::new();
         files.insert(
             "a.bin".to_string(),
-            MockHubFile {
-                etag: "etag_a".to_string(),
-                body: vec![1u8; 64],
-            },
+            MockHubFile::http("etag_a", vec![1u8; 64]),
         );
         files.insert(
             "b.bin".to_string(),
-            MockHubFile {
-                etag: "etag_b".to_string(),
-                body: vec![2u8; 128],
-            },
+            MockHubFile::http("etag_b", vec![2u8; 128]),
         );
         let server = MockHfHubServer::start("owner/cancel", sha, files);
         let cache_dir = unique_temp_dir("mock-cancel");
@@ -4307,11 +6028,13 @@ mod tests {
                 path: "a.bin".to_string(),
                 size_bytes: 64,
                 is_xet: true,
+                expected_etag: None,
             },
             PlannedRepoFile {
                 path: "b.bin".to_string(),
                 size_bytes: 128,
                 is_xet: true,
+                expected_etag: None,
             },
         ];
 
@@ -4348,6 +6071,484 @@ mod tests {
                 .iter()
                 .any(|(_, p)| p.ends_with("/b.bin")),
             "b.bin must never be requested after cancel flag flips"
+        );
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    fn fast_test_policy(stall_timeout: Duration) -> FileDownloadPolicy {
+        FileDownloadPolicy {
+            stall_timeout,
+            poll_interval: Duration::from_millis(20),
+            disk_probe_interval: Duration::from_millis(40),
+            max_xet_attempts: 2,
+            max_http_attempts: 3,
+            retry_delay: Duration::from_millis(20),
+            attempt_shutdown_timeout: Duration::from_secs(2),
+            hf_client_retry_max_attempts: Some(0),
+        }
+    }
+
+    #[test]
+    fn file_download_policy_parses_stall_timeout_env_override() {
+        let custom = FileDownloadPolicy::from_env_with(&|k| {
+            (k == HF_STALL_TIMEOUT_ENV).then(|| "90".to_string())
+        });
+        assert_eq!(custom.stall_timeout, Duration::from_secs(90));
+
+        for invalid in ["0", "-5", "abc", ""] {
+            let fallback = FileDownloadPolicy::from_env_with(&|k| {
+                (k == HF_STALL_TIMEOUT_ENV).then(|| invalid.to_string())
+            });
+            assert_eq!(
+                fallback.stall_timeout, DEFAULT_STALL_TIMEOUT,
+                "invalid env value {invalid:?} must fall back to DEFAULT_STALL_TIMEOUT"
+            );
+        }
+    }
+
+    #[test]
+    fn attempt_progress_tracker_resets_only_on_strict_byte_growth() {
+        let tracker = AttemptProgressTracker::new(100);
+        let t0 = tracker.started_at;
+
+        // Repeated 0-delta callbacks (like Xet's 100ms poller at 0 B/s) must NOT
+        // reset the stall clock.
+        tracker.record_reported_bytes_at(0, t0 + Duration::from_millis(20));
+        tracker.record_disk_probe(100, t0 + Duration::from_millis(50));
+        assert_eq!(
+            tracker.stalled_for(t0 + Duration::from_millis(500)),
+            Duration::from_millis(500)
+        );
+
+        // Truncation of stale `.incomplete` lowers baseline without resetting stall clock.
+        tracker.record_disk_probe(0, t0 + Duration::from_millis(600));
+        assert_eq!(
+            tracker.stalled_for(t0 + Duration::from_millis(700)),
+            Duration::from_millis(700)
+        );
+
+        // Forward `.incomplete` disk growth resets stall clock.
+        tracker.record_disk_probe(4096, t0 + Duration::from_millis(800));
+        assert_eq!(
+            tracker.stalled_for(t0 + Duration::from_millis(850)),
+            Duration::from_millis(50)
+        );
+
+        // Forward progress-bridge update resets stall clock; duplicate value does not.
+        tracker.record_reported_bytes_at(8192, t0 + Duration::from_millis(900));
+        assert_eq!(
+            tracker.stalled_for(t0 + Duration::from_millis(910)),
+            Duration::from_millis(10)
+        );
+
+        tracker.record_reported_bytes_at(8192, t0 + Duration::from_millis(950));
+        assert_eq!(
+            tracker.stalled_for(t0 + Duration::from_millis(950)),
+            Duration::from_millis(50),
+            "repeated same byte count must not reset stall timer"
+        );
+    }
+
+    #[tokio::test]
+    async fn stall_recovery_retries_xet_attempt_and_succeeds_without_http_fallback() {
+        let reporter = HfProgressReporter::with_tty("owner/xet-retry".to_string(), None, false);
+        let file = PlannedRepoFile {
+            path: "model-00013-of-00022.safetensors".to_string(),
+            size_bytes: 2 * 1024 * 1024,
+            is_xet: true,
+            expected_etag: Some("etag13".to_string()),
+        };
+        let policy = fast_test_policy(Duration::from_millis(100));
+        let xet_attempts = Arc::new(AtomicUsize::new(0));
+        let http_calls = Arc::new(AtomicUsize::new(0));
+
+        let xet_counter = Arc::clone(&xet_attempts);
+        let http_counter = Arc::clone(&http_calls);
+        let expected_path = PathBuf::from("/tmp/shard-13.safetensors");
+        let ret_path = expected_path.clone();
+
+        let result = execute_with_stall_recovery(
+            &file,
+            "owner/xet-retry",
+            &reporter,
+            policy,
+            None,
+            move |attempt| {
+                let xet_counter = Arc::clone(&xet_counter);
+                let ret_path = ret_path.clone();
+                async move {
+                    xet_counter.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 1 {
+                        AttemptOutcome::Stalled {
+                            bytes_transferred: 851 * 1024 * 1024,
+                            stalled_for: Duration::from_secs(60),
+                        }
+                    } else {
+                        AttemptOutcome::Completed(ret_path)
+                    }
+                }
+            },
+            move || {
+                let http_counter = Arc::clone(&http_counter);
+                async move {
+                    http_counter.fetch_add(1, Ordering::SeqCst);
+                    AttemptOutcome::Failed {
+                        detail: "unexpected HTTP fallback".to_string(),
+                        permanent: false,
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(result, Ok(expected_path));
+        assert_eq!(xet_attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            http_calls.load(Ordering::SeqCst),
+            0,
+            "HTTP fallback must not run when Xet retry succeeds"
+        );
+    }
+
+    #[tokio::test]
+    async fn mock_hub_xet_repeated_stall_falls_back_to_resumable_http_range_download() {
+        let sha = "4444444444444444444444444444444444444444";
+        let payload: Vec<u8> = (0..8192u32)
+            .map(|i| (i.wrapping_mul(31) & 0xFF) as u8)
+            .collect();
+        let mut files = HashMap::new();
+        files.insert(
+            "config.json".to_string(),
+            MockHubFile::http("etag_cfg", br#"{"model_type":"demo"}"#.to_vec()),
+        );
+        files.insert(
+            "model-00001-of-00001.safetensors".to_string(),
+            MockHubFile::xet(
+                "etag_xet_shard",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                payload.clone(),
+            ),
+        );
+
+        let server = MockHfHubServer::start("owner/xet-fallback", sha, files);
+        // Stall BOTH Xet attempts on `/xet-read-token/`, AND stall the FIRST HTTP
+        // fallback GET mid-stream so attempt #2 must resume via HTTP Range!
+        *server.state.stall_xet_token_remaining.lock().unwrap() = 2;
+        server
+            .state
+            .stall_get_remaining
+            .lock()
+            .unwrap()
+            .insert("model-00001-of-00001.safetensors".to_string(), 1);
+
+        let cache_dir = unique_temp_dir("mock-xet-fallback");
+        let spec = parse_hf_repo_spec("owner/xet-fallback").unwrap();
+        let client = HFClient::builder()
+            .endpoint(&server.endpoint)
+            .cache_dir(&cache_dir)
+            .retry_max_attempts(0)
+            .build()
+            .unwrap();
+
+        let observed: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let observed_cb = Arc::clone(&observed);
+        let options = HfDownloadOptions {
+            log_model: Some("xet-fallback".to_string()),
+            on_progress: Some(Arc::new(move |line: &str, in_place: bool| {
+                observed_cb
+                    .lock()
+                    .unwrap()
+                    .push((line.to_string(), in_place));
+            })),
+        };
+
+        let policy = fast_test_policy(Duration::from_millis(200));
+        let resolved =
+            download_hf_repo_inner_with_policy(&client, &spec, &options, false, None, policy)
+                .await
+                .expect("repeated Xet stall must recover cleanly via resumable HTTP fallback");
+
+        let snap_dir = repo_snapshot_dir(&cache_dir, &spec, sha);
+        assert_eq!(resolved, snap_dir);
+        assert_eq!(
+            std::fs::read(snap_dir.join("model-00001-of-00001.safetensors")).unwrap(),
+            payload,
+            "resumed HTTP Range fallback must produce exact byte-for-byte shard content"
+        );
+        assert!(repo_blobs_dir_in(&cache_dir, &spec)
+            .join("etag_xet_shard")
+            .is_file());
+        assert!(!repo_blobs_dir_in(&cache_dir, &spec)
+            .join("etag_xet_shard.incomplete")
+            .exists());
+        assert_eq!(
+            std::fs::read_to_string(repo_ref_path(&cache_dir, &spec, "main"))
+                .unwrap()
+                .trim(),
+            sha
+        );
+        #[cfg(unix)]
+        {
+            let link = std::fs::read_link(snap_dir.join("model-00001-of-00001.safetensors"))
+                .expect("snapshot pointer must be a relative symlink");
+            assert_eq!(link, PathBuf::from("../../blobs/etag_xet_shard"));
+        }
+
+        // Verify Xet was attempted twice before falling back to HTTP Range.
+        let reqs = server.recorded_requests();
+        let xet_token_calls = reqs
+            .iter()
+            .filter(|(m, p)| m == "GET" && p.contains("/xet-read-token/"))
+            .count();
+        assert_eq!(
+            xet_token_calls, 2,
+            "expected 2 isolated Xet attempts before HTTP fallback, got {xet_token_calls}: {reqs:?}"
+        );
+
+        let ranges = server.recorded_range_requests();
+        assert!(
+            ranges.iter().any(|(path, hdr)| {
+                path == "model-00001-of-00001.safetensors" && hdr == "bytes=4096-"
+            }),
+            "expected HTTP Range resume from 4096 bytes after mid-stream stall, got: {ranges:?}"
+        );
+
+        let events = observed.lock().unwrap().clone();
+        assert!(
+            events
+                .iter()
+                .any(|(line, _)| line.contains("falling back to resumable HTTP download")),
+            "expected HTTP fallback status line, got: {events:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn mock_hub_non_xet_stall_recovers_automatically_on_retry() {
+        let sha = "5555555555555555555555555555555555555555";
+        let payload: Vec<u8> = (0..4096u32)
+            .map(|i| (i.wrapping_mul(17) & 0xFF) as u8)
+            .collect();
+        let mut files = HashMap::new();
+        files.insert(
+            "weights.safetensors".to_string(),
+            MockHubFile::http("etag_http_stall", payload.clone()),
+        );
+
+        let server = MockHfHubServer::start("owner/http-stall", sha, files);
+        // Stall attempt #1 (direct hf-hub GET), succeed on fallback HTTP GET.
+        server
+            .state
+            .stall_get_remaining
+            .lock()
+            .unwrap()
+            .insert("weights.safetensors".to_string(), 1);
+
+        let cache_dir = unique_temp_dir("mock-http-stall");
+        let spec = parse_hf_repo_spec("owner/http-stall").unwrap();
+        let client = HFClient::builder()
+            .endpoint(&server.endpoint)
+            .cache_dir(&cache_dir)
+            .retry_max_attempts(0)
+            .build()
+            .unwrap();
+
+        let policy = fast_test_policy(Duration::from_millis(200));
+        let resolved = download_hf_repo_inner_with_policy(
+            &client,
+            &spec,
+            &HfDownloadOptions::default(),
+            false,
+            None,
+            policy,
+        )
+        .await
+        .expect("stalled non-Xet GET must recover automatically on retry");
+
+        assert_eq!(
+            std::fs::read(resolved.join("weights.safetensors")).unwrap(),
+            payload
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo_ref_path(&cache_dir, &spec, "main"))
+                .unwrap()
+                .trim(),
+            sha
+        );
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn mock_hub_all_retries_stalled_fails_bounded_without_hanging() {
+        let sha = "6666666666666666666666666666666666666666";
+        let mut files = HashMap::new();
+        files.insert(
+            "stuck.safetensors".to_string(),
+            MockHubFile::xet(
+                "etag_stuck",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                vec![0xCD; 4096],
+            ),
+        );
+
+        let server = MockHfHubServer::start("owner/always-stalled", sha, files);
+        *server.state.stall_xet_token_remaining.lock().unwrap() = 10;
+        server
+            .state
+            .stall_get_remaining
+            .lock()
+            .unwrap()
+            .insert("stuck.safetensors".to_string(), 10);
+
+        let cache_dir = unique_temp_dir("mock-all-stalled");
+        let spec = parse_hf_repo_spec("owner/always-stalled").unwrap();
+        let client = HFClient::builder()
+            .endpoint(&server.endpoint)
+            .cache_dir(&cache_dir)
+            .retry_max_attempts(0)
+            .build()
+            .unwrap();
+
+        let mut policy = fast_test_policy(Duration::from_millis(150));
+        policy.max_xet_attempts = 2;
+        policy.max_http_attempts = 2;
+
+        let started = Instant::now();
+        let err = download_hf_repo_inner_with_policy(
+            &client,
+            &spec,
+            &HfDownloadOptions::default(),
+            false,
+            None,
+            policy,
+        )
+        .await
+        .expect_err("persistently stalled shard must fail bounded");
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(err, HfDownloadError::DownloadFailed { .. }),
+            "expected DownloadFailed, got: {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "bounded retry failure took too long ({elapsed:?})"
+        );
+        assert!(!repo_snapshot_dir(&cache_dir, &spec, sha)
+            .join("stuck.safetensors")
+            .exists());
+        assert!(!repo_ref_path(&cache_dir, &spec, "main").exists());
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn mock_hub_user_cancel_interrupts_stalled_xet_and_retry_immediately() {
+        let sha = "7777777777777777777777777777777777777777";
+        let mut files = HashMap::new();
+        files.insert(
+            "stalled-xet.safetensors".to_string(),
+            MockHubFile::xet(
+                "etag_cancel_xet",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                vec![0xEF; 4096],
+            ),
+        );
+
+        let server = MockHfHubServer::start("owner/cancel-stall", sha, files);
+        *server.state.stall_xet_token_remaining.lock().unwrap() = 5;
+
+        let cache_dir = unique_temp_dir("mock-cancel-stall");
+        let spec = parse_hf_repo_spec("owner/cancel-stall").unwrap();
+        let client = HFClient::builder()
+            .endpoint(&server.endpoint)
+            .cache_dir(&cache_dir)
+            .retry_max_attempts(0)
+            .build()
+            .unwrap();
+
+        // Use a long 30s stall timeout so the ONLY way this finishes quickly is
+        // immediate user cancellation.
+        let policy = fast_test_policy(Duration::from_secs(30));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            cancel_trigger.store(true, Ordering::SeqCst);
+        });
+
+        let started = Instant::now();
+        let err = download_hf_repo_inner_with_policy(
+            &client,
+            &spec,
+            &HfDownloadOptions::default(),
+            false,
+            Some(Arc::clone(&cancel)),
+            policy,
+        )
+        .await
+        .expect_err("user cancel must interrupt stalled Xet attempt immediately");
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            err,
+            HfDownloadError::Canceled {
+                spec: "owner/cancel-stall".to_string()
+            }
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "cancellation during 30s stall window must return immediately (took {elapsed:?})"
+        );
+        assert!(!repo_ref_path(&cache_dir, &spec, "main").exists());
+
+        // Also verify cancellation interrupts retry backoff sleep immediately.
+        let reporter =
+            HfProgressReporter::with_tty("owner/cancel-backoff".to_string(), None, false);
+        let backoff_file = PlannedRepoFile {
+            path: "shard.safetensors".to_string(),
+            size_bytes: 1024,
+            is_xet: true,
+            expected_etag: None,
+        };
+        let mut backoff_policy = fast_test_policy(Duration::from_secs(30));
+        backoff_policy.retry_delay = Duration::from_secs(30);
+        let backoff_cancel = Arc::new(AtomicBool::new(false));
+        let backoff_trigger = Arc::clone(&backoff_cancel);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            backoff_trigger.store(true, Ordering::SeqCst);
+        });
+
+        let backoff_started = Instant::now();
+        let backoff_err = execute_with_stall_recovery(
+            &backoff_file,
+            "owner/cancel-backoff",
+            &reporter,
+            backoff_policy,
+            Some(backoff_cancel.as_ref()),
+            |_attempt| async {
+                AttemptOutcome::Stalled {
+                    bytes_transferred: 512,
+                    stalled_for: Duration::from_secs(60),
+                }
+            },
+            || async { AttemptOutcome::Completed(PathBuf::from("/tmp/unused")) },
+        )
+        .await
+        .expect_err("user cancel must interrupt retry backoff immediately");
+        assert_eq!(
+            backoff_err,
+            HfDownloadError::Canceled {
+                spec: "owner/cancel-backoff".to_string()
+            }
+        );
+        assert!(
+            backoff_started.elapsed() < Duration::from_secs(2),
+            "cancellation during 30s retry backoff must return immediately"
         );
 
         let _ = std::fs::remove_dir_all(&cache_dir);
