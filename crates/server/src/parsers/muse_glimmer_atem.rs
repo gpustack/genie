@@ -455,7 +455,7 @@ fn parse_atem_invoke(raw: &str) -> Result<Option<(ParsedCall, usize)>, ToolParse
         }
         if rest.starts_with(ATEM_INVOKE_CLOSE) {
             return Ok(Some((
-                ParsedCall { name, parameters },
+                ParsedCall::xml(name, parameters),
                 cursor + ATEM_INVOKE_CLOSE.len(),
             )));
         }
@@ -903,20 +903,20 @@ mod tests {
         let expected = vec![
             Outcome::Reasoning("Plan: 東京🚀 check weather.".to_string()),
             Outcome::Content("Checking 東京 now.".to_string()),
-            Outcome::Call(ParsedCall {
-                name: "get_weather".to_string(),
-                parameters: vec![
+            Outcome::Call(ParsedCall::xml(
+                "get_weather",
+                vec![
                     ("city".to_string(), "東京".to_string()),
                     (
                         "options".to_string(),
                         r#"{"units":"c","nested":{"days":3}}"#.to_string(),
                     ),
                 ],
-            }),
-            Outcome::Call(ParsedCall {
-                name: "get_time".to_string(),
-                parameters: vec![("tz".to_string(), "Asia/Tokyo".to_string())],
-            }),
+            )),
+            Outcome::Call(ParsedCall::xml(
+                "get_time",
+                vec![("tz".to_string(), "Asia/Tokyo".to_string())],
+            )),
             Outcome::Content("Done 🚀!".to_string()),
         ];
 
@@ -1148,14 +1148,14 @@ mod tests {
         assert!(!truncated);
         assert_eq!(
             outcomes,
-            vec![Outcome::Call(ParsedCall {
-                name: "fn".to_string(),
-                parameters: vec![
+            vec![Outcome::Call(ParsedCall::xml(
+                "fn",
+                vec![
                     ("x".to_string(), "1".to_string()),
                     ("y".to_string(), "keep".to_string()),
                     ("x".to_string(), "2".to_string()),
                 ],
-            })]
+            ))]
         );
 
         let mut assembler = Assembler::new(

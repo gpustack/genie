@@ -284,7 +284,7 @@ impl QwenXmlToolParser {
         // The block is closed; the newline that follows it closes the block
         // rather than continuing the answer.
         self.after_call = true;
-        Ok(Some(ParsedCall { name, parameters }))
+        Ok(Some(ParsedCall::xml(name, parameters)))
     }
 }
 
@@ -367,6 +367,7 @@ fn skip_ws(raw: &str, cursor: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parsers::ParsedArguments;
 
     fn block(name: &str, parameters: &[(&str, &str)]) -> String {
         let mut text = format!("<tool_call>\n<function={name}>\n");
@@ -399,10 +400,10 @@ mod tests {
             outcomes,
             vec![
                 Outcome::Content("Sure.".to_string()),
-                Outcome::Call(ParsedCall {
-                    name: "weather".to_string(),
-                    parameters: vec![("city".to_string(), "lisbon".to_string())],
-                }),
+                Outcome::Call(ParsedCall::xml(
+                    "weather",
+                    vec![("city".to_string(), "lisbon".to_string())],
+                )),
             ]
         );
     }
@@ -487,7 +488,10 @@ mod tests {
             })
             .collect();
         assert_eq!(calls.len(), 1, "the completed block parses once");
-        assert_eq!(calls[0].parameters[0].1, "里斯本");
+        let ParsedArguments::XmlStrings(params) = &calls[0].arguments else {
+            panic!("expected XML arguments");
+        };
+        assert_eq!(params[0].1, "里斯本");
         let mut all = early;
         all.extend(late);
         assert_eq!(
@@ -527,9 +531,15 @@ mod tests {
             .collect();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].name, "a");
-        assert_eq!(calls[0].parameters[0].1, "has </tool_call> inside");
+        let ParsedArguments::XmlStrings(params0) = &calls[0].arguments else {
+            panic!("expected XML arguments");
+        };
+        assert_eq!(params0[0].1, "has </tool_call> inside");
         assert_eq!(calls[1].name, "b");
-        assert_eq!(calls[1].parameters.len(), 0);
+        let ParsedArguments::XmlStrings(params1) = &calls[1].arguments else {
+            panic!("expected XML arguments");
+        };
+        assert_eq!(params1.len(), 0);
     }
 
     #[test]
@@ -539,12 +549,12 @@ mod tests {
         let outcomes = feed_all(&mut parser, &text);
         match &outcomes[0] {
             Outcome::Call(call) => {
-                assert_eq!(call.parameters[0], ("empty".to_string(), String::new()));
-                assert_eq!(
-                    call.parameters[1],
-                    ("lines".to_string(), "one\ntwo".to_string())
-                );
-                assert_eq!(call.parameters[2], ("blank".to_string(), " ".to_string()));
+                let ParsedArguments::XmlStrings(params) = &call.arguments else {
+                    panic!("expected XML arguments");
+                };
+                assert_eq!(params[0], ("empty".to_string(), String::new()));
+                assert_eq!(params[1], ("lines".to_string(), "one\ntwo".to_string()));
+                assert_eq!(params[2], ("blank".to_string(), " ".to_string()));
             }
             other => panic!("expected a call, got {other:?}"),
         }
@@ -592,13 +602,13 @@ mod tests {
         );
         assert_eq!(
             outcomes,
-            vec![Outcome::Call(ParsedCall {
-                name: "a".to_string(),
-                parameters: vec![
+            vec![Outcome::Call(ParsedCall::xml(
+                "a",
+                vec![
                     ("x".to_string(), "1".to_string()),
                     ("x".to_string(), "2".to_string()),
                 ],
-            })]
+            ))]
         );
     }
 

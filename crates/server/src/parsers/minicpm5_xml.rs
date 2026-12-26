@@ -200,7 +200,7 @@ fn parse_function_block(block: &str) -> Result<ParsedCall, ToolParseError> {
         pos = next_pos;
     }
 
-    Ok(ParsedCall { name, parameters })
+    Ok(ParsedCall::xml(name, parameters))
 }
 
 /// Streaming parser for MiniCPM5 `<think>` + `<function>/<param>` XML output.
@@ -428,20 +428,20 @@ mod tests {
             vec![
                 Outcome::Reasoning("Let me check.\n".into()),
                 Outcome::Content("Checking now.\n".into()),
-                Outcome::Call(ParsedCall {
-                    name: "get_weather".into(),
-                    parameters: vec![
+                Outcome::Call(ParsedCall::xml(
+                    "get_weather",
+                    vec![
                         ("city".into(), "Beijing".into()),
                         (
                             "code".into(),
                             "if a < b && c:\n  print(\"</param></function>\")".into()
                         ),
                     ],
-                }),
-                Outcome::Call(ParsedCall {
-                    name: "get_time".into(),
-                    parameters: vec![("tz".into(), "Asia/Shanghai & UTC+8".into())],
-                }),
+                )),
+                Outcome::Call(ParsedCall::xml(
+                    "get_time",
+                    vec![("tz".into(), "Asia/Shanghai & UTC+8".into())],
+                )),
             ]
         );
     }
