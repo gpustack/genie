@@ -209,7 +209,7 @@ Task DAG (T1, T2, and T3 have disjoint ownership and run in parallel):
       Acceptance: Support mixed token and embedding segments in `DeepSeekV4FlashModel` while keeping text-only `forward_batch` zero-overhead. Route image segments with `layer.exp_probs_b_vl` when present and text segments with `layer.exp_probs_b`. Record `DEAD` (`-1`) in Engram n-gram history across image positions (cascading into the first `1..3` following text tokens) and pass `engram_keep = 0.0` for image positions (`1.0` for text). Pass synthetic 6L multimodal parity (resident, prefix snapshot restore, and `MoeSlotPool` streamed) under `MTL_DEBUG_LAYER=1`.
       Verify: `MTL_DEBUG_LAYER=1 cargo test -p deepseek_v4_flash --test synthetic_6l`
 
-- [ ] **T4 · Metal `deepseek41v` ViT encoder & aligner (`BF16` + `Q8_0`)**
+- [x] **T4 · Metal `deepseek41v` ViT encoder & aligner (`BF16` + `Q8_0`)**
       Blocked by: T1, T2
       Owns: `crates/models/deepseek_v4_flash/src/{vision.rs,lib.rs,config.rs}`, `crates/models/deepseek_v4_flash/tests/vision_parity.rs`
       Gate: review
