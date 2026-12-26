@@ -463,6 +463,16 @@ class NemochonkInferraxBenchTests(unittest.TestCase):
             self.assertTrue(parsed_m5_trunc.truncated_thinking)
             self.assertEqual(parsed_m5_trunc.answer, "")
 
+            # Stray close tag after a completed pair must NOT demote earlier answer prose.
+            parsed_m5_stray = split_thinking_and_answer(
+                "",
+                "Prefix [THINK]Thought[/THINK] Answer [/THINK] Tail",
+                "stop",
+            )
+            self.assertEqual(parsed_m5_stray.reasoning, "Thought")
+            self.assertEqual(parsed_m5_stray.answer, "Prefix  Answer  Tail")
+            self.assertFalse(parsed_m5_stray.truncated_thinking)
+
     def test_inferrax_mock_http_readiness_and_eval_reasoning_effort_max(self) -> None:
         recorded_reqs: list[dict] = []
 

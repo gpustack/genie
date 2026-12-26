@@ -758,6 +758,15 @@ def apply_fp8_qscale_rounding_bf16(
     u16_vals = struct.unpack(f"<{rows * cols}H", bf16_payload)
     scales = struct.unpack(f"<{rows * n_blocks}f", qscale_f32_payload)
     out_u16 = [0] * (rows * cols)
+    pack_f32 = struct.Struct("<f").pack
+    unpack_f32 = struct.Struct("<f").unpack
+
+    def _round_f32(val: float) -> float:
+        try:
+            return unpack_f32(pack_f32(val))[0]
+        except OverflowError:
+            return math.copysign(math.inf, val)
+
     for r in range(rows):
         row_base = r * cols
         s_row_base = r * n_blocks
@@ -768,12 +777,17 @@ def apply_fp8_qscale_rounding_bf16(
                 for offset in range(block_size):
                     out_u16[c0 + offset] = u16_vals[c0 + offset]
                 continue
-            inv_s = 1.0 / s
             for offset in range(block_size):
                 w = bf16_u16_to_f32(u16_vals[c0 + offset])
-                q_byte = f32_to_fp8_e4m3(w * inv_s)
-                w_rounded = fp8_e4m3_to_f32(q_byte) * s
-                out_u16[c0 + offset] = f32_to_bf16_u16(w_rounded)
+                # IEEE-754 binary64 -> binary32 double-rounding is exact for f32/f32
+                # division and multiplication, giving bit-exact parity with numpy float32.
+                scaled = _round_f32(w / s)
+                q_byte = f32_to_fp8_e4m3(scaled)
+                w_rounded = _round_f32(fp8_e4m3_to_f32(q_byte) * s)
+                if math.isnan(w_rounded):
+                    out_u16[c0 + offset] = 0x7FC0
+                else:
+                    out_u16[c0 + offset] = f32_to_bf16_u16(w_rounded)
     return struct.pack(f"<{len(out_u16)}H", *out_u16)
 
 
@@ -1681,11 +1695,13 @@ def discover_mistral_large5_sources(
                 permute_rope_heads=vision_num_heads if needs_rope_perm else None,
             )
 
-    # 6. Fail-closed check: ensure zero non-qscale Megatron tensors were silently dropped.
+    # 6. Fail-closed check: ensure zero Megatron tensors (including orphan
+    # `.qscale_weight` scales; `.qscale_act` is intentionally unused for
+    # dynamic activations) were silently dropped.
     unmapped = sorted(
         k
         for k in weight_map
-        if k not in used_raw and not k.endswith((".qscale_weight", ".qscale_act"))
+        if k not in used_raw and not k.endswith(".qscale_act")
     )
     if unmapped:
         raise error_cls(
@@ -1975,9 +1991,15 @@ def postprocess_mistral_large5_runtime_files(
     cfg_path = out / "config.json"
     cfg_doc: dict | None = None
     if cfg_path.is_file():
-        cfg_doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+        try:
+            cfg_doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise MistralLarge5ConvertError(f"cannot read config.json: {exc}") from None
     elif (source / "params.json").is_file():
-        params_doc = json.loads((source / "params.json").read_text(encoding="utf-8"))
+        try:
+            params_doc = json.loads((source / "params.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise MistralLarge5ConvertError(f"cannot read params.json: {exc}") from None
         cfg_doc = synthesize_config_from_params(params_doc)
         cfg_path.write_text(
             json.dumps(cfg_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8"

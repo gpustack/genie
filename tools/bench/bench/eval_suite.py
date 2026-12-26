@@ -689,6 +689,7 @@ def _split_tag_pair(
     out_parts: list[str] = []
     n = len(answer)
     has_unclosed = False
+    saw_pair = False
     while pos < n:
         open_idx = answer.find(open_tag, pos)
         close_idx = answer.find(close_tag, pos)
@@ -696,11 +697,18 @@ def _split_tag_pair(
             out_parts.append(answer[pos:])
             break
         if close_idx != -1 and (open_idx == -1 or close_idx < open_idx):
-            # Orphan close tag (template prefilled open tag in prompt): prior segment is thinking.
-            prior = "".join(out_parts) + answer[pos:close_idx]
-            if prior:
-                reasoning_parts.append(prior)
-            out_parts.clear()
+            if not saw_pair:
+                # Orphan close tag before any complete pair (template prefilled open tag in prompt):
+                # prior segment is thinking.
+                prior = "".join(out_parts) + answer[pos:close_idx]
+                if prior:
+                    reasoning_parts.append(prior)
+                out_parts.clear()
+                saw_pair = True
+            else:
+                # Stray close tag after a completed pair: drop the tag without demoting prior answer.
+                if close_idx > pos:
+                    out_parts.append(answer[pos:close_idx])
             pos = close_idx + len(close_tag)
             continue
         if open_idx > pos:
@@ -713,6 +721,7 @@ def _split_tag_pair(
             out_parts.clear()
             break
         reasoning_parts.append(answer[think_start:matching_close])
+        saw_pair = True
         pos = matching_close + len(close_tag)
     return ("".join(out_parts) if not has_unclosed else ""), has_unclosed
 

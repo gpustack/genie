@@ -1125,6 +1125,58 @@ class RealUpstreamMegatronAndPixtralRopeTest(unittest.TestCase):
                 convert_model(src, tmp_path / "out_unmapped", preset="q4-dynamic", quantize_backend="stdlib")
             self.assertIn("unmapped", str(ctx.exception))
 
+            # Negative control: orphan `.qscale_weight` with no companion weight MUST fail closed.
+            del tensors["layers.0.unexpected_mystery_tensor.weight"]
+            tensors["layers.0.orphan_module.qscale_weight"] = ("F32", (1,), _f32_bytes([0.125]))
+            _write_safetensors(src / shard_name, tensors)
+            (src / "consolidated.safetensors.index.json").write_text(
+                json.dumps(
+                    {
+                        "metadata": {"total_size": sum(len(v[2]) for v in tensors.values())},
+                        "weight_map": {k: shard_name for k in sorted(tensors)},
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(DriveError) as ctx_qs:
+                convert_model(src, tmp_path / "out_orphan_qscale", preset="q4-dynamic", quantize_backend="stdlib")
+            self.assertIn("unmapped", str(ctx_qs.exception))
+
+    def test_fp8_qscale_rounding_stdlib_numpy_bit_exact_and_malformed_json_error(self) -> None:
+        from convert.convert.models.mistral_large5 import (
+            MistralLarge5ConvertError,
+            postprocess_mistral_large5_runtime_files,
+        )
+
+        # Include exact E4M3 midpoint quotients, non-power-of-two scales, and NaN payload.
+        bf16_u16 = [0x3F80 + (i % 17) * 7 for i in range(32)]
+        bf16_u16[0] = 0x7FC5  # non-canonical NaN payload -> must canonicalize to 0x7FC0
+        bf16_payload = struct.pack("<32H", *bf16_u16)
+        qscale_payload = struct.pack("<1f", 0.3)
+        got_stdlib = apply_fp8_qscale_rounding_bf16(
+            bf16_payload, qscale_payload, (1, 32), backend="stdlib"
+        )
+        self.assertEqual(struct.unpack("<H", got_stdlib[:2])[0], 0x7FC0)
+        try:
+            import numpy as _np  # noqa: F401
+        except ImportError:
+            pass
+        else:
+            got_numpy = apply_fp8_qscale_rounding_bf16(
+                bf16_payload, qscale_payload, (1, 32), backend="numpy"
+            )
+            self.assertEqual(got_stdlib, got_numpy)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            out = Path(tmp) / "out"
+            src.mkdir()
+            out.mkdir()
+            (out / "config.json").write_text("{not valid json", encoding="utf-8")
+            with self.assertRaises(MistralLarge5ConvertError):
+                postprocess_mistral_large5_runtime_files(src, out, ("config.json",))
+
 
 if __name__ == "__main__":
     unittest.main()
