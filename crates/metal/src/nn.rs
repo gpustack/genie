@@ -286,17 +286,23 @@ pub use gdp::{
 };
 pub use ggml_linear::{
     encode_ggml_dequant_f16_panel, encode_ggml_embed_gather, encode_ggml_f32_to_f16,
-    encode_ggml_linear, encode_ggml_linear_f16, encode_ggml_q5_k_grouped_gemv,
-    encode_ggml_q5_k_grouped_gemv_r1, ggml_panel_cols, GgmlDequantParams, GgmlEmbedParams,
-    GgmlLinearBackend, GgmlLinearParams, GgmlLinearScratch, GgmlLinearShape, GgmlWeight,
-    GgmlWeightFormat, GGML_DEQUANT_KERNELS, GGML_DEQUANT_KERNEL_STEM, GGML_LINEAR_KERNELS,
-    GGML_LINEAR_KERNEL_STEM, GGML_MAX_PANEL_BYTES, GGML_MAX_PANEL_COLS, GGML_Q5_K_BLOCK_BYTES,
-    GGML_Q5_K_BLOCK_ELEMS, GGML_Q5_K_DEQUANT_F16_TILED_KERNEL, GGML_Q5_K_EMBED_GATHER_F32_KERNEL,
-    GGML_Q5_K_F16_MATMUL_M64_KERNEL, GGML_Q5_K_F16_SKINNY_R8_KERNEL, GGML_Q5_K_F32_GEMV_R1_KERNEL,
-    GGML_Q5_K_F32_GEMV_R4_KERNEL, GGML_Q8_0_BLOCK_BYTES, GGML_Q8_0_BLOCK_ELEMS,
-    GGML_Q8_0_DEQUANT_F16_TILED_KERNEL, GGML_Q8_0_EMBED_GATHER_F32_KERNEL,
-    GGML_Q8_0_F16_MATMUL_M64_KERNEL, GGML_Q8_0_F16_SKINNY_R8_KERNEL, GGML_Q8_0_F32_GEMV_R1_KERNEL,
-    GGML_Q8_0_F32_GEMV_R4_KERNEL, GGML_TILED_DEQUANT_MIN_ROWS, GGML_TILE_COLS,
+    encode_ggml_linear, encode_ggml_linear_f16, encode_ggml_linear_f16_metal3,
+    encode_ggml_linear_tensor_f16, encode_ggml_q5_k_grouped_gemv, encode_ggml_q5_k_grouped_gemv_r1,
+    ggml_panel_cols, GgmlDequantParams, GgmlEmbedParams, GgmlLinearBackend, GgmlLinearParams,
+    GgmlLinearScratch, GgmlLinearShape, GgmlTensorTileM, GgmlWeight, GgmlWeightFormat,
+    GGML_DEQUANT_KERNELS, GGML_DEQUANT_KERNEL_STEM, GGML_LINEAR_KERNELS, GGML_LINEAR_KERNEL_STEM,
+    GGML_LINEAR_TENSOR_KERNELS, GGML_LINEAR_TENSOR_KERNEL_STEM, GGML_MAX_PANEL_BYTES,
+    GGML_MAX_PANEL_COLS, GGML_Q5_K_BLOCK_BYTES, GGML_Q5_K_BLOCK_ELEMS,
+    GGML_Q5_K_DEQUANT_F16_TILED_KERNEL, GGML_Q5_K_EMBED_GATHER_F32_KERNEL,
+    GGML_Q5_K_F16_MATMUL_M64_KERNEL, GGML_Q5_K_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_Q5_K_F16_MATMUL_TENSOR_M32_KERNEL, GGML_Q5_K_F16_MATMUL_TENSOR_M64_KERNEL,
+    GGML_Q5_K_F16_SKINNY_R8_KERNEL, GGML_Q5_K_F32_GEMV_R1_KERNEL, GGML_Q5_K_F32_GEMV_R4_KERNEL,
+    GGML_Q8_0_BLOCK_BYTES, GGML_Q8_0_BLOCK_ELEMS, GGML_Q8_0_DEQUANT_F16_TILED_KERNEL,
+    GGML_Q8_0_EMBED_GATHER_F32_KERNEL, GGML_Q8_0_F16_MATMUL_M64_KERNEL,
+    GGML_Q8_0_F16_MATMUL_TENSOR_M16_KERNEL, GGML_Q8_0_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_Q8_0_F16_MATMUL_TENSOR_M64_KERNEL, GGML_Q8_0_F16_SKINNY_R8_KERNEL,
+    GGML_Q8_0_F32_GEMV_R1_KERNEL, GGML_Q8_0_F32_GEMV_R4_KERNEL, GGML_TILED_DEQUANT_MIN_ROWS,
+    GGML_TILE_COLS,
 };
 pub use hc_bf16::{
     encode_gdn_norm_sigmoid_to_bf16_into, encode_grouped_rmsnorm_bf16_into,
@@ -1821,13 +1827,15 @@ impl Device {
         {
             wrapper_fallbacks.push(LOGIT_SCALE_SOFTCAP_VEC4_F32_KERNEL);
         }
-        if kernels
-            .iter()
-            .any(|k| GGML_LINEAR_KERNELS.contains(k) || GGML_DEQUANT_KERNELS.contains(k))
-        {
+        if kernels.iter().any(|k| {
+            GGML_LINEAR_KERNELS.contains(k)
+                || GGML_DEQUANT_KERNELS.contains(k)
+                || GGML_LINEAR_TENSOR_KERNELS.contains(k)
+        }) {
             for &name in GGML_LINEAR_KERNELS
                 .iter()
                 .chain(GGML_DEQUANT_KERNELS.iter())
+                .chain(GGML_LINEAR_TENSOR_KERNELS.iter())
                 .chain(&[MMA_F32_TO_F16_KERNEL, F16_MATMUL_MMA_TILED_KERNEL])
             {
                 if !kernels.contains(&name) && !wrapper_fallbacks.contains(&name) {
@@ -2262,6 +2270,15 @@ impl Device {
     pub fn supports_paged_gqa_sparse_tensor(&self) -> bool {
         self.routing.runs(TENSOR_KERNEL_STEM)
             && PAGED_GQA_SPARSE_TENSOR_KERNELS
+                .iter()
+                .all(|kernel| self.pipelines.contains_key(kernel))
+    }
+
+    /// Whether this device compiled the Apple10+ Metal 4 `nn_ggml_linear_tensor`
+    /// dense `Q8_0`/`Q5_K` `matmul2d` pipelines.
+    pub fn supports_ggml_linear_tensor(&self) -> bool {
+        self.routing.runs(TENSOR_KERNEL_STEM)
+            && GGML_LINEAR_TENSOR_KERNELS
                 .iter()
                 .all(|kernel| self.pipelines.contains_key(kernel))
     }
@@ -3517,6 +3534,7 @@ pub fn is_tensor_kernel_name(name: &str) -> bool {
         || SWA_ATTN_TENSOR_KERNELS.contains(&name)
         || MXFP4_TENSOR_KERNELS.contains(&name)
         || MOE_Q3_SINGLE_TENSOR_KERNELS.contains(&name)
+        || GGML_LINEAR_TENSOR_KERNELS.contains(&name)
 }
 
 /// The values are the committed ones, so the pipeline runs the arithmetic the
@@ -3977,6 +3995,12 @@ impl Encoder<'_> {
     /// Whether this device runs the Apple10+ Metal 4 `nn_paged_gqa_sparse_tensor` pipelines.
     pub fn supports_paged_gqa_sparse_tensor(&self) -> bool {
         self.device.supports_paged_gqa_sparse_tensor()
+    }
+
+    /// Whether this device runs the Apple10+ Metal 4 `nn_ggml_linear_tensor`
+    /// dense `Q8_0`/`Q5_K` `matmul2d` pipelines.
+    pub fn supports_ggml_linear_tensor(&self) -> bool {
+        self.device.supports_ggml_linear_tensor()
     }
 
     /// Whether this device runs the Apple10+ Metal 4 `nn_bidir_attn_tensor` pipelines.

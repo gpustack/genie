@@ -818,6 +818,12 @@ impl KernelFamily {
             | "ggml_q5_k_f16_skinny_r8"
             | "ggml_q8_0_f16_matmul_m64"
             | "ggml_q5_k_f16_matmul_m64"
+            | "ggml_q8_0_f16_matmul_tensor_m16"
+            | "ggml_q8_0_f16_matmul_tensor_m32"
+            | "ggml_q8_0_f16_matmul_tensor_m64"
+            | "ggml_q5_k_f16_matmul_tensor_m16"
+            | "ggml_q5_k_f16_matmul_tensor_m32"
+            | "ggml_q5_k_f16_matmul_tensor_m64"
             | "ggml_q8_0_embed_gather_f32"
             | "ggml_q5_k_embed_gather_f32"
             | "pre_clamped_swiglu_f32"
@@ -2835,6 +2841,7 @@ mod tests {
         for &kernel in crate::metallib::GGML_DEQUANT_KERNELS
             .iter()
             .chain(crate::metallib::GGML_LINEAR_KERNELS.iter())
+            .chain(crate::metallib::GGML_LINEAR_TENSOR_KERNELS.iter())
             .chain(crate::metallib::GGML_MOE_KERNELS.iter())
         {
             assert_eq!(

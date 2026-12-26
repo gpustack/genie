@@ -22,10 +22,13 @@ use super::activation::{
 use super::ggml_linear::{
     GgmlLinearBackend, GgmlWeightFormat, GGML_Q5_K_DEQUANT_F16_TILED_KERNEL,
     GGML_Q5_K_EMBED_GATHER_F32_KERNEL, GGML_Q5_K_F16_MATMUL_M64_KERNEL,
-    GGML_Q5_K_F16_SKINNY_R8_KERNEL, GGML_Q5_K_F32_GEMV_R1_KERNEL, GGML_Q5_K_F32_GEMV_R4_KERNEL,
-    GGML_Q8_0_DEQUANT_F16_TILED_KERNEL, GGML_Q8_0_EMBED_GATHER_F32_KERNEL,
-    GGML_Q8_0_F16_MATMUL_M64_KERNEL, GGML_Q8_0_F16_SKINNY_R8_KERNEL, GGML_Q8_0_F32_GEMV_R1_KERNEL,
-    GGML_Q8_0_F32_GEMV_R4_KERNEL,
+    GGML_Q5_K_F16_MATMUL_TENSOR_M16_KERNEL, GGML_Q5_K_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_Q5_K_F16_MATMUL_TENSOR_M64_KERNEL, GGML_Q5_K_F16_SKINNY_R8_KERNEL,
+    GGML_Q5_K_F32_GEMV_R1_KERNEL, GGML_Q5_K_F32_GEMV_R4_KERNEL, GGML_Q8_0_DEQUANT_F16_TILED_KERNEL,
+    GGML_Q8_0_EMBED_GATHER_F32_KERNEL, GGML_Q8_0_F16_MATMUL_M64_KERNEL,
+    GGML_Q8_0_F16_MATMUL_TENSOR_M16_KERNEL, GGML_Q8_0_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_Q8_0_F16_MATMUL_TENSOR_M64_KERNEL, GGML_Q8_0_F16_SKINNY_R8_KERNEL,
+    GGML_Q8_0_F32_GEMV_R1_KERNEL, GGML_Q8_0_F32_GEMV_R4_KERNEL,
 };
 use super::loop_ops::{
     encode_f32_matmul_row, MOE_PLAN_INDIRECT_GEMV_E512_KERNEL,
@@ -3488,6 +3491,24 @@ const K_GGML_Q8_0_LARGE: &[&str] = &[
     GGML_Q8_0_DEQUANT_F16_TILED_KERNEL,
     F16_MATMUL_MMA_TILED_KERNEL,
 ];
+const K_GGML_Q8_0_TENSOR_SMALL: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_Q8_0_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_Q8_0_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_Q8_0_F16_MATMUL_M64_KERNEL,
+];
+const K_GGML_Q8_0_TENSOR_MED: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_Q8_0_F16_MATMUL_TENSOR_M64_KERNEL,
+    GGML_Q8_0_F16_MATMUL_M64_KERNEL,
+];
+const K_GGML_Q8_0_TENSOR_LARGE: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_Q8_0_F16_MATMUL_TENSOR_M64_KERNEL,
+    GGML_Q8_0_F16_MATMUL_M64_KERNEL,
+    GGML_Q8_0_DEQUANT_F16_TILED_KERNEL,
+    F16_MATMUL_MMA_TILED_KERNEL,
+];
 
 const K_GGML_Q5_K_GEMV_R1: &[&str] = &[GGML_Q5_K_F32_GEMV_R1_KERNEL];
 const K_GGML_Q5_K_SKINNY_R8: &[&str] = &[
@@ -3498,6 +3519,24 @@ const K_GGML_Q5_K_SKINNY_R8: &[&str] = &[
 const K_GGML_Q5_K_MATMUL_M64: &[&str] = &[MMA_F32_TO_F16_KERNEL, GGML_Q5_K_F16_MATMUL_M64_KERNEL];
 const K_GGML_Q5_K_LARGE: &[&str] = &[
     MMA_F32_TO_F16_KERNEL,
+    GGML_Q5_K_F16_MATMUL_M64_KERNEL,
+    GGML_Q5_K_DEQUANT_F16_TILED_KERNEL,
+    F16_MATMUL_MMA_TILED_KERNEL,
+];
+const K_GGML_Q5_K_TENSOR_SMALL: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_Q5_K_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_Q5_K_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_Q5_K_F16_MATMUL_M64_KERNEL,
+];
+const K_GGML_Q5_K_TENSOR_MED: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_Q5_K_F16_MATMUL_TENSOR_M64_KERNEL,
+    GGML_Q5_K_F16_MATMUL_M64_KERNEL,
+];
+const K_GGML_Q5_K_TENSOR_LARGE: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_Q5_K_F16_MATMUL_TENSOR_M64_KERNEL,
     GGML_Q5_K_F16_MATMUL_M64_KERNEL,
     GGML_Q5_K_DEQUANT_F16_TILED_KERNEL,
     F16_MATMUL_MMA_TILED_KERNEL,
@@ -3621,9 +3660,9 @@ pub const fn resolve_ggml_linear_entry(
             SmallBlock,
             TensorOps,
             Act::F16,
-            Back::Q8_0MatmulM64,
+            Back::Q8_0TensorM32,
             Optimal,
-            K_GGML_Q8_0_MATMUL_M64,
+            K_GGML_Q8_0_TENSOR_SMALL,
         ),
 
         (Q8_0, MedBlock, BaselineMma) => ggml_linear_entry(
@@ -3649,9 +3688,9 @@ pub const fn resolve_ggml_linear_entry(
             MedBlock,
             TensorOps,
             Act::F16,
-            Back::Q8_0MatmulM64,
+            Back::Q8_0TensorM64,
             Optimal,
-            K_GGML_Q8_0_MATMUL_M64,
+            K_GGML_Q8_0_TENSOR_MED,
         ),
 
         (Q8_0, LargeBlock, BaselineMma) => ggml_linear_entry(
@@ -3677,9 +3716,9 @@ pub const fn resolve_ggml_linear_entry(
             LargeBlock,
             TensorOps,
             Act::F16,
-            Back::Q8_0TiledF16,
+            Back::Q8_0TensorM64,
             Optimal,
-            K_GGML_Q8_0_LARGE,
+            K_GGML_Q8_0_TENSOR_LARGE,
         ),
 
         // =====================================================================
@@ -3764,9 +3803,9 @@ pub const fn resolve_ggml_linear_entry(
             SmallBlock,
             TensorOps,
             Act::F16,
-            Back::Q5KMatmulM64,
+            Back::Q5KTensorM32,
             Optimal,
-            K_GGML_Q5_K_MATMUL_M64,
+            K_GGML_Q5_K_TENSOR_SMALL,
         ),
 
         (Q5K, MedBlock, BaselineMma) => ggml_linear_entry(
@@ -3792,9 +3831,9 @@ pub const fn resolve_ggml_linear_entry(
             MedBlock,
             TensorOps,
             Act::F16,
-            Back::Q5KMatmulM64,
+            Back::Q5KTensorM64,
             Optimal,
-            K_GGML_Q5_K_MATMUL_M64,
+            K_GGML_Q5_K_TENSOR_MED,
         ),
 
         (Q5K, LargeBlock, BaselineMma) => ggml_linear_entry(
@@ -3820,9 +3859,9 @@ pub const fn resolve_ggml_linear_entry(
             LargeBlock,
             TensorOps,
             Act::F16,
-            Back::Q5KTiledF16,
+            Back::Q5KTensorM64,
             Optimal,
-            K_GGML_Q5_K_LARGE,
+            K_GGML_Q5_K_TENSOR_LARGE,
         ),
     }
 }
@@ -7958,11 +7997,13 @@ mod tests {
                 entry.tier
             );
             assert!(!entry.required_kernels.is_empty());
-            for &kernel in entry.required_kernels {
-                assert!(
-                    !TENSOR_KERNEL_FUNCTIONS.contains(&kernel),
-                    "GGML dense kernel '{kernel}' must live in baseline genie.metallib, not tensor"
-                );
+            if entry.tier != HardwareTier::TensorOps {
+                for &kernel in entry.required_kernels {
+                    assert!(
+                        !TENSOR_KERNEL_FUNCTIONS.contains(&kernel),
+                        "non-TensorOps GGML dense kernel '{kernel}' must live in baseline genie.metallib, not tensor"
+                    );
+                }
             }
         }
         for &w in &GgmlWeightFormat::ALL {
@@ -7988,6 +8029,14 @@ mod tests {
             assert!(lin.contains(&MMA_F32_TO_F16_KERNEL));
             assert!(lin.contains(&GGML_Q8_0_DEQUANT_F16_TILED_KERNEL));
             assert!(lin.contains(&GGML_Q5_K_DEQUANT_F16_TILED_KERNEL));
+            if tier == HardwareTier::TensorOps {
+                for &tk in crate::metallib::GGML_LINEAR_TENSOR_KERNELS {
+                    assert!(
+                        lin.contains(&tk),
+                        "TensorOps required_ggml_linear_kernels missing {tk}"
+                    );
+                }
+            }
         }
         let emb = required_ggml_embed_kernels(&GgmlWeightFormat::ALL);
         assert_eq!(emb.len(), 2);

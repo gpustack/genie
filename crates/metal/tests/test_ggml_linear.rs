@@ -8,12 +8,13 @@
 use std::mem::size_of;
 
 use metal::nn::{
-    encode_ggml_dequant_f16_panel, encode_ggml_embed_gather, encode_ggml_linear,
-    encode_ggml_linear_f16, ggml_panel_cols, required_ggml_embed_kernels,
+    encode_ggml_dequant_f16_panel, encode_ggml_embed_gather, encode_ggml_f32_to_f16,
+    encode_ggml_linear, encode_ggml_linear_f16, encode_ggml_linear_f16_metal3,
+    encode_ggml_linear_tensor_f16, ggml_panel_cols, required_ggml_embed_kernels,
     required_ggml_linear_kernels, Device, GgmlLinearBackend, GgmlLinearScratch, GgmlLinearShape,
-    GgmlWeight, GgmlWeightFormat, GpuError, HardwareTier, GGML_MAX_PANEL_COLS,
-    GGML_Q5_K_BLOCK_BYTES, GGML_Q5_K_BLOCK_ELEMS, GGML_Q8_0_BLOCK_BYTES, GGML_Q8_0_BLOCK_ELEMS,
-    GGML_TILE_COLS,
+    GgmlTensorTileM, GgmlWeight, GgmlWeightFormat, GpuError, HardwareTier,
+    GGML_LINEAR_TENSOR_KERNELS, GGML_MAX_PANEL_COLS, GGML_Q5_K_BLOCK_BYTES, GGML_Q5_K_BLOCK_ELEMS,
+    GGML_Q8_0_BLOCK_BYTES, GGML_Q8_0_BLOCK_ELEMS, GGML_TILE_COLS,
 };
 
 const TOLERANCE_F32_ABS: f64 = 1.0e-4;
@@ -621,6 +622,19 @@ fn ggml_q8_0_and_q5_k_all_regimes_unaligned_and_mod4_eq_2_parity() {
         .unwrap();
         enc.finish().unwrap();
 
+        let expected_backend = if dev.supports_ggml_linear_tensor() && m >= 9 {
+            match (format, GgmlTensorTileM::for_rows(m)) {
+                (GgmlWeightFormat::Q8_0, GgmlTensorTileM::M16) => GgmlLinearBackend::Q8_0TensorM16,
+                (GgmlWeightFormat::Q8_0, GgmlTensorTileM::M32) => GgmlLinearBackend::Q8_0TensorM32,
+                (GgmlWeightFormat::Q8_0, GgmlTensorTileM::M64) => GgmlLinearBackend::Q8_0TensorM64,
+                (GgmlWeightFormat::Q5K, GgmlTensorTileM::M16) => GgmlLinearBackend::Q5KTensorM16,
+                (GgmlWeightFormat::Q5K, GgmlTensorTileM::M32) => GgmlLinearBackend::Q5KTensorM32,
+                (GgmlWeightFormat::Q5K, GgmlTensorTileM::M64) => GgmlLinearBackend::Q5KTensorM64,
+            }
+        } else {
+            expected_backend
+        };
+
         assert_eq!(
             backend, expected_backend,
             "unexpected backend for {format:?} M={m} N={n} K={k}"
@@ -769,11 +783,42 @@ fn ggml_canonical_shapes_and_multipanel_lm_head_parity() {
             .unwrap();
             enc.finish().unwrap();
 
-            let expected_backend = match format {
-                GgmlWeightFormat::Q8_0 => GgmlLinearBackend::Q8_0TiledF16,
-                GgmlWeightFormat::Q5K => GgmlLinearBackend::Q5KTiledF16,
+            let expected_backend = if dev.supports_ggml_linear_tensor() {
+                match format {
+                    GgmlWeightFormat::Q8_0 => GgmlLinearBackend::Q8_0TensorM64,
+                    GgmlWeightFormat::Q5K => GgmlLinearBackend::Q5KTensorM64,
+                }
+            } else {
+                match format {
+                    GgmlWeightFormat::Q8_0 => GgmlLinearBackend::Q8_0TiledF16,
+                    GgmlWeightFormat::Q5K => GgmlLinearBackend::Q5KTiledF16,
+                }
             };
             assert_eq!(backend, expected_backend);
+
+            // Also explicitly verify the universal Metal 3.1 multi-panel tiled path
+            // on Apple10 hosts so Metal 3.1 regression coverage never goes dark.
+            if dev.supports_ggml_linear_tensor() {
+                let out_m3 = dev.buffer(m_wide * n_lm * size_of::<f32>()).unwrap();
+                let enc_m3 = dev.encode().unwrap();
+                let m3_backend = encode_ggml_linear_f16_metal3(
+                    &enc_m3,
+                    GgmlLinearShape::new(format, m_wide, n_lm, k_lm).unwrap(),
+                    &x_half,
+                    GgmlWeight::new(format, &w_buf, byte_offset as u64),
+                    &out_m3,
+                    Some(&w_tiled_scratch),
+                )
+                .unwrap();
+                enc_m3.finish().unwrap();
+                assert_eq!(
+                    m3_backend,
+                    match format {
+                        GgmlWeightFormat::Q8_0 => GgmlLinearBackend::Q8_0TiledF16,
+                        GgmlWeightFormat::Q5K => GgmlLinearBackend::Q5KTiledF16,
+                    }
+                );
+            }
 
             let got = out_buf.read_f32().unwrap();
             assert!(got.iter().all(|v| v.is_finite()));
@@ -1036,7 +1081,12 @@ fn ggml_even_out_features_rejects_4_byte_only_out_slice_and_allows_odd() {
         },
     )
     .expect("odd out_features must accept 4-byte-aligned out slice");
-    assert_eq!(backend_odd, GgmlLinearBackend::Q8_0MatmulM64);
+    let expected_odd = if dev.supports_ggml_linear_tensor() {
+        GgmlLinearBackend::Q8_0TensorM64
+    } else {
+        GgmlLinearBackend::Q8_0MatmulM64
+    };
+    assert_eq!(backend_odd, expected_odd);
 
     enc.finish().unwrap();
 }
@@ -1095,6 +1145,419 @@ fn ggml_q5_k_grouped_gemv_r1_and_r4_parity() {
                         &x_f32[io_row * in_features..(io_row + 1) * in_features],
                         &w_row,
                         false,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ggml_linear_tensor_pso_occupancy_and_sram_limits() {
+    let dev = open_ggml_device();
+    let enc = dev.encode().unwrap();
+    assert_eq!(
+        dev.supports_ggml_linear_tensor(),
+        enc.supports_ggml_linear_tensor(),
+        "Device and Encoder supports_ggml_linear_tensor must match symmetrically"
+    );
+    enc.finish().unwrap();
+
+    if !dev.supports_ggml_linear_tensor() {
+        return;
+    }
+
+    for &kernel in GGML_LINEAR_TENSOR_KERNELS {
+        let max_tg = dev
+            .max_threads_per_threadgroup(kernel)
+            .expect("Apple10 GGML linear tensor PSO compiled");
+        let sram = dev
+            .kernel_static_threadgroup_memory_length(kernel)
+            .expect("Apple10 GGML linear tensor PSO static TG memory");
+        println!("{kernel}: max_threads_per_threadgroup={max_tg}, static_tg_mem={sram} B");
+        assert!(
+            max_tg >= 256,
+            "{kernel} occupancy regression: maxTotalThreadsPerThreadgroup={max_tg} < 256"
+        );
+        assert!(
+            sram <= 4_608,
+            "{kernel} TG SRAM regression: static_threadgroup_memory_length={sram} > 4608"
+        );
+    }
+}
+
+#[test]
+fn ggml_linear_tensor_all_tiles_unaligned_stride_start_row_and_nan_tail_immunity() {
+    let dev = open_ggml_device();
+    if !dev.supports_ggml_linear_tensor() {
+        return;
+    }
+
+    // Cover every required M across all three tiles (M16, M32, M64), unaligned N,
+    // % 4 == 2 row stride (Q8_0 K = 288 -> 306 B/row) & byte_offset, non-zero
+    // start_row, custom out_stride with sentinel guard, and 0x7E00 NaN-poisoned
+    // padded activation rows at `M..padded_M`.
+    let cases: &[(
+        GgmlWeightFormat,
+        usize,
+        usize,
+        usize,
+        usize,
+        GgmlTensorTileM,
+    )] = &[
+        (
+            GgmlWeightFormat::Q8_0,
+            9,
+            130,
+            288,
+            1026,
+            GgmlTensorTileM::M16,
+        ),
+        (
+            GgmlWeightFormat::Q8_0,
+            16,
+            73,
+            288,
+            1026,
+            GgmlTensorTileM::M16,
+        ),
+        (
+            GgmlWeightFormat::Q8_0,
+            31,
+            130,
+            288,
+            1026,
+            GgmlTensorTileM::M32,
+        ),
+        (
+            GgmlWeightFormat::Q8_0,
+            32,
+            192,
+            288,
+            1026,
+            GgmlTensorTileM::M32,
+        ),
+        (
+            GgmlWeightFormat::Q8_0,
+            64,
+            130,
+            288,
+            1026,
+            GgmlTensorTileM::M64,
+        ),
+        (
+            GgmlWeightFormat::Q8_0,
+            129,
+            130,
+            288,
+            1026,
+            GgmlTensorTileM::M64,
+        ),
+        (
+            GgmlWeightFormat::Q8_0,
+            320,
+            130,
+            288,
+            1026,
+            GgmlTensorTileM::M64,
+        ),
+        (
+            GgmlWeightFormat::Q8_0,
+            512,
+            73,
+            288,
+            1026,
+            GgmlTensorTileM::M64,
+        ),
+        (
+            GgmlWeightFormat::Q5K,
+            9,
+            130,
+            512,
+            514,
+            GgmlTensorTileM::M16,
+        ),
+        (
+            GgmlWeightFormat::Q5K,
+            16,
+            73,
+            512,
+            514,
+            GgmlTensorTileM::M16,
+        ),
+        (
+            GgmlWeightFormat::Q5K,
+            31,
+            130,
+            512,
+            514,
+            GgmlTensorTileM::M32,
+        ),
+        (
+            GgmlWeightFormat::Q5K,
+            32,
+            192,
+            512,
+            514,
+            GgmlTensorTileM::M32,
+        ),
+        (
+            GgmlWeightFormat::Q5K,
+            64,
+            130,
+            512,
+            514,
+            GgmlTensorTileM::M64,
+        ),
+        (
+            GgmlWeightFormat::Q5K,
+            129,
+            130,
+            512,
+            514,
+            GgmlTensorTileM::M64,
+        ),
+        (
+            GgmlWeightFormat::Q5K,
+            320,
+            130,
+            512,
+            514,
+            GgmlTensorTileM::M64,
+        ),
+        (
+            GgmlWeightFormat::Q5K,
+            512,
+            73,
+            512,
+            514,
+            GgmlTensorTileM::M64,
+        ),
+    ];
+
+    let start_row = 37usize;
+    let sentinel = -123_456.75f32;
+
+    for (idx, &(format, m, n, k, byte_offset, tile_m)) in cases.iter().enumerate() {
+        let total_w_rows = start_row + n + 11;
+        let raw_w = match format {
+            GgmlWeightFormat::Q8_0 => {
+                build_q8_0_bytes(total_w_rows, k, byte_offset, 0x5100 + idx as u64)
+            }
+            GgmlWeightFormat::Q5K => {
+                build_q5_k_bytes(total_w_rows, k, byte_offset, 0x6100 + idx as u64)
+            }
+        };
+        let x_f32 = build_x_f32(m, k, 0x7100 + idx as u64);
+
+        // Pad `x_half` up to the next tile_m boundary (plus an extra tile) and
+        // poison every row `>= m` with `0x7E00` (FP16 quiet NaN).
+        let bm = tile_m.tile_rows();
+        let padded_m = m.div_ceil(bm) * bm + bm;
+        let mut x_half_bytes = vec![0u8; padded_m * k * size_of::<u16>()];
+        for (i, &v) in x_f32.iter().enumerate() {
+            let h = f32_to_f16_bits(v).to_le_bytes();
+            x_half_bytes[i * 2] = h[0];
+            x_half_bytes[i * 2 + 1] = h[1];
+        }
+        for elem in (m * k)..(padded_m * k) {
+            let nan_h = 0x7E00u16.to_le_bytes();
+            x_half_bytes[elem * 2] = nan_h[0];
+            x_half_bytes[elem * 2 + 1] = nan_h[1];
+        }
+
+        let out_stride = n + 29;
+        let out_init = vec![sentinel; m * out_stride];
+        let x_half_buf = dev.buffer_from_bytes(&x_half_bytes).unwrap();
+        let w_buf = dev.buffer_from_bytes(&raw_w).unwrap();
+        let out_buf = buffer_from_f32_slice(&dev, &out_init);
+
+        let enc = dev.encode().unwrap();
+        encode_ggml_linear_tensor_f16(
+            &enc,
+            GgmlLinearShape::new(format, m, n, k).unwrap(),
+            &x_half_buf,
+            GgmlWeight::new(format, &w_buf, byte_offset as u64),
+            &out_buf,
+            start_row,
+            out_stride,
+            tile_m,
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        let got = out_buf.read_f32().unwrap();
+        // Zero NaN contamination across all output elements and sentinel columns untouched.
+        for r in 0..m {
+            for c in 0..n {
+                assert!(
+                    got[r * out_stride + c].is_finite(),
+                    "0x7E00 NaN tail leaked into ({r}, {c}) for {format:?} M={m} N={n} {tile_m:?}"
+                );
+            }
+            for c in n..out_stride {
+                assert_eq!(
+                    got[r * out_stride + c],
+                    sentinel,
+                    "out_stride sentinel overwritten at ({r}, {c}) for {format:?} M={m} N={n}"
+                );
+            }
+        }
+
+        let check_rows = sample_indices(m, &[0, 1, 8, 15, 16, 30, 31, 63, 64, 128, m - 1]);
+        let check_cols = sample_indices(n, &[0, 1, 63, 64, n - 2, n - 1]);
+        for &c in &check_cols {
+            let w_row = dequant_row_f64(format, &raw_w, byte_offset, start_row + c, k);
+            for &r in &check_rows {
+                assert_close_dot(
+                    &format!("tensor {format:?} {tile_m:?} M={m} N={n} K={k}"),
+                    r,
+                    c,
+                    got[r * out_stride + c] as f64,
+                    &x_f32[r * k..(r + 1) * k],
+                    &w_row,
+                    true,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn ggml_linear_tensor_no_w_tiled_scratch_and_over_4gib_u64_offset() {
+    let dev = open_ggml_device();
+    if !dev.supports_ggml_linear_tensor() {
+        return;
+    }
+
+    // 1. M >= 320 must succeed on Apple10+ with `w_tiled: None` (zero 160 MiB scratch).
+    for &(format, k) in &[
+        (GgmlWeightFormat::Q8_0, 288usize),
+        (GgmlWeightFormat::Q5K, 512usize),
+    ] {
+        let m = 320usize;
+        let n = 130usize;
+        let raw_w = match format {
+            GgmlWeightFormat::Q8_0 => build_q8_0_bytes(n, k, 66, 0x8101),
+            GgmlWeightFormat::Q5K => build_q5_k_bytes(n, k, 66, 0x8102),
+        };
+        let x_f32 = build_x_f32(m, k, 0x8103);
+        let x_buf = buffer_from_f32_slice(&dev, &x_f32);
+        let x_half = dev.buffer(m * k * size_of::<u16>()).unwrap();
+        let w_buf = dev.buffer_from_bytes(&raw_w).unwrap();
+        let out_buf = dev.buffer(m * n * size_of::<f32>()).unwrap();
+
+        let enc = dev.encode().unwrap();
+        let backend = encode_ggml_linear(
+            &enc,
+            GgmlLinearShape::new(format, m, n, k).unwrap(),
+            &x_buf,
+            GgmlWeight::new(format, &w_buf, 66),
+            &out_buf,
+            GgmlLinearScratch {
+                x_half: Some(&x_half),
+                w_tiled: None,
+            },
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        assert_eq!(
+            backend,
+            match format {
+                GgmlWeightFormat::Q8_0 => GgmlLinearBackend::Q8_0TensorM64,
+                GgmlWeightFormat::Q5K => GgmlLinearBackend::Q5KTensorM64,
+            }
+        );
+
+        let got = out_buf.read_f32().unwrap();
+        for c in [0usize, 63, 64, n - 1] {
+            let w_row = dequant_row_f64(format, &raw_w, 66, c, k);
+            for r in [0usize, 63, 64, 319] {
+                assert_close_dot(
+                    &format!("no-scratch M=320 {format:?}"),
+                    r,
+                    c,
+                    got[r * n + c] as f64,
+                    &x_f32[r * k..(r + 1) * k],
+                    &w_row,
+                    true,
+                );
+            }
+        }
+    }
+
+    // 2. High-32-bit (> 4 GiB) u64 offset bounds check and live GPU execution.
+    let over_4gib_off: u64 = (1u64 << 32) + 1026; // > 4 GiB and % 4 == 2
+    for &(format, k) in &[
+        (GgmlWeightFormat::Q8_0, 288usize),
+        (GgmlWeightFormat::Q5K, 512usize),
+    ] {
+        let m = 16usize;
+        let n = 70usize;
+        let tensor_bytes = format.tensor_bytes(n, k).unwrap();
+        let small_w = dev.buffer(tensor_bytes + 2048).unwrap();
+        let x_half = dev.buffer(m * k * size_of::<u16>()).unwrap();
+        let out_buf = dev.buffer(m * n * size_of::<f32>()).unwrap();
+
+        // Must reject > 4 GiB offset against a small buffer (proves no u32 truncation).
+        let enc = dev.encode().unwrap();
+        let err = encode_ggml_linear_tensor_f16(
+            &enc,
+            GgmlLinearShape::new(format, m, n, k).unwrap(),
+            &x_half,
+            GgmlWeight::new(format, &small_w, over_4gib_off),
+            &out_buf,
+            0,
+            n,
+            GgmlTensorTileM::M16,
+        );
+        enc.finish().unwrap();
+        assert!(
+            matches!(err, Err(GpuError::Encode(_))),
+            "high-32-bit >4 GiB offset must fail bounds check on small buffer for {format:?}"
+        );
+
+        // Execute live GPU matmul2d reading from byte_offset = (1 << 32) + 1026
+        // inside a demand-paged > 4 GiB shared buffer when device maxBufferLength permits.
+        let total_len = (over_4gib_off as usize) + tensor_bytes;
+        if dev.max_buffer_length() >= total_len {
+            let raw_w = match format {
+                GgmlWeightFormat::Q8_0 => build_q8_0_bytes(n, k, 0, 0x9201),
+                GgmlWeightFormat::Q5K => build_q5_k_bytes(n, k, 0, 0x9202),
+            };
+            let x_f32 = build_x_f32(m, k, 0x9203);
+            let x_f32_buf = buffer_from_f32_slice(&dev, &x_f32);
+            let mut large_w = dev.buffer(total_len).unwrap();
+            large_w.write_range(over_4gib_off as usize, &raw_w).unwrap();
+
+            let enc = dev.encode().unwrap();
+            encode_ggml_f32_to_f16(&enc, m, k, &x_f32_buf, &x_half).unwrap();
+            encode_ggml_linear_tensor_f16(
+                &enc,
+                GgmlLinearShape::new(format, m, n, k).unwrap(),
+                &x_half,
+                GgmlWeight::new(format, &large_w, over_4gib_off),
+                &out_buf,
+                0,
+                n,
+                GgmlTensorTileM::M16,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            let got = out_buf.read_f32().unwrap();
+            for c in [0usize, 1, 63, 64, n - 1] {
+                let w_row = dequant_row_f64(format, &raw_w, 0, c, k);
+                for r in [0usize, 7, 15] {
+                    assert_close_dot(
+                        &format!(">4GiB offset {format:?}"),
+                        r,
+                        c,
+                        got[r * n + c] as f64,
+                        &x_f32[r * k..(r + 1) * k],
+                        &w_row,
+                        true,
                     );
                 }
             }
