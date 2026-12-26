@@ -264,6 +264,11 @@ pub struct ContextFirstResidencyInputs<'a> {
     /// Optional empirical mass-knee inputs overriding coupon-collector
     /// `B_moe_sustain` when a validated v2 hotset profile is present.
     pub hotset_knee: Option<HotsetKneeInputs<'a>>,
+    /// Optional live host wireable UMA ceiling (`B_total - B_wired_other -
+    /// B_compressor - os_reserve_bytes`) sensed via Darwin `host_statistics64`.
+    /// Clamps both `Auto` and oversized `CappedBytes` pools to prevent IOGPU
+    /// wired-memory thrashing while leaving `ForceResident` explicit.
+    pub live_genie_ceiling_bytes: Option<usize>,
 }
 
 impl<'a> ContextFirstResidencyInputs<'a> {
@@ -290,6 +295,7 @@ impl<'a> ContextFirstResidencyInputs<'a> {
             burst_step_width: 1,
             hotset_profile: None,
             hotset_knee: None,
+            live_genie_ceiling_bytes: None,
         }
     }
 
@@ -327,6 +333,13 @@ impl<'a> ContextFirstResidencyInputs<'a> {
     /// Attach empirical hotset mass-knee bandwidth inputs.
     pub fn with_hotset_knee(mut self, hotset_knee: Option<HotsetKneeInputs<'a>>) -> Self {
         self.hotset_knee = hotset_knee;
+        self
+    }
+
+    /// Set the live host wireable UMA ceiling (`B_live_genie_ceil`) sensed
+    /// from Darwin `host_statistics64`.
+    pub fn with_live_genie_ceiling_bytes(mut self, bytes: Option<usize>) -> Self {
+        self.live_genie_ceiling_bytes = bytes;
         self
     }
 }
@@ -464,6 +477,48 @@ pub fn safe_uma_budget_bytes(
         .saturating_sub(os_reserve_bytes(total_uma_bytes))
         .saturating_sub(scratch_reserve_bytes);
     usize::try_from(safe_u64).unwrap_or(usize::MAX)
+}
+
+/// Check whether a streamable MoE checkpoint fits 100% `FullResident` (all routed
+/// experts resident without streaming) alongside an extra GPU payload (such as an
+/// auto-discovered external drafter) under the host's static physical UMA ceiling.
+///
+/// Uses only static physical UMA (`safe_uma_budget_bytes` and `anon_vm_ceiling_bytes`)
+/// and NEVER volatile `vm_stat` desktop headroom so auto speculator selection and
+/// SSD cold-cache namespaces stay deterministic across restarts.
+pub fn static_full_resident_moe_fits(
+    recommended_max_working_set_bytes: u64,
+    total_uma_bytes: u64,
+    policy: ExpertResidencyPolicy,
+    fixed_non_expert_bytes: u64,
+    routed_expert_bytes: u64,
+    extra_payload_bytes: u64,
+) -> bool {
+    if total_uma_bytes == 0 && recommended_max_working_set_bytes == 0 {
+        return false;
+    }
+    if let ExpertResidencyPolicy::CappedBytes(cap) = policy {
+        if (cap as u64) < routed_expert_bytes {
+            return false;
+        }
+    }
+    let safe_budget = safe_uma_budget_bytes(
+        recommended_max_working_set_bytes,
+        total_uma_bytes,
+        DEFAULT_PLANNER_SCRATCH_RESERVE_BYTES,
+    ) as u64;
+    let static_ceiling = match policy {
+        ExpertResidencyPolicy::ForceResident => safe_budget,
+        ExpertResidencyPolicy::Auto | ExpertResidencyPolicy::CappedBytes(_) => {
+            let anon_ceil =
+                anon_vm_ceiling_bytes(recommended_max_working_set_bytes, total_uma_bytes) as u64;
+            safe_budget.min(anon_ceil)
+        }
+    };
+    let required = fixed_non_expert_bytes
+        .saturating_add(routed_expert_bytes)
+        .saturating_add(extra_payload_bytes);
+    required <= static_ceiling
 }
 
 struct ValidatedLayerTotals {
@@ -836,7 +891,10 @@ pub fn plan_moe_residency_context_first(
                     DEFAULT_PLANNER_SCRATCH_RESERVE_BYTES,
                 )
             });
-            let ceiling = safe_budget.min(anon_ceil);
+            let mut ceiling = safe_budget.min(anon_ceil);
+            if let Some(live) = inputs.live_genie_ceiling_bytes {
+                ceiling = ceiling.min(live);
+            }
             if inputs.fixed_non_expert_bytes > ceiling {
                 return Err(MoeCacheError::InsufficientUma {
                     required_bytes: inputs.fixed_non_expert_bytes.saturating_add(min_required),
@@ -861,8 +919,8 @@ pub fn plan_moe_residency_context_first(
                 min_required
             };
             let mut target = post_context_auto_pool_budget_bytes(
-                safe_budget,
-                anon_ceil,
+                safe_budget.min(ceiling),
+                anon_ceil.min(ceiling),
                 inputs.fixed_non_expert_bytes,
                 min_required,
                 moe_sustain,
@@ -879,19 +937,34 @@ pub fn plan_moe_residency_context_first(
             target
         }
         ExpertResidencyPolicy::CappedBytes(cap) => {
-            if inputs.fixed_non_expert_bytes > usable_bytes {
+            let mut max_wireable = usable_bytes;
+            if let Some(live) = inputs.live_genie_ceiling_bytes {
+                max_wireable = max_wireable.min(live);
+            }
+            if inputs.fixed_non_expert_bytes > max_wireable {
                 return Err(MoeCacheError::InsufficientUma {
                     required_bytes: inputs.fixed_non_expert_bytes.saturating_add(min_required),
-                    available_bytes: usable_bytes,
+                    available_bytes: max_wireable,
                 });
             }
-            let usable_headroom = usable_bytes - inputs.fixed_non_expert_bytes;
-            let budget = cap.min(usable_headroom);
+            let wireable_headroom = max_wireable - inputs.fixed_non_expert_bytes;
+            let budget = cap.min(wireable_headroom);
             if min_required > budget {
                 return Err(MoeCacheError::InsufficientUma {
                     required_bytes: min_required,
                     available_bytes: budget,
                 });
+            }
+            let static_headroom = usable_bytes.saturating_sub(inputs.fixed_non_expert_bytes);
+            if inputs.live_genie_ceiling_bytes.is_some() && budget < cap.min(static_headroom) {
+                const MIB: usize = 1024 * 1024;
+                eprintln!(
+                    "genie: warning: clamping expert cache pool from {} MiB to {} MiB to fit live wireable UMA headroom (live ceiling {} MiB, fixed non-expert {} MiB)",
+                    cap / MIB,
+                    budget / MIB,
+                    max_wireable / MIB,
+                    inputs.fixed_non_expert_bytes / MIB,
+                );
             }
             budget
         }
@@ -4145,6 +4218,118 @@ mod tests {
     }
 
     #[test]
+    fn context_first_live_genie_ceiling_clamps_auto_and_capped_but_not_force_resident() {
+        const GIB_U64: u64 = 1024 * 1024 * 1024;
+        const GIB: usize = 1024 * 1024 * 1024;
+        const MIB: usize = 1024 * 1024;
+        // 28 layers x 512 experts x 3.1875 MiB (3,342,336 B), top_k = 10
+        let specs = uniform_specs(28, 512, 10, 3_342_336);
+        let live_ceil = 31 * GIB + 800 * MIB;
+        let fixed_non_expert = 6 * GIB + 740 * MIB;
+        let expected_headroom = live_ceil - fixed_non_expert;
+
+        // 1. Auto clamps to live_ceil - fixed_non_expert (< static 38.4 GiB - fixed).
+        let auto_plan = plan_moe_residency_context_first(
+            &ContextFirstResidencyInputs::new(
+                48 * GIB_U64,
+                64 * GIB_U64,
+                fixed_non_expert,
+                0,
+                specs.clone(),
+                ExpertResidencyPolicy::Auto,
+            )
+            .with_live_genie_ceiling_bytes(Some(live_ceil)),
+        )
+        .expect("Auto with live ceiling plans cleanly");
+        assert!(auto_plan.is_streamed());
+        assert!(auto_plan.total_streamed_bytes() <= expected_headroom);
+        assert!(!auto_plan.is_identity_full_capacity());
+
+        // 2. Oversized CappedBytes(30 GiB) clamps to live_ceil - fixed_non_expert.
+        let cap30 = plan_moe_residency_context_first(
+            &ContextFirstResidencyInputs::new(
+                48 * GIB_U64,
+                64 * GIB_U64,
+                fixed_non_expert,
+                0,
+                specs.clone(),
+                ExpertResidencyPolicy::CappedBytes(30 * GIB),
+            )
+            .with_live_genie_ceiling_bytes(Some(live_ceil)),
+        )
+        .expect("CappedBytes(30G) clamps to live headroom");
+        assert!(cap30.is_streamed());
+        assert!(cap30.total_streamed_bytes() <= expected_headroom);
+
+        // 3. CappedBytes(24 GiB) against higher fixed_non_expert (8.68 GiB) also clamps cleanly.
+        let fixed_high = 8 * GIB + 700 * MIB;
+        let cap24 = plan_moe_residency_context_first(
+            &ContextFirstResidencyInputs::new(
+                48 * GIB_U64,
+                64 * GIB_U64,
+                fixed_high,
+                0,
+                specs.clone(),
+                ExpertResidencyPolicy::CappedBytes(24 * GIB),
+            )
+            .with_live_genie_ceiling_bytes(Some(live_ceil)),
+        )
+        .expect("CappedBytes(24G) clamps to live headroom");
+        assert!(cap24.total_streamed_bytes() <= live_ceil - fixed_high);
+
+        // 4. ForceResident stays explicit and unclamped.
+        let forced = plan_moe_residency_context_first(
+            &ContextFirstResidencyInputs::new(
+                48 * GIB_U64,
+                64 * GIB_U64,
+                fixed_high,
+                0,
+                specs.clone(),
+                ExpertResidencyPolicy::ForceResident,
+            )
+            .with_live_genie_ceiling_bytes(Some(live_ceil)),
+        )
+        .expect("ForceResident remains explicit and unclamped");
+        assert_eq!(forced.mode, ExpertResidencyMode::FullResident);
+        assert_eq!(forced.layer_slots, vec![512; 28]);
+
+        // 5. Negative control: live ceiling < fixed_non_expert + B_moe_min fails with InsufficientUma.
+        let b_min = moe_min_working_set_bytes(&specs, 0).unwrap();
+        let tight_live = fixed_high + b_min - 1;
+        let err_auto = plan_moe_residency_context_first(
+            &ContextFirstResidencyInputs::new(
+                48 * GIB_U64,
+                64 * GIB_U64,
+                fixed_high,
+                0,
+                specs.clone(),
+                ExpertResidencyPolicy::Auto,
+            )
+            .with_live_genie_ceiling_bytes(Some(tight_live)),
+        );
+        assert!(matches!(
+            err_auto,
+            Err(MoeCacheError::InsufficientUma { .. })
+        ));
+
+        let err_cap = plan_moe_residency_context_first(
+            &ContextFirstResidencyInputs::new(
+                48 * GIB_U64,
+                64 * GIB_U64,
+                fixed_high,
+                0,
+                specs,
+                ExpertResidencyPolicy::CappedBytes(24 * GIB),
+            )
+            .with_live_genie_ceiling_bytes(Some(tight_live)),
+        );
+        assert!(matches!(
+            err_cap,
+            Err(MoeCacheError::InsufficientUma { .. })
+        ));
+    }
+
+    #[test]
     fn identity_slot_mode_invariants_tail_completion_and_rollback() {
         let mut cache = MoeLayerCache::new(16, 16).expect("identity cache");
         assert!(cache.is_identity_mode());
@@ -4648,5 +4833,68 @@ mod tests {
             }
         )
         .is_none());
+    }
+
+    #[test]
+    fn static_full_resident_moe_fits_tracks_host_uma_and_policy() {
+        let gib = 1024u64 * 1024 * 1024;
+        let non_expert_and_kv = 6 * gib;
+        let routed_experts = 47 * gib;
+        let dflash2_bytes = 3 * gib;
+
+        // 64 GiB host (static ceiling 38.4 GiB): 56 GiB > 38.4 GiB -> does not fit FullResident.
+        assert!(!static_full_resident_moe_fits(
+            48 * gib,
+            64 * gib,
+            ExpertResidencyPolicy::Auto,
+            non_expert_and_kv,
+            routed_experts,
+            dflash2_bytes,
+        ));
+        // 128 GiB host (static ceiling 76.8 GiB): 56 GiB <= 76.8 GiB -> fits FullResident.
+        assert!(static_full_resident_moe_fits(
+            96 * gib,
+            128 * gib,
+            ExpertResidencyPolicy::Auto,
+            non_expert_and_kv,
+            routed_experts,
+            dflash2_bytes,
+        ));
+        // 192 GiB host (static ceiling 115.2 GiB): fits FullResident.
+        assert!(static_full_resident_moe_fits(
+            144 * gib,
+            192 * gib,
+            ExpertResidencyPolicy::Auto,
+            non_expert_and_kv,
+            routed_experts,
+            dflash2_bytes,
+        ));
+        // Explicit CappedBytes below routed_experts forces streaming -> false even on 192 GiB.
+        assert!(!static_full_resident_moe_fits(
+            144 * gib,
+            192 * gib,
+            ExpertResidencyPolicy::CappedBytes((24 * gib) as usize),
+            non_expert_and_kv,
+            routed_experts,
+            dflash2_bytes,
+        ));
+        // ForceResident uses safe_budget (not anon_ceil): 96 GiB host has safe_budget ~61.9 GiB,
+        // anon_ceil 57.6 GiB; a 59 GiB payload fits under ForceResident but not Auto.
+        assert!(!static_full_resident_moe_fits(
+            72 * gib,
+            96 * gib,
+            ExpertResidencyPolicy::Auto,
+            9 * gib,
+            routed_experts,
+            dflash2_bytes,
+        ));
+        assert!(static_full_resident_moe_fits(
+            72 * gib,
+            96 * gib,
+            ExpertResidencyPolicy::ForceResident,
+            9 * gib,
+            routed_experts,
+            dflash2_bytes,
+        ));
     }
 }

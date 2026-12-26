@@ -65,12 +65,13 @@ pub use moe_cache::{
     distribute_layer_slots_with_hotset, hotset_mass_knee_slots, moe_burst_working_set_bytes,
     moe_min_working_set_bytes, moe_sustain_working_set_bytes, os_reserve_bytes, plan_moe_residency,
     plan_moe_residency_context_first, post_context_auto_pool_budget_bytes, safe_uma_budget_bytes,
-    usable_uma_bytes, visit_weights_from_schedule, ContextFirstResidencyInputs,
-    ExpertHotsetProfile, ExpertHotsetTracker, ExpertResidencyMode, ExpertResidencyPolicy,
-    HotsetKneeInputs, LayerExpertSpec, LayerHotset, LookaheadClaim, MoeCacheError, MoeLayerCache,
-    MoeStepWorkload, StepPhase, StreamedWavePlan, UmaResidencyInputs, UmaResidencyPlan,
-    DEFAULT_PLANNER_SCRATCH_RESERVE_BYTES, EXPERT_HOTSET_FILENAME, EXPERT_HOTSET_SAVE_INTERVAL,
-    EXPERT_HOTSET_VERSION, MIN_EXPERT_HOTSET_TOKENS, MIN_OS_RESERVE_BYTES, SLOT_ABSENT,
+    static_full_resident_moe_fits, usable_uma_bytes, visit_weights_from_schedule,
+    ContextFirstResidencyInputs, ExpertHotsetProfile, ExpertHotsetTracker, ExpertResidencyMode,
+    ExpertResidencyPolicy, HotsetKneeInputs, LayerExpertSpec, LayerHotset, LookaheadClaim,
+    MoeCacheError, MoeLayerCache, MoeStepWorkload, StepPhase, StreamedWavePlan, UmaResidencyInputs,
+    UmaResidencyPlan, DEFAULT_PLANNER_SCRATCH_RESERVE_BYTES, EXPERT_HOTSET_FILENAME,
+    EXPERT_HOTSET_SAVE_INTERVAL, EXPERT_HOTSET_VERSION, MIN_EXPERT_HOTSET_TOKENS,
+    MIN_OS_RESERVE_BYTES, SLOT_ABSENT,
 };
 
 use std::fmt;
