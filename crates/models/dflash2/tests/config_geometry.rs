@@ -917,3 +917,304 @@ fn neutral_and_null_scoring_keys_are_accepted() {
 
     read(&path).expect("neutral/null scoring keys must be accepted");
 }
+
+#[test]
+fn mixed_layer_types_no_rope_layers_and_block_readout_tap_mode_parse_and_validate() {
+    let dir = TempDir::new("config-mixed-nope-tap");
+    let mut value = support::default_config_value();
+    value["num_hidden_layers"] = serde_json::json!(5);
+    value["num_attention_heads"] = serde_json::json!(24);
+    value["num_key_value_heads"] = serde_json::json!(8);
+    value["sliding_window"] = serde_json::json!(4096);
+    value["layer_types"] = serde_json::json!([
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "full_attention"
+    ]);
+    value["no_rope_layers"] = serde_json::json!([4]);
+    value["dflash_config"]["block_size"] = serde_json::json!(16);
+    value["dflash_config"]["conv_kernel_size"] = serde_json::json!(4);
+    value["dflash_config"]["mask_token_id"] = serde_json::json!(999);
+    value["dflash_config"]["target_layer_ids"] = serde_json::json!([0, 10, 19, 29, 39]);
+    value["dflash_config"]["tap_mode"] = serde_json::json!("block_readout");
+
+    let path = support::write_config_value(dir.path(), &value);
+    let cfg = read(&path).expect("mixed layer_types + no_rope_layers + block_readout must parse");
+
+    assert_eq!(cfg.tap_mode(), dflash2::DflashTapMode::BlockReadout);
+    assert_eq!(cfg.target_layer_ids(), &[0, 10, 19, 29, 39]);
+    assert_eq!(cfg.mask_token_id(), 999);
+    assert!(cfg.has_full_attention_layers());
+    for l in 0..4 {
+        assert!(cfg.layer_uses_rope(l), "layer {l} must use RoPE");
+        assert!(
+            !cfg.layer_is_full_attention(l),
+            "layer {l} must be sliding_attention"
+        );
+    }
+    assert!(!cfg.layer_uses_rope(4), "layer 4 must skip RoPE (NoPE)");
+    assert!(
+        cfg.layer_is_full_attention(4),
+        "layer 4 must be full_attention"
+    );
+    assert_eq!(
+        cfg.layer_types,
+        Some(vec![
+            dflash2::DflashLayerType::SlidingAttention,
+            dflash2::DflashLayerType::SlidingAttention,
+            dflash2::DflashLayerType::SlidingAttention,
+            dflash2::DflashLayerType::SlidingAttention,
+            dflash2::DflashLayerType::FullAttention,
+        ])
+    );
+    assert_eq!(cfg.no_rope_layers, vec![4]);
+}
+
+#[test]
+fn omitted_layer_types_no_rope_and_tap_mode_preserve_defaults() {
+    let dir = TempDir::new("config-mixed-defaults");
+    let cfg = load(&dir).expect("default config must parse");
+    assert_eq!(cfg.tap_mode(), dflash2::DflashTapMode::Default);
+    assert!(!cfg.has_full_attention_layers());
+    assert!(cfg.layer_types.is_none());
+    assert!(cfg.no_rope_layers.is_empty());
+    for l in 0..cfg.num_hidden_layers {
+        assert!(cfg.layer_uses_rope(l));
+        assert!(!cfg.layer_is_full_attention(l));
+    }
+}
+
+#[test]
+fn mixed_config_fields_fail_closed_on_invalid_values() {
+    let dir = TempDir::new("config-mixed-fail-closed");
+    let base = support::default_config_value();
+
+    // 1. Unknown tap_mode (both inside dflash_config and top-level).
+    let mut bad_tap = base.clone();
+    bad_tap["dflash_config"]["tap_mode"] = serde_json::json!("unknown_tap");
+    let path = support::write_config_value(dir.path(), &bad_tap);
+    assert!(
+        matches!(
+            read(&path),
+            Err(ConfigError::Unsupported {
+                field: "dflash_config.tap_mode",
+                ..
+            })
+        ),
+        "unknown dflash_config.tap_mode must fail closed"
+    );
+
+    let mut bad_top_tap = base.clone();
+    bad_top_tap["tap_mode"] = serde_json::json!("residual_magic");
+    let path = support::write_config_value(dir.path(), &bad_top_tap);
+    assert!(
+        matches!(
+            read(&path),
+            Err(ConfigError::Unsupported {
+                field: "tap_mode",
+                ..
+            })
+        ),
+        "unknown top-level tap_mode must fail closed"
+    );
+
+    // 2. Out-of-range no_rope_layers (>= num_hidden_layers).
+    for bad_idx in [5usize, 99usize] {
+        let mut bad_nope = base.clone();
+        bad_nope["no_rope_layers"] = serde_json::json!([bad_idx]);
+        let path = support::write_config_value(dir.path(), &bad_nope);
+        assert!(
+            matches!(
+                read(&path),
+                Err(ConfigError::Invalid {
+                    field: "no_rope_layers",
+                    ..
+                })
+            ),
+            "out-of-range no_rope_layers=[{bad_idx}] must fail closed"
+        );
+    }
+
+    // 3. Unknown layer_types entry.
+    let mut bad_type = base.clone();
+    bad_type["layer_types"] = serde_json::json!([
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "linear_attention"
+    ]);
+    let path = support::write_config_value(dir.path(), &bad_type);
+    assert!(
+        matches!(
+            read(&path),
+            Err(ConfigError::Unsupported {
+                field: "layer_types",
+                ..
+            })
+        ),
+        "unknown layer_types entry must fail closed"
+    );
+
+    // 4. Wrong layer_types length (!= num_hidden_layers).
+    for wrong in [
+        serde_json::json!([
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention"
+        ]),
+        serde_json::json!([
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention",
+            "full_attention"
+        ]),
+    ] {
+        let mut bad_len = base.clone();
+        bad_len["layer_types"] = wrong;
+        let path = support::write_config_value(dir.path(), &bad_len);
+        assert!(
+            matches!(
+                read(&path),
+                Err(ConfigError::Invalid {
+                    field: "layer_types",
+                    ..
+                })
+            ),
+            "layer_types length != num_hidden_layers must fail closed"
+        );
+    }
+}
+
+#[test]
+fn dual_location_mixed_config_keys_reject_conflicts_and_shadowed_invalids() {
+    let dir = TempDir::new("config-dual-location-conflicts");
+    let base = support::default_config_value();
+
+    // 1. Conflicting top-level vs dflash_config.layer_types must fail closed.
+    let mut conflict_lt = base.clone();
+    conflict_lt["layer_types"] = serde_json::json!([
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "full_attention"
+    ]);
+    conflict_lt["dflash_config"]["layer_types"] = serde_json::json!([
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention"
+    ]);
+    let path = support::write_config_value(dir.path(), &conflict_lt);
+    assert!(
+        matches!(
+            read(&path),
+            Err(ConfigError::Invalid {
+                field: "layer_types",
+                ..
+            })
+        ),
+        "conflicting top-level and dflash_config.layer_types must fail closed"
+    );
+
+    // 2. Shadowed invalid nested layer_types must NOT be silently ignored.
+    let mut shadowed_lt = base.clone();
+    shadowed_lt["layer_types"] = serde_json::json!([
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "full_attention"
+    ]);
+    shadowed_lt["dflash_config"]["layer_types"] = serde_json::json!(["bogus"]);
+    let path = support::write_config_value(dir.path(), &shadowed_lt);
+    assert!(
+        read(&path).is_err(),
+        "invalid nested dflash_config.layer_types must not be shadowed by valid top-level"
+    );
+
+    // 3. Conflicting top-level vs dflash_config.no_rope_layers must fail closed.
+    let mut conflict_nope = base.clone();
+    conflict_nope["no_rope_layers"] = serde_json::json!([4]);
+    conflict_nope["dflash_config"]["no_rope_layers"] = serde_json::json!([3]);
+    let path = support::write_config_value(dir.path(), &conflict_nope);
+    assert!(
+        matches!(
+            read(&path),
+            Err(ConfigError::Invalid {
+                field: "no_rope_layers",
+                ..
+            })
+        ),
+        "conflicting top-level and dflash_config.no_rope_layers must fail closed"
+    );
+
+    // 4. Shadowed invalid nested no_rope_layers must fail closed.
+    let mut shadowed_nope = base.clone();
+    shadowed_nope["no_rope_layers"] = serde_json::json!([4]);
+    shadowed_nope["dflash_config"]["no_rope_layers"] = serde_json::json!([99]);
+    let path = support::write_config_value(dir.path(), &shadowed_nope);
+    assert!(
+        read(&path).is_err(),
+        "out-of-range nested dflash_config.no_rope_layers must not be shadowed"
+    );
+
+    // 5. Conflicting top-level vs dflash_config.tap_mode must fail closed.
+    let mut conflict_tap = base.clone();
+    conflict_tap["tap_mode"] = serde_json::json!("default");
+    conflict_tap["dflash_config"]["tap_mode"] = serde_json::json!("block_readout");
+    let path = support::write_config_value(dir.path(), &conflict_tap);
+    assert!(
+        matches!(
+            read(&path),
+            Err(ConfigError::Invalid {
+                field: "dflash_config.tap_mode",
+                ..
+            })
+        ),
+        "conflicting top-level and dflash_config.tap_mode must fail closed"
+    );
+
+    // 6. Shadowed invalid top-level tap_mode must fail closed.
+    let mut shadowed_tap = base.clone();
+    shadowed_tap["tap_mode"] = serde_json::json!("bogus_tap");
+    shadowed_tap["dflash_config"]["tap_mode"] = serde_json::json!("block_readout");
+    let path = support::write_config_value(dir.path(), &shadowed_tap);
+    assert!(
+        matches!(
+            read(&path),
+            Err(ConfigError::Unsupported {
+                field: "tap_mode",
+                ..
+            })
+        ),
+        "invalid top-level tap_mode must not be shadowed by valid dflash_config.tap_mode"
+    );
+
+    // 7. Identical dual-location values must succeed.
+    let mut identical = base.clone();
+    identical["layer_types"] = serde_json::json!([
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "full_attention"
+    ]);
+    identical["dflash_config"]["layer_types"] = identical["layer_types"].clone();
+    identical["no_rope_layers"] = serde_json::json!([4]);
+    identical["dflash_config"]["no_rope_layers"] = serde_json::json!([4]);
+    identical["tap_mode"] = serde_json::json!("block_readout");
+    identical["dflash_config"]["tap_mode"] = serde_json::json!("block_readout");
+    let path = support::write_config_value(dir.path(), &identical);
+    let cfg = read(&path).expect("identical dual-location keys must be accepted");
+    assert_eq!(cfg.tap_mode(), dflash2::DflashTapMode::BlockReadout);
+    assert_eq!(cfg.no_rope_layers, vec![4]);
+    assert!(cfg.layer_is_full_attention(4));
+}

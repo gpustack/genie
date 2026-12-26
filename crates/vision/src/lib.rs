@@ -27,9 +27,17 @@ use geometry::{Grid, PatchGeometry, TemporalPadding};
 use limits::{InputKind, LimitError, PlanItem, SAMPLE_FPS};
 use resize::{frame_size, frame_size_with_config, image_size, image_size_with_config, ResizedSize};
 
-pub use config::VisionProcessorConfig;
+pub use config::{
+    VisionProcessorConfig, DEFAULT_PIXTRAL_MAX_IMAGE_SIZE, DEFAULT_PIXTRAL_MERGE_SIZE,
+    DEFAULT_PIXTRAL_PATCH_SIZE,
+};
 pub use limits::RequestLimits;
-pub use positions::{build_position_table_with_max_tokens, expand_frame_grid_with_max_tokens};
+pub use positions::{
+    axial_patch_positions, build_position_table_with_max_tokens, expand_frame_grid_with_max_tokens,
+    ImageLayoutToken, ImageTokenIds, MergedImageTokenLayout, DEFAULT_PIXTRAL_IMAGE_BREAK_TOKEN_ID,
+    DEFAULT_PIXTRAL_IMAGE_END_TOKEN_ID, DEFAULT_PIXTRAL_IMAGE_TOKEN_ID,
+};
+pub use resample::{OPENCLIP_MEAN, OPENCLIP_STD};
 
 /// A computed plan for one image or one frame sequence.
 ///
@@ -1724,5 +1732,103 @@ mod guard_tests {
         assert_eq!(tensor.rows, 128);
         assert_eq!(tensor.columns, 3 * 2 * 14 * 14);
         assert_eq!(small_clip.merged_tokens(), Some(2 * 4));
+    }
+
+    #[test]
+    fn pixtral_plan_coordinates_and_token_layout_agree_end_to_end() {
+        let cfg = VisionProcessorConfig::pixtral(1_540, 14, 2);
+
+        // 100x80 -> 112x84 -> 6x8 patches -> 3x4 merged tokens.
+        let small = VisualPlan::image_with_config(&cfg, 100, 80).expect("100x80");
+        assert_eq!(
+            small.resized(),
+            ResizedSize {
+                height: 84,
+                width: 112
+            }
+        );
+        assert_eq!(small.grid(), Grid { t: 1, h: 6, w: 8 });
+        assert_eq!(small.patches(), Some(48));
+        assert_eq!(small.merged_tokens(), Some(12));
+        assert_eq!(
+            plan_request_with_config(std::slice::from_ref(&small), &cfg).expect("admitted"),
+            12
+        );
+
+        let coords = axial_patch_positions(small.grid().h, small.grid().w).expect("2d coords");
+        assert_eq!(coords.len(), 48);
+        assert_eq!(coords[0], [0, 0]);
+        assert_eq!(coords[7], [0, 7]);
+        assert_eq!(coords[8], [1, 0]);
+        assert_eq!(coords[47], [5, 7]);
+
+        let layout = MergedImageTokenLayout::from_visual_plan(&small).expect("layout");
+        assert_eq!(layout.merged_rows(), 3);
+        assert_eq!(layout.merged_cols(), 4);
+        assert_eq!(layout.image_token_count(), 12);
+        assert_eq!(layout.break_token_count(), 2);
+        assert_eq!(layout.end_token_count(), 1);
+        assert_eq!(layout.total_tokens(), 15);
+        assert_eq!(
+            layout.token_ids(ImageTokenIds::pixtral_default()),
+            vec![10, 10, 10, 10, 12, 10, 10, 10, 10, 12, 10, 10, 10, 10, 13]
+        );
+
+        // 3000x1500 -> 1540x784 -> 56x110 patches -> 28x55 merged (1540 [IMG] + 27 [IMG_BREAK] + 1 [IMG_END]).
+        let wide = VisualPlan::image_with_config(&cfg, 3_000, 1_500).expect("3000x1500");
+        assert_eq!(
+            wide.resized(),
+            ResizedSize {
+                height: 784,
+                width: 1_540
+            }
+        );
+        assert_eq!(
+            wide.grid(),
+            Grid {
+                t: 1,
+                h: 56,
+                w: 110
+            }
+        );
+        let wide_layout = MergedImageTokenLayout::from_visual_plan(&wide).expect("wide layout");
+        assert_eq!(wide_layout.merged_rows(), 28);
+        assert_eq!(wide_layout.merged_cols(), 55);
+        assert_eq!(wide_layout.image_token_count(), 1_540);
+        assert_eq!(wide_layout.break_token_count(), 27);
+        assert_eq!(wide_layout.end_token_count(), 1);
+        assert_eq!(wide_layout.total_tokens(), 1_568);
+        let wide_ids = wide_layout.token_ids(ImageTokenIds::pixtral_default());
+        assert_eq!(wide_ids.len(), 1_568);
+        assert_eq!(wide_ids.iter().filter(|&&id| id == 10).count(), 1_540);
+        assert_eq!(wide_ids.iter().filter(|&&id| id == 12).count(), 27);
+        assert_eq!(wide_ids.iter().filter(|&&id| id == 13).count(), 1);
+        assert_eq!(wide_ids.last(), Some(&13));
+
+        // 1000x2500 -> 616x1540 -> 110x44 patches -> 55x22 merged.
+        let tall = VisualPlan::image_with_config(&cfg, 1_000, 2_500).expect("1000x2500");
+        assert_eq!(
+            tall.resized(),
+            ResizedSize {
+                height: 1_540,
+                width: 616
+            }
+        );
+        assert_eq!(
+            tall.grid(),
+            Grid {
+                t: 1,
+                h: 110,
+                w: 44
+            }
+        );
+        let tall_layout = MergedImageTokenLayout::from_visual_plan(&tall).expect("tall layout");
+        assert_eq!(tall_layout.merged_rows(), 55);
+        assert_eq!(tall_layout.merged_cols(), 22);
+        assert_eq!(tall_layout.image_token_count(), 1_210);
+        assert_eq!(tall_layout.break_token_count(), 54);
+        assert_eq!(tall_layout.end_token_count(), 1);
+        assert_eq!(tall_layout.total_tokens(), 1_265);
+        assert!(plan_request_with_config(&[tall], &cfg).is_ok());
     }
 }

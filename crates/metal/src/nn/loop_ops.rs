@@ -118,6 +118,9 @@ pub const MOE_SCAN_E512_KERNEL: &str = "moe_scan_and_emit_buckets_e512";
 pub const MOE_SCAN_4B_E512_KERNEL: &str = "moe_scan_and_emit_buckets_4b_e512";
 /// Additive `257..=512`-expert single-TG (`512`-thread) zero-atomic 4-bucket planner for `num_tokens <= 128` (`nn_moe_grouped.metal`).
 pub const MOE_PLAN_TENSOR_4B_SMALL_E512_KERNEL: &str = "moe_plan_tensor_4b_small_e512";
+/// Transactional 512-thread (`16`-SG, 1-lane-per-expert) register top-k router + `expert_to_slot`
+/// lookup + indirect grouped GEMV planner (`nn_moe_grouped.metal`).
+pub const MOE_ROUTE_REMAP_PLAN_E512_F32_KERNEL: &str = "moe_route_remap_plan_e512_f32";
 
 /// All additive `257..=512`-expert MoE router/planner/scan kernels (`nn_moe_grouped.metal`).
 pub const MOE_E512_KERNELS: &[&str] = &[
@@ -127,6 +130,7 @@ pub const MOE_E512_KERNELS: &[&str] = &[
     MOE_SCAN_E512_KERNEL,
     MOE_SCAN_4B_E512_KERNEL,
     MOE_PLAN_TENSOR_4B_SMALL_E512_KERNEL,
+    MOE_ROUTE_REMAP_PLAN_E512_F32_KERNEL,
 ];
 
 /// Attention feature bitmask flags matching `nn_loop_ops.metal`.
@@ -897,11 +901,21 @@ metal_params! {
     }
 }
 
-fn check_buf_bytes(buf: &Buffer, needed: usize, label: &str) -> Result<(), GpuError> {
+pub(crate) fn check_buf_bytes(buf: &Buffer, needed: usize, label: &str) -> Result<(), GpuError> {
     if buf.len() < needed {
         return Err(GpuError::Encode(format!(
             "{label} needs {needed} bytes, buffer has {}",
             buf.len()
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_buf_align16(buf: &Buffer, label: &str) -> Result<(), GpuError> {
+    if !buf.span_offset().is_multiple_of(16) {
+        return Err(GpuError::Encode(format!(
+            "{label} buffer span_offset ({}) must be 16-byte aligned",
+            buf.span_offset()
         )));
     }
     Ok(())
@@ -4130,6 +4144,13 @@ pub enum MoeActivationKind {
     PreClampedSwiGlu {
         limit: f32,
     },
+    /// Clamped squared ReLU (`(tanh_clamp_scale * tanh(max(x, 0) / tanh_clamp_scale))^2`),
+    /// used with 2-matrix (`Single`) MoE experts (`w1`, `w2`, no `w3` gate).
+    ClampedSquaredRelu {
+        tanh_clamp_scale: f32,
+    },
+    /// Elementwise SiLU (`x / (1 + exp(-x))`), used with 2-matrix (`Single`) MoE experts.
+    Silu,
 }
 
 impl MoeActivationKind {
@@ -4167,6 +4188,16 @@ impl MoeActivationKind {
                 }
                 Ok((3, limit, limit))
             }
+            Self::ClampedSquaredRelu { tanh_clamp_scale } => {
+                if !tanh_clamp_scale.is_finite() || tanh_clamp_scale <= 0.0 {
+                    return Err(GpuError::Encode(
+                        "ClampedSquaredRelu tanh_clamp_scale must be finite and strictly positive"
+                            .into(),
+                    ));
+                }
+                Ok((6, tanh_clamp_scale, tanh_clamp_scale))
+            }
+            Self::Silu => Ok((5, 1.0, 1.0)),
         }
     }
 }
@@ -4179,6 +4210,11 @@ pub enum MoeExpertWeights<'a> {
         packed: &'a Buffer,
         scales: &'a Buffer,
         biases: &'a Buffer,
+    },
+    /// OCP MXFP4 (`E2M1` nibbles + per-32 `UE8M0` `u8` scales, zero biases).
+    Mxfp4 {
+        packed: &'a Buffer,
+        scales: &'a Buffer,
     },
     Bf16 {
         weight: &'a Buffer,
@@ -4209,6 +4245,7 @@ impl<'a> MoeExpertWeights<'a> {
                     )));
                 }
                 let group_bytes = match bits {
+                    3 => 6 * core::mem::size_of::<u32>(),
                     4 => 32usize,
                     5 => 40usize,
                     6 => 48usize,
@@ -4226,6 +4263,19 @@ impl<'a> MoeExpertWeights<'a> {
                 check_buf_bytes(packed, total_rows * groups * group_bytes, label)?;
                 check_buf_bytes(scales, total_rows * groups * 2, label)?;
                 check_buf_bytes(biases, total_rows * groups * 2, label)?;
+            }
+            Self::Mxfp4 { packed, scales } => {
+                if !in_f.is_multiple_of(32) {
+                    return Err(GpuError::Encode(format!(
+                        "{label} MXFP4 in_features ({in_f}) must be divisible by 32"
+                    )));
+                }
+                let groups = in_f / 32;
+                let total_rows = num_experts
+                    .checked_mul(out_f)
+                    .ok_or_else(|| GpuError::Encode("expert row count overflow".into()))?;
+                check_buf_bytes(packed, total_rows * (in_f / 2), label)?;
+                check_buf_bytes(scales, total_rows * groups, label)?;
             }
             Self::Bf16 { weight } => {
                 let bytes = num_experts
@@ -4251,11 +4301,11 @@ impl<'a> MoeExpertWeights<'a> {
 /// Reusable GPU scratch workspace for both Decode Indirect Grouped GEMV and
 /// Virtual-Layer-First 3-Bucket Grouped GEMM.
 pub struct MoeGroupedWorkspace {
-    max_tokens: usize,
-    num_experts: usize,
-    top_k: usize,
-    hidden_size: usize,
-    intermediate_size: usize,
+    pub(crate) max_tokens: usize,
+    pub(crate) num_experts: usize,
+    pub(crate) top_k: usize,
+    pub(crate) hidden_size: usize,
+    pub(crate) intermediate_size: usize,
     pub topk_ids: Buffer,
     pub topk_weights: Buffer,
     pub active_experts: Buffer,
@@ -4591,6 +4641,11 @@ pub fn encode_moe_indirect_gemv(
                 128,
             )?;
         }
+        MoeExpertWeights::Mxfp4 { .. } => {
+            return Err(GpuError::Encode(
+                "MXFP4 single-matrix MoE requires encode_moe_mxfp4_single_indirect_gemv".into(),
+            ));
+        }
     }
 
     // 3. Indirect weighted `w2` GEMV (`indirect_args` byte offset 12):
@@ -4666,6 +4721,11 @@ pub fn encode_moe_indirect_gemv(
                 12,
                 128,
             )?;
+        }
+        MoeExpertWeights::Mxfp4 { .. } => {
+            return Err(GpuError::Encode(
+                "MXFP4 MoE w2 requires encode_moe_mxfp4_single_indirect_gemv".into(),
+            ));
         }
     }
 
@@ -4880,6 +4940,12 @@ pub fn encode_moe_bucketed_gemm(
                 }
             }
             MoeExpertWeights::F32 { .. } => unreachable!(),
+            MoeExpertWeights::Mxfp4 { .. } => {
+                return Err(GpuError::Encode(
+                    "MXFP4 single-matrix MoE GEMM requires encode_moe_mxfp4_single_bucketed_mma"
+                        .into(),
+                ));
+            }
         }
 
         // 3. Bucketed weighted `w2` indirect dispatches (`offsets 36, 48, 60`):
@@ -4952,6 +5018,11 @@ pub fn encode_moe_bucketed_gemm(
                 }
             }
             MoeExpertWeights::F32 { .. } => unreachable!(),
+            MoeExpertWeights::Mxfp4 { .. } => {
+                return Err(GpuError::Encode(
+                    "MXFP4 MoE w2 GEMM requires encode_moe_mxfp4_single_bucketed_mma".into(),
+                ));
+            }
         }
     }
 

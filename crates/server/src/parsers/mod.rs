@@ -31,6 +31,7 @@ use crate::protocol::{tool_call_json, CompletionStop, ResolvedToolChoice};
 pub mod deepseek_v4;
 pub mod hy4_opensource;
 pub mod minicpm5_xml;
+pub mod mistral_tools;
 pub mod muse_glimmer_atem;
 pub mod qwen_xml;
 
@@ -65,6 +66,9 @@ pub enum OutputFormat {
     /// DeepSeek-V4.1 `<think>...</think>` reasoning and DSML
     /// `<｜DSML｜ calls>...</｜DSML｜ calls>` parallel tool calls.
     DeepSeekV4,
+    /// Mistral 5 `[THINK]...[/THINK]` reasoning and JSON-native
+    /// `[TOOL_CALLS]<name>[ARGS]<json>` tool calls.
+    MistralLarge5,
 }
 
 /// Error returned when parsing a string into [`OutputFormat`].
@@ -99,6 +103,7 @@ impl OutputFormat {
             Self::MiniCpm5Xml => "minicpm5_xml",
             Self::MuseGlimmer => "muse_glimmer",
             Self::DeepSeekV4 => "deepseek_v4",
+            Self::MistralLarge5 => "mistral_large5",
         }
     }
 
@@ -126,6 +131,7 @@ impl OutputFormat {
             Self::DeepSeekV4 => &[
                 "none", "off", "no_think", "0", "minimal", "low", "medium", "high", "xhigh", "max",
             ],
+            Self::MistralLarge5 => &["none", "minimal", "low", "high", "max"],
         }
     }
 
@@ -168,6 +174,12 @@ impl OutputFormat {
                 _ => None,
             },
             Self::DeepSeekV4 => normalize_deepseek_v4_effort_str(raw),
+            Self::MistralLarge5 => match raw {
+                "none" | "minimal" | "low" => Some((None, Some("low"))),
+                "high" => Some((None, Some("high"))),
+                "max" => Some((None, Some("max"))),
+                _ => None,
+            },
         }
     }
 
@@ -249,11 +261,15 @@ impl OutputFormat {
         if let Some(res) = normalized {
             return Ok(res);
         }
-        if self == Self::MuseGlimmer {
-            let allowed = if anthropic_mode {
-                "low, medium, high, xhigh, max"
+        if matches!(self, Self::MuseGlimmer | Self::MistralLarge5) {
+            let allowed = if self == Self::MuseGlimmer {
+                if anthropic_mode {
+                    "low, medium, high, xhigh, max"
+                } else {
+                    "low, medium, high, xhigh"
+                }
             } else {
-                "low, medium, high, xhigh"
+                "none, minimal, low, high, max"
             };
             return Err(format!(
                 "'{param}' must be one of {allowed}; the current model supports no other values"
@@ -282,6 +298,7 @@ impl OutputFormat {
             Self::DeepSeekV4 => !reasoning_effort.is_some_and(|raw| {
                 matches!(self.normalize_reasoning_effort(raw), Some((Some(false), _)))
             }),
+            Self::MistralLarge5 => !matches!(reasoning_effort, Some("no_think" | "none" | "low")),
             _ => !matches!(reasoning_effort, Some("no_think" | "none")),
         }
     }
@@ -306,6 +323,7 @@ impl FromStr for OutputFormat {
             "deepseek_v4" | "deepseekv4" | "deepseek41" | "deepseek-v4" | "deepseek_v4_flash" => {
                 Ok(Self::DeepSeekV4)
             }
+            "mistral_large5" | "mistrallarge5" | "mistral5" => Ok(Self::MistralLarge5),
             _ => Err(ParseOutputFormatError(s.to_owned())),
         }
     }
@@ -347,11 +365,45 @@ fn normalize_deepseek_v4_effort_str(raw: &str) -> Option<(Option<bool>, Option<&
     None
 }
 
-/// One parsed native call, values still raw.
+/// Arguments recovered for one native tool call.
+///
+/// XML-style tool formats extract raw string parameter values that
+/// [`Assembler`] resolves against the declared JSON Schema via [`typed_value`],
+/// whereas JSON-native formats preserve exact JSON types verbatim without
+/// heuristic string re-parsing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParsedArguments {
+    /// Raw `(parameter_name, raw_text_value)` pairs from XML-style tool blocks.
+    XmlStrings(Vec<(String, String)>),
+    /// Pre-typed JSON object from JSON-native tool blocks.
+    JsonObject(serde_json::Map<String, Value>),
+}
+
+/// One parsed native call.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedCall {
     pub name: String,
-    pub parameters: Vec<(String, String)>,
+    pub arguments: ParsedArguments,
+}
+
+impl ParsedCall {
+    /// Construct an XML-style call whose parameter values remain raw strings
+    /// for schema-driven decoding in [`Assembler`].
+    pub fn xml(name: impl Into<String>, parameters: Vec<(String, String)>) -> Self {
+        Self {
+            name: name.into(),
+            arguments: ParsedArguments::XmlStrings(parameters),
+        }
+    }
+
+    /// Construct a JSON-native call whose object arguments are preserved
+    /// verbatim without [`typed_value`] re-parsing.
+    pub fn json(name: impl Into<String>, object: serde_json::Map<String, Value>) -> Self {
+        Self {
+            name: name.into(),
+            arguments: ParsedArguments::JsonObject(object),
+        }
+    }
 }
 
 /// One parsed parameter carrying an optional explicit wire string-vs-JSON flag
@@ -391,6 +443,10 @@ pub enum TypedOutcome {
     Reasoning(String),
     Content(String),
     Call(TypedParsedCall),
+    JsonCall {
+        name: String,
+        arguments: serde_json::Map<String, Value>,
+    },
 }
 
 impl From<Outcome> for TypedOutcome {
@@ -398,18 +454,23 @@ impl From<Outcome> for TypedOutcome {
         match outcome {
             Outcome::Reasoning(r) => Self::Reasoning(r),
             Outcome::Content(c) => Self::Content(c),
-            Outcome::Call(call) => Self::Call(TypedParsedCall {
-                name: call.name,
-                parameters: call
-                    .parameters
-                    .into_iter()
-                    .map(|(name, value)| TypedParameter {
-                        name,
-                        value,
-                        is_string: None,
-                    })
-                    .collect(),
-            }),
+            Outcome::Call(call) => match call.arguments {
+                ParsedArguments::XmlStrings(parameters) => Self::Call(TypedParsedCall {
+                    name: call.name,
+                    parameters: parameters
+                        .into_iter()
+                        .map(|(name, value)| TypedParameter {
+                            name,
+                            value,
+                            is_string: None,
+                        })
+                        .collect(),
+                }),
+                ParsedArguments::JsonObject(arguments) => Self::JsonCall {
+                    name: call.name,
+                    arguments,
+                },
+            },
         }
     }
 }
@@ -446,7 +507,8 @@ pub fn new_call_id() -> String {
 /// `feed` returns everything the accumulated stream provably contains;
 /// parsers hold back a suffix that could still hide a split marker, and
 /// `finish` flushes that tail. The boolean in `finish` reports a truncated,
-/// unclosed call block.
+/// unclosed block (an incomplete tool-call block or a partial closing marker
+/// dropped at EOF).
 pub trait NativeToolParser: Send {
     fn feed(&mut self, delta: &str) -> Result<Vec<Outcome>, ToolParseError>;
     fn finish(self: Box<Self>) -> (Vec<Outcome>, bool);
@@ -485,10 +547,10 @@ pub fn parser_for_format(
 
 /// Select the streaming native output parser for one request.
 ///
-/// For `QwenXml`, `Qwen4`, and `DeepSeekV4`, native tool-block parsing is
-/// enabled only when `parse_tools` is true so literal tool tags in prose
-/// never fail requests without offered tools. Other model formats keep their
-/// native delimiter parsers unchanged.
+/// For `QwenXml`, `Qwen4`, `DeepSeekV4`, and `MistralLarge5`, native tool-block
+/// parsing is enabled only when `parse_tools` is true so literal tool tags in
+/// prose never fail requests without offered tools. Other model formats keep
+/// their native delimiter parsers unchanged.
 pub fn parser_for_request(
     format: OutputFormat,
     starts_in_thinking: bool,
@@ -509,6 +571,10 @@ pub fn parser_for_request(
         )),
         OutputFormat::DeepSeekV4 => Box::new(
             deepseek_v4::DeepSeekV4ToolParser::new(starts_in_thinking)
+                .with_tool_parsing(parse_tools),
+        ),
+        OutputFormat::MistralLarge5 => Box::new(
+            mistral_tools::MistralToolsParser::new(starts_in_thinking)
                 .with_tool_parsing(parse_tools),
         ),
     }
@@ -561,6 +627,9 @@ impl Assembler {
                     events.push(OutEvent::Content(text));
                 }
                 TypedOutcome::Call(call) => events.push(OutEvent::ToolCall(self.render(call))),
+                TypedOutcome::JsonCall { name, arguments } => {
+                    events.push(OutEvent::ToolCall(self.render_json(&name, arguments)));
+                }
                 _ => {}
             }
         }
@@ -569,7 +638,8 @@ impl Assembler {
 
     /// Flush the tail and decide the finish reason.
     ///
-    /// A call truncated by the generation budget (`FinishReason::Length`) wins
+    /// A block truncated by the generation budget (`FinishReason::Length`) —
+    /// whether an unclosed tool call or a dropped partial closing marker — wins
     /// over everything: it must never masquerade as a complete call, so the
     /// response reports `length`. When the engine stopped naturally at EOS
     /// (`FinishReason::Stop`) with an unclosed tool-call marker, never fabricate
@@ -635,12 +705,16 @@ impl Assembler {
             };
             arguments.insert(param.name, decoded);
         }
+        self.render_json(&call.name, arguments)
+    }
+
+    fn render_json(&mut self, name: &str, arguments: serde_json::Map<String, Value>) -> Value {
         let index = self.call_count;
         self.call_count += 1;
         tool_call_json(
             index,
             &new_call_id(),
-            &call.name,
+            name,
             &Value::Object(arguments).to_string(),
         )
     }
@@ -1275,5 +1349,44 @@ mod tests {
         assert!(!fmt.request_starts_in_thinking(None, Some("0")));
         assert!(!fmt.request_starts_in_thinking(None, Some("off")));
         assert!(!fmt.request_starts_in_thinking(None, Some("none")));
+    }
+
+    #[test]
+    fn mistral_large5_reasoning_effort_and_anthropic_effort_mapping() {
+        let format = OutputFormat::MistralLarge5;
+        assert_eq!(
+            format.reasoning_efforts(),
+            &["none", "minimal", "low", "high", "max"]
+        );
+        for (raw, expected) in [
+            ("none", "low"),
+            ("minimal", "low"),
+            ("low", "low"),
+            ("high", "high"),
+            ("max", "max"),
+        ] {
+            assert_eq!(
+                format.normalize_reasoning_effort(raw),
+                Some((None, Some(expected))),
+                "OpenAI MistralLarge5 must map '{raw}' -> '{expected}'"
+            );
+            assert_eq!(
+                format.normalize_anthropic_effort(raw),
+                Some((None, Some(expected))),
+                "Anthropic MistralLarge5 must map '{raw}' -> '{expected}'"
+            );
+        }
+        for rejected in ["off", "no_think", "medium", "xhigh", "bogus"] {
+            assert_eq!(
+                format.normalize_reasoning_effort(rejected),
+                None,
+                "OpenAI MistralLarge5 must reject '{rejected}'"
+            );
+            assert_eq!(
+                format.normalize_anthropic_effort(rejected),
+                None,
+                "Anthropic MistralLarge5 must reject '{rejected}'"
+            );
+        }
     }
 }

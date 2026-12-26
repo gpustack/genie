@@ -714,6 +714,7 @@ dependencies = [
  "joint_schema",
  "metal",
  "minicpm5",
+ "mistral_large5",
  "muse_glimmer",
  "qwen3_5",
  "qwen4",
@@ -937,6 +938,7 @@ dependencies = [
  "joint_schema",
  "metal",
  "minicpm5",
+ "mistral_large5",
  "muse_glimmer",
  "qwen3_5",
  "qwen4",
@@ -1745,6 +1747,21 @@ dependencies = [
  "libc",
  "wasi 0.11.1+wasi-snapshot-preview1",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "mistral_large5"
+version = "0.0.0"
+dependencies = [
+ "blocks",
+ "metal",
+ "minijinja",
+ "minijinja-contrib",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "vision",
 ]
 
 [[package]]

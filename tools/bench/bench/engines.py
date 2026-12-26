@@ -506,6 +506,73 @@ def build_kapitsa(config: BenchConfig) -> BuiltEngine:
     )
 
 
+def build_inferrax(config: BenchConfig) -> BuiltEngine:
+    dest = config.paths.engine_dir("inferrax")
+    explicit_bin = config.engine_bins.get("inferrax")
+    env_bin = os.environ.get("INFERRAX_BIN")
+    if explicit_bin is not None or env_bin:
+        raw_bin = explicit_bin if explicit_bin is not None else Path(str(env_bin))
+        exe = raw_bin.expanduser().resolve()
+        if not config.dry_run and not exe.is_file():
+            raise RuntimeError(
+                f"inferrax binary not found at {exe}; pass --engine-bin inferrax=/path/to/inferrax "
+                "or set INFERRAX_BIN."
+            )
+        src_dir = (
+            exe.parent.parent.parent
+            if exe.parent.name in ("release", "debug") and exe.parent.parent.name == "target"
+            else dest
+        )
+        return BuiltEngine(
+            "inferrax",
+            exe,
+            src_dir,
+            _git_head(src_dir),
+            _probe_version([str(exe), "--version"], config.dry_run),
+        )
+
+    which_bin = shutil.which("inferrax")
+    if which_bin:
+        exe = Path(which_bin).expanduser().resolve()
+        src_dir = (
+            exe.parent.parent.parent
+            if exe.parent.name in ("release", "debug") and exe.parent.parent.name == "target"
+            else dest
+        )
+        return BuiltEngine(
+            "inferrax",
+            exe,
+            src_dir,
+            _git_head(src_dir),
+            _probe_version([str(exe), "--version"], config.dry_run),
+        )
+
+    exe = dest / "target" / "release" / "inferrax"
+    if config.skip_build and not config.dry_run and not exe.is_file():
+        raise RuntimeError(
+            f"inferrax binary not found at {exe} with --skip-build; "
+            "omit --skip-build, add `inferrax` to PATH, or pass --engine-bin inferrax=/path/to/inferrax / INFERRAX_BIN."
+        )
+
+    _sync_git_repo(
+        "inferrax",
+        ENGINE_REPOS["inferrax"].repo_url,
+        dest,
+        config.update_engines,
+        config.engine_pins.get("inferrax"),
+        config.dry_run,
+    )
+    if not config.skip_build or not exe.is_file():
+        _run(["cargo", "build", "--release", "--locked"], cwd=dest, dry_run=config.dry_run)
+    return BuiltEngine(
+        name="inferrax",
+        executable=exe,
+        source_dir=dest,
+        git_sha=_git_head(dest),
+        version_text=_probe_version([str(exe), "--version"], config.dry_run),
+    )
+
+
 BUILDERS = {
     "genie": build_genie,
     "dllm.cpp": build_dllmcpp,
@@ -518,6 +585,7 @@ BUILDERS = {
     "strata": build_strata,
     "omlx": build_omlx,
     "kapitsa": build_kapitsa,
+    "inferrax": build_inferrax,
 }
 
 

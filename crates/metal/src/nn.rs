@@ -35,6 +35,7 @@ pub mod dsa;
 mod fused_mlp;
 mod fwht32;
 pub mod gated_hc;
+pub mod gdp;
 pub mod ggml_linear;
 pub mod hc_bf16;
 pub mod host_step;
@@ -45,7 +46,9 @@ pub mod loop_ops;
 pub mod mla;
 pub mod moe;
 pub mod moe_pool;
+pub mod mxfp4;
 pub mod norm_qk;
+pub mod q3_moe;
 pub mod quant_tensor;
 pub mod relpos_attention_split;
 pub mod relpos_prefill;
@@ -53,6 +56,7 @@ pub mod response_verify;
 mod roofline;
 pub mod state_codec;
 pub mod swa_attn;
+pub mod wide_residual;
 pub use activation::{
     encode_f32_to_bf16_into, encode_f32_to_f16_g64_into, encode_f32_to_f16_into,
     encode_f32_to_i8_g64_into, encode_skinny_f32_to_f16_rowsums_into, ensure_disjoint_buffers,
@@ -127,14 +131,29 @@ pub use dsa::{
     encode_dsa_idx_compact_kv_ivg, encode_dsa_idx_pool, encode_dsa_idx_pool_mrope,
     encode_dsa_idx_pool_tree, encode_dsa_idx_q_mrope, encode_dsa_idx_q_rope,
     encode_dsa_idx_q_rope_tree, encode_dsa_idx_score, encode_dsa_idx_score_tree,
-    encode_dsa_idx_select, encode_dsa_idx_select_tree, encode_dsa_idx_store, required_dsa_kernels,
-    DsaPoolShape, DsaQRopeShape, DsaScoreShape, DsaSelectShape, DsaStoreShape,
-    DEFAULT_DSA_MAX_KEYS, DEFAULT_DSA_NUM_HEADS, DEFAULT_DSA_TOP_POOLS,
-    DSA_IDX_COMPACT_KV_IVG_KERNEL, DSA_IDX_DIM, DSA_IDX_POOL_KERNEL, DSA_IDX_POOL_MROPE_KERNEL,
-    DSA_IDX_POOL_TREE_KERNEL, DSA_IDX_Q_MROPE_KERNEL, DSA_IDX_Q_ROPE_KERNEL,
-    DSA_IDX_Q_ROPE_TREE_KERNEL, DSA_IDX_SCORE_KERNEL, DSA_IDX_SCORE_TREE_KERNEL,
-    DSA_IDX_SELECT_KERNEL, DSA_IDX_SELECT_TREE_KERNEL, DSA_IDX_STORE_KERNEL, DSA_INDEXER_KERNELS,
-    DSA_INDEXER_KERNEL_STEM, DSA_IVG_ROW_DIM, DSA_POOL_RATIO,
+    encode_dsa_idx_select, encode_dsa_idx_select_tree, encode_dsa_idx_store,
+    encode_dsa_mqa_paged_hd256, encode_dsa_tok_k_norm_store,
+    encode_dsa_tok_k_norm_store_predicated, encode_dsa_tok_layernorm,
+    encode_dsa_tok_nope_score_and_select, encode_paged_gqa_sparse_tensor,
+    encode_paged_gqa_sparse_tensor_with_scratch, paged_gqa_sparse_split_plan,
+    paged_gqa_sparse_split_scratch_bytes, required_dsa_kernels, DsaMqaPagedLaunch, DsaPoolShape,
+    DsaQRopeShape, DsaScoreShape, DsaSelectShape, DsaStoreShape, DsaTokNopeShape,
+    PagedGqaSparseRowDesc, PagedGqaSparseTensorLaunch,
+    ATTN_PAGED_GQA_SPARSE_SPLIT_COMBINE_HD128_F32_KERNEL,
+    ATTN_PAGED_GQA_SPARSE_SPLIT_COMBINE_HD256_F32_KERNEL,
+    ATTN_PAGED_GQA_SPARSE_TENSOR_HD128_BF16_KERNEL, ATTN_PAGED_GQA_SPARSE_TENSOR_HD128_INT8_KERNEL,
+    ATTN_PAGED_GQA_SPARSE_TENSOR_HD256_BF16_KERNEL, ATTN_PAGED_GQA_SPARSE_TENSOR_HD256_INT8_KERNEL,
+    DEFAULT_DSA_MAX_KEYS, DEFAULT_DSA_NUM_HEADS, DEFAULT_DSA_TOK_MICRO_BATCH,
+    DEFAULT_DSA_TOP_POOLS, DSA_IDX_COMPACT_KV_IVG_KERNEL, DSA_IDX_DIM, DSA_IDX_POOL_KERNEL,
+    DSA_IDX_POOL_MROPE_KERNEL, DSA_IDX_POOL_TREE_KERNEL, DSA_IDX_Q_MROPE_KERNEL,
+    DSA_IDX_Q_ROPE_KERNEL, DSA_IDX_Q_ROPE_TREE_KERNEL, DSA_IDX_SCORE_KERNEL,
+    DSA_IDX_SCORE_TREE_KERNEL, DSA_IDX_SELECT_KERNEL, DSA_IDX_SELECT_TREE_KERNEL,
+    DSA_IDX_STORE_KERNEL, DSA_INDEXER_KERNELS, DSA_INDEXER_KERNEL_STEM, DSA_IVG_ROW_DIM,
+    DSA_MQA_PAGED_HD256_BF16_KERNEL, DSA_MQA_PAGED_HD256_INT8_KERNEL, DSA_MQA_PAGED_KERNELS,
+    DSA_POOL_RATIO, DSA_TOK_K_NORM_STORE_F16_KERNEL, DSA_TOK_LAYERNORM_F32_KERNEL,
+    DSA_TOK_NOPE_SCORE_F32_KERNEL, DSA_TOK_SELECT_TOPK_I32_KERNEL, MAX_DSA_TOK_MICRO_BATCH,
+    MAX_PAGED_GQA_SPARSE_SPLITS, MIN_DSA_TOK_MICRO_BATCH, PAGED_GQA_SPARSE_TENSOR_KERNELS,
+    PAGED_GQA_SPARSE_TENSOR_KERNEL_STEM,
 };
 pub use fwht32::{
     encode_fwht32_bf16_swiglu_fwht32_to_i8_g64, encode_fwht32_in_f32, encode_fwht32_in_to_f16,
@@ -257,6 +276,14 @@ pub use gated_hc::{
     ROW_CACHE_GATHER_AFFINE_G64_F32_KERNEL, ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
     ROW_CACHE_SENTINEL_SLOT, SCALAR_SIGMOID_GATE_ADD_KERNEL, TREE_VERIFY_PREP_GPU_KERNEL,
 };
+pub use gdp::{
+    encode_gdp_commit_state, encode_gdp_conv1d_silu, encode_gdp_conv1d_silu_predicated,
+    encode_gdp_step, encode_gdp_step_predicated, encode_gdp_step_tree,
+    encode_gdp_step_tree_predicated, encode_gdp_wy_prefill, gdp_conv1d_silu_reference_f64,
+    gdp_step_reference_f64, required_gdp_kernels, GdpBuffers, GdpConv1dShape, GdpShape,
+    GDP_COMMIT_STATE_F32_KERNEL, GDP_CONV1D_SILU_F32_KERNEL, GDP_KERNELS, GDP_KERNEL_STEM,
+    GDP_STEP_F32_KERNEL, GDP_STEP_TREE_F32_KERNEL, GDP_WY_PREFILL_F32_KERNEL, MAX_GDP_TREE_NODES,
+};
 pub use ggml_linear::{
     encode_ggml_dequant_f16_panel, encode_ggml_embed_gather, encode_ggml_f32_to_f16,
     encode_ggml_linear, encode_ggml_linear_f16, encode_ggml_q5_k_grouped_gemv,
@@ -332,6 +359,33 @@ pub use mla::{
     MROPE_TRAILING_INTERLEAVED_F16_KERNEL, MROPE_TRAILING_INTERLEAVED_F32_KERNEL,
     ROPE_TRAILING_INTERLEAVED_F16_KERNEL, ROPE_TRAILING_INTERLEAVED_F32_KERNEL,
 };
+pub use mxfp4::{
+    clamped_squared_relu_f64, encode_moe_mxfp4_single_bucketed_mma,
+    encode_moe_mxfp4_single_bucketed_mma_with_ids, encode_moe_mxfp4_single_bucketed_tensor,
+    encode_moe_mxfp4_single_bucketed_tensor_with_ids, encode_moe_mxfp4_single_indirect_gemv,
+    encode_moe_mxfp4_single_indirect_gemv_planned_combine,
+    encode_moe_mxfp4_single_indirect_gemv_planned_combine_buffers,
+    encode_moe_mxfp4_single_indirect_gemv_with_ids, encode_mxfp4_matmul_f32,
+    encode_mxfp4_matmul_tensor_f16, fp4_e2m1_to_f64, moe_mxfp4_w1_tiles_per_expert,
+    moe_mxfp4_w2_combine_tiles_per_expert, mxfp4_matmul_reference_f64, required_mxfp4_kernels,
+    ue8m0_to_f64, Mxfp4LinearShape, FP4_E2M1_LUT, MOE_GEMM_W1_SINGLE_MXFP4_M16_KERNEL,
+    MOE_GEMM_W1_SINGLE_MXFP4_M32_KERNEL, MOE_GEMM_W1_SINGLE_MXFP4_M64_KERNEL,
+    MOE_GEMM_W1_SINGLE_MXFP4_TENSOR_M16_KERNEL, MOE_GEMM_W1_SINGLE_MXFP4_TENSOR_M32_KERNEL,
+    MOE_GEMM_W1_SINGLE_MXFP4_TENSOR_M64_KERNEL, MOE_GEMM_W2_MXFP4_M16_KERNEL,
+    MOE_GEMM_W2_MXFP4_M32_KERNEL, MOE_GEMM_W2_MXFP4_M64_KERNEL,
+    MOE_GEMM_W2_MXFP4_TENSOR_M16_KERNEL, MOE_GEMM_W2_MXFP4_TENSOR_M32_KERNEL,
+    MOE_GEMM_W2_MXFP4_TENSOR_M64_KERNEL, MOE_GEMV_W1_SINGLE_MXFP4_KERNEL,
+    MOE_GEMV_W1_SINGLE_MXFP4_R1_KERNEL, MOE_GEMV_W1_SINGLE_MXFP4_R4_KERNEL,
+    MOE_GEMV_W1_SINGLE_MXFP4_R8_KERNEL, MOE_GEMV_W2_COMBINE_MXFP4_KERNEL,
+    MOE_GEMV_W2_COMBINE_MXFP4_R1_KERNEL, MOE_GEMV_W2_COMBINE_MXFP4_R4_KERNEL,
+    MOE_GEMV_W2_COMBINE_MXFP4_R8_KERNEL, MOE_GEMV_W2_MXFP4_KERNEL, MOE_GEMV_W2_MXFP4_R1_KERNEL,
+    MOE_GEMV_W2_MXFP4_R8_KERNEL, MXFP4_GROUP_SIZE, MXFP4_KERNELS, MXFP4_KERNEL_STEM,
+    MXFP4_MATMUL_MMA_BF16_KERNEL, MXFP4_MATMUL_MMA_KERNEL, MXFP4_MATMUL_R1_BF16_KERNEL,
+    MXFP4_MATMUL_R1_KERNEL, MXFP4_MATMUL_SKINNY_KERNEL, MXFP4_MATMUL_TENSOR_BF16_KERNEL,
+    MXFP4_MATMUL_TENSOR_BF16_M32_KERNEL, MXFP4_MATMUL_TENSOR_BF16_M64_KERNEL,
+    MXFP4_MATMUL_TENSOR_KERNEL, MXFP4_MATMUL_TENSOR_M32_KERNEL, MXFP4_MATMUL_TENSOR_M64_KERNEL,
+    MXFP4_TENSOR_KERNELS, MXFP4_TENSOR_KERNEL_STEM, MXFP4_ZERO_F32_KERNEL,
+};
 pub use norm_qk::{
     encode_k_rmsnorm_unit_scale_rope_paged, encode_logit_scale_softcap_f32,
     encode_mul_sigmoid_strided_f32, encode_mul_sigmoid_strided_to_f16,
@@ -351,6 +405,31 @@ pub use norm_qk::{
     RMSNORM_POST_ADD_PRENORM_F32_KERNEL, RMSNORM_POST_ADD_PRENORM_TO_F16_F32_KERNEL,
     RMSNORM_POST_ADD_PRENORM_TO_F16_G64_KERNEL, RMSNORM_POST_ADD_PRENORM_TO_I8_G64_KERNEL,
     RMSNORM_UNIT_F32_KERNEL,
+};
+pub use q3_moe::{
+    encode_moe_q3_g64_single_bucketed_mma, encode_moe_q3_g64_single_bucketed_mma_wave,
+    encode_moe_q3_g64_single_bucketed_mma_with_ids, encode_moe_q3_g64_single_bucketed_tensor,
+    encode_moe_q3_g64_single_bucketed_tensor_wave,
+    encode_moe_q3_g64_single_bucketed_tensor_with_ids, encode_moe_q3_g64_single_indirect_gemv,
+    encode_moe_q3_g64_single_indirect_gemv_planned_combine,
+    encode_moe_q3_g64_single_indirect_gemv_planned_combine_buffers,
+    encode_moe_q3_g64_single_indirect_gemv_wave, encode_moe_q3_g64_single_indirect_gemv_with_ids,
+    eval_single_act_f64, moe_q3_g64_w1_tiles_per_expert, moe_q3_g64_w2_combine_tiles_per_expert,
+    pack_q3_g64_group, q3_g64_matmul_reference_f64, required_moe_q3_single_kernels,
+    unpack_q3_g64_group, MOE_GEMM_W1_SINGLE_Q3_G64_M16_KERNEL,
+    MOE_GEMM_W1_SINGLE_Q3_G64_M32_KERNEL, MOE_GEMM_W1_SINGLE_Q3_G64_M64_KERNEL,
+    MOE_GEMM_W1_SINGLE_Q3_G64_TENSOR_M16_KERNEL, MOE_GEMM_W1_SINGLE_Q3_G64_TENSOR_M32_KERNEL,
+    MOE_GEMM_W1_SINGLE_Q3_G64_TENSOR_M64_KERNEL, MOE_GEMM_W2_Q3_G64_M16_KERNEL,
+    MOE_GEMM_W2_Q3_G64_M32_KERNEL, MOE_GEMM_W2_Q3_G64_M64_KERNEL,
+    MOE_GEMM_W2_Q3_G64_TENSOR_M16_KERNEL, MOE_GEMM_W2_Q3_G64_TENSOR_M32_KERNEL,
+    MOE_GEMM_W2_Q3_G64_TENSOR_M64_KERNEL, MOE_GEMV_W1_SINGLE_Q3_G64_KERNEL,
+    MOE_GEMV_W1_SINGLE_Q3_G64_R1_KERNEL, MOE_GEMV_W1_SINGLE_Q3_G64_R4_KERNEL,
+    MOE_GEMV_W1_SINGLE_Q3_G64_R8_KERNEL, MOE_GEMV_W2_COMBINE_Q3_G64_KERNEL,
+    MOE_GEMV_W2_COMBINE_Q3_G64_R1_KERNEL, MOE_GEMV_W2_COMBINE_Q3_G64_R4_KERNEL,
+    MOE_GEMV_W2_COMBINE_Q3_G64_R8_KERNEL, MOE_GEMV_W2_Q3_G64_KERNEL, MOE_GEMV_W2_Q3_G64_R1_KERNEL,
+    MOE_GEMV_W2_Q3_G64_R8_KERNEL, MOE_Q3_SINGLE_KERNELS, MOE_Q3_SINGLE_KERNEL_STEM,
+    MOE_Q3_SINGLE_TENSOR_KERNELS, MOE_Q3_SINGLE_TENSOR_KERNEL_STEM, Q3_G64_GROUP_SIZE,
+    Q3_G64_PACKED_BYTES_PER_GROUP, Q3_G64_WORDS_PER_GROUP, Q3_MOE_ZERO_F32_KERNEL,
 };
 pub use quant_tensor::{
     encode_add_rmsnorm_to_i8_g64, encode_bf16_add_rmsnorm_fwht32_in_to_i8_g64,
@@ -430,7 +509,20 @@ pub use swa_attn::{
     SWA_RING_FLAG_ROUND_BF16, SWA_RING_FLAG_USE_DEPTHS, SWA_RING_MAX_SPLITS,
     SWA_RING_TENSOR_WAVE_TGS,
 };
+pub use wide_residual::{
+    encode_wide_residual_read, encode_wide_residual_read_rmsnorm,
+    encode_wide_residual_read_rmsnorm_to_f16, encode_wide_residual_write,
+    encode_wide_residual_write_predicated, encode_wide_residual_write_read_rmsnorm,
+    encode_wide_residual_write_read_rmsnorm_predicated, required_wide_residual_kernels,
+    wide_residual_read_reference_f64, wide_residual_write_reference_f64, WideResidualShape,
+    WIDE_RESIDUAL_KERNELS, WIDE_RESIDUAL_KERNEL_STEM, WIDE_RESIDUAL_READ_F32_KERNEL,
+    WIDE_RESIDUAL_READ_RMSNORM_F32_KERNEL, WIDE_RESIDUAL_READ_RMSNORM_TO_F16_KERNEL,
+    WIDE_RESIDUAL_WRITE_F32_KERNEL, WIDE_RESIDUAL_WRITE_READ_RMSNORM_F32_KERNEL,
+};
 
+pub use crate::kv_pool::{
+    encode_cache_write_v_paged_strided_predicated, encode_rope_k_paged_predicated,
+};
 pub use fused_mlp::{DOWN_ADD_KERNEL, GATE_UP_ACT_KERNEL};
 pub use keepalive::{
     ActiveWorkGuard, KEEPALIVE_COMMAND_BUFFER_LABEL, KEEPALIVE_INTERVAL, KEEPALIVE_KERNEL,
@@ -438,9 +530,11 @@ pub use keepalive::{
 };
 pub use loop_ops::required_loop_ops_kernels;
 pub use moe::{
-    encode_moe_block_coreset_mask, MoeBlockCoresetLaunch, DEFAULT_MOE_CORESET_EPS,
-    MAX_MOE_CORESET_BLOCK_TOKENS, MAX_MOE_CORESET_INLINE_BLOCKS, MAX_MOE_CORESET_TOPK,
-    MOE_BLOCK_CORESET_MASK_F32_KERNEL, MOE_CORESET_FLAG_USE_MASK_BUF,
+    encode_moe_block_coreset_mask, encode_moe_route_remap_plan_e512,
+    encode_moe_route_remap_plan_e512_ws, MoeBlockCoresetLaunch, MoeRouteRemapPlanParams,
+    DEFAULT_MOE_CORESET_EPS, MAX_MOE_CORESET_BLOCK_TOKENS, MAX_MOE_CORESET_INLINE_BLOCKS,
+    MAX_MOE_CORESET_TOPK, MOE_BLOCK_CORESET_MASK_F32_KERNEL, MOE_CORESET_FLAG_USE_MASK_BUF,
+    MOE_ROUTE_REMAP_PLAN_E512_F32_KERNEL,
 };
 pub use relpos_attention_split::{
     choose_relpos_int8_tensor_splits, encode_relpos_paged_int8_tensor_gqa_split,
@@ -1238,34 +1332,36 @@ pub struct Device {
     /// Lazily allocated Split-KV scratch `(partial_v, partial_ml)` for Metal 4
     /// `dflash_draft_attention_bf16_tensor_gqa4_split_hd128`.
     draft_attn_split_scratch: std::sync::OnceLock<(Buffer, Buffer)>,
+    /// Grow-only cached Split-KV scratch `(partial_out, partial_stats)` for
+    /// Metal 4 `attn_paged_gqa_sparse_tensor_hd{128,256}_{bf16,int8}`.
+    paged_gqa_split_scratch: std::sync::Mutex<Option<(Buffer, Buffer)>>,
+    /// Permanent 4-byte zero buffer (`0u32`) used as default no-abort flag for
+    /// predicated state-mutating kernels.
+    zero_u32_buf: Buffer,
 }
 
 #[cfg(feature = "acceptance")]
 impl Device {
-    /// What the device has allocated right now, in bytes.
-    ///
-    /// **A current sample, never a peak.** `currentAllocatedSize` reports what is
-    /// live at the moment it is read; allocations already released are gone from
-    /// it. A caller that wants a peak has to sample this repeatedly and keep the
-    /// largest, and a report must say which of the two it is holding.
-    ///
-    /// Acceptance-only: with the feature off this does not exist, so no default
-    /// build calls into the runtime for a figure nothing there uses.
-    pub fn current_allocated_bytes(&self) -> usize {
-        self.metal.current_allocated_size()
-    }
-
     /// The raw device handle, for a caller that needs a capability this module
     /// does not wrap.
     ///
-    /// Acceptance-only, and only so the allocation figure above can be read
-    /// without widening this module's public surface for one number.
+    /// Acceptance-only, and only so raw Metal inspection can run without
+    /// widening this module's public surface.
     pub fn raw(&self) -> &ProtocolObject<dyn MTLDevice> {
         &self.metal
     }
 }
 
 impl Device {
+    /// What the device has allocated right now, in bytes (`MTLDevice::currentAllocatedSize`).
+    ///
+    /// **A current sample, never a peak.** `currentAllocatedSize` reports what is
+    /// live at the moment it is read; allocations already released are gone from
+    /// it. Used both for live wireable UMA headroom sensing and acceptance probes.
+    pub fn current_allocated_bytes(&self) -> usize {
+        self.metal.current_allocated_size()
+    }
+
     /// Raw Metal device handle for crate-internal subsystems.
     pub(crate) fn raw_device(&self) -> &ProtocolObject<dyn MTLDevice> {
         &self.metal
@@ -1554,6 +1650,40 @@ impl Device {
                 }
             }
         }
+        if (kernels.contains(&Q6_ROW_KERNEL) || kernels.contains(&Q6_SKINNY_KERNEL))
+            && routing.runs(ROW_KERNEL_STEM)
+        {
+            for &name in std::iter::once(&SKINNY_F32_TO_F16_ROWSUMS_KERNEL)
+                .chain(Q6_SKINNY_F16_KERNELS.iter())
+            {
+                if !kernels.contains(&name) && !wrapper_fallbacks.contains(&name) {
+                    wrapper_fallbacks.push(name);
+                }
+            }
+        }
+        if kernels.contains(&Q8_ROW_KERNEL)
+            || kernels.contains(&Q8_SKINNY_KERNEL)
+            || kernels.contains(&Q8_TENSOR_KERNEL)
+        {
+            for &name in Q2_DRAFT_LM_HEAD_KERNELS {
+                if !kernels.contains(&name) && !wrapper_fallbacks.contains(&name) {
+                    wrapper_fallbacks.push(name);
+                }
+            }
+        }
+        if kernels.contains(&EMBED_GATHER_Q4_KERNEL)
+            || kernels.contains(&EMBED_GATHER_Q5_KERNEL)
+            || kernels.contains(&EMBED_GATHER_Q6_KERNEL)
+            || kernels.contains(&EMBED_GATHER_Q8_KERNEL)
+            || kernels.contains(&EMBED_GATHER_BF16_KERNEL)
+            || kernels.contains(&EMBED_GATHER_F32_KERNEL)
+        {
+            for &name in EMBED_GATHER_COPY_HIDDEN_KERNELS {
+                if !kernels.contains(&name) && !wrapper_fallbacks.contains(&name) {
+                    wrapper_fallbacks.push(name);
+                }
+            }
+        }
         if kernels.contains(&GDN_STEP_KERNEL)
             || kernels.contains(&GDN_STEP_TREE_DEFERRED_W16_KERNEL)
         {
@@ -1644,6 +1774,15 @@ impl Device {
                 }
             }
         }
+        if kernels.iter().any(|k| {
+            DSA_MQA_PAGED_KERNELS.contains(k) || PAGED_GQA_SPARSE_TENSOR_KERNELS.contains(k)
+        }) {
+            for &name in PAGED_GQA_SPARSE_TENSOR_KERNELS {
+                if !kernels.contains(&name) && !wrapper_fallbacks.contains(&name) {
+                    wrapper_fallbacks.push(name);
+                }
+            }
+        }
         if kernels.contains(&IHC_PRE_REDUCE_KERNEL)
             || kernels.contains(&NGRAM_GATE_APPLY_4STREAM_KERNEL)
         {
@@ -1696,6 +1835,48 @@ impl Device {
                 }
             }
         }
+        if kernels
+            .iter()
+            .any(|k| MXFP4_KERNELS.contains(k) || MXFP4_TENSOR_KERNELS.contains(k))
+        {
+            for &name in MXFP4_KERNELS
+                .iter()
+                .chain(MXFP4_TENSOR_KERNELS.iter())
+                .chain(std::iter::once(&F32_TO_F16_KERNEL))
+            {
+                if !kernels.contains(&name) && !wrapper_fallbacks.contains(&name) {
+                    wrapper_fallbacks.push(name);
+                }
+            }
+        }
+        if kernels
+            .iter()
+            .any(|k| MOE_Q3_SINGLE_KERNELS.contains(k) || MOE_Q3_SINGLE_TENSOR_KERNELS.contains(k))
+        {
+            for &name in MOE_Q3_SINGLE_KERNELS
+                .iter()
+                .chain(MOE_Q3_SINGLE_TENSOR_KERNELS.iter())
+                .chain(std::iter::once(&F32_TO_F16_KERNEL))
+            {
+                if !kernels.contains(&name) && !wrapper_fallbacks.contains(&name) {
+                    wrapper_fallbacks.push(name);
+                }
+            }
+        }
+        if kernels.iter().any(|k| GDP_KERNELS.contains(k)) {
+            for &name in GDP_KERNELS {
+                if !kernels.contains(&name) && !wrapper_fallbacks.contains(&name) {
+                    wrapper_fallbacks.push(name);
+                }
+            }
+        }
+        if kernels.iter().any(|k| WIDE_RESIDUAL_KERNELS.contains(k)) {
+            for &name in WIDE_RESIDUAL_KERNELS {
+                if !kernels.contains(&name) && !wrapper_fallbacks.contains(&name) {
+                    wrapper_fallbacks.push(name);
+                }
+            }
+        }
         let mut pipelines = HashMap::with_capacity(kernels.len() + wrapper_fallbacks.len());
         for name in kernels.iter().chain(wrapper_fallbacks.iter()) {
             let function = if is_tensor_kernel_name(name) {
@@ -1720,6 +1901,26 @@ impl Device {
             pipelines.insert(*name, state);
         }
 
+        let zero_u32_buf = {
+            let inner = metal
+                .new_buffer(size_of::<u32>(), MTLResourceOptions::STORAGE_MODE_SHARED)
+                .ok_or(GpuError::AllocationFailed {
+                    bytes: size_of::<u32>(),
+                })?;
+            // SAFETY: newly created shared Metal buffer of 4 bytes; initialize to 0u32.
+            unsafe {
+                std::ptr::write_bytes(inner.contents().as_ptr().cast::<u8>(), 0, size_of::<u32>());
+            }
+            Buffer {
+                inner,
+                span: Range {
+                    start: 0,
+                    end: size_of::<u32>(),
+                },
+                _keepalive: None,
+            }
+        };
+
         Ok(Self {
             metal,
             queue,
@@ -1730,7 +1931,52 @@ impl Device {
             overrides: KernelOverrides::from_env(),
             keepalive: keepalive::KeepAliveController::new(),
             draft_attn_split_scratch: std::sync::OnceLock::new(),
+            paged_gqa_split_scratch: std::sync::Mutex::new(None),
+            zero_u32_buf,
         })
+    }
+
+    /// Permanent 4-byte zero buffer (`0u32`) used as the default non-aborted
+    /// predicate for transactional state-mutating kernels.
+    pub fn zero_u32_buffer(&self) -> &Buffer {
+        &self.zero_u32_buf
+    }
+
+    /// Return grow-only cached Split-KV scratch `(partial_out, partial_stats)`
+    /// sized to at least `(partial_out_bytes, partial_stats_bytes)` (16B-aligned).
+    ///
+    /// Both scratch buffers are allocated with default Metal hazard tracking
+    /// (`MTLResourceOptions::STORAGE_MODE_SHARED`), so Metal automatically
+    /// serializes accesses across separate command buffers committed to this
+    /// device's `MTLCommandQueue` (including [`Encoder::flush_checkpoint`]).
+    /// Callers encoding inside [`Encoder::with_concurrent`] must supply
+    /// distinct explicit `split_scratch` buffers instead of sharing this cache.
+    pub(crate) fn paged_gqa_split_scratch(
+        &self,
+        partial_out_bytes: usize,
+        partial_stats_bytes: usize,
+    ) -> Result<(Buffer, Buffer), GpuError> {
+        let mut guard = self
+            .paged_gqa_split_scratch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let need_po = partial_out_bytes.max(16).div_ceil(16) * 16;
+        let need_ps = partial_stats_bytes.max(16).div_ceil(16) * 16;
+        if let Some((po, ps)) = guard.as_ref() {
+            if po.len() >= need_po && ps.len() >= need_ps {
+                return Ok((po.clone(), ps.clone()));
+            }
+        }
+        let next_po = match guard.as_ref() {
+            Some((po, _)) if po.len() >= need_po => po.clone(),
+            _ => self.buffer(need_po)?,
+        };
+        let next_ps = match guard.as_ref() {
+            Some((_, ps)) if ps.len() >= need_ps => ps.clone(),
+            _ => self.buffer(need_ps)?,
+        };
+        *guard = Some((next_po.clone(), next_ps.clone()));
+        Ok((next_po, next_ps))
     }
 
     /// Lazily allocate the Split-KV partial scratch `(partial_v, partial_ml)`
@@ -1911,6 +2157,40 @@ impl Device {
                 })
     }
 
+    /// Whether this device compiled the pre-converted `(x_half, row_sums)` `Q6G64` skinny HMMA
+    /// pipelines (`skinny_f32_to_f16_rowsums` + `q6_matmul_skinny_f16_r1_n{1,2}_{s4,ks4}` +
+    /// `q68_skinny_reduce_f32`).
+    pub fn supports_q6_skinny_f16(&self) -> bool {
+        self.routing.runs(ROW_KERNEL_STEM)
+            && self
+                .pipelines
+                .get(SKINNY_F32_TO_F16_ROWSUMS_KERNEL)
+                .is_some_and(|pso| {
+                    pso.thread_execution_width() == SIMDGROUP_WIDTH
+                        && pso.max_total_threads_per_threadgroup() >= SKINNY_PACK_LANES
+                })
+            && [
+                Q6_SKINNY_F16_R1_N1_S4_KERNEL,
+                Q6_SKINNY_F16_R1_N2_S4_KERNEL,
+                Q6_SKINNY_F16_R1_N2_KS4_KERNEL,
+                Q68_SKINNY_REDUCE_F32_KERNEL,
+            ]
+            .into_iter()
+            .all(|kernel| {
+                self.pipelines.get(kernel).is_some_and(|pso| {
+                    pso.thread_execution_width() == SIMDGROUP_WIDTH
+                        && pso.max_total_threads_per_threadgroup() >= Q4_SKINNY_LANES
+                })
+            })
+    }
+
+    /// Whether this device compiled the 2-stage `Q2G64 -> Q8G64` draft `lm_head` kernels.
+    pub fn supports_q2_draft_lm_head(&self) -> bool {
+        Q2_DRAFT_LM_HEAD_KERNELS
+            .iter()
+            .all(|kernel| self.pipelines.contains_key(kernel))
+    }
+
     /// Whether this device compiled the multi-projection `q8_matmul_row_{pair,triple,quad}` pipelines.
     pub fn supports_q8_multi_proj(&self) -> bool {
         [Q8_ROW_PAIR_KERNEL, Q8_ROW_TRIPLE_KERNEL, Q8_ROW_QUAD_KERNEL]
@@ -1974,6 +2254,14 @@ impl Device {
     pub fn supports_block_sparse_tensor(&self) -> bool {
         self.routing.runs(TENSOR_KERNEL_STEM)
             && BLOCK_SPARSE_TENSOR_KERNELS
+                .iter()
+                .all(|kernel| self.pipelines.contains_key(kernel))
+    }
+
+    /// Whether this device compiled the Apple10+ Metal 4 `nn_paged_gqa_sparse_tensor` pipelines.
+    pub fn supports_paged_gqa_sparse_tensor(&self) -> bool {
+        self.routing.runs(TENSOR_KERNEL_STEM)
+            && PAGED_GQA_SPARSE_TENSOR_KERNELS
                 .iter()
                 .all(|kernel| self.pipelines.contains_key(kernel))
     }
@@ -2739,6 +3027,47 @@ impl Device {
         })
     }
 
+    /// Allocate a zeroed `StorageModeShared` buffer with
+    /// `HAZARD_TRACKING_MODE_UNTRACKED` for GPU-read-only weight/slot pools.
+    ///
+    /// Uses native `MTLDevice::newBuffer` (`IOGPUMemory`, avoiding
+    /// `newBufferWithBytesNoCopy` user-range `IOGeneralMemoryDescriptor` walks),
+    /// skips per-command-buffer Metal read/write hazard tracking, and honors
+    /// `include_in_residency` (`false` keeps the allocation excluded from the
+    /// keep-alive heartbeat and unattached `MTLResidencySet` until promoted via
+    /// [`Device::include_residency_buffer`]).
+    ///
+    /// Callers must never bind the returned buffer as a GPU shader write
+    /// destination; host / `MTLIOCommandQueue` writes must be fenced externally.
+    pub fn buffer_shared_readonly_with_residency(
+        &self,
+        bytes: usize,
+        include_in_residency: bool,
+    ) -> Result<Buffer, GpuError> {
+        let length = bytes.max(1);
+        let inner = self
+            .metal
+            .new_buffer(
+                length,
+                MTLResourceOptions::STORAGE_MODE_SHARED
+                    | MTLResourceOptions::HAZARD_TRACKING_MODE_UNTRACKED,
+            )
+            .ok_or(GpuError::AllocationFailed { bytes: length })?;
+        let _keepalive = self.keepalive.shared().register_buffer_with_residency(
+            &inner,
+            length,
+            include_in_residency,
+        );
+        Ok(Buffer {
+            inner,
+            span: Range {
+                start: 0,
+                end: length,
+            },
+            _keepalive,
+        })
+    }
+
     /// Allocate a GPU-only (`StorageModePrivate`) buffer of `bytes` bytes.
     ///
     /// Private buffers have no CPU virtual mapping, so GPU-only model weights
@@ -2927,6 +3256,47 @@ impl Device {
                 ptr,
                 bytes,
                 MTLResourceOptions::STORAGE_MODE_SHARED,
+                deallocator,
+            )
+            .ok_or(GpuError::AllocationFailed { bytes })?;
+        let _keepalive = self.keepalive.shared().register_buffer_with_residency(
+            &inner,
+            bytes,
+            include_in_residency,
+        );
+        Ok(Buffer {
+            inner,
+            span: Range {
+                start: 0,
+                end: bytes,
+            },
+            _keepalive,
+        })
+    }
+
+    /// Internal zero-copy wrapper for GPU-read-only demand-paged virtual arenas
+    /// (such as Identity-Slot MoE pools), opting out of GPU write-hazard tracking
+    /// and optionally deferring `MTLResidencySet` registration.
+    ///
+    /// Callers must never bind the returned buffer as a GPU shader write
+    /// destination; host / `MTLIOCommandQueue` writes must be fenced externally.
+    pub(crate) fn buffer_zero_copy_untracked_with_residency<F>(
+        &self,
+        ptr: NonNull<c_void>,
+        bytes: usize,
+        include_in_residency: bool,
+        deallocator: F,
+    ) -> Result<Buffer, GpuError>
+    where
+        F: Fn(*mut c_void, usize) + Send + Sync + 'static,
+    {
+        let inner = self
+            .metal
+            .new_buffer_with_bytes_no_copy_with_deallocator(
+                ptr,
+                bytes,
+                MTLResourceOptions::STORAGE_MODE_SHARED
+                    | MTLResourceOptions::HAZARD_TRACKING_MODE_UNTRACKED,
                 deallocator,
             )
             .ok_or(GpuError::AllocationFailed { bytes })?;
@@ -3141,9 +3511,12 @@ pub fn is_tensor_kernel_name(name: &str) -> bool {
         || QUANT_TENSOR_KERNELS.contains(&name)
         || MLA_TENSOR_KERNELS.contains(&name)
         || BLOCK_SPARSE_TENSOR_KERNELS.contains(&name)
+        || PAGED_GQA_SPARSE_TENSOR_KERNELS.contains(&name)
         || RELPOS_ATTENTION_SPLIT_TENSOR_KERNELS.contains(&name)
         || BIDIR_ATTN_TENSOR_KERNELS.contains(&name)
         || SWA_ATTN_TENSOR_KERNELS.contains(&name)
+        || MXFP4_TENSOR_KERNELS.contains(&name)
+        || MOE_Q3_SINGLE_TENSOR_KERNELS.contains(&name)
 }
 
 /// The values are the committed ones, so the pipeline runs the arithmetic the
@@ -3236,6 +3609,14 @@ impl OpenBuffer {
             self.last_pipeline.set(addr);
         }
     }
+}
+
+/// Handle to a command buffer committed asynchronously via
+/// [`Encoder::flush_checkpoint`] so the caller can encode and submit
+/// independent GPU work before awaiting completion via
+/// [`Encoder::wait_checkpoint`].
+pub struct FlushCheckpoint {
+    command: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
 }
 
 /// A command buffer that was ended, waiting to be committed.
@@ -3467,6 +3848,15 @@ impl Encoder<'_> {
         self.device
     }
 
+    /// Whether this encoder is currently inside an active [`Self::with_concurrent`] scope.
+    #[inline]
+    pub(crate) fn is_concurrent(&self) -> bool {
+        self.open
+            .borrow()
+            .as_ref()
+            .is_some_and(|buffer| buffer.concurrent.get())
+    }
+
     /// Issue a device-buffer memory barrier (`MTLBarrierScope::Buffers`) when
     /// encoding inside [`Self::with_concurrent`]; no-op in serial mode.
     #[inline]
@@ -3582,6 +3972,11 @@ impl Encoder<'_> {
     /// Whether this device runs the Apple10+ Metal 4 `nn_block_sparse_tensor` pipelines.
     pub fn supports_block_sparse_tensor(&self) -> bool {
         self.device.supports_block_sparse_tensor()
+    }
+
+    /// Whether this device runs the Apple10+ Metal 4 `nn_paged_gqa_sparse_tensor` pipelines.
+    pub fn supports_paged_gqa_sparse_tensor(&self) -> bool {
+        self.device.supports_paged_gqa_sparse_tensor()
     }
 
     /// Whether this device runs the Apple10+ Metal 4 `nn_bidir_attn_tensor` pipelines.
@@ -4481,6 +4876,89 @@ impl Encoder<'_> {
             kernel: None,
             command: closed.command,
         });
+        Ok(())
+    }
+
+    /// Commit the currently open command buffer asynchronously without waiting,
+    /// open a fresh compute encoder immediately, and return a [`FlushCheckpoint`]
+    /// that the caller can wait on after encoding/submitting independent GPU work.
+    ///
+    /// Falls back to [`Self::flush_and_wait`] when per-family/per-kernel split
+    /// attribution or `wait_each` is active.
+    pub fn flush_checkpoint(&self) -> Result<FlushCheckpoint, GpuError> {
+        if self
+            .setting
+            .as_ref()
+            .is_some_and(|setting| setting.split.is_split() || setting.wait_each)
+        {
+            self.flush_and_wait()?;
+            return Ok(FlushCheckpoint { command: None });
+        }
+        let closed = {
+            let mut open = self.open.borrow_mut();
+            if open.is_none() {
+                return Ok(FlushCheckpoint { command: None });
+            }
+            let was_concurrent = open.as_ref().is_some_and(|b| b.concurrent.get());
+            let next_command = self
+                .device
+                .queue
+                .command_buffer()
+                .ok_or(GpuError::NoDevice)?;
+            next_command.set_label(Some(COMMAND_BUFFER_LABEL));
+            let next_encoder = if was_concurrent {
+                next_command
+                    .compute_command_encoder_with_dispatch_type(MTLDispatchType::CONCURRENT)
+                    .ok_or(GpuError::NoDevice)?
+            } else {
+                next_command
+                    .compute_command_encoder()
+                    .ok_or(GpuError::NoDevice)?
+            };
+            let buffer = open.take().expect("checked above");
+            buffer.encoder.end_encoding();
+            if let Some(setting) = &self.setting {
+                setting.instrument.record_buffer();
+            }
+            *open = Some(OpenBuffer {
+                family: None,
+                kernel: None,
+                command: next_command,
+                encoder: next_encoder,
+                last_pipeline: Cell::new(0),
+                concurrent: Cell::new(was_concurrent),
+            });
+            buffer
+        };
+        let handle = closed.command.clone();
+        self.commit(&closed.command);
+        self.closed.borrow_mut().push(ClosedBuffer {
+            family: closed.family.unwrap_or(KernelFamily::Other),
+            kernel: None,
+            command: closed.command,
+        });
+        Ok(FlushCheckpoint {
+            command: Some(handle),
+        })
+    }
+
+    /// Wait for an earlier [`FlushCheckpoint`] committed on this encoder and
+    /// validate `MTLCommandBufferStatus::Completed`.
+    pub fn wait_checkpoint(&self, checkpoint: FlushCheckpoint) -> Result<(), GpuError> {
+        let Some(command) = checkpoint.command else {
+            return Ok(());
+        };
+        self.wait(&command);
+        let status = command.status();
+        if status != MTLCommandBufferStatus::Completed {
+            let reason = command
+                .error()
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "no device error was reported".to_string());
+            return Err(GpuError::Encode(format!(
+                "the checkpoint command buffer finished with status {status:?}: {reason}"
+            )));
+        }
         Ok(())
     }
 
@@ -7364,6 +7842,245 @@ pub fn encode_embed_gather_bf16(
     encoder.dispatch(EMBED_GATHER_BF16_KERNEL, grid, 1, 1)
 }
 
+pub const EMBED_GATHER_COPY_HIDDEN_Q8_R1_F32_KERNEL: &str = "embed_gather_copy_hidden_q8_r1_f32";
+pub const EMBED_GATHER_COPY_HIDDEN_Q6_R1_F32_KERNEL: &str = "embed_gather_copy_hidden_q6_r1_f32";
+pub const EMBED_GATHER_COPY_HIDDEN_Q5_R1_F32_KERNEL: &str = "embed_gather_copy_hidden_q5_r1_f32";
+pub const EMBED_GATHER_COPY_HIDDEN_Q4_R1_F32_KERNEL: &str = "embed_gather_copy_hidden_q4_r1_f32";
+pub const EMBED_GATHER_COPY_HIDDEN_BF16_R1_F32_KERNEL: &str =
+    "embed_gather_copy_hidden_bf16_r1_f32";
+pub const EMBED_GATHER_COPY_HIDDEN_F32_R1_F32_KERNEL: &str = "embed_gather_copy_hidden_f32_r1_f32";
+
+/// All single-CB MTP GPU bridge kernels (`nn_core.metal`).
+pub const EMBED_GATHER_COPY_HIDDEN_KERNELS: &[&str] = &[
+    EMBED_GATHER_COPY_HIDDEN_Q8_R1_F32_KERNEL,
+    EMBED_GATHER_COPY_HIDDEN_Q6_R1_F32_KERNEL,
+    EMBED_GATHER_COPY_HIDDEN_Q5_R1_F32_KERNEL,
+    EMBED_GATHER_COPY_HIDDEN_Q4_R1_F32_KERNEL,
+    EMBED_GATHER_COPY_HIDDEN_BF16_R1_F32_KERNEL,
+    EMBED_GATHER_COPY_HIDDEN_F32_R1_F32_KERNEL,
+];
+
+metal_params! {
+    /// Mirrors `struct EmbedGatherCopyHiddenParams` in `crates/metal/kernels/nn_core.metal`.
+    #[derive(Debug)]
+    pub struct EmbedGatherCopyHiddenParams {
+        pub vocab_size: u32,
+        pub hidden_size: u32,
+        pub groups_per_row: u32,
+        pub src_tok_idx: u32,
+        pub src_h_row: u32,
+        pub dst_h_row: u32,
+        pub draft_step_idx: u32,
+        pub write_draft_tok: u32,
+    }
+}
+
+/// Fused GPU draft-step bridge (`embed_gather_copy_hidden_*_r1_f32`): reads `tok =
+/// sampled_tok_buf[src_tok_idx]`, gathers row `tok` of `weight` into `emb_out [1, hidden_size]`,
+/// copies `h_src[src_h_row, ..] -> h_dst[dst_h_row, ..]`, and optionally records `tok` into
+/// `draft_tokens_out[step_idx]`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_embed_gather_copy_hidden_r1(
+    encoder: &Encoder<'_>,
+    vocab_size: usize,
+    hidden_size: usize,
+    weight: EmbedWeight<'_>,
+    sampled_tok_buf: &Buffer,
+    src_tok_idx: usize,
+    emb_out: &Buffer,
+    h_src: &Buffer,
+    src_h_row: usize,
+    h_dst: &Buffer,
+    dst_h_row: usize,
+    draft_tokens_out: Option<(&Buffer, usize)>,
+) -> Result<&'static str, GpuError> {
+    if vocab_size == 0 || hidden_size == 0 {
+        return Err(GpuError::Encode(
+            "encode_embed_gather_copy_hidden_r1 requires non-zero vocab_size and hidden_size"
+                .into(),
+        ));
+    }
+    let f32b = size_of::<f32>();
+    let u32b = size_of::<u32>();
+    Range::check(0, (src_tok_idx + 1) * u32b, sampled_tok_buf.span.len())?;
+    Range::check(0, hidden_size * f32b, emb_out.span.len())?;
+    Range::check(0, (src_h_row + 1) * hidden_size * f32b, h_src.span.len())?;
+    Range::check(0, (dst_h_row + 1) * hidden_size * f32b, h_dst.span.len())?;
+    let (draft_buf, draft_step_idx, write_draft_tok) = match draft_tokens_out {
+        Some((buf, step_idx)) => {
+            Range::check(0, (step_idx + 1) * u32b, buf.span.len())?;
+            (buf, step_idx, 1u32)
+        }
+        None => (encoder.device().zero_u32_buffer(), 0usize, 0u32),
+    };
+
+    let groups_per_row = match weight {
+        EmbedWeight::Q4G64 { .. }
+        | EmbedWeight::Q5G64 { .. }
+        | EmbedWeight::Q6G64 { .. }
+        | EmbedWeight::Q8G64 { .. } => {
+            if !hidden_size.is_multiple_of(64) {
+                return Err(GpuError::Encode(format!(
+                    "quantized embed_gather_copy_hidden_r1 requires hidden_size ({hidden_size}) % 64 == 0"
+                )));
+            }
+            hidden_size / 64
+        }
+        EmbedWeight::Bf16 { .. } | EmbedWeight::F32 { .. } => 0,
+    };
+
+    let params = EmbedGatherCopyHiddenParams {
+        vocab_size: vocab_size as u32,
+        hidden_size: hidden_size as u32,
+        groups_per_row: groups_per_row as u32,
+        src_tok_idx: src_tok_idx as u32,
+        src_h_row: src_h_row as u32,
+        dst_h_row: dst_h_row as u32,
+        draft_step_idx: draft_step_idx as u32,
+        write_draft_tok,
+    };
+
+    let groups = hidden_size.div_ceil(256);
+    let kernel = match weight {
+        EmbedWeight::Q8G64 {
+            packed,
+            scales,
+            biases,
+        } => {
+            Range::check(0, vocab_size * hidden_size, packed.span.len())?;
+            Range::check(
+                0,
+                vocab_size * groups_per_row * size_of::<u16>(),
+                scales.span.len(),
+            )?;
+            Range::check(
+                0,
+                vocab_size * groups_per_row * size_of::<u16>(),
+                biases.span.len(),
+            )?;
+            encoder.bind(0, packed);
+            encoder.bind(1, scales);
+            encoder.bind(2, biases);
+            encoder.bind(3, sampled_tok_buf);
+            encoder.bind(4, emb_out);
+            encoder.bind(5, h_src);
+            encoder.bind(6, h_dst);
+            encoder.bind(7, draft_buf);
+            encoder.set_bytes(8, params.as_bytes());
+            EMBED_GATHER_COPY_HIDDEN_Q8_R1_F32_KERNEL
+        }
+        EmbedWeight::Q6G64 {
+            packed,
+            scales,
+            biases,
+        } => {
+            Range::check(0, vocab_size * groups_per_row * 48, packed.span.len())?;
+            Range::check(
+                0,
+                vocab_size * groups_per_row * size_of::<u16>(),
+                scales.span.len(),
+            )?;
+            Range::check(
+                0,
+                vocab_size * groups_per_row * size_of::<u16>(),
+                biases.span.len(),
+            )?;
+            encoder.bind(0, packed);
+            encoder.bind(1, scales);
+            encoder.bind(2, biases);
+            encoder.bind(3, sampled_tok_buf);
+            encoder.bind(4, emb_out);
+            encoder.bind(5, h_src);
+            encoder.bind(6, h_dst);
+            encoder.bind(7, draft_buf);
+            encoder.set_bytes(8, params.as_bytes());
+            EMBED_GATHER_COPY_HIDDEN_Q6_R1_F32_KERNEL
+        }
+        EmbedWeight::Q5G64 {
+            packed,
+            scales,
+            biases,
+        } => {
+            Range::check(0, vocab_size * groups_per_row * 40, packed.span.len())?;
+            Range::check(
+                0,
+                vocab_size * groups_per_row * size_of::<u16>(),
+                scales.span.len(),
+            )?;
+            Range::check(
+                0,
+                vocab_size * groups_per_row * size_of::<u16>(),
+                biases.span.len(),
+            )?;
+            encoder.bind(0, packed);
+            encoder.bind(1, scales);
+            encoder.bind(2, biases);
+            encoder.bind(3, sampled_tok_buf);
+            encoder.bind(4, emb_out);
+            encoder.bind(5, h_src);
+            encoder.bind(6, h_dst);
+            encoder.bind(7, draft_buf);
+            encoder.set_bytes(8, params.as_bytes());
+            EMBED_GATHER_COPY_HIDDEN_Q5_R1_F32_KERNEL
+        }
+        EmbedWeight::Q4G64 {
+            packed,
+            scales,
+            biases,
+        } => {
+            Range::check(0, vocab_size * (hidden_size / 2), packed.span.len())?;
+            Range::check(
+                0,
+                vocab_size * groups_per_row * size_of::<u16>(),
+                scales.span.len(),
+            )?;
+            Range::check(
+                0,
+                vocab_size * groups_per_row * size_of::<u16>(),
+                biases.span.len(),
+            )?;
+            encoder.bind(0, packed);
+            encoder.bind(1, scales);
+            encoder.bind(2, biases);
+            encoder.bind(3, sampled_tok_buf);
+            encoder.bind(4, emb_out);
+            encoder.bind(5, h_src);
+            encoder.bind(6, h_dst);
+            encoder.bind(7, draft_buf);
+            encoder.set_bytes(8, params.as_bytes());
+            EMBED_GATHER_COPY_HIDDEN_Q4_R1_F32_KERNEL
+        }
+        EmbedWeight::Bf16 { table } => {
+            Range::check(
+                0,
+                vocab_size * hidden_size * size_of::<u16>(),
+                table.span.len(),
+            )?;
+            encoder.bind(0, table);
+            encoder.bind(1, sampled_tok_buf);
+            encoder.bind(2, emb_out);
+            encoder.bind(3, h_src);
+            encoder.bind(4, h_dst);
+            encoder.bind(5, draft_buf);
+            encoder.set_bytes(6, params.as_bytes());
+            EMBED_GATHER_COPY_HIDDEN_BF16_R1_F32_KERNEL
+        }
+        EmbedWeight::F32 { table } => {
+            Range::check(0, vocab_size * hidden_size * f32b, table.span.len())?;
+            encoder.bind(0, table);
+            encoder.bind(1, sampled_tok_buf);
+            encoder.bind(2, emb_out);
+            encoder.bind(3, h_src);
+            encoder.bind(4, h_dst);
+            encoder.bind(5, draft_buf);
+            encoder.set_bytes(6, params.as_bytes());
+            EMBED_GATHER_COPY_HIDDEN_F32_R1_F32_KERNEL
+        }
+    };
+    encoder.dispatch_threadgroups(kernel, groups, 1, 256)?;
+    Ok(kernel)
+}
+
 // ---------------------------------------------------------------------------
 // The narrow-column multi-row affine 4-bit matmul
 // ---------------------------------------------------------------------------
@@ -9134,6 +9851,7 @@ pub fn encode_q4_matmul_skinny_f16_ab_splitk(
     );
     encoder.set_u32(10, ks as u32);
     encoder.dispatch_threadgroups(split_kernel, tiles_x, ks, SKINNY_AB_SPLITK_LANES)?;
+    encoder.memory_barrier_buffers();
 
     let total_elems = rows * (out0_features + out1_features);
     encoder.bind(0, partials);
@@ -9321,6 +10039,7 @@ pub fn encode_q8_matmul_skinny_f16_ks4(
         4,
         Q4_SKINNY_LANES,
     )?;
+    encoder.memory_barrier_buffers();
 
     let total_elems = rows * out_features;
     encoder.bind(0, partials);
@@ -9630,6 +10349,769 @@ pub fn encode_q8_matmul_skinny_f16_fused3(
         groups_x,
         groups_y,
         Q4_SKINNY_LANES,
+    )
+}
+
+/// 128-thread (`NT = 1, S = 4`) `Q6G64` skinny HMMA on pre-converted `(x_half, row_sums)`.
+pub const Q6_SKINNY_F16_R1_N1_S4_KERNEL: &str = "q6_matmul_skinny_f16_r1_n1_s4";
+/// 128-thread (`NT = 2, S = 4`) `Q6G64` skinny HMMA on pre-converted `(x_half, row_sums)`.
+pub const Q6_SKINNY_F16_R1_N2_S4_KERNEL: &str = "q6_matmul_skinny_f16_r1_n2_s4";
+/// 256-thread (`NT = 2, S = 8`) `Q6G64` skinny HMMA on pre-converted `(x_half, row_sums)`.
+pub const Q6_SKINNY_F16_R1_N2_S8_KERNEL: &str = "q6_matmul_skinny_f16_r1_n2_s8";
+/// 4-slice grid Split-K (`NT = 2, S = 4, KS = 4`) `Q6G64` skinny HMMA partials kernel.
+pub const Q6_SKINNY_F16_R1_N2_KS4_KERNEL: &str = "q6_matmul_skinny_f16_r1_n2_ks4";
+/// Exact `[KS, rows, out_features]` Split-K reduction kernel for `Q6G64` / `Q8G64` skinny HMMA.
+pub const Q68_SKINNY_REDUCE_F32_KERNEL: &str = "q68_skinny_reduce_f32";
+
+/// All `Q6G64` pre-converted `(x_half, row_sums)` skinny HMMA kernels.
+pub const Q6_SKINNY_F16_KERNELS: &[&str] = &[
+    Q6_SKINNY_F16_R1_N1_S4_KERNEL,
+    Q6_SKINNY_F16_R1_N2_S4_KERNEL,
+    Q6_SKINNY_F16_R1_N2_S8_KERNEL,
+    Q6_SKINNY_F16_R1_N2_KS4_KERNEL,
+    Q68_SKINNY_REDUCE_F32_KERNEL,
+];
+
+fn check_q6_weight_and_out_buffers(
+    rows: usize,
+    out_features: usize,
+    in_features: usize,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    let required = q6_required_bytes(rows, out_features, in_features)?;
+    for ((buf, req), (label, alignment)) in [
+        (packed, required[1]),
+        (scales, required[2]),
+        (biases, required[3]),
+        (out, required[4]),
+    ]
+    .into_iter()
+    .zip([("packed", 4usize), ("scales", 2), ("biases", 2), ("out", 4)])
+    {
+        if !buf.span.start().is_multiple_of(alignment) {
+            return Err(GpuError::Encode(format!(
+                "q6_matmul_skinny_f16 {label} needs a {alignment}-byte aligned offset"
+            )));
+        }
+        Range::check(0, req, buf.span.len())?;
+    }
+    Ok(())
+}
+
+/// Dispatch 4-slice grid Split-K `q6_matmul_skinny_f16_r1_n2_ks4` (`1 <= rows <= 8`)
+/// writing `[4, rows, out_features]` partials into `partials`, followed by exact
+/// `q68_skinny_reduce_f32` into `out`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q6_matmul_skinny_f16_ks4(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    out_features: usize,
+    in_features: usize,
+    x_half: &Buffer,
+    row_sums: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    partials: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    if rows == 0 || rows > 8 {
+        return Err(GpuError::Encode(format!(
+            "encode_q6_matmul_skinny_f16_ks4 requires 1..=8 rows, got {rows}"
+        )));
+    }
+    let padded_rows = skinny_padded_rows(rows);
+    check_skinny_f16_activation_buffers(rows, in_features, padded_rows, x_half, row_sums)?;
+    check_q6_weight_and_out_buffers(rows, out_features, in_features, packed, scales, biases, out)?;
+    let p_bytes = 4usize
+        .checked_mul(rows)
+        .and_then(|n| n.checked_mul(out_features))
+        .and_then(|n| n.checked_mul(size_of::<f32>()))
+        .ok_or_else(|| GpuError::Encode("q6 ks4 partials overflow".into()))?;
+    if !partials.span.start().is_multiple_of(4) || partials.len() < p_bytes {
+        return Err(GpuError::Encode(format!(
+            "q6 ks4 partials buffer invalid (len={}, offset={}, needed={p_bytes})",
+            partials.len(),
+            partials.span.start()
+        )));
+    }
+
+    encoder.bind(0, x_half);
+    encoder.bind(1, row_sums);
+    encoder.bind(2, packed);
+    encoder.bind(3, scales);
+    encoder.bind(4, biases);
+    encoder.bind(5, partials);
+    encoder.set_u32x3(6, [rows as u32, out_features as u32, in_features as u32]);
+    encoder.dispatch_threadgroups(
+        Q6_SKINNY_F16_R1_N2_KS4_KERNEL,
+        out_features.div_ceil(16),
+        4,
+        Q4_SKINNY_LANES,
+    )?;
+    encoder.memory_barrier_buffers();
+
+    let total_elems = rows * out_features;
+    encoder.bind(0, partials);
+    encoder.bind(1, out);
+    encoder.set_u32x3(2, [rows as u32, out_features as u32, 4u32]);
+    encoder.dispatch_threadgroups(
+        Q68_SKINNY_REDUCE_F32_KERNEL,
+        total_elems.div_ceil(SKINNY_AB_REDUCE_LANES),
+        1,
+        SKINNY_AB_REDUCE_LANES,
+    )
+}
+
+/// Dispatch `q6_matmul_skinny_f16_*` (`1 <= rows <= 16`) with an explicit `nt_override`
+/// (`1` -> `n1_s4`, `2` -> `n2_s4`, `82` -> `n2_s8`), or `None` for shape-adaptive selection.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q6_matmul_skinny_f16_nt(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    out_features: usize,
+    in_features: usize,
+    nt_override: Option<usize>,
+    x_half: &Buffer,
+    row_sums: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    if rows == 0 || rows > 16 {
+        return Err(GpuError::Encode(format!(
+            "encode_q6_matmul_skinny_f16_nt requires 1..=16 rows, got {rows}"
+        )));
+    }
+    let padded_rows = skinny_padded_rows(rows);
+    check_skinny_f16_activation_buffers(rows, in_features, padded_rows, x_half, row_sums)?;
+    check_q6_weight_and_out_buffers(rows, out_features, in_features, packed, scales, biases, out)?;
+
+    let nt = nt_override.unwrap_or(if in_features < 2048 || out_features <= 4096 {
+        1
+    } else if out_features >= 16_384
+        && encoder
+            .device()
+            .max_threads_per_threadgroup(Q6_SKINNY_F16_R1_N2_S8_KERNEL)
+            .is_some_and(|m| m >= 256)
+    {
+        82
+    } else {
+        2
+    });
+
+    let (kernel, cols_per_tg, threads) = match nt {
+        1 => (Q6_SKINNY_F16_R1_N1_S4_KERNEL, 8usize, Q4_SKINNY_LANES),
+        2 => (Q6_SKINNY_F16_R1_N2_S4_KERNEL, 16usize, Q4_SKINNY_LANES),
+        82 => (Q6_SKINNY_F16_R1_N2_S8_KERNEL, 16usize, 256usize),
+        _ => {
+            return Err(GpuError::Encode(format!(
+                "unsupported q6_matmul_skinny_f16 nt={nt}"
+            )));
+        }
+    };
+
+    encoder.bind(0, x_half);
+    encoder.bind(1, row_sums);
+    encoder.bind(2, packed);
+    encoder.bind(3, scales);
+    encoder.bind(4, biases);
+    encoder.bind(5, out);
+    encoder.set_u32x3(6, [rows as u32, out_features as u32, in_features as u32]);
+    encoder.dispatch_threadgroups(
+        kernel,
+        out_features.div_ceil(cols_per_tg),
+        rows.div_ceil(8),
+        threads,
+    )
+}
+
+/// Dispatch shape-adaptive `q6_matmul_skinny_f16_*` on pre-converted `(x_half, row_sums)`,
+/// automatically selecting 4-slice Split-K (`ks4` + `q68_skinny_reduce_f32`) when `rows <= 8`,
+/// `partials` is available, and GPU occupancy benefits (`out_features.div_ceil(16) < 512` or
+/// deep-K projections).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q6_matmul_skinny_f16(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    out_features: usize,
+    in_features: usize,
+    x_half: &Buffer,
+    row_sums: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    partials: Option<&Buffer>,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    if rows <= 8
+        && (out_features.div_ceil(16) < 512
+            || (in_features >= 16_384 && out_features <= 4096)
+            || (in_features >= 4096 && out_features <= 512))
+        && encoder
+            .device
+            .pipelines
+            .contains_key(Q6_SKINNY_F16_R1_N2_KS4_KERNEL)
+        && encoder
+            .device
+            .pipelines
+            .contains_key(Q68_SKINNY_REDUCE_F32_KERNEL)
+    {
+        if let Some(part_buf) = partials {
+            let needed = 4usize
+                .saturating_mul(rows)
+                .saturating_mul(out_features)
+                .saturating_mul(size_of::<f32>());
+            if part_buf.len() >= needed && part_buf.span.start().is_multiple_of(4) {
+                return encode_q6_matmul_skinny_f16_ks4(
+                    encoder,
+                    rows,
+                    out_features,
+                    in_features,
+                    x_half,
+                    row_sums,
+                    packed,
+                    scales,
+                    biases,
+                    part_buf,
+                    out,
+                );
+            }
+        }
+    }
+    encode_q6_matmul_skinny_f16_nt(
+        encoder,
+        rows,
+        out_features,
+        in_features,
+        None,
+        x_half,
+        row_sums,
+        packed,
+        scales,
+        biases,
+        out,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 2-Stage Coarse-to-Exact Draft `lm_head` (`Q2G64` -> `Q8G64`)
+// ---------------------------------------------------------------------------
+
+pub const QUANTIZE_Q8_G64_TO_Q2_G64_KERNEL: &str = "quantize_q8_g64_to_q2_g64";
+pub const Q2_MATMUL_TILE_WINNERS_G64_R1_KERNEL: &str = "q2_matmul_tile_winners_g64_r1";
+pub const Q2_MATMUL_TILE_WINNERS_G64_R2_KERNEL: &str = "q2_matmul_tile_winners_g64_r2";
+pub const Q2_MATMUL_TILE_WINNERS_G64_R8_KERNEL: &str = "q2_matmul_tile_winners_g64_r8";
+pub const Q8_MATMUL_INDEXED_ARGMAX_G64_R1_KERNEL: &str = "q8_matmul_indexed_argmax_g64_r1";
+pub const Q8_INDEXED_ARGMAX_FINAL_F32_KERNEL: &str = "q8_indexed_argmax_final_f32";
+pub const Q8_MATMUL_INDEXED_ARGMAX_G64_R8_KERNEL: &str = "q8_matmul_indexed_argmax_g64_r8";
+pub const Q8_INDEXED_ARGMAX_FINAL_R8_KERNEL: &str = "q8_indexed_argmax_final_r8";
+pub const Q8_MATMUL_INDEXED_SCORES_G64_R8_KERNEL: &str = "q8_matmul_indexed_scores_g64_r8";
+
+/// All kernels required by [`Q2DraftLmHead`] (`nn_linear_q6_q8.metal`).
+pub const Q2_DRAFT_LM_HEAD_KERNELS: &[&str] = &[
+    QUANTIZE_Q8_G64_TO_Q2_G64_KERNEL,
+    Q2_MATMUL_TILE_WINNERS_G64_R1_KERNEL,
+    Q2_MATMUL_TILE_WINNERS_G64_R2_KERNEL,
+    Q2_MATMUL_TILE_WINNERS_G64_R8_KERNEL,
+    Q8_MATMUL_INDEXED_ARGMAX_G64_R1_KERNEL,
+    Q8_INDEXED_ARGMAX_FINAL_F32_KERNEL,
+    Q8_MATMUL_INDEXED_ARGMAX_G64_R8_KERNEL,
+    Q8_INDEXED_ARGMAX_FINAL_R8_KERNEL,
+    Q8_MATMUL_INDEXED_SCORES_G64_R8_KERNEL,
+];
+
+/// Vocabulary tile size (rows per tile) scanned by `q2_matmul_tile_winners_g64_*`.
+pub const Q2_DRAFT_VOCAB_TILE_ROWS: usize = 128;
+
+metal_params! {
+    /// Mirrors `struct Q2TileWinnerParams` in `crates/metal/kernels/nn_linear_q6_q8.metal`.
+    struct Q2TileWinnerParams {
+        rows: u32,
+        vocab_size: u32,
+        in_features: u32,
+        candidates_per_tile: u32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct Q8IndexedEvalParams` in `crates/metal/kernels/nn_linear_q6_q8.metal`.
+    struct Q8IndexedEvalParams {
+        rows: u32,
+        num_cands: u32,
+        in_features: u32,
+        vocab_size: u32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct Q8IndexedArgmaxFinalParams` in `crates/metal/kernels/nn_linear_q6_q8.metal`.
+    struct Q8IndexedArgmaxFinalParams {
+        num_groups: u32,
+        step_idx: u32,
+        rows: u32,
+        pad1: u32,
+    }
+}
+
+/// GPU-resident 2-stage coarse-to-exact draft `lm_head` (`Q2G64` tile winner scan followed by
+/// exact `Q8G64` rescore over the winning candidates).
+pub struct Q2DraftLmHead {
+    pub vocab_size: usize,
+    pub in_features: usize,
+    pub max_rows: usize,
+    pub candidates_per_tile: usize,
+    pub num_tiles: usize,
+    pub num_candidates: usize,
+    pub q2_packed: Buffer,
+    pub q2_sb: Buffer,
+    pub cand_ids: Buffer,
+    pub cand_scores: Buffer,
+    pub partial_scores: Buffer,
+    pub partial_ids: Buffer,
+}
+
+impl Q2DraftLmHead {
+    /// Allocate GPU storage for a `Q2G64` draft `lm_head` shadow and stage-2 candidate buffers.
+    pub fn allocate(
+        device: &Device,
+        vocab_size: usize,
+        in_features: usize,
+        max_rows: usize,
+        candidates_per_tile: usize,
+    ) -> Result<Self, GpuError> {
+        if vocab_size == 0
+            || in_features == 0
+            || !in_features.is_multiple_of(Q8_GROUP)
+            || max_rows == 0
+            || !(1..=2).contains(&candidates_per_tile)
+        {
+            return Err(GpuError::Encode(format!(
+                "invalid Q2DraftLmHead geometry vocab={vocab_size} in={in_features} max_rows={max_rows} cand_per_tile={candidates_per_tile}"
+            )));
+        }
+        let groups = in_features / Q8_GROUP;
+        let num_tiles = vocab_size.div_ceil(Q2_DRAFT_VOCAB_TILE_ROWS);
+        let num_candidates = num_tiles * candidates_per_tile;
+        let partial_groups = num_candidates.div_ceil(8);
+        Ok(Self {
+            vocab_size,
+            in_features,
+            max_rows,
+            candidates_per_tile,
+            num_tiles,
+            num_candidates,
+            q2_packed: device.buffer(vocab_size * groups * 16)?,
+            q2_sb: device.buffer(vocab_size * groups * size_of::<u32>())?,
+            cand_ids: device.buffer(max_rows * num_candidates * size_of::<u32>())?,
+            cand_scores: device.buffer(max_rows * num_candidates * size_of::<f32>())?,
+            partial_scores: device.buffer(max_rows * partial_groups * size_of::<f32>())?,
+            partial_ids: device.buffer(max_rows * partial_groups * size_of::<u32>())?,
+        })
+    }
+
+    /// Allocate and convert an existing GPU `Q8G64` `lm_head` into a `Q2DraftLmHead` in one CB.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_q8(
+        device: &Device,
+        q8_packed: &Buffer,
+        q8_scales: &Buffer,
+        q8_biases: &Buffer,
+        vocab_size: usize,
+        in_features: usize,
+        max_rows: usize,
+        candidates_per_tile: usize,
+    ) -> Result<Self, GpuError> {
+        let head = Self::allocate(
+            device,
+            vocab_size,
+            in_features,
+            max_rows,
+            candidates_per_tile,
+        )?;
+        let enc = device.encode()?;
+        encode_quantize_q8_to_q2_g64(
+            &enc,
+            vocab_size,
+            in_features,
+            q8_packed,
+            q8_scales,
+            q8_biases,
+            &head.q2_packed,
+            &head.q2_sb,
+        )?;
+        enc.finish()?;
+        Ok(head)
+    }
+
+    /// Total GPU bytes held by the `Q2G64` shadow + scratch buffers.
+    pub fn total_bytes(&self) -> usize {
+        self.q2_packed.len()
+            + self.q2_sb.len()
+            + self.cand_ids.len()
+            + self.cand_scores.len()
+            + self.partial_scores.len()
+            + self.partial_ids.len()
+    }
+}
+
+/// 1-shot GPU converter repacking `Q8G64 [vocab_size, in_features]` into `Q2G64`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_quantize_q8_to_q2_g64(
+    encoder: &Encoder<'_>,
+    vocab_size: usize,
+    in_features: usize,
+    q8_packed: &Buffer,
+    q8_scales: &Buffer,
+    q8_biases: &Buffer,
+    q2_packed: &Buffer,
+    q2_sb: &Buffer,
+) -> Result<(), GpuError> {
+    if vocab_size == 0 || in_features == 0 || !in_features.is_multiple_of(Q8_GROUP) {
+        return Err(GpuError::Encode(
+            "quantize_q8_g64_to_q2_g64 requires non-zero vocab_size and 64-aligned in_features"
+                .into(),
+        ));
+    }
+    let groups = in_features / Q8_GROUP;
+    Range::check(0, vocab_size * in_features, q8_packed.span.len())?;
+    Range::check(
+        0,
+        vocab_size * groups * size_of::<u16>(),
+        q8_scales.span.len(),
+    )?;
+    Range::check(
+        0,
+        vocab_size * groups * size_of::<u16>(),
+        q8_biases.span.len(),
+    )?;
+    Range::check(0, vocab_size * groups * 16, q2_packed.span.len())?;
+    Range::check(0, vocab_size * groups * size_of::<u32>(), q2_sb.span.len())?;
+    if !q8_packed.span.start().is_multiple_of(16) || !q2_packed.span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "quantize_q8_g64_to_q2_g64 requires 16-byte aligned q8_packed and q2_packed".into(),
+        ));
+    }
+
+    let total_groups = vocab_size * groups;
+    let total_threads = total_groups * 4;
+    let groups_x = total_threads.div_ceil(256);
+    encoder.bind(0, q8_packed);
+    encoder.bind(1, q8_scales);
+    encoder.bind(2, q8_biases);
+    encoder.bind(3, q2_packed);
+    encoder.bind(4, q2_sb);
+    encoder.set_u32x2(5, [vocab_size as u32, in_features as u32]);
+    encoder.dispatch_threadgroups(QUANTIZE_Q8_G64_TO_Q2_G64_KERNEL, groups_x, 1, 256)
+}
+
+/// 2-stage coarse-to-exact single-row (`M = 1`) draft `lm_head` argmax:
+/// scans `Q2G64` tile winners -> rescores winning rows against exact `Q8G64` `lm_head` ->
+/// writes exact winning token ID directly to `out_tok_buf[step_idx]`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q2_q8_draft_argmax_r1(
+    encoder: &Encoder<'_>,
+    draft_head: &Q2DraftLmHead,
+    x: &Buffer,
+    q8_packed: &Buffer,
+    q8_scales: &Buffer,
+    q8_biases: &Buffer,
+    out_tok_buf: &Buffer,
+    step_idx: usize,
+) -> Result<(), GpuError> {
+    let f32b = size_of::<f32>();
+    let u32b = size_of::<u32>();
+    Range::check(0, draft_head.in_features * f32b, x.span.len())?;
+    Range::check(0, (step_idx + 1) * u32b, out_tok_buf.span.len())?;
+    if !x.span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "encode_q2_q8_draft_argmax_r1 requires 16-byte aligned x".into(),
+        ));
+    }
+    let groups = draft_head.in_features / Q8_GROUP;
+    Range::check(
+        0,
+        draft_head.vocab_size * draft_head.in_features,
+        q8_packed.span.len(),
+    )?;
+    Range::check(
+        0,
+        draft_head.vocab_size * groups * size_of::<u16>(),
+        q8_scales.span.len(),
+    )?;
+    Range::check(
+        0,
+        draft_head.vocab_size * groups * size_of::<u16>(),
+        q8_biases.span.len(),
+    )?;
+
+    let s1_params = Q2TileWinnerParams {
+        rows: 1,
+        vocab_size: draft_head.vocab_size as u32,
+        in_features: draft_head.in_features as u32,
+        candidates_per_tile: draft_head.candidates_per_tile as u32,
+    };
+    encoder.bind(0, x);
+    encoder.bind(1, &draft_head.q2_packed);
+    encoder.bind(2, &draft_head.q2_sb);
+    encoder.bind(3, &draft_head.cand_ids);
+    encoder.set_bytes(4, s1_params.as_bytes());
+    encoder.dispatch_threadgroups(
+        Q2_MATMUL_TILE_WINNERS_G64_R1_KERNEL,
+        draft_head.num_tiles,
+        1,
+        256,
+    )?;
+    encoder.memory_barrier_buffers();
+
+    let rescore_groups = draft_head.num_candidates.div_ceil(8);
+    let s2_params = Q8IndexedEvalParams {
+        rows: 1,
+        num_cands: draft_head.num_candidates as u32,
+        in_features: draft_head.in_features as u32,
+        vocab_size: draft_head.vocab_size as u32,
+    };
+    encoder.bind(0, x);
+    encoder.bind(1, q8_packed);
+    encoder.bind(2, q8_scales);
+    encoder.bind(3, q8_biases);
+    encoder.bind(4, &draft_head.cand_ids);
+    encoder.bind(5, &draft_head.partial_scores);
+    encoder.bind(6, &draft_head.partial_ids);
+    encoder.set_bytes(7, s2_params.as_bytes());
+    encoder.dispatch_threadgroups(
+        Q8_MATMUL_INDEXED_ARGMAX_G64_R1_KERNEL,
+        rescore_groups,
+        1,
+        256,
+    )?;
+    encoder.memory_barrier_buffers();
+
+    let final_params = Q8IndexedArgmaxFinalParams {
+        num_groups: rescore_groups as u32,
+        step_idx: step_idx as u32,
+        rows: 1,
+        pad1: 0,
+    };
+    encoder.bind(0, &draft_head.partial_scores);
+    encoder.bind(1, &draft_head.partial_ids);
+    encoder.bind(2, out_tok_buf);
+    encoder.set_bytes(3, final_params.as_bytes());
+    encoder.dispatch_threadgroups(Q8_INDEXED_ARGMAX_FINAL_F32_KERNEL, 1, 1, 256)
+}
+
+/// 2-stage coarse-to-exact multi-row (`1 <= rows <= 8`) draft `lm_head` argmax:
+/// scans `Q2G64` tile winners -> rescores winning rows against exact `Q8G64` `lm_head` ->
+/// writes exact winning token IDs directly to `out_tok_buf[step_idx * rows .. (step_idx + 1) * rows]`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q2_q8_draft_argmax_r8(
+    encoder: &Encoder<'_>,
+    draft_head: &Q2DraftLmHead,
+    rows: usize,
+    x: &Buffer,
+    q8_packed: &Buffer,
+    q8_scales: &Buffer,
+    q8_biases: &Buffer,
+    out_tok_buf: &Buffer,
+    step_idx: usize,
+) -> Result<(), GpuError> {
+    if rows == 0 || rows > 8 || rows > draft_head.max_rows {
+        return Err(GpuError::Encode(format!(
+            "encode_q2_q8_draft_argmax_r8 requires rows in 1..={} (<= 8), got {rows}",
+            draft_head.max_rows.min(8)
+        )));
+    }
+    if rows == 1 {
+        return encode_q2_q8_draft_argmax_r1(
+            encoder,
+            draft_head,
+            x,
+            q8_packed,
+            q8_scales,
+            q8_biases,
+            out_tok_buf,
+            step_idx,
+        );
+    }
+    let f32b = size_of::<f32>();
+    let u32b = size_of::<u32>();
+    Range::check(0, rows * draft_head.in_features * f32b, x.span.len())?;
+    Range::check(0, (step_idx + 1) * rows * u32b, out_tok_buf.span.len())?;
+    if !x.span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "encode_q2_q8_draft_argmax_r8 requires 16-byte aligned x".into(),
+        ));
+    }
+    let groups = draft_head.in_features / Q8_GROUP;
+    Range::check(
+        0,
+        draft_head.vocab_size * draft_head.in_features,
+        q8_packed.span.len(),
+    )?;
+    Range::check(
+        0,
+        draft_head.vocab_size * groups * size_of::<u16>(),
+        q8_scales.span.len(),
+    )?;
+    Range::check(
+        0,
+        draft_head.vocab_size * groups * size_of::<u16>(),
+        q8_biases.span.len(),
+    )?;
+
+    let s1_params = Q2TileWinnerParams {
+        rows: rows as u32,
+        vocab_size: draft_head.vocab_size as u32,
+        in_features: draft_head.in_features as u32,
+        candidates_per_tile: draft_head.candidates_per_tile as u32,
+    };
+    let s1_kernel = if rows == 2 {
+        Q2_MATMUL_TILE_WINNERS_G64_R2_KERNEL
+    } else {
+        Q2_MATMUL_TILE_WINNERS_G64_R8_KERNEL
+    };
+    encoder.bind(0, x);
+    encoder.bind(1, &draft_head.q2_packed);
+    encoder.bind(2, &draft_head.q2_sb);
+    encoder.bind(3, &draft_head.cand_ids);
+    encoder.set_bytes(4, s1_params.as_bytes());
+    encoder.dispatch_threadgroups(s1_kernel, draft_head.num_tiles, 1, 256)?;
+    encoder.memory_barrier_buffers();
+
+    let rescore_groups = draft_head.num_candidates.div_ceil(8);
+    let s2_params = Q8IndexedEvalParams {
+        rows: rows as u32,
+        num_cands: draft_head.num_candidates as u32,
+        in_features: draft_head.in_features as u32,
+        vocab_size: draft_head.vocab_size as u32,
+    };
+    encoder.bind(0, x);
+    encoder.bind(1, q8_packed);
+    encoder.bind(2, q8_scales);
+    encoder.bind(3, q8_biases);
+    encoder.bind(4, &draft_head.cand_ids);
+    encoder.bind(5, &draft_head.partial_scores);
+    encoder.bind(6, &draft_head.partial_ids);
+    encoder.set_bytes(7, s2_params.as_bytes());
+    encoder.dispatch_threadgroups(
+        Q8_MATMUL_INDEXED_ARGMAX_G64_R8_KERNEL,
+        rescore_groups,
+        rows,
+        256,
+    )?;
+    encoder.memory_barrier_buffers();
+
+    let final_params = Q8IndexedArgmaxFinalParams {
+        num_groups: rescore_groups as u32,
+        step_idx: step_idx as u32,
+        rows: rows as u32,
+        pad1: 0,
+    };
+    encoder.bind(0, &draft_head.partial_scores);
+    encoder.bind(1, &draft_head.partial_ids);
+    encoder.bind(2, out_tok_buf);
+    encoder.set_bytes(3, final_params.as_bytes());
+    encoder.dispatch_threadgroups(Q8_INDEXED_ARGMAX_FINAL_R8_KERNEL, 1, rows, 256)
+}
+
+/// 2-stage coarse-to-exact multi-row (`1 <= rows <= 8`) draft `lm_head` candidate rescoring:
+/// scans `Q2G64` tile winners -> rescores winning candidate rows against exact `Q8G64` `lm_head`
+/// into `cand_ids_out [rows, draft_head.num_candidates]` and `cand_scores_out [rows, draft_head.num_candidates]`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q2_q8_draft_scores_r8(
+    encoder: &Encoder<'_>,
+    draft_head: &Q2DraftLmHead,
+    rows: usize,
+    x: &Buffer,
+    q8_packed: &Buffer,
+    q8_scales: &Buffer,
+    q8_biases: &Buffer,
+    cand_ids_out: &Buffer,
+    cand_scores_out: &Buffer,
+) -> Result<(), GpuError> {
+    if rows == 0 || rows > 8 || rows > draft_head.max_rows {
+        return Err(GpuError::Encode(format!(
+            "encode_q2_q8_draft_scores_r8 requires rows in 1..={} (<= 8), got {rows}",
+            draft_head.max_rows.min(8)
+        )));
+    }
+    let f32b = size_of::<f32>();
+    let u32b = size_of::<u32>();
+    Range::check(0, rows * draft_head.in_features * f32b, x.span.len())?;
+    if !x.span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "encode_q2_q8_draft_scores_r8 requires 16-byte aligned x".into(),
+        ));
+    }
+    let groups = draft_head.in_features / Q8_GROUP;
+    Range::check(
+        0,
+        draft_head.vocab_size * draft_head.in_features,
+        q8_packed.span.len(),
+    )?;
+    Range::check(
+        0,
+        draft_head.vocab_size * groups * size_of::<u16>(),
+        q8_scales.span.len(),
+    )?;
+    Range::check(
+        0,
+        draft_head.vocab_size * groups * size_of::<u16>(),
+        q8_biases.span.len(),
+    )?;
+    Range::check(
+        0,
+        rows * draft_head.num_candidates * u32b,
+        cand_ids_out.span.len(),
+    )?;
+    Range::check(
+        0,
+        rows * draft_head.num_candidates * f32b,
+        cand_scores_out.span.len(),
+    )?;
+
+    let s1_params = Q2TileWinnerParams {
+        rows: rows as u32,
+        vocab_size: draft_head.vocab_size as u32,
+        in_features: draft_head.in_features as u32,
+        candidates_per_tile: draft_head.candidates_per_tile as u32,
+    };
+    let s1_kernel = match rows {
+        1 => Q2_MATMUL_TILE_WINNERS_G64_R1_KERNEL,
+        2 => Q2_MATMUL_TILE_WINNERS_G64_R2_KERNEL,
+        _ => Q2_MATMUL_TILE_WINNERS_G64_R8_KERNEL,
+    };
+    encoder.bind(0, x);
+    encoder.bind(1, &draft_head.q2_packed);
+    encoder.bind(2, &draft_head.q2_sb);
+    encoder.bind(3, cand_ids_out);
+    encoder.set_bytes(4, s1_params.as_bytes());
+    encoder.dispatch_threadgroups(s1_kernel, draft_head.num_tiles, 1, 256)?;
+    encoder.memory_barrier_buffers();
+
+    let rescore_groups = draft_head.num_candidates.div_ceil(8);
+    let s2_params = Q8IndexedEvalParams {
+        rows: rows as u32,
+        num_cands: draft_head.num_candidates as u32,
+        in_features: draft_head.in_features as u32,
+        vocab_size: draft_head.vocab_size as u32,
+    };
+    encoder.bind(0, x);
+    encoder.bind(1, q8_packed);
+    encoder.bind(2, q8_scales);
+    encoder.bind(3, q8_biases);
+    encoder.bind(4, cand_ids_out);
+    encoder.bind(5, cand_scores_out);
+    encoder.set_bytes(6, s2_params.as_bytes());
+    encoder.dispatch_threadgroups(
+        Q8_MATMUL_INDEXED_SCORES_G64_R8_KERNEL,
+        rescore_groups,
+        rows,
+        256,
     )
 }
 
@@ -10936,6 +12418,7 @@ pub fn encode_q4_matmul_row_splitk(
     );
     encoder.set_u32x2(6, [base as u32, rem as u32]);
     encoder.dispatch_threadgroups(Q4_ROW_SPLITK_KERNEL, out_features, slices, Q4_ROW_LANES)?;
+    encoder.memory_barrier_buffers();
 
     // The reduce: one threadgroup per row, the slices added in slice order.
     encoder.bind(0, partials);
@@ -12018,6 +13501,7 @@ pub fn encode_q4_matmul_mma_half_wide(
         [x, packed, scales, biases, out],
     )?;
     encode_mma_f32_to_f16(encoder, shape.rows, shape.in_features, x, x_half)?;
+    encoder.memory_barrier_buffers();
     encode_q4_matmul_mma_half_wide_f16(encoder, shape, x_half, packed, scales, biases, out)
 }
 
@@ -12328,6 +13812,7 @@ pub fn encode_q8_matmul_mma_half_wide(
     out: &Buffer,
 ) -> Result<(), GpuError> {
     encode_mma_f32_to_f16(encoder, shape.rows, shape.in_features, x, x_half)?;
+    encoder.memory_barrier_buffers();
     encode_q8_matmul_mma_half_wide_f16(encoder, shape, x_half, packed, scales, biases, out)
 }
 
@@ -14535,6 +16020,7 @@ pub fn encode_q4_matmul_tensor_w4a8(
     out: &Buffer,
 ) -> Result<(), GpuError> {
     encode_f32_to_i8_g64(encoder, shape.rows, shape.in_features, x, x_codes, x_scales)?;
+    encoder.memory_barrier_buffers();
     encode_q4_matmul_tensor_w4a8_i8(
         encoder, shape, x_codes, x_scales, packed, w_scales, w_biases, out,
     )
@@ -14554,6 +16040,7 @@ pub fn encode_q4_matmul_tensor_w4a8_bf16_out(
     out_bf16: &Buffer,
 ) -> Result<(), GpuError> {
     encode_f32_to_i8_g64(encoder, shape.rows, shape.in_features, x, x_codes, x_scales)?;
+    encoder.memory_barrier_buffers();
     encode_q4_matmul_tensor_w4a8_i8_bf16_out(
         encoder, shape, x_codes, x_scales, packed, w_scales, w_biases, out_bf16,
     )
@@ -14812,6 +16299,9 @@ pub const GDN_COPY_F32_KERNEL: &str = "gdn_copy_f32";
 /// Row-major last-dimension concatenation of two `[rows, width]` float32
 /// tensors into `[rows, 2 * width]`.
 pub const CONCAT2_F32_KERNEL: &str = "concat2_f32";
+
+/// In-place FP32 Clamped Squared ReLU `(clamp_scale * tanh(max(x, 0) / clamp_scale))^2`.
+pub const CLAMPED_SQUARED_RELU_F32_KERNEL: &str = "clamped_squared_relu_f32";
 
 /// The lanes one state row is folded by.
 ///
@@ -15221,6 +16711,54 @@ pub fn encode_concat2_f32(
     encoder.bind(2, out);
     encoder.set_u32x2(3, [rows as u32, width as u32]);
     encoder.dispatch(CONCAT2_F32_KERNEL, rows * width, 1, 1)
+}
+
+metal_params! {
+    /// Mirrors `struct ClampedSquaredReluParams` in `crates/metal/kernels/nn_core.metal`.
+    struct ClampedSquaredReluParams {
+        len: u32,
+        clamp_scale: f32,
+        pad0: u32,
+        pad1: u32,
+    }
+}
+
+/// Apply in-place FP32 Clamped Squared ReLU `(clamp_scale * tanh(max(x, 0) / clamp_scale))^2`
+/// to `len` contiguous float32 elements of `data` on an open compute encoder.
+pub fn encode_clamped_squared_relu_f32(
+    encoder: &Encoder<'_>,
+    data: &Buffer,
+    len: usize,
+    clamp_scale: f32,
+) -> Result<(), GpuError> {
+    if len == 0 {
+        return Ok(());
+    }
+    if !clamp_scale.is_finite() || clamp_scale <= 0.0 {
+        return Err(GpuError::Encode(format!(
+            "clamped_squared_relu_f32 requires finite positive clamp_scale, got {clamp_scale}"
+        )));
+    }
+    let len_u32 = u32::try_from(len)
+        .map_err(|_| GpuError::Encode(format!("clamped_squared_relu_f32 len overflow: {len}")))?;
+    let need_bytes = len
+        .checked_mul(size_of::<f32>())
+        .ok_or_else(|| GpuError::Encode("clamped_squared_relu_f32 byte size overflow".into()))?;
+    if data.len() < need_bytes {
+        return Err(GpuError::Encode(format!(
+            "clamped_squared_relu_f32 buffer too small: need {need_bytes} B, have {} B",
+            data.len()
+        )));
+    }
+    let params = ClampedSquaredReluParams {
+        len: len_u32,
+        clamp_scale,
+        pad0: 0,
+        pad1: 0,
+    };
+    encoder.bind(0, data);
+    encoder.set_bytes(1, params.as_bytes());
+    encoder.dispatch(CLAMPED_SQUARED_RELU_F32_KERNEL, len, 1, 1)
 }
 
 /// Device-side float4 vector copy from `src` at `src_byte_offset` into `dst`.
@@ -17701,6 +19239,7 @@ pub fn encode_bf16_matmul_splitk(
         rows.div_ceil(8),
         BF16_SPLITK_LANES,
     )?;
+    encoder.memory_barrier_buffers();
 
     encoder.bind(0, partials);
     encoder.bind(1, out);
@@ -23566,5 +25105,464 @@ mod affine_q6_q8_binding_tests {
             Err(GpuError::Encode(_))
         ));
         drop(enc);
+    }
+
+    fn f32_to_bf16_bits_test(v: f32) -> u16 {
+        (v.to_bits() >> 16) as u16
+    }
+
+    fn bf16_bits_to_f32_test(bits: u16) -> f32 {
+        f32::from_bits(u32::from(bits) << 16)
+    }
+
+    fn f32_to_f16_bits_test(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xff) as i32 - 127;
+        let mant = bits & 0x007f_ffff;
+        if exp > 15 {
+            return sign | 0x7bff;
+        }
+        if exp < -14 {
+            return sign;
+        }
+        let h_exp = ((exp + 15) as u16) << 10;
+        let h_mant = (mant >> 13) as u16;
+        sign | h_exp | h_mant
+    }
+
+    fn f16_bits_to_f32_test(bits: u16) -> f32 {
+        let sign = u32::from(bits >> 15) << 31;
+        let exp = u32::from((bits >> 10) & 0x1F);
+        let mant = u32::from(bits & 0x03FF);
+        if exp == 0 {
+            if mant == 0 {
+                f32::from_bits(sign)
+            } else {
+                let v = (mant as f32) * 2.0f32.powi(-24);
+                if sign != 0 {
+                    -v
+                } else {
+                    v
+                }
+            }
+        } else if exp == 31 {
+            f32::from_bits(sign | 0x7F80_0000 | (mant << 13))
+        } else {
+            f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+        }
+    }
+
+    #[test]
+    fn h3_embed_gather_copy_hidden_r1_matches_weight_and_hidden() {
+        let mut kernels: Vec<&'static str> = Vec::new();
+        kernels.extend_from_slice(EMBED_GATHER_COPY_HIDDEN_KERNELS);
+        let Ok(dev) = Device::open(&kernels) else {
+            return;
+        };
+        let vocab = 12usize;
+        let hidden = 128usize;
+        let groups = hidden / Q8_GROUP;
+
+        let tok_buf = dev
+            .buffer_from_bytes(
+                &[3u32, 7u32]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let h_src_vals: Vec<f32> = (0..3 * hidden)
+            .map(|i| (i as f32 * 0.07).sin() * 2.0)
+            .collect();
+        let h_src = dev
+            .buffer_from_bytes(
+                &h_src_vals
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let h_dst = dev.buffer(2 * hidden * size_of::<f32>()).unwrap();
+        let emb_out = dev.buffer(hidden * size_of::<f32>()).unwrap();
+        let draft_toks = dev.buffer(4 * size_of::<u32>()).unwrap();
+
+        // Q8G64 embedding weights (BF16 scale & bias)
+        let q8_p: Vec<u8> = (0..vocab * hidden)
+            .map(|i| ((i * 19 + 5) % 251) as u8)
+            .collect();
+        let q8_s: Vec<u16> = vec![f32_to_bf16_bits_test(0.05); vocab * groups];
+        let q8_b: Vec<u16> = vec![f32_to_bf16_bits_test(-1.2); vocab * groups];
+        let q8_pb = dev.buffer_from_bytes(&q8_p).unwrap();
+        let q8_sb = dev
+            .buffer_from_bytes(
+                &q8_s
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let q8_bb = dev
+            .buffer_from_bytes(
+                &q8_b
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+
+        let enc = dev.encode().unwrap();
+        encode_embed_gather_copy_hidden_r1(
+            &enc,
+            vocab,
+            hidden,
+            EmbedWeight::Q8G64 {
+                packed: &q8_pb,
+                scales: &q8_sb,
+                biases: &q8_bb,
+            },
+            &tok_buf,
+            1,
+            &emb_out,
+            &h_src,
+            2,
+            &h_dst,
+            1,
+            Some((&draft_toks, 2)),
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        assert_eq!(draft_toks.read_u32().unwrap()[2], 7);
+        let got_h = h_dst.read_f32().unwrap();
+        assert_eq!(
+            &got_h[hidden..2 * hidden],
+            &h_src_vals[2 * hidden..3 * hidden]
+        );
+        let got_emb = emb_out.read_f32().unwrap();
+        for d in 0..hidden {
+            let g = d / Q8_GROUP;
+            let s = bf16_bits_to_f32_test(q8_s[7 * groups + g]);
+            let b = bf16_bits_to_f32_test(q8_b[7 * groups + g]);
+            let want = s * (q8_p[7 * hidden + d] as f32) + b;
+            assert!((got_emb[d] - want).abs() <= 1e-5, "emb@{d}");
+        }
+    }
+
+    #[test]
+    fn h3_q2_q8_draft_lm_head_argmax_and_scores_match_exact_q8() {
+        let mut kernels: Vec<&'static str> = Vec::new();
+        kernels.extend_from_slice(Q2_DRAFT_LM_HEAD_KERNELS);
+        let Ok(dev) = Device::open(&kernels) else {
+            return;
+        };
+        let vocab = 1024usize;
+        let k_dim = 256usize;
+        let groups = k_dim / Q8_GROUP;
+
+        let mut w_f32 = vec![0.0f32; vocab * k_dim];
+        let mut seed = 0xD2A7_0001u64;
+        let mut rand_f32 = || -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let u1 = (((seed >> 32) as u32) as f32 + 1.0) / ((u32::MAX as f32) + 2.0);
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let u2 = ((seed >> 32) as u32) as f32 / (u32::MAX as f32);
+            (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos() * 0.25
+        };
+        for r in 0..vocab {
+            for d in 0..k_dim {
+                w_f32[r * k_dim + d] = rand_f32();
+            }
+        }
+        let mut q8_p = vec![0u8; vocab * k_dim];
+        let mut q8_s_bits = vec![0u16; vocab * groups];
+        let mut q8_b_bits = vec![0u16; vocab * groups];
+        for r in 0..vocab {
+            for g in 0..groups {
+                let sl = &w_f32[r * k_dim + g * Q8_GROUP..r * k_dim + (g + 1) * Q8_GROUP];
+                let mn = sl.iter().copied().fold(f32::INFINITY, f32::min);
+                let mx = sl.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let s = ((mx - mn) / 255.0).max(1e-6);
+                let s16 = f32_to_bf16_bits_test(s);
+                let b16 = f32_to_bf16_bits_test(mn);
+                q8_s_bits[r * groups + g] = s16;
+                q8_b_bits[r * groups + g] = b16;
+                let sf = bf16_bits_to_f32_test(s16);
+                let bf = bf16_bits_to_f32_test(b16);
+                for d in 0..Q8_GROUP {
+                    q8_p[r * k_dim + g * Q8_GROUP + d] =
+                        ((sl[d] - bf) / sf).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        let q8_pb = dev.buffer_from_bytes(&q8_p).unwrap();
+        let q8_sb = dev
+            .buffer_from_bytes(
+                &q8_s_bits
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let q8_bb = dev
+            .buffer_from_bytes(
+                &q8_b_bits
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+
+        let draft = Q2DraftLmHead::from_q8(&dev, &q8_pb, &q8_sb, &q8_bb, vocab, k_dim, 8, 2)
+            .expect("from_q8");
+
+        let exact_row_dot = |x_row: &[f32], row: usize| -> f32 {
+            let mut acc = 0.0f32;
+            for g in 0..groups {
+                let s = bf16_bits_to_f32_test(q8_s_bits[row * groups + g]);
+                let b = bf16_bits_to_f32_test(q8_b_bits[row * groups + g]);
+                for d in 0..Q8_GROUP {
+                    let qv = q8_p[row * k_dim + g * Q8_GROUP + d] as f32;
+                    acc += x_row[g * Q8_GROUP + d] * (s * qv + b);
+                }
+            }
+            acc
+        };
+
+        let out_tok = dev.buffer(4 * size_of::<u32>()).unwrap();
+        for (step, &target_row) in [17usize, 300, 619, 987].iter().enumerate() {
+            let mut x_q: Vec<f32> = (0..k_dim)
+                .map(|d| {
+                    let g = d / Q8_GROUP;
+                    let s = bf16_bits_to_f32_test(q8_s_bits[target_row * groups + g]);
+                    let b = bf16_bits_to_f32_test(q8_b_bits[target_row * groups + g]);
+                    s * (q8_p[target_row * k_dim + d] as f32) + b + 0.05 * rand_f32()
+                })
+                .collect();
+            let xb = dev
+                .buffer_from_bytes(&x_q.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+                .unwrap();
+            let enc = dev.encode().unwrap();
+            encode_q2_q8_draft_argmax_r1(&enc, &draft, &xb, &q8_pb, &q8_sb, &q8_bb, &out_tok, step)
+                .unwrap();
+            enc.finish().unwrap();
+            let gpu_tok = out_tok.read_u32().unwrap()[step] as usize;
+            let cpu_best = (0..vocab)
+                .max_by(|&a, &b| exact_row_dot(&x_q, a).total_cmp(&exact_row_dot(&x_q, b)))
+                .unwrap();
+            assert_eq!(gpu_tok, cpu_best, "r1 argmax step={step}");
+            let _ = &mut x_q;
+        }
+
+        let m_rows = 4usize;
+        let x4: Vec<f32> = (0..m_rows * k_dim)
+            .map(|i| ((i as f32) * 0.09).cos() * 0.5)
+            .collect();
+        let x4_b = dev
+            .buffer_from_bytes(&x4.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+            .unwrap();
+        let ids_out = dev
+            .buffer(m_rows * draft.num_candidates * size_of::<u32>())
+            .unwrap();
+        let scores_out = dev
+            .buffer(m_rows * draft.num_candidates * size_of::<f32>())
+            .unwrap();
+        {
+            let enc = dev.encode().unwrap();
+            encode_q2_q8_draft_scores_r8(
+                &enc,
+                &draft,
+                m_rows,
+                &x4_b,
+                &q8_pb,
+                &q8_sb,
+                &q8_bb,
+                &ids_out,
+                &scores_out,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+        }
+        let c_ids = ids_out.read_u32().unwrap();
+        let c_scores = scores_out.read_f32().unwrap();
+        for r in 0..m_rows {
+            let xr = &x4[r * k_dim..(r + 1) * k_dim];
+            for c in 0..draft.num_candidates {
+                let idx = r * draft.num_candidates + c;
+                let vid = c_ids[idx] as usize;
+                assert!(vid < vocab);
+                let want = exact_row_dot(xr, vid);
+                assert!(
+                    (c_scores[idx] - want).abs() <= 1e-3,
+                    "r8 score mismatch r={r} c={c} vid={vid} gpu={} want={want}",
+                    c_scores[idx]
+                );
+            }
+        }
+
+        // Verify multi-row `encode_q2_q8_draft_argmax_r8` (`rows = 2` hitting `_r2`, and `rows = 4`
+        // hitting `_r8`) across multiple step offsets directly into GPU `out_tok_buf`.
+        for &batch_rows in &[2usize, 4usize] {
+            let targets: Vec<usize> = (0..batch_rows).map(|r| (17 + r * 241) % vocab).collect();
+            let mut x_batch: Vec<f32> = Vec::with_capacity(batch_rows * k_dim);
+            for &target_row in &targets {
+                for d in 0..k_dim {
+                    let g = d / Q8_GROUP;
+                    let s = bf16_bits_to_f32_test(q8_s_bits[target_row * groups + g]);
+                    let b = bf16_bits_to_f32_test(q8_b_bits[target_row * groups + g]);
+                    x_batch.push(s * (q8_p[target_row * k_dim + d] as f32) + b + 0.05 * rand_f32());
+                }
+            }
+            let x_b = dev
+                .buffer_from_bytes(
+                    &x_batch
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            let out_multi = dev.buffer(3 * batch_rows * size_of::<u32>()).unwrap();
+            let enc = dev.encode().unwrap();
+            for step in 0..3usize {
+                encode_q2_q8_draft_argmax_r8(
+                    &enc, &draft, batch_rows, &x_b, &q8_pb, &q8_sb, &q8_bb, &out_multi, step,
+                )
+                .unwrap();
+            }
+            enc.finish().unwrap();
+            let got = out_multi.read_u32().unwrap();
+            for step in 0..3usize {
+                for r in 0..batch_rows {
+                    let xr = &x_batch[r * k_dim..(r + 1) * k_dim];
+                    let want = (0..vocab)
+                        .max_by(|&a, &b| exact_row_dot(xr, a).total_cmp(&exact_row_dot(xr, b)))
+                        .unwrap();
+                    assert_eq!(
+                        got[step * batch_rows + r] as usize,
+                        want,
+                        "r8 argmax mismatch rows={batch_rows} step={step} r={r}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn h3_q6_matmul_skinny_f16_and_ks4_match_fp64_reference() {
+        let mut kernels: Vec<&'static str> = Vec::new();
+        kernels.extend_from_slice(Q6_SKINNY_F16_KERNELS);
+        kernels.push(SKINNY_F32_TO_F16_ROWSUMS_KERNEL);
+        let Ok(dev) = Device::open(&kernels) else {
+            return;
+        };
+
+        let out_f = 192usize;
+        let in_f = 512usize;
+        let groups = in_f / Q6_GROUP;
+        let q6_raw: Vec<u8> = (0..out_f * in_f)
+            .map(|i| ((i * 29 + 3) % 64) as u8)
+            .collect();
+        let mut packed = vec![0u8; out_f * groups * 48];
+        for r in 0..out_f {
+            for q4 in 0..(in_f / 4) {
+                let b = &q6_raw[r * in_f + q4 * 4..r * in_f + q4 * 4 + 4];
+                let v24 = u32::from(b[0])
+                    | (u32::from(b[1]) << 6)
+                    | (u32::from(b[2]) << 12)
+                    | (u32::from(b[3]) << 18);
+                let dst = r * (groups * 48) + q4 * 3;
+                packed[dst] = (v24 & 0xFF) as u8;
+                packed[dst + 1] = ((v24 >> 8) & 0xFF) as u8;
+                packed[dst + 2] = ((v24 >> 16) & 0xFF) as u8;
+            }
+        }
+        let scales: Vec<u16> = (0..out_f * groups)
+            .map(|i| f32_to_bf16_bits_test(0.03 + 0.005 * ((i % 7) as f32)))
+            .collect();
+        let biases: Vec<u16> = (0..out_f * groups)
+            .map(|i| f32_to_bf16_bits_test(-0.5 + 0.1 * ((i % 5) as f32)))
+            .collect();
+
+        let p_b = dev.buffer_from_bytes(&packed).unwrap();
+        let s_b = dev
+            .buffer_from_bytes(
+                &scales
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let b_b = dev
+            .buffer_from_bytes(
+                &biases
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+
+        for &rows in &[2usize, 4, 8, 12] {
+            let x_vals: Vec<f32> = (0..rows * in_f)
+                .map(|i| ((i as f32 * 0.11).sin()) * 0.6)
+                .collect();
+            let x_b = dev
+                .buffer_from_bytes(
+                    &x_vals
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            let padded = skinny_padded_rows(rows);
+            let x_half = dev.buffer(padded * in_f * size_of::<u16>()).unwrap();
+            let row_sums = dev.buffer(skinny_row_sums_bytes(in_f)).unwrap();
+            let partials = dev.buffer(4 * rows * out_f * size_of::<f32>()).unwrap();
+            let out_b = dev.buffer(rows * out_f * size_of::<f32>()).unwrap();
+
+            let enc = dev.encode().unwrap();
+            encode_skinny_f32_to_f16_rowsums(&enc, rows, in_f, &x_b, &x_half, &row_sums).unwrap();
+            encode_q6_matmul_skinny_f16(
+                &enc,
+                rows,
+                out_f,
+                in_f,
+                &x_half,
+                &row_sums,
+                &p_b,
+                &s_b,
+                &b_b,
+                Some(&partials),
+                &out_b,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            let got = out_b.read_f32().unwrap();
+            for r in 0..rows {
+                let x_row: Vec<f64> = x_vals[r * in_f..(r + 1) * in_f]
+                    .iter()
+                    .map(|&v| f64::from(f16_bits_to_f32_test(f32_to_f16_bits_test(v))))
+                    .collect();
+                for o in 0..out_f {
+                    let mut want = 0.0f64;
+                    let w_row = o;
+                    for g in 0..groups {
+                        let sc = f64::from(bf16_bits_to_f32_test(scales[w_row * groups + g]));
+                        let bs = f64::from(bf16_bits_to_f32_test(biases[w_row * groups + g]));
+                        for d in 0..Q6_GROUP {
+                            let idx = g * Q6_GROUP + d;
+                            let q = f64::from(q6_raw[w_row * in_f + idx]);
+                            want += x_row[idx] * (sc * q + bs);
+                        }
+                    }
+                    let err = (got[r * out_f + o] - want as f32).abs();
+                    assert!(
+                        err <= 2e-2,
+                        "q6_skinny_f16 rows={rows} ({r},{o}) gpu={} want={want} err={err}",
+                        got[r * out_f + o]
+                    );
+                }
+            }
+        }
     }
 }

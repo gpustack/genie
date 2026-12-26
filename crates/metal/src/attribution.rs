@@ -748,6 +748,19 @@ impl KernelFamily {
             | "q6_matmul_mma"
             | "q6_matmul_row"
             | "q6_matmul_skinny"
+            | "q6_matmul_skinny_f16_r1_n1_s4"
+            | "q6_matmul_skinny_f16_r1_n2_s4"
+            | "q6_matmul_skinny_f16_r1_n2_s8"
+            | "q6_matmul_skinny_f16_r1_n2_ks4"
+            | "q68_skinny_reduce_f32"
+            | "q2_matmul_tile_winners_g64_r1"
+            | "q2_matmul_tile_winners_g64_r2"
+            | "q2_matmul_tile_winners_g64_r8"
+            | "q8_matmul_indexed_argmax_g64_r1"
+            | "q8_indexed_argmax_final_f32"
+            | "q8_matmul_indexed_argmax_g64_r8"
+            | "q8_indexed_argmax_final_r8"
+            | "q8_matmul_indexed_scores_g64_r8"
             | "q8_matmul"
             | "q8_matmul_mma"
             | "q8_matmul_row"
@@ -834,7 +847,66 @@ impl KernelFamily {
             | "grouped_linear_f16_f32"
             | "grouped_linear_bf16_f32"
             | "transpose_tgd_to_gtd_f32"
-            | "transpose_gtd_to_tgd_f32" => Self::Matmul,
+            | "transpose_gtd_to_tgd_f32"
+            | "mxfp4_matmul_r1"
+            | "mxfp4_matmul_r1_bf16"
+            | "mxfp4_matmul_skinny"
+            | "mxfp4_matmul_mma"
+            | "mxfp4_matmul_mma_bf16"
+            | "mxfp4_matmul_tensor_m32"
+            | "mxfp4_matmul_tensor_m64"
+            | "mxfp4_matmul_tensor"
+            | "mxfp4_matmul_tensor_bf16_m32"
+            | "mxfp4_matmul_tensor_bf16_m64"
+            | "mxfp4_matmul_tensor_bf16"
+            | "moe_gemv_w1_single_mxfp4_r1"
+            | "moe_gemv_w1_single_mxfp4_r4"
+            | "moe_gemv_w1_single_mxfp4_r8"
+            | "moe_gemv_w1_single_mxfp4"
+            | "moe_gemv_w2_mxfp4_r1"
+            | "moe_gemv_w2_mxfp4_r8"
+            | "moe_gemv_w2_mxfp4"
+            | "moe_gemv_w2_combine_mxfp4_r1"
+            | "moe_gemv_w2_combine_mxfp4_r4"
+            | "moe_gemv_w2_combine_mxfp4_r8"
+            | "moe_gemv_w2_combine_mxfp4"
+            | "mxfp4_zero_f32"
+            | "moe_gemm_w1_single_mxfp4_m64"
+            | "moe_gemm_w1_single_mxfp4_m32"
+            | "moe_gemm_w1_single_mxfp4_m16"
+            | "moe_gemm_w2_mxfp4_m64"
+            | "moe_gemm_w2_mxfp4_m32"
+            | "moe_gemm_w2_mxfp4_m16"
+            | "moe_gemm_w1_single_mxfp4_tensor_m64"
+            | "moe_gemm_w1_single_mxfp4_tensor_m32"
+            | "moe_gemm_w1_single_mxfp4_tensor_m16"
+            | "moe_gemm_w2_mxfp4_tensor_m64"
+            | "moe_gemm_w2_mxfp4_tensor_m32"
+            | "moe_gemm_w2_mxfp4_tensor_m16"
+            | "moe_gemv_w1_single_q3_g64_r1"
+            | "moe_gemv_w1_single_q3_g64_r4"
+            | "moe_gemv_w1_single_q3_g64_r8"
+            | "moe_gemv_w1_single_q3_g64"
+            | "moe_gemv_w2_q3_g64_r1"
+            | "moe_gemv_w2_q3_g64_r8"
+            | "moe_gemv_w2_q3_g64"
+            | "moe_gemv_w2_combine_q3_g64_r1"
+            | "moe_gemv_w2_combine_q3_g64_r4"
+            | "moe_gemv_w2_combine_q3_g64_r8"
+            | "moe_gemv_w2_combine_q3_g64"
+            | "q3_moe_zero_f32"
+            | "moe_gemm_w1_single_q3_g64_m64"
+            | "moe_gemm_w1_single_q3_g64_m32"
+            | "moe_gemm_w1_single_q3_g64_m16"
+            | "moe_gemm_w2_q3_g64_m64"
+            | "moe_gemm_w2_q3_g64_m32"
+            | "moe_gemm_w2_q3_g64_m16"
+            | "moe_gemm_w1_single_q3_g64_tensor_m64"
+            | "moe_gemm_w1_single_q3_g64_tensor_m32"
+            | "moe_gemm_w1_single_q3_g64_tensor_m16"
+            | "moe_gemm_w2_q3_g64_tensor_m64"
+            | "moe_gemm_w2_q3_g64_tensor_m32"
+            | "moe_gemm_w2_q3_g64_tensor_m16" => Self::Matmul,
             "attention"
             | "attention_gqa"
             | "attention_split"
@@ -1127,7 +1199,19 @@ impl KernelFamily {
             | "dsa_twolevel_fine_topk_i32"
             | "dsa_twolevel_score_candidates_f16k_f32"
             | "dsa_twolevel_score_candidates_f32k_f32"
-            | "dsa_twolevel_select_candidates_i32" => Self::Attention,
+            | "dsa_twolevel_select_candidates_i32"
+            | "dsa_tok_layernorm_f32"
+            | "dsa_tok_k_norm_store_f16"
+            | "dsa_tok_nope_score_f32"
+            | "dsa_tok_select_topk_i32"
+            | "dsa_mqa_paged_hd256_bf16"
+            | "dsa_mqa_paged_hd256_int8"
+            | "attn_paged_gqa_sparse_tensor_hd128_bf16"
+            | "attn_paged_gqa_sparse_tensor_hd128_int8"
+            | "attn_paged_gqa_sparse_tensor_hd256_bf16"
+            | "attn_paged_gqa_sparse_tensor_hd256_int8"
+            | "attn_paged_gqa_sparse_split_combine_hd128_f32"
+            | "attn_paged_gqa_sparse_split_combine_hd256_f32" => Self::Attention,
             "gdn_step"
             | "gdn_step_deferred"
             | "gdn_step_tree_deferred"
@@ -1208,6 +1292,7 @@ impl KernelFamily {
             | "bf16_add_rmsnorm_to_f16_g64"
             | "f32_to_f16_g64"
             | "swiglu_mul"
+            | "clamped_squared_relu_f32"
             | "swiglu_f32_to_f16"
             | "swiglu_f32_to_f16_rowsums"
             | "swiglu_bf16_to_f16"
@@ -1220,7 +1305,12 @@ impl KernelFamily {
             | "mhc_post_combine_f32"
             | "iq4_nl_unpack_rows_f32"
             | "iq4_nl_unpack_rows_f16"
-            | "engram_direct_gate_apply_f32" => Self::GatedDelta,
+            | "engram_direct_gate_apply_f32"
+            | "gdp_conv1d_silu_f32"
+            | "gdp_step_f32"
+            | "gdp_wy_prefill_f32"
+            | "gdp_step_tree_f32"
+            | "gdp_commit_state_f32" => Self::GatedDelta,
             "draft_select_tree_gpu"
             | "draft_select_tree_pool_rows"
             | "pack_gpu_tree_verify_inputs"
@@ -1259,6 +1349,19 @@ impl KernelFamily {
             | "rmsnorm_unit_f32"
             | "rmsnorm_post_add_f32"
             | "rmsnorm_post_add_prenorm_f32"
+            | "wide_residual_read_f32"
+            | "wide_residual_read_rmsnorm_f32"
+            | "wide_residual_write_f32"
+            | "wide_residual_write_read_rmsnorm_f32"
+            | "wide_residual_read_rmsnorm_to_f16"
+            | "moe_route_remap_plan_e512_f32"
+            | "quantize_q8_g64_to_q2_g64"
+            | "embed_gather_copy_hidden_q8_r1_f32"
+            | "embed_gather_copy_hidden_q6_r1_f32"
+            | "embed_gather_copy_hidden_q5_r1_f32"
+            | "embed_gather_copy_hidden_q4_r1_f32"
+            | "embed_gather_copy_hidden_bf16_r1_f32"
+            | "embed_gather_copy_hidden_f32_r1_f32"
             | "rmsnorm_post_add_prenorm_to_f16_f32"
             | "rmsnorm_post_add_prenorm_to_i8_g64"
             | "rmsnorm_post_add_prenorm_to_f16_g64"
@@ -2768,6 +2871,56 @@ mod tests {
                 KernelFamily::classify(kernel),
                 KernelFamily::GatedDelta,
                 "{kernel} must classify as KernelFamily::GatedDelta"
+            );
+        }
+    }
+
+    #[test]
+    fn mxfp4_gdp_wide_residual_and_dsa_tok_kernels_classify_correctly() {
+        for &kernel in crate::nn::mxfp4::MXFP4_KERNELS
+            .iter()
+            .chain(crate::nn::mxfp4::MXFP4_TENSOR_KERNELS.iter())
+            .chain(crate::nn::q3_moe::MOE_Q3_SINGLE_KERNELS.iter())
+            .chain(crate::nn::q3_moe::MOE_Q3_SINGLE_TENSOR_KERNELS.iter())
+        {
+            assert_eq!(
+                KernelFamily::classify(kernel),
+                KernelFamily::Matmul,
+                "{kernel} must classify as KernelFamily::Matmul"
+            );
+        }
+        for &kernel in crate::nn::gdp::GDP_KERNELS {
+            assert_eq!(
+                KernelFamily::classify(kernel),
+                KernelFamily::GatedDelta,
+                "{kernel} must classify as KernelFamily::GatedDelta"
+            );
+        }
+        for &kernel in crate::nn::wide_residual::WIDE_RESIDUAL_KERNELS {
+            assert_eq!(
+                KernelFamily::classify(kernel),
+                KernelFamily::Other,
+                "{kernel} must classify as KernelFamily::Other"
+            );
+        }
+        for kernel in [
+            "dsa_tok_layernorm_f32",
+            "dsa_tok_k_norm_store_f16",
+            "dsa_tok_nope_score_f32",
+            "dsa_tok_select_topk_i32",
+            "dsa_mqa_paged_hd256_bf16",
+            "dsa_mqa_paged_hd256_int8",
+            "attn_paged_gqa_sparse_tensor_hd128_bf16",
+            "attn_paged_gqa_sparse_tensor_hd128_int8",
+            "attn_paged_gqa_sparse_tensor_hd256_bf16",
+            "attn_paged_gqa_sparse_tensor_hd256_int8",
+            "attn_paged_gqa_sparse_split_combine_hd128_f32",
+            "attn_paged_gqa_sparse_split_combine_hd256_f32",
+        ] {
+            assert_eq!(
+                KernelFamily::classify(kernel),
+                KernelFamily::Attention,
+                "{kernel} must classify as KernelFamily::Attention"
             );
         }
     }

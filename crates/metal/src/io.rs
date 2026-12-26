@@ -10,7 +10,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
@@ -54,6 +54,9 @@ const F_RDAHEAD: std::ffi::c_int = 45;
 
 #[cfg(target_os = "macos")]
 const F_NOCACHE: std::ffi::c_int = 48;
+
+#[cfg(target_os = "macos")]
+const F_GLOBAL_NOCACHE: std::ffi::c_int = 55;
 
 /// Errors returned by shard I/O transport creation, validation, or execution.
 #[derive(Debug)]
@@ -260,9 +263,26 @@ impl fmt::Debug for IoSignalFence<'_> {
 enum IoSubmissionInner {
     Completed,
     Metal(Retained<ProtocolObject<dyn MTLIOCommandBuffer>>),
+    Pread {
+        batch: Arc<BatchCompletion>,
+        bytes_read: Arc<AtomicU64>,
+        waited: AtomicBool,
+        // Retain destination `MTLBuffer` handles until `Drop` finishes joining
+        // all worker tasks so workers can never write to a freed buffer.
+        _pinned_buffers: Vec<Buffer>,
+    },
 }
 
 /// Handle to an in-flight or completed I/O batch submission.
+///
+/// # Ordering contract
+///
+/// Fence-free [`PreadTransport`] submissions dispatch worker threads that write
+/// directly into shared hazard-untracked destination [`Buffer`]s and return
+/// asynchronously. No GPU fence or compute-encoder barrier is inserted between
+/// those host writes and any GPU command buffer reading the same ranges; callers
+/// must call [`Self::wait_until_completed`] (or drop the handle) before
+/// enqueueing GPU work that reads the destination buffers.
 pub struct IoSubmission {
     inner: IoSubmissionInner,
 }
@@ -277,6 +297,21 @@ impl IoSubmission {
     fn from_metal(command_buffer: Retained<ProtocolObject<dyn MTLIOCommandBuffer>>) -> Self {
         Self {
             inner: IoSubmissionInner::Metal(command_buffer),
+        }
+    }
+
+    fn from_pread(
+        batch: Arc<BatchCompletion>,
+        bytes_read: Arc<AtomicU64>,
+        pinned_buffers: Vec<Buffer>,
+    ) -> Self {
+        Self {
+            inner: IoSubmissionInner::Pread {
+                batch,
+                bytes_read,
+                waited: AtomicBool::new(false),
+                _pinned_buffers: pinned_buffers,
+            },
         }
     }
 
@@ -300,6 +335,37 @@ impl IoSubmission {
                 }
                 Ok(())
             }
+            IoSubmissionInner::Pread {
+                batch,
+                bytes_read,
+                waited,
+                ..
+            } => {
+                if waited.swap(true, Ordering::AcqRel) {
+                    return Ok(());
+                }
+                let completed_bytes = batch.wait_all()?;
+                bytes_read.fetch_add(completed_bytes, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Drop for IoSubmission {
+    fn drop(&mut self) {
+        if let IoSubmissionInner::Pread {
+            batch,
+            bytes_read,
+            waited,
+            ..
+        } = &self.inner
+        {
+            if !waited.swap(true, Ordering::AcqRel) {
+                if let Ok(completed_bytes) = batch.wait_all() {
+                    bytes_read.fetch_add(completed_bytes, Ordering::Relaxed);
+                }
+            }
         }
     }
 }
@@ -314,6 +380,12 @@ pub trait ExpertIoTransport: Send + Sync {
 
     /// Validate and submit a batch of shard reads with optional wait and signal
     /// fences.
+    ///
+    /// Returns immediately with an [`IoSubmission`] when the backend executes
+    /// asynchronously (both [`MetalIoTransport`] and fence-free
+    /// [`PreadTransport`] batches). Callers must await the returned handle (or
+    /// fence via `signal`) before enqueueing GPU work that reads the destination
+    /// buffer ranges.
     fn submit_batch(
         &self,
         ops: &[IoBatchOp<'_>],
@@ -336,6 +408,12 @@ pub trait ExpertIoTransport: Send + Sync {
 
     /// Short backend identifier (`"metal"` or `"pread"`).
     fn name(&self) -> &'static str;
+
+    /// Apply best-effort `F_NOCACHE` hint to shard file descriptors when
+    /// streaming cold MoE weights so random cold reads bypass XNU's VFS
+    /// Unified Buffer Cache (UBC). Never call during sequential full-resident
+    /// bulk loads.
+    fn set_nocache_hint(&self) {}
 }
 
 /// Validate every [`IoBatchOp`] against shard bounds, destination [`Buffer`]
@@ -472,8 +550,10 @@ fn shared_io_command_queue(
 pub struct MetalIoTransport {
     queue: Retained<ProtocolObject<dyn MTLIOCommandQueue>>,
     handles: Vec<Retained<ProtocolObject<dyn MTLIOFileHandle>>>,
+    shard_paths: Vec<PathBuf>,
     shard_lens: Vec<u64>,
     bytes_read: AtomicU64,
+    nocache_applied: AtomicBool,
 }
 
 impl MetalIoTransport {
@@ -484,6 +564,7 @@ impl MetalIoTransport {
             let queue = shared_io_command_queue(device)?;
 
             let mut handles = Vec::with_capacity(shard_paths.len());
+            let mut canonical_paths = Vec::with_capacity(shard_paths.len());
             let mut shard_lens = Vec::with_capacity(shard_paths.len());
             for path in shard_paths {
                 let canonical = fs::canonicalize(path).map_err(|error| IoError::FileOpen {
@@ -511,16 +592,86 @@ impl MetalIoTransport {
                     handle.set_label(Some(name));
                 }
                 handles.push(handle);
+                canonical_paths.push(canonical);
                 shard_lens.push(meta.len());
             }
 
             Ok(Self {
                 queue,
                 handles,
+                shard_paths: canonical_paths,
                 shard_lens,
                 bytes_read: AtomicU64::new(0),
+                nocache_applied: AtomicBool::new(false),
             })
         })
+    }
+
+    /// Apply fail-open vnode-wide `F_GLOBAL_NOCACHE` hints on all opened shard
+    /// files when switching to streamed MoE execution so `MTLIO` cold expert
+    /// reads bypass the macOS VFS Unified Buffer Cache (UBC).
+    ///
+    /// Because `MTLIOFileHandle` encapsulates its kernel descriptors, only the
+    /// vnode-wide `F_GLOBAL_NOCACHE` flag persists after the transient probe
+    /// descriptor closes (unlike [`PreadTransport`], which holds long-lived fds
+    /// configured with per-fd `F_NOCACHE` and `F_RDAHEAD=0`).
+    ///
+    /// Uses a process-wide per-path reference count so overlapping transports
+    /// over the same shards never clear `F_GLOBAL_NOCACHE` while another
+    /// transport is still streaming. Clearing on drop is fail-open if the
+    /// underlying path was renamed or removed.
+    pub fn set_nocache_hint(&self) {
+        if self.nocache_applied.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mut counts = global_nocache_refcounts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for path in &self.shard_paths {
+            let entry = counts.entry(path.clone()).or_insert(0);
+            if *entry == 0 {
+                if let Ok(file) = File::open(path) {
+                    apply_nocache_hint_fd(&file, true);
+                }
+            }
+            *entry = entry.saturating_add(1);
+        }
+    }
+}
+
+fn global_nocache_refcounts() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>
+{
+    static REFCOUNTS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>,
+    > = std::sync::OnceLock::new();
+    REFCOUNTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+impl Drop for MetalIoTransport {
+    fn drop(&mut self) {
+        if self.nocache_applied.load(Ordering::Acquire) {
+            let mut counts = global_nocache_refcounts()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for path in &self.shard_paths {
+                let should_clear = match counts.get_mut(path) {
+                    Some(c) if *c > 1 => {
+                        *c -= 1;
+                        false
+                    }
+                    Some(_) => {
+                        counts.remove(path);
+                        true
+                    }
+                    None => false,
+                };
+                if should_clear {
+                    if let Ok(file) = File::open(path) {
+                        clear_global_nocache_hint_fd(&file);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -593,6 +744,10 @@ impl ExpertIoTransport for MetalIoTransport {
     fn name(&self) -> &'static str {
         "metal"
     }
+
+    fn set_nocache_hint(&self) {
+        MetalIoTransport::set_nocache_hint(self);
+    }
 }
 
 /// Configure `F_NOCACHE` and `F_RDAHEAD = 0` on macOS so streaming cold reads
@@ -639,11 +794,10 @@ fn configure_nocache_fd(_file: &File, _path: &Path) -> Result<(), IoError> {
     Ok(())
 }
 
-/// Best-effort macOS `F_NOCACHE` hint for cold-tier SSD prefix-cache payload
-/// files so multi-GiB KV blob reads and writes bypass the unified buffer cache
-/// (UBC) instead of duplicating cold payloads in physical UMA RAM.
+/// Best-effort macOS `F_NOCACHE` hint (plus optional vnode-wide
+/// `F_GLOBAL_NOCACHE` so `MTLIOFileHandle` internal descriptors also bypass UBC).
 #[cfg(target_os = "macos")]
-pub fn configure_cold_file_nocache(file: &File) {
+fn apply_nocache_hint_fd(file: &File, global_vnode: bool) {
     use std::ffi::c_int;
     use std::os::fd::AsRawFd;
 
@@ -653,9 +807,43 @@ pub fn configure_cold_file_nocache(file: &File) {
 
     let fd = file.as_raw_fd();
     // SAFETY: `fd` is a live file descriptor owned by `file`; Darwin `fcntl`
-    // accepts a single `c_int` argument for `F_NOCACHE`. Best-effort: ignore
-    // failures on filesystems that decline `F_NOCACHE`.
-    let _ = unsafe { fcntl(fd, F_NOCACHE, 1 as c_int) };
+    // accepts one `c_int` flag for `F_NOCACHE` and `F_GLOBAL_NOCACHE`.
+    // Fail-open on filesystems that decline caching hints.
+    unsafe {
+        let _ = fcntl(fd, F_NOCACHE, 1 as c_int);
+        if global_vnode {
+            let _ = fcntl(fd, F_GLOBAL_NOCACHE, 1 as c_int);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apply_nocache_hint_fd(_file: &File, _global_vnode: bool) {}
+
+/// Clear a vnode-wide `F_GLOBAL_NOCACHE` hint previously applied by this transport.
+#[cfg(target_os = "macos")]
+fn clear_global_nocache_hint_fd(file: &File) {
+    use std::ffi::c_int;
+    use std::os::fd::AsRawFd;
+
+    extern "C" {
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+    }
+
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is a live file descriptor owned by `file`.
+    let _ = unsafe { fcntl(fd, F_GLOBAL_NOCACHE, 0 as c_int) };
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clear_global_nocache_hint_fd(_file: &File) {}
+
+/// Best-effort macOS `F_NOCACHE` hint for cold-tier SSD prefix-cache payload
+/// files so multi-GiB KV blob reads and writes bypass the unified buffer cache
+/// (UBC) instead of duplicating cold payloads in physical UMA RAM.
+#[cfg(target_os = "macos")]
+pub fn configure_cold_file_nocache(file: &File) {
+    apply_nocache_hint_fd(file, false);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1108,7 +1296,7 @@ pub struct PreadTransport {
     shard_lens: Arc<Vec<u64>>,
     page_size: usize,
     pool: PreadWorkerPool,
-    bytes_read: AtomicU64,
+    bytes_read: Arc<AtomicU64>,
 }
 
 impl PreadTransport {
@@ -1149,13 +1337,20 @@ impl PreadTransport {
             shard_lens: Arc::new(shard_lens),
             page_size,
             pool,
-            bytes_read: AtomicU64::new(0),
+            bytes_read: Arc::new(AtomicU64::new(0)),
         })
     }
 
     /// Host OS VM page size queried at open (`sysconf(_SC_PAGESIZE)`).
     pub const fn page_size(&self) -> usize {
         self.page_size
+    }
+
+    /// Re-apply fail-open `F_NOCACHE` hints across all open shard FDs.
+    pub fn set_nocache_hint(&self) {
+        for file in self.files.iter() {
+            apply_nocache_hint_fd(file, false);
+        }
     }
 }
 
@@ -1183,6 +1378,8 @@ impl ExpertIoTransport for PreadTransport {
         validate_batch_ops(&self.shard_lens, ops)?;
 
         let mut raw_ops = Vec::with_capacity(ops.len());
+        let mut pinned_buffers = Vec::new();
+        let can_async = wait.is_none() && signal.is_none();
         for op in ops {
             if op.span.byte_len == 0 {
                 continue;
@@ -1208,6 +1405,9 @@ impl ExpertIoTransport for PreadTransport {
                     buffer_len: op.dst.len(),
                 },
             )?;
+            if can_async {
+                pinned_buffers.push(op.dst.clone());
+            }
             raw_ops.push(RawReadOp {
                 shard_index: op.span.shard_index,
                 file_offset: op.span.file_offset,
@@ -1249,8 +1449,14 @@ impl ExpertIoTransport for PreadTransport {
                 })
                 .collect();
             self.pool.dispatch(jobs);
-            // Unconditionally join all dispatched worker tasks for this batch before
-            // returning so no worker can access destination buffers after return.
+            if can_async {
+                return Ok(IoSubmission::from_pread(
+                    batch,
+                    Arc::clone(&self.bytes_read),
+                    pinned_buffers,
+                ));
+            }
+            // Fence-ordered batches join before signaling `signal_fence`.
             let completed_bytes = batch.wait_all()?;
             self.bytes_read
                 .fetch_add(completed_bytes, Ordering::Relaxed);
@@ -1269,6 +1475,10 @@ impl ExpertIoTransport for PreadTransport {
 
     fn name(&self) -> &'static str {
         "pread"
+    }
+
+    fn set_nocache_hint(&self) {
+        PreadTransport::set_nocache_hint(self);
     }
 }
 
@@ -1289,6 +1499,45 @@ impl AnyIoTransport {
             shard_paths,
             std::env::var(IO_TRANSPORT_ENV).ok().as_deref(),
         )
+    }
+
+    /// Open a transport optimized for streaming into `StorageModeShared` GPU pools.
+    ///
+    /// Defaults to `F_NOCACHE + F_RDAHEAD=0` async [`PreadTransport`] so multi-GiB
+    /// cold expert reads bypass both XNU's VFS Unified Buffer Cache and `IOGPU`'s
+    /// wired-collector (`iogpu.dynamic_lwm`) budget, avoiding `IOGPUCommandQueue`
+    /// eviction stalls under high wired UMA occupancy. Honors explicit
+    /// `GENIE_IO_TRANSPORT=metal` / `pread` overrides.
+    pub fn open_for_shared_stream(
+        device: &Device,
+        shard_paths: &[PathBuf],
+    ) -> Result<Self, IoError> {
+        Self::open_for_shared_stream_with_mode(
+            device,
+            shard_paths,
+            std::env::var(IO_TRANSPORT_ENV).ok().as_deref(),
+        )
+    }
+
+    fn open_for_shared_stream_with_mode(
+        device: &Device,
+        shard_paths: &[PathBuf],
+        mode: Option<&str>,
+    ) -> Result<Self, IoError> {
+        match mode.map(str::trim) {
+            Some(value) if value.eq_ignore_ascii_case("metal") => {
+                MetalIoTransport::open(device, shard_paths).map(Self::Metal)
+            }
+            None | Some("") => PreadTransport::open(shard_paths).map(Self::Pread),
+            Some(value)
+                if value.eq_ignore_ascii_case("pread") || value.eq_ignore_ascii_case("auto") =>
+            {
+                PreadTransport::open(shard_paths).map(Self::Pread)
+            }
+            Some(other) => Err(IoError::InvalidConfig(format!(
+                "unsupported {IO_TRANSPORT_ENV} value '{other}' (expected 'metal', 'pread', or 'auto')"
+            ))),
+        }
     }
 
     fn open_with_mode(
@@ -1320,6 +1569,14 @@ impl AnyIoTransport {
             Some(other) => Err(IoError::InvalidConfig(format!(
                 "unsupported {IO_TRANSPORT_ENV} value '{other}' (expected 'metal', 'pread', or 'auto')"
             ))),
+        }
+    }
+    /// Apply fail-open `F_NOCACHE` hints on all underlying shard files when
+    /// running in streamed MoE mode.
+    pub fn set_nocache_hint(&self) {
+        match self {
+            Self::Metal(inner) => inner.set_nocache_hint(),
+            Self::Pread(inner) => inner.set_nocache_hint(),
         }
     }
 }
@@ -1374,6 +1631,10 @@ impl ExpertIoTransport for AnyIoTransport {
             Self::Metal(inner) => inner.name(),
             Self::Pread(inner) => inner.name(),
         }
+    }
+
+    fn set_nocache_hint(&self) {
+        AnyIoTransport::set_nocache_hint(self);
     }
 }
 
@@ -2489,6 +2750,88 @@ mod tests {
             .expect("DMA read on shared MTLIOCommandQueue");
             assert_eq!(&dst.read_bytes()[..256], &shard[off..off + 256]);
         }
+    }
+
+    #[test]
+    #[cfg(feature = "device-tests")]
+    fn pread_transport_async_submission_joins_on_wait_and_drop_and_shared_stream_defaults_pread() {
+        let device = Device::open(&[]).expect("open Metal device");
+        let dir = TempDir::new("pread_async_shared_stream");
+        let shard = deterministic_bytes(0xC0DE_BEEF, 128 * 1024);
+        let shard_path = dir.write_file("shard.bin", &shard);
+
+        // `open_for_shared_stream` defaults to `pread`, honors `metal`, rejects invalid modes.
+        let shared_default = AnyIoTransport::open_for_shared_stream_with_mode(
+            &device,
+            std::slice::from_ref(&shard_path),
+            None,
+        )
+        .expect("shared stream default");
+        assert_eq!(shared_default.name(), "pread");
+        let shared_metal = AnyIoTransport::open_for_shared_stream_with_mode(
+            &device,
+            std::slice::from_ref(&shard_path),
+            Some("metal"),
+        )
+        .expect("shared stream metal override");
+        assert_eq!(shared_metal.name(), "metal");
+        assert!(matches!(
+            AnyIoTransport::open_for_shared_stream_with_mode(
+                &device,
+                std::slice::from_ref(&shard_path),
+                Some("bogus"),
+            ),
+            Err(IoError::InvalidConfig(_))
+        ));
+
+        // 1. Explicit `wait_until_completed` delivers exact bytes and updates counter once.
+        let dst_a = device.buffer_untracked(64 * 1024).expect("alloc dst_a");
+        let sub_a = shared_default
+            .submit_batch(
+                &[IoBatchOp {
+                    span: ShardReadSpan {
+                        shard_index: 0,
+                        file_offset: 16 * 1024,
+                        byte_len: 64 * 1024,
+                        dst_offset: 0,
+                    },
+                    dst: &dst_a,
+                }],
+                None,
+                None,
+            )
+            .expect("submit async pread batch");
+        sub_a
+            .wait_until_completed()
+            .expect("wait async pread batch");
+        // Idempotent second wait must not double-count `total_bytes_read`.
+        sub_a
+            .wait_until_completed()
+            .expect("second wait must be idempotent");
+        assert_eq!(dst_a.read_bytes(), &shard[16 * 1024..80 * 1024]);
+        assert_eq!(shared_default.total_bytes_read(), (64 * 1024) as u64);
+
+        // 2. Dropping an unawaited submission joins all workers before returning.
+        let dst_b = device.buffer_untracked(32 * 1024).expect("alloc dst_b");
+        {
+            let _unawaited = shared_default
+                .submit_batch(
+                    &[IoBatchOp {
+                        span: ShardReadSpan {
+                            shard_index: 0,
+                            file_offset: 80 * 1024,
+                            byte_len: 32 * 1024,
+                            dst_offset: 0,
+                        },
+                        dst: &dst_b,
+                    }],
+                    None,
+                    None,
+                )
+                .expect("submit drop-guarded pread batch");
+        }
+        assert_eq!(dst_b.read_bytes(), &shard[80 * 1024..112 * 1024]);
+        assert_eq!(shared_default.total_bytes_read(), (96 * 1024) as u64);
     }
 
     #[cfg(feature = "device-tests")]

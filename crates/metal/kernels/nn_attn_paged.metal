@@ -234,8 +234,12 @@ kernel void rope_k_paged(device const float* k [[buffer(0)]],
                          device uchar* pool [[buffer(1)]],
                          device const uint* page_table [[buffer(2)]],
                          constant PagedKvWriteParams& p [[buffer(3)]],
+                         device const uint* abort_flag [[buffer(4)]],
                          uint2 group [[threadgroup_position_in_grid]],
                          uint lane [[thread_index_in_simdgroup]]) {
+    if (*abort_flag != 0u) {
+        return;
+    }
     uint t = group.x;
     uint h = group.y;
     if (t >= p.tokens || h >= p.kheads) {
@@ -384,8 +388,12 @@ kernel void cache_write_v_paged_strided(device const float* v [[buffer(0)]],
                                         device uchar* pool [[buffer(1)]],
                                         device const uint* page_table [[buffer(2)]],
                                         constant PagedKvWriteStridedParams& p [[buffer(3)]],
+                                        device const uint* abort_flag [[buffer(4)]],
                                         uint2 group [[threadgroup_position_in_grid]],
                                         uint lane [[thread_index_in_simdgroup]]) {
+    if (*abort_flag != 0u) {
+        return;
+    }
     uint t = group.x;
     uint h = group.y;
     if (t >= p.tokens || h >= p.kheads) {
@@ -2473,14 +2481,15 @@ kernel void attention_prefill_mma_paged(device const float* q [[buffer(0)]],
 
 // Explicit template instantiations for all three KV formats.
 using RopeKPagedFn = void(device const float*, device uchar*, device const uint*,
-                          constant PagedKvWriteParams&, uint2, uint);
+                          constant PagedKvWriteParams&, device const uint*, uint2, uint);
 using MropeKPagedFn = void(device const float*, device const uint*, device const uchar*,
                            device uchar*, device const uint*, constant PagedKvWriteParams&,
                            uint2, uint);
 using CacheWriteVPagedFn = void(device const float*, device uchar*, device const uint*,
                                 constant PagedKvWriteParams&, uint2, uint);
 using CacheWriteVPagedStridedFn = void(device const float*, device uchar*, device const uint*,
-                                       constant PagedKvWriteStridedParams&, uint2, uint);
+                                       constant PagedKvWriteStridedParams&, device const uint*,
+                                       uint2, uint);
 using AttnPagedFn = void(device const float*, device const uchar*, device const uint*,
                          device float*, constant PagedAttnParams&, uint2, uint2);
 using AttnGqaPagedFn = void(device const float*, device const uchar*, device const uint*,
@@ -4978,3 +4987,146 @@ template [[host_name("rope_qgate_kv_paged_batch_int8")]] kernel RopeQgateKvPaged
 template [[host_name("attention_paged_batch_decode_fp32")]] kernel AttnPagedBatchDecodeFn attention_paged_batch_decode<KV_FMT_FP32>;
 template [[host_name("attention_paged_batch_decode_bf16")]] kernel AttnPagedBatchDecodeFn attention_paged_batch_decode<KV_FMT_BF16>;
 template [[host_name("attention_paged_batch_decode_int8")]] kernel AttnPagedBatchDecodeFn attention_paged_batch_decode<KV_FMT_INT8>;
+
+// ---------------------------------------------------------------------------
+// Page-table-aware NoPE Sparse MQA (`head_dim = 256`, `kheads = 1`, top-k DSA)
+// ---------------------------------------------------------------------------
+// Supports decode (`M = 1`), small-batch/verify (`M = 2..=16`), and prefill (`M > 16`)
+// directly over `KvPagePool` (`KV_FMT_BF16` and `KV_FMT_INT8`).
+// Grid: `(qheads, tokens)`, `256` threads (`8` simdgroups, each lane owns `2 x float4 = 8` dims).
+
+struct DsaMqaPagedParams {
+    ulong slot_bytes;
+    uint k_offset;
+    uint v_offset;
+    uint k_scale_offset;
+    uint v_scale_offset;
+    uint page_size;
+    uint qheads;
+    uint tokens;
+    uint q_stride;
+    uint out_stride;
+    uint p0;
+    uint topk;
+    uint use_indices;
+    float scale;
+    uint pad0;
+};
+
+template <uint FMT>
+kernel void dsa_mqa_paged_hd256(device const float* q [[buffer(0)]],
+                                device const uchar* pool [[buffer(1)]],
+                                device const uint* page_table [[buffer(2)]],
+                                device const int* topk_indices [[buffer(3)]],
+                                device const uint* key_counts [[buffer(4)]],
+                                device float* out [[buffer(5)]],
+                                constant DsaMqaPagedParams& p [[buffer(6)]],
+                                uint2 group [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint head = group.x;
+    uint tok = group.y;
+    if (head >= p.qheads || tok >= p.tokens) {
+        return;
+    }
+    uint seq_len = p.p0 + tok + 1u;
+    bool sparse = (p.use_indices != 0u) && (seq_len > p.topk);
+    uint attend_len = sparse ? min(p.topk, key_counts[tok]) : seq_len;
+
+    device const float4* q4 = reinterpret_cast<device const float4*>(
+        q + ulong(tok) * ulong(p.q_stride) + ulong(head) * 256ul);
+    float4 qa = q4[lane];
+    float4 qb = q4[lane + 32u];
+
+    const ulong hbytes = kv_head_bytes<FMT>(256u);
+    float m_val = -INFINITY;
+    float l_val = 0.0f;
+    float4 acc_a = float4(0.0f);
+    float4 acc_b = float4(0.0f);
+
+    for (uint j = sg; j < attend_len; j += 8u) {
+        int raw_pos = sparse ? topk_indices[ulong(tok) * ulong(p.topk) + ulong(j)] : int(j);
+        if (raw_pos < 0) {
+            continue;
+        }
+        uint pos = uint(raw_pos);
+        uint phys = page_table[pos / p.page_size];
+        uint in_page = pos % p.page_size;
+        ulong slot_base = ulong(phys) * p.slot_bytes;
+        ulong row_elem = ulong(in_page) * hbytes;
+        ulong kbyte = slot_base + ulong(p.k_offset) + row_elem;
+        ulong vbyte = slot_base + ulong(p.v_offset) + row_elem;
+        float kscale = kv_load_scale_slot<FMT>(pool, slot_base, p.k_scale_offset, in_page, 1u, 0u);
+        float vscale = kv_load_scale_slot<FMT>(pool, slot_base, p.v_scale_offset, in_page, 1u, 0u);
+
+        float4 ka = kv_load_float4<FMT>(pool, kbyte, kscale, lane);
+        float4 kb = kv_load_float4<FMT>(pool, kbyte, kscale, lane + 32u);
+        float score = simd_sum(dot(qa, ka) + dot(qb, kb)) * p.scale;
+
+        float4 va = kv_load_float4<FMT>(pool, vbyte, vscale, lane);
+        float4 vb = kv_load_float4<FMT>(pool, vbyte, vscale, lane + 32u);
+
+        if (score > m_val) {
+            float factor = (l_val > 0.0f) ? exp(m_val - score) : 0.0f;
+            m_val = score;
+            l_val = fma(l_val, factor, 1.0f);
+            acc_a = fma(acc_a, float4(factor), va);
+            acc_b = fma(acc_b, float4(factor), vb);
+        } else {
+            float w = exp(score - m_val);
+            l_val += w;
+            acc_a = fma(float4(w), va, acc_a);
+            acc_b = fma(float4(w), vb, acc_b);
+        }
+    }
+
+    // Merge 8 simdgroups in TG SRAM (`8.1 KiB`, zero WAR race).
+    threadgroup float4 sm_a[8][32];
+    threadgroup float4 sm_b[8][32];
+    threadgroup float sm_m[8];
+    threadgroup float sm_l[8];
+
+    sm_a[sg][lane] = acc_a;
+    sm_b[sg][lane] = acc_b;
+    if (lane == 0u) {
+        sm_m[sg] = m_val;
+        sm_l[sg] = l_val;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        float gmax = -INFINITY;
+        #pragma unroll
+        for (uint s = 0u; s < 8u; ++s) {
+            if (sm_l[s] > 0.0f) {
+                gmax = max(gmax, sm_m[s]);
+            }
+        }
+        float gden = 0.0f;
+        float4 ga = float4(0.0f);
+        float4 gb = float4(0.0f);
+        #pragma unroll
+        for (uint s = 0u; s < 8u; ++s) {
+            if (sm_l[s] > 0.0f) {
+                float w = exp(sm_m[s] - gmax);
+                gden = fma(sm_l[s], w, gden);
+                ga = fma(sm_a[s][lane], float4(w), ga);
+                gb = fma(sm_b[s][lane], float4(w), gb);
+            }
+        }
+        float inv = (gden > 0.0f) ? (1.0f / gden) : 0.0f;
+        device float4* o4 = reinterpret_cast<device float4*>(
+            out + ulong(tok) * ulong(p.out_stride) + ulong(head) * 256ul);
+        o4[lane] = ga * inv;
+        o4[lane + 32u] = gb * inv;
+    }
+    (void)tid;
+}
+
+using DsaMqaPagedHd256Fn = void(device const float*, device const uchar*, device const uint*,
+                                device const int*, device const uint*, device float*,
+                                constant DsaMqaPagedParams&, uint2, uint, uint, uint);
+
+template [[host_name("dsa_mqa_paged_hd256_bf16")]] kernel DsaMqaPagedHd256Fn dsa_mqa_paged_hd256<KV_FMT_BF16>;
+template [[host_name("dsa_mqa_paged_hd256_int8")]] kernel DsaMqaPagedHd256Fn dsa_mqa_paged_hd256<KV_FMT_INT8>;

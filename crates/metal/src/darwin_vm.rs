@@ -39,6 +39,14 @@ extern "C" {
     fn madvise(addr: *mut c_void, len: usize, advice: std::ffi::c_int) -> std::ffi::c_int;
 }
 
+/// Physical upper bound on anonymous `newBufferWithBytesNoCopy` user-range
+/// mappings (`16,384` OS pages = `256 MiB` at `16 KiB` pages on Apple Silicon,
+/// or `64 MiB` at `4 KiB` pages), strictly half of the `32,768`-page
+/// `IOGeneralMemoryDescriptor` / `IOGPU` single-segment descriptor cliff.
+/// Allocations above this cap use native
+/// `MTLDevice::newBuffer(STORAGE_MODE_SHARED | HAZARD_TRACKING_MODE_UNTRACKED)`.
+pub const MAX_DEMAND_PAGED_NOCOPY_PAGES: usize = 16_384;
+
 const fn fallback_page_size() -> usize {
     if cfg!(target_arch = "aarch64") {
         16_384
@@ -195,5 +203,56 @@ pub(crate) fn allocate_demand_paged_buffer(
     if !include_in_residency {
         device.exclude_residency_buffer(&buffer);
     }
+    Ok((buffer, false, 0))
+}
+
+/// Allocate a GPU-read-only slot-pool buffer (`include_in_residency = false`,
+/// `HAZARD_TRACKING_MODE_UNTRACKED`).
+///
+/// - When `prefer_demand_paged` is `true` (Identity-Slot lazy pools) and
+///   `alloc_bytes` fits inside `MAX_DEMAND_PAGED_NOCOPY_PAGES * os_page_size()`
+///   (`256 MiB` on Apple Silicon), backs the buffer with demand-paged
+///   `MAP_PRIVATE | MAP_ANON` + `newBufferWithBytesNoCopy(STORAGE_MODE_SHARED |
+///   HAZARD_TRACKING_MODE_UNTRACKED)` so untouched slots consume `0 B` of
+///   physical RAM.
+/// - For bounded streamed pools (`prefer_demand_paged == false`) OR any
+///   allocation exceeding `MAX_DEMAND_PAGED_NOCOPY_PAGES * os_page_size()`,
+///   allocates native `MTLDevice::newBuffer(STORAGE_MODE_SHARED |
+///   HAZARD_TRACKING_MODE_UNTRACKED)` (`IOGPUMemory`, eliminating
+///   `IOGeneralMemoryDescriptor` user-range walks on command-buffer commit).
+pub(crate) fn allocate_readonly_slot_buffer(
+    device: &Device,
+    alloc_bytes: usize,
+    prefer_demand_paged: bool,
+) -> Result<(Buffer, bool, usize), GpuError> {
+    #[cfg(target_os = "macos")]
+    if prefer_demand_paged {
+        let page = os_page_size();
+        let max_nocopy_bytes = MAX_DEMAND_PAGED_NOCOPY_PAGES.saturating_mul(page);
+        if alloc_bytes >= page && alloc_bytes <= max_nocopy_bytes {
+            if let Some(aligned_bytes) = alloc_bytes.checked_next_multiple_of(page) {
+                if let Some(ptr) = reserve_anonymous(aligned_bytes) {
+                    match device.buffer_zero_copy_untracked_with_residency(
+                        ptr,
+                        aligned_bytes,
+                        false,
+                        |raw, len| {
+                            unmap_anonymous(raw, len);
+                        },
+                    ) {
+                        Ok(backing) => {
+                            let view = device.buffer_view(&backing, 0, alloc_bytes)?;
+                            return Ok((view, true, page));
+                        }
+                        Err(_) => {
+                            unmap_anonymous(ptr.as_ptr(), aligned_bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = prefer_demand_paged;
+    let buffer = device.buffer_shared_readonly_with_residency(alloc_bytes, false)?;
     Ok((buffer, false, 0))
 }

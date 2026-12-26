@@ -1,0 +1,7 @@
+# Supported GPU families for kernel nn_moe_q3_tensor.
+#
+# Apple10+ Metal 4 `mpp::tensor_ops::matmul2d` affine Q3G64 grouped 512-expert
+# single-matrix MoE kernels (`genie-tensor.metallib`).
+apple10
+apple11
+metal4

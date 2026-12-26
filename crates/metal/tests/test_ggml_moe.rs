@@ -666,6 +666,16 @@ fn eval_activation_f64(gate: f64, up: f64, act: MoeActivationKind) -> f64 {
             let lim = limit as f64;
             silu(gate.min(lim)) * up.clamp(-lim, lim)
         }
+        MoeActivationKind::ClampedSquaredRelu { tanh_clamp_scale } => {
+            let s = tanh_clamp_scale as f64;
+            if gate <= 0.0 {
+                0.0
+            } else {
+                let v = s * (gate / s).tanh();
+                v * v
+            }
+        }
+        MoeActivationKind::Silu => silu(gate),
     }
 }
 

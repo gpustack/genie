@@ -711,6 +711,244 @@ pub fn seconds_marker(seconds: f64) -> String {
     format!("<{seconds:.1} seconds>")
 }
 
+/// Upper bound on 2D axial patch grid coordinates built in one call.
+pub const MAX_AXIAL_PATCHES: u64 = 1_048_576;
+
+/// Upper bound on total tokens in a [`MergedImageTokenLayout`].
+pub const MAX_IMAGE_LAYOUT_TOKENS: u64 = 1_048_576;
+
+/// Default Pixtral `[IMG]` placeholder token ID.
+pub const DEFAULT_PIXTRAL_IMAGE_TOKEN_ID: u32 = 10;
+
+/// Default Pixtral `[IMG_BREAK]` row-separator token ID.
+pub const DEFAULT_PIXTRAL_IMAGE_BREAK_TOKEN_ID: u32 = 12;
+
+/// Default Pixtral `[IMG_END]` terminator token ID.
+pub const DEFAULT_PIXTRAL_IMAGE_END_TOKEN_ID: u32 = 13;
+
+/// Builds row-major 2D axial `(row, col)` patch coordinates for a
+/// `patch_rows × patch_cols` grid (`[0..patch_rows, 0..patch_cols]`), matching
+/// Pixtral 2D RoPE indexing.
+pub fn axial_patch_positions(
+    patch_rows: u32,
+    patch_cols: u32,
+) -> Result<Vec<[u32; 2]>, PositionError> {
+    if patch_rows == 0 {
+        return Err(PositionError::ZeroExtent { span: 0, axis: "h" });
+    }
+    if patch_cols == 0 {
+        return Err(PositionError::ZeroExtent { span: 0, axis: "w" });
+    }
+    let total = u64::from(patch_rows)
+        .checked_mul(u64::from(patch_cols))
+        .ok_or(PositionError::Overflow {
+            quantity: "patch_rows * patch_cols",
+        })?;
+    if total > MAX_AXIAL_PATCHES {
+        return Err(PositionError::TooManySpans {
+            limit: MAX_AXIAL_PATCHES,
+            demand: total,
+        });
+    }
+    let cap = usize::try_from(total).map_err(|_| PositionError::Overflow {
+        quantity: "patch_rows * patch_cols",
+    })?;
+    let mut coords = Vec::with_capacity(cap);
+    for row in 0..patch_rows {
+        for col in 0..patch_cols {
+            coords.push([row, col]);
+        }
+    }
+    Ok(coords)
+}
+
+/// Checkpoint token IDs used to materialize a merged 2D image token sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageTokenIds {
+    /// Image patch placeholder token ID (`[IMG]`).
+    pub image: u32,
+    /// Merged-row separator token ID (`[IMG_BREAK]`).
+    pub image_break: u32,
+    /// Image sequence terminator token ID (`[IMG_END]`).
+    pub image_end: u32,
+}
+
+impl ImageTokenIds {
+    /// Constructs explicit token IDs for merged image layout emission.
+    pub const fn new(image: u32, image_break: u32, image_end: u32) -> Self {
+        Self {
+            image,
+            image_break,
+            image_end,
+        }
+    }
+
+    /// Returns Pixtral's default multimodal delimiter IDs (`10`, `12`, `13`).
+    pub const fn pixtral_default() -> Self {
+        Self {
+            image: DEFAULT_PIXTRAL_IMAGE_TOKEN_ID,
+            image_break: DEFAULT_PIXTRAL_IMAGE_BREAK_TOKEN_ID,
+            image_end: DEFAULT_PIXTRAL_IMAGE_END_TOKEN_ID,
+        }
+    }
+}
+
+/// Semantic token role in a row-delimited merged 2D image layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageLayoutToken {
+    /// Merged visual patch token (`[IMG]`).
+    Image,
+    /// End-of-row separator for rows `0..(merged_rows - 1)` (`[IMG_BREAK]`).
+    ImageBreak,
+    /// End-of-image terminator after the final row (`[IMG_END]`).
+    ImageEnd,
+}
+
+/// Exact merged token layout for a 2D `merged_rows × merged_cols` visual grid.
+///
+/// Each of the `merged_rows` rows emits `merged_cols` [`ImageLayoutToken::Image`]
+/// tokens followed by [`ImageLayoutToken::ImageBreak`] on non-final rows and
+/// [`ImageLayoutToken::ImageEnd`] after the final row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MergedImageTokenLayout {
+    merged_rows: u32,
+    merged_cols: u32,
+}
+
+impl MergedImageTokenLayout {
+    /// Plans a merged token layout directly from `(merged_rows, merged_cols)`.
+    pub fn from_merged_grid(merged_rows: u32, merged_cols: u32) -> Result<Self, PositionError> {
+        if merged_rows == 0 {
+            return Err(PositionError::ZeroExtent { span: 0, axis: "h" });
+        }
+        if merged_cols == 0 {
+            return Err(PositionError::ZeroExtent { span: 0, axis: "w" });
+        }
+        let cols_plus_sep =
+            u64::from(merged_cols)
+                .checked_add(1)
+                .ok_or(PositionError::Overflow {
+                    quantity: "merged_cols + 1",
+                })?;
+        let total =
+            u64::from(merged_rows)
+                .checked_mul(cols_plus_sep)
+                .ok_or(PositionError::Overflow {
+                    quantity: "merged image token layout",
+                })?;
+        if total > MAX_IMAGE_LAYOUT_TOKENS {
+            return Err(PositionError::TooManyMergedTokens {
+                limit: MAX_IMAGE_LAYOUT_TOKENS,
+                demand: total,
+            });
+        }
+        let _ = usize::try_from(total).map_err(|_| PositionError::Overflow {
+            quantity: "merged image token layout",
+        })?;
+        Ok(Self {
+            merged_rows,
+            merged_cols,
+        })
+    }
+
+    /// Plans a merged token layout from a pre-merge `(patch_rows, patch_cols)`
+    /// grid and `merge_size`.
+    pub fn from_patch_grid(
+        patch_rows: u32,
+        patch_cols: u32,
+        merge_size: u32,
+    ) -> Result<Self, PositionError> {
+        if merge_size == 0 {
+            return Err(PositionError::ZeroMergeSize);
+        }
+        if patch_rows == 0 {
+            return Err(PositionError::ZeroExtent { span: 0, axis: "h" });
+        }
+        if patch_cols == 0 {
+            return Err(PositionError::ZeroExtent { span: 0, axis: "w" });
+        }
+        if !patch_rows.is_multiple_of(merge_size) {
+            return Err(PositionError::GridNotDivisible {
+                span: 0,
+                axis: "h",
+                grid: patch_rows,
+                merge: merge_size,
+            });
+        }
+        if !patch_cols.is_multiple_of(merge_size) {
+            return Err(PositionError::GridNotDivisible {
+                span: 0,
+                axis: "w",
+                grid: patch_cols,
+                merge: merge_size,
+            });
+        }
+        Self::from_merged_grid(patch_rows / merge_size, patch_cols / merge_size)
+    }
+
+    /// Plans a merged token layout from a [`crate::VisualPlan`].
+    pub fn from_visual_plan(plan: &crate::VisualPlan) -> Result<Self, PositionError> {
+        let grid = plan.grid();
+        Self::from_patch_grid(grid.h, grid.w, plan.geometry().spatial_merge_size())
+    }
+
+    /// Number of merged token rows (`H_merged`).
+    pub const fn merged_rows(&self) -> u32 {
+        self.merged_rows
+    }
+
+    /// Number of merged token columns (`W_merged`).
+    pub const fn merged_cols(&self) -> u32 {
+        self.merged_cols
+    }
+
+    /// Number of `[IMG]` tokens (`H_merged * W_merged`).
+    pub const fn image_token_count(&self) -> u64 {
+        (self.merged_rows as u64) * (self.merged_cols as u64)
+    }
+
+    /// Number of `[IMG_BREAK]` tokens (`H_merged - 1`).
+    pub const fn break_token_count(&self) -> u64 {
+        (self.merged_rows - 1) as u64
+    }
+
+    /// Number of `[IMG_END]` tokens (`1`).
+    pub const fn end_token_count(&self) -> u64 {
+        1
+    }
+
+    /// Total sequence length (`H_merged * W_merged + (H_merged - 1) + 1`).
+    pub const fn total_tokens(&self) -> u64 {
+        (self.merged_rows as u64) * ((self.merged_cols as u64) + 1)
+    }
+
+    /// Materializes the semantic token layout sequence.
+    pub fn tokens(&self) -> Vec<ImageLayoutToken> {
+        self.emit_layout(
+            ImageLayoutToken::Image,
+            ImageLayoutToken::ImageBreak,
+            ImageLayoutToken::ImageEnd,
+        )
+    }
+
+    /// Materializes the concrete token ID sequence using `ids`.
+    pub fn token_ids(&self, ids: ImageTokenIds) -> Vec<u32> {
+        self.emit_layout(ids.image, ids.image_break, ids.image_end)
+    }
+
+    fn emit_layout<T: Copy>(&self, image: T, row_break: T, end: T) -> Vec<T> {
+        let total = self.total_tokens() as usize;
+        let rows = self.merged_rows as usize;
+        let cols = self.merged_cols as usize;
+        let mut out = Vec::with_capacity(total);
+        for row in 0..rows {
+            out.extend(std::iter::repeat_n(image, cols));
+            out.push(if row + 1 < rows { row_break } else { end });
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1500,5 +1738,96 @@ mod tests {
             }
         );
         assert!(err.to_string().contains("limit 16384"));
+    }
+
+    #[test]
+    fn axial_patch_positions_emit_row_major_coordinates_and_reject_invalid_extents() {
+        let coords = axial_patch_positions(2, 3).expect("2x3 grid");
+        assert_eq!(coords, vec![[0, 0], [0, 1], [0, 2], [1, 0], [1, 1], [1, 2]]);
+
+        assert_eq!(
+            axial_patch_positions(0, 3),
+            Err(PositionError::ZeroExtent { span: 0, axis: "h" })
+        );
+        assert_eq!(
+            axial_patch_positions(2, 0),
+            Err(PositionError::ZeroExtent { span: 0, axis: "w" })
+        );
+        assert!(matches!(
+            axial_patch_positions(u32::MAX, 2),
+            Err(PositionError::Overflow { .. } | PositionError::TooManySpans { .. })
+        ));
+    }
+
+    #[test]
+    fn merged_image_token_layout_plans_img_break_and_end_tokens() {
+        let ids = ImageTokenIds::pixtral_default();
+        assert_eq!(ids.image, DEFAULT_PIXTRAL_IMAGE_TOKEN_ID);
+        assert_eq!(ids.image_break, DEFAULT_PIXTRAL_IMAGE_BREAK_TOKEN_ID);
+        assert_eq!(ids.image_end, DEFAULT_PIXTRAL_IMAGE_END_TOKEN_ID);
+        assert_eq!((ids.image, ids.image_break, ids.image_end), (10, 12, 13));
+
+        // 3x4 merged grid -> 12 [IMG], 2 [IMG_BREAK], 1 [IMG_END] = 15 tokens.
+        let layout = MergedImageTokenLayout::from_merged_grid(3, 4).expect("3x4 layout");
+        assert_eq!(layout.merged_rows(), 3);
+        assert_eq!(layout.merged_cols(), 4);
+        assert_eq!(layout.image_token_count(), 12);
+        assert_eq!(layout.break_token_count(), 2);
+        assert_eq!(layout.end_token_count(), 1);
+        assert_eq!(layout.total_tokens(), 15);
+        assert_eq!(
+            layout.tokens(),
+            vec![
+                ImageLayoutToken::Image,
+                ImageLayoutToken::Image,
+                ImageLayoutToken::Image,
+                ImageLayoutToken::Image,
+                ImageLayoutToken::ImageBreak,
+                ImageLayoutToken::Image,
+                ImageLayoutToken::Image,
+                ImageLayoutToken::Image,
+                ImageLayoutToken::Image,
+                ImageLayoutToken::ImageBreak,
+                ImageLayoutToken::Image,
+                ImageLayoutToken::Image,
+                ImageLayoutToken::Image,
+                ImageLayoutToken::Image,
+                ImageLayoutToken::ImageEnd,
+            ]
+        );
+        assert_eq!(
+            layout.token_ids(ids),
+            vec![10, 10, 10, 10, 12, 10, 10, 10, 10, 12, 10, 10, 10, 10, 13]
+        );
+
+        // Single merged row (1x1) has 0 [IMG_BREAK] and 1 [IMG_END].
+        let single = MergedImageTokenLayout::from_merged_grid(1, 1).expect("1x1 layout");
+        assert_eq!(single.image_token_count(), 1);
+        assert_eq!(single.break_token_count(), 0);
+        assert_eq!(single.end_token_count(), 1);
+        assert_eq!(single.total_tokens(), 2);
+        assert_eq!(single.token_ids(ids), vec![10, 13]);
+
+        // Deriving from patch grid divides by merge_size and rejects misaligned grids.
+        let from_patches =
+            MergedImageTokenLayout::from_patch_grid(6, 8, 2).expect("6x8 patches / 2");
+        assert_eq!(from_patches, layout);
+        assert_eq!(
+            MergedImageTokenLayout::from_patch_grid(5, 8, 2),
+            Err(PositionError::GridNotDivisible {
+                span: 0,
+                axis: "h",
+                grid: 5,
+                merge: 2,
+            })
+        );
+        assert_eq!(
+            MergedImageTokenLayout::from_patch_grid(6, 8, 0),
+            Err(PositionError::ZeroMergeSize)
+        );
+        assert_eq!(
+            MergedImageTokenLayout::from_merged_grid(0, 4),
+            Err(PositionError::ZeroExtent { span: 0, axis: "h" })
+        );
     }
 }

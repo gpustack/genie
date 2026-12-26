@@ -465,11 +465,19 @@ pub fn detect_weight_format(directory: &Path) -> String {
                 })
                 .and_then(serde_json::Value::as_object)
             {
+                let mode = q.get("mode").and_then(serde_json::Value::as_str);
                 let bits = q.get("bits").and_then(serde_json::Value::as_u64);
                 let group = q.get("group_size").and_then(serde_json::Value::as_u64);
                 let has_dynamic = q
                     .keys()
                     .any(|k| !matches!(k.as_str(), "bits" | "group_size" | "mode"));
+                if mode == Some("mxfp4") {
+                    return if has_dynamic {
+                        "mxfp4-dynamic".to_string()
+                    } else {
+                        "mxfp4".to_string()
+                    };
+                }
                 if let (Some(b), Some(g)) = (bits, group) {
                     return if has_dynamic {
                         format!("q{b}g{g}-dynamic")

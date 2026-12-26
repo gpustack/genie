@@ -241,9 +241,27 @@ pub const fn affine_g64_weight_bytes(
     out_features * groups * group_bytes
 }
 
+/// Compute exact OCP MXFP4 weight bytes (`packed + UE8M0 scales`, 17 B per 32-element group).
+pub const fn mxfp4_weight_bytes(out_features: usize, in_features: usize) -> usize {
+    let groups = in_features / 32;
+    out_features * groups * 17
+}
+
+/// Compute exact weight bytes for `format` at `(out_features, in_features)`.
+pub const fn linear_weight_bytes(
+    format: WeightFormat,
+    out_features: usize,
+    in_features: usize,
+) -> usize {
+    match format {
+        WeightFormat::Mxfp4 => mxfp4_weight_bytes(out_features, in_features),
+        _ => affine_g64_weight_bytes(format_bits(format), out_features, in_features),
+    }
+}
+
 const fn format_bits(format: WeightFormat) -> usize {
     match format {
-        WeightFormat::Q4G64 | WeightFormat::Fwht32Q4G64 => 4,
+        WeightFormat::Q4G64 | WeightFormat::Fwht32Q4G64 | WeightFormat::Mxfp4 => 4,
         WeightFormat::Q5G64 => 5,
         WeightFormat::Q6G64 => 6,
         WeightFormat::Q8G64 => 8,
@@ -340,8 +358,7 @@ pub fn derive_linear_roof_and_floor(
     b_meas_gb_s: f64,
     t_meas_tflops: f64,
 ) -> (f64, f64) {
-    let bits = format_bits(format);
-    let weight_bytes = affine_g64_weight_bytes(bits, out_features, in_features);
+    let weight_bytes = linear_weight_bytes(format, out_features, in_features);
     let w_bytes_per_elem = weight_bytes as f64 / (out_features * in_features) as f64;
     let compute_ceiling_gb_s = (t_meas_tflops * 1000.0) * w_bytes_per_elem / (2.0 * rows as f64);
     let roof_gb_s = b_meas_gb_s.min(compute_ceiling_gb_s);

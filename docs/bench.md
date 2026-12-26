@@ -35,6 +35,7 @@ Following the benchmark integrity principles documented in Ahmad Osman's [*How t
   - **`genie` (default / `--profile genie`), `omlx`, `mlx-lm`, `mlx-vlm`, and `mlx-dspark`** follow standard vLLM/SGLang semantics — suppressing stop-token termination while leaving EOS token logits unmasked.
   - **`splash` (`SamplingPolicy::excludesStopTokens`) and `llama.cpp` (`logit_bias = -INFINITY` on EOG)** mask all EOS/EOG token logits to `-inf` whenever `ignore_eos = true`. Under speculative decoding on long AgentX turns (`1,000–4,000` output tokens), masking EOS prevents post-EOS speculative divergence and yields materially higher accepted tokens per round.
   - **`kapitsa` (`v0.2.45`, `c3e5420f`)** parses `ignore_eos` in its HTTP handler (`src/api/chat_completions.cpp`), but its native Metal engine (`src/engine/engine.cpp`) leaves `ignore_eos` unimplemented (`src/engine/chat.h`: Splash backend only). Native `kapitsa` AgentX runs therefore terminate early on EOS (`finish_reason: "stop"`), flagged with `‡`.
+  - **`inferrax` (`73e86594`)** hardcodes `ignore_eos: false` in its scheduler (`src/scheduler.rs:469`) and does not parse `ignore_eos` from HTTP requests. `inferrax` AgentX runs therefore terminate early on EOS (`4/15` = `26.7%` baseline / `5/15` = `33.3%` MTP, including `-86.6%` / `-87.8%` on the `4,044`-token Turn 17), flagged with `‡`.
   - To keep comparisons transparent and aligned, `genie` keeps EOS logit masking **off by default** and exposes opt-in `--mask-eos-on-ignore-eos` (enabled only in `tools/bench` `--profile splash` AgentX runs as `genie+dflash2 (splash config)` / `genie (splash config)`, applied coherently across target sampling, draft selection, and suffix lookup). All 8K/16K Standard Text suites (`prefill`, `decode`, `cached`, `concurrent`, `multiturn`, `vision`) send `"temperature": 0.0` (greedy argmax) with `ignore_eos = false`.
 
 ## Engine Factory Defaults & Alignment Matrix
@@ -53,6 +54,7 @@ Every benchmarked engine ships with different out-of-the-box precision, caching,
 | **`llama.cpp`** | GGUF (`UD-Q4_K_M`, etc.) | `f16` KV (`-ctk f16 -ctv f16`); `f32` GDN | GGML Metal (`f16`/`bf16`, `-fa auto`) | `--mmproj` (`BF16`, GPU offload on) | `-1` (`auto`), continuous batching **on** | **On** (`--cache-prompt`, `-cram 8192` MiB, `-sps 0.10`) | Off by default (`-md <gguf> --spec-type draft-dflash2`, `--spec-draft-n-max` default `3`) | Unused (pure GPU) |
 | **`dllm.cpp`** | GGUF (`Q4_0`, etc., `clover_moe` only) | `f16` KV; `f32` GDN | GGML Metal (`f16`/`bf16`, `-fa auto`) | Unsupported | `1` (`--spec-type self -np 1`) | **On** (`llama-server` cache; disabled via `-cram 0 -sps 0 --no-context-shift`) | Native self-speculative (`--spec-type self`, `width=16`, `entropy`, `e=6`, `coreset_top_p=0.9`, `penalties=on`) | Unused (pure GPU) |
 | **`strata`** | Proprietary `.strt` (`SQv2-20` default; `M5 EXACT` / `M5 FAST` presets) | `fp16` KV default (`fp8` KV under `M5 FAST`) | `bf16` default (`int8` + `Q8/SF4` lossy under `M5 FAST`) | Native (`.strt` ViT) | Continuous batching **on** | No cross-request radix prefix cache | Off by default; bundled DFlash2 under `M5 FAST` (`15.0%` greedy match — lossy) | Unused (pure GPU) |
+| **`inferrax`** | MLX (`native` / `mxfp4` / `Q8` / `BF16` trunk; GPU `Q8`/`BF16` trunk checkpoints vs `4bit-dynamic` `Q6` trunk) | `fp16` KV (`--kv-cache fp16\|fp32`); `fp32` live GDN state | `auto` | Unsupported | `8` (`--cc 8`, up to `64`, continuous batching) | **On** (`4` slots; `--prefix-cache-entries 0` disables) | Toggleable: native MoE-MTP (`--lookahead 3` on `nemochonk-nano-95b`) or `--draft <dir>` DFlash2 (`--lookahead 0` disables) | Unused (pure Metal GPU) |
 
 ### Comparison Labeling Convention
 
@@ -89,7 +91,8 @@ $BENCH_HOME/
 │   ├── omlx/                       # Cloned/pulled latest source + isolated venv + custom Metal kernels
 │   ├── uzu/                        # Cloned/pulled latest source + cargo release build
 │   ├── splash/                     # Cloned/pulled latest source + make build
-│   └── strata/                     # Cloned/pulled latest source + strata-inkling CMake build + venv
+│   ├── strata/                     # Cloned/pulled latest source + strata-inkling CMake build + venv
+│   └── inferrax/                   # Cloned/pulled source (`erfanzar/inferrax`) + cargo release build (or `--engine-bin` / `INFERRAX_BIN`)
 └── results/<timestamp>-<models>/
     ├── summary.md                  # Per-model tables + Cross-Model DFlash2 Summary
     ├── results.json                # Raw samples, dflash2_comparisons, engine SHAs, host info
@@ -116,11 +119,11 @@ python3 tools/bench/run.py \
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--home <dir>` | `$BENCH_HOME` or `~/.cache/genie-bench` | Unified cache root for models, drafters, engines, and results |
-| `--model <key>` | `qwen3.8-27b` | Single catalog model (`deepseek-v4.1-flash-iq1m`, `deepseek-v4.1-flash-iq2xxs`, `muse-glimmer-1.5-30b`, `clover-35b-a3b`, `swift-qwen4-35b-a3b`, `cyber-frost-35b`, `qwen4-35b-a3b`, `hy4-flash`, `minicpm5-15b-a2.5b`, `qwen3.8-27b`, `inkling-2-mini`, `qwen3.5-9b`, `qwen3.5-27b`, `qwen3.6-35b-a3b`, `clef-flash`, `clef-2`, `cohere-transcribe-2.0-nano`, `cohere-transcribe-2.0`) |
+| `--model <key>` | `qwen3.8-27b` | Single catalog model (`nemochonk-nano-95b`, `deepseek-v4.1-flash-iq1m`, `deepseek-v4.1-flash-iq2xxs`, `muse-glimmer-1.5-30b`, `clover-35b-a3b`, `swift-qwen4-35b-a3b`, `cyber-frost-35b`, `qwen4-35b-a3b`, `hy4-flash`, `minicpm5-15b-a2.5b`, `qwen3.8-27b`, `inkling-2-mini`, `qwen3.5-9b`, `qwen3.5-27b`, `qwen3.6-35b-a3b`, `clef-flash`, `clef-2`, `cohere-transcribe-2.0-nano`, `cohere-transcribe-2.0`) |
 | `--models <list>` | none (uses `--model`) | Comma-separated catalog models for multi-model runs (overrides `--model`) |
-| `--engines <list>` | `genie,dllm.cpp,llama.cpp,mlx-lm,mlx-vlm,mlx-dspark,uzu,splash,strata,omlx,kapitsa` | Comma-separated engines to benchmark |
-| `--speculative-mode <mode>` | `both` | `off` (baseline where toggleable), `on` (`+dflash2` / `+self-spec` arms only), or `both` |
-| `--suites <list>` | `prefill,decode,cached,concurrent,multiturn` | Comma-separated workload suites (`prefill`, `decode`, `cached`, `concurrent`, `multiturn`, `vision`, `vision_concurrent`, `agentx`, generative & multimodal dataset eval suites `seceval`, `humaneval`, `livecodebench`, `mmmu-pro`, `math500`, `aime2024`, `gpqa-diamond`, `zebralogic`, SystemOne decision suites `workflow-evals`, `typed-decisions`, `safeagents-judge`, `systemone`, and ASR suites `asr-samples`, `open-asr`, `fleurs`, `asr-silence`, `asr-perf`) |
+| `--engines <list>` | `genie,dllm.cpp,llama.cpp,mlx-lm,mlx-vlm,mlx-dspark,uzu,splash,strata,omlx,kapitsa,inferrax` | Comma-separated engines to benchmark |
+| `--speculative-mode <mode>` | `both` | `off` (baseline where toggleable), `on` (`+dflash2` / `+mtp` / `+self-spec` arms only), or `both` |
+| `--suites <list>` | `prefill,decode,cached,concurrent,multiturn` | Comma-separated workload suites (`prefill`, `decode`, `cached`, `concurrent`, `multiturn`, `vision`, `vision_concurrent`, `agentx`, `ppl`, generative & multimodal dataset eval suites `seceval`, `humaneval`, `livecodebench`, `mmmu-pro`, `math500`, `aime2024`, `gpqa-diamond`, `zebralogic`, SystemOne decision suites `workflow-evals`, `typed-decisions`, `safeagents-judge`, `systemone`, and ASR suites `asr-samples`, `open-asr`, `fleurs`, `asr-silence`, `asr-perf`) |
 | `--agentx` | off | Opt-in InferenceX AgentX long-horizon coding replay (`semianalysis_cc_traces_weka_062126`; defaults `--context` to `131072`) |
 | `--agentx-duration <secs>` | `900` | AgentX profiling duration in seconds (`< 900` adds `--unsafe-override` for quick local probes) |
 | `--agentx-concurrency <n>` | `2` | AgentX concurrent trajectory lanes |
@@ -149,6 +152,11 @@ python3 tools/bench/run.py \
 | `--genie-mask-eos-on-ignore-eos` | off (auto-enabled on `--profile splash` AgentX) | Forward `--mask-eos-on-ignore-eos` to `genie serve` (masks EOS logits to `-inf` coherently across target sampling, draft selection, and suffix lookup when `ignore_eos = true`, matching Splash `excludesStopTokens`) |
 | `--genie-prefix-cache-cold` | off | Enable Genie's scoped SSD cold prefix-cache tier inside an isolated per-run directory under `logs/` |
 | `--genie-prefix-cache-disk-quota <size>` | `8g` | Cold-tier SSD quota forwarded to `genie serve` when `--genie-prefix-cache-cold` is set |
+| `--genie-spec-method <method>` | `dflash2` | Speculative method for Genie's speculative arm: `dflash2` (default) or `mtp` (built-in native MoE-MTP auto-discovery without downloading external DFlash2) |
+| `--inferrax-quant <quant>` | none (engine default `native`) | Optional `--quant` forwarded to `inferrax serve` (`native`, `nvfp4`, `mxfp4`, `int4-row`, `int8-row`, `mxfp8`, `nvfp8`, `int4`, `int8`, `fp16`, `bf16`) |
+| `--inferrax-kv-cache <fmt>` | none (engine default `fp16`) | Optional `--kv-cache` forwarded to `inferrax serve` (`fp16` or `fp32`) |
+| `--inferrax-expert-cache-mib <mib>` | none (SLRU auto) | Optional `--expert-cache-mib` SLRU routed-expert cache budget forwarded to `inferrax serve` |
+| `--inferrax-lookahead <n>` | none (`3` on MTP `+`, `0` baseline) | Optional `--lookahead` depth (`0..15`) forwarded to `inferrax serve` |
 | `--splash-aligned` | off | Pass aligned precision/verification flags (`--kv-format bf16 --activations bf16 --verify-rows all`, plus `--state-format fp32 --cached-states exact` on hybrid models) to `splash serve` |
 | `--splash-disable-ane` | off | Pass `--disable-ane` to `splash serve` for GPU-only prefill comparisons (combine with `--splash-aligned` for `splash+dflash2 (genie config)`) |
 | `--splash-ssd-cache-quota <size>` | `8G` | Persistent SSD cache quota forwarded to `splash serve` when prefix caching is enabled |
@@ -171,7 +179,7 @@ python3 tools/bench/run.py \
 | `--eval-drain-timeout <secs>` | `120` | Seconds to drain in-flight eval requests after `--eval-duration` expires before cancelling stragglers |
 | `--eval-max-items <n>` | none | Optional cap on deterministically shuffled items per dataset eval suite |
 | `--eval-concurrency <n>` | `4` | Concurrent in-flight requests during dataset eval suites |
-| `--eval-reasoning-effort <lvl>` | none | Reasoning effort (`off`/`none`/`low`/`medium`/`high`/`xhigh`; `high`/`xhigh` auto-raise context and `max_tokens` to `32768`) |
+| `--eval-reasoning-effort <lvl>` | none | Reasoning effort (`off`/`none`/`low`/`medium`/`high`/`xhigh`/`max`; `high`/`xhigh`/`max` auto-raise context and `max_tokens` to `32768`) |
 | `--eval-temperature <f>` / `--eval-top-p` / `--eval-top-k` | `0.0` / none / none | Sampling controls for dataset eval suites |
 | `--eval-seed <n>` | `42` | Deterministic seed for dataset shuffling and sampling |
 | `--eval-max-tokens <n>` | auto (`32768` under `high`/`xhigh`) | Max output tokens per eval request |
@@ -179,7 +187,7 @@ python3 tools/bench/run.py \
 | `--systemone-image-counts <list>` | auto (`(16, --max-images)` when `--max-images > 16`) | Comma-separated positive image counts for SystemOne multi-image throughput checks (e.g., `16,32`) |
 | `--systemone-image-size <WxH>` | `256x256` | Synthetic PNG dimensions (`width >= 32`, `height >= 32`) for SystemOne multi-image throughput checks |
 | `--eval-dataset-dir <dir>` | none (`None`) | Optional local directory of dataset files for offline runs (automatically caches verified datasets under `$BENCH_HOME/datasets/<suite>/`) |
-| `--mlx-variant <variant>` | none (`4bit-dynamic` for Clover) | Optional MLX dynamic checkpoint variant (`4bit-dynamic`, `5bit-dynamic`, `8bit-dynamic` for models with dynamic variants such as `swift-qwen4-35b-a3b`, `muse-glimmer-1.5-30b`, `clover-35b-a3b`, `clef-2`, and `cohere-transcribe-2.0*`) |
+| `--mlx-variant <variant>` | none (`4bit-dynamic` for Clover) | Optional MLX dynamic checkpoint variant (`4bit-dynamic`, `5bit-dynamic`, `8bit-dynamic`, `oq4e-mtp` for models with dynamic variants such as `nemochonk-nano-95b`, `swift-qwen4-35b-a3b`, `muse-glimmer-1.5-30b`, `clover-35b-a3b`, `clef-2`, and `cohere-transcribe-2.0*`) |
 | `--clover-acceptance <mode>` | none (engine default `entropy`) | Clover self-speculative acceptance policy override (`entropy` or `exact`; forwards `GENIE_CLOVER_ACCEPTANCE`) |
 | `--clover-verify-experts <n>` | none (`8` on Genie, `6` on `dllm.cpp`) | Clover self-speculative verifier routed experts count (`6` or `8`; forwards `GENIE_CLOVER_VERIFY_EXPERTS`) |
 | `--clover-penalties <on\|off>` | none (`on` for self-spec, `off` for AR) | Clover response-only penalty mode (`on` or `off`; forwards `GENIE_CLOVER_PENALTIES`) |
@@ -205,6 +213,7 @@ To keep cross-engine comparisons fair, `tools/bench/` shares identical upstream 
 
 | Model | Shared MLX 4-bit (`genie`, `splash`, `omlx`, `mlx-lm`, `mlx-dspark`) | Shared DFlash2 Drafter | Native Alternative Formats |
 | --- | --- | --- | --- |
+| **NemoChonk-Nano-95B-A7B-Preview** | [`gpustack/NemoChonk-Nano-95B-A7B-Preview-MLX-4bit-dynamic`](https://huggingface.co/gpustack/NemoChonk-Nano-95B-A7B-Preview-MLX-4bit-dynamic) (`5bit-dynamic` / `8bit-dynamic` / [`oQ4e-mtp`](https://huggingface.co/mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp) via `--mlx-variant`, and [`oQ3e-mtp`](https://huggingface.co/mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ3e-mtp) shared by `genie` & `inferrax` on 64 GiB hosts) | [`TensorFold/NemoChonk-Nano-95B-A7B-DFlash2`](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2) (`BF16`) or native 3-token MoE-MTP | `inferrax` runs GPU `Q8`/`BF16` trunk checkpoints (`oQ3e-mtp` / `oQ4e-mtp` / `5bit-dynamic` / `8bit-dynamic`), whereas `genie` supports all presets including `4bit-dynamic` (`Q6G64` trunk + `Q8G64` boundary + lossless `MXFP4` experts) |
 | **DeepSeek-V4.1-Flash-1214** | — *(GGUF-only `deepseek41`)* | — | [`ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) (`IQ1_M/*.gguf` primary 5 shards or `IQ2_XXS/*.gguf` secondary 5 shards + root `DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf`, shared by `genie` `--ple` and `llama.cpp` `--ple --lazy-mode auto`) |
 | **Muse-Glimmer-1.5-30B** | [`gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic`](https://huggingface.co/gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic) (`5bit-dynamic` / `8bit-dynamic` via `--mlx-variant`, bundled `speculator/`) | [`meta-models/Muse-Glimmer-1.5-30B-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant) (`BF16`) | `splash` factory reference: `meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K` (`+mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`) |
 | **Clover-35B-A3B-Preview** | [`gpustack/Clover-35B-A3B-Preview-MLX-4bit-dynamic`](https://huggingface.co/gpustack/Clover-35B-A3B-Preview-MLX-4bit-dynamic) (`5bit-dynamic` / `8bit-dynamic` via `--mlx-variant`) | — *(native self-speculative)* | `dllm.cpp`: [`Diffuspace/Clover-35B-A3B-Preview-GGUF`](https://huggingface.co/Diffuspace/Clover-35B-A3B-Preview-GGUF) (`Clover-35B-A3B-Preview-Q4_0.gguf`) |
@@ -230,6 +239,7 @@ To keep cross-engine comparisons fair, `tools/bench/` shares identical upstream 
 | `uzu` | `eaf044ebd8bb` | Mirai 4-bit `fwht32` (`13.5 GiB`, text-only) | `BF16` KV / `FP32` GDN | Bundled 4-bit Hadamard + Weaver (`16`-node M5 / `8`-node M2U) | Omitted from `conc = 8` (single `Mutex<ChatSession>` serializes HTTP); no `image_url` VLM; no `inkling2_loop` |
 | `splash` | `63603d4664ba` (`v1.7.7` @ `26e237f` for `Qwen4-35B-A3B` AgentX; `v1.7.6` @ `847c53d8` for Standard Text) | MLX `Q4G64` (shared with `genie` on `Qwen4-35B-A3B`, `Qwen3.8-27B`, and `Inkling-2-Mini`) | Default `INT8` KV / `INT8` cached (`BF16` KV / `exact` cached / `BF16` act under `splash+dflash2 (genie config)`) | Shared `DFlash2-BF16` (always-on, `--verify-rows auto`) | Always-on DFlash2 (no baseline arm); benchmarked on Apple M5 Max (`apple10` / Metal 4) |
 | `strata` | `8db8753d5585` | Proprietary `.strt` (`Inkling-2-Mini` only: `SQv2-20` / `M5 EXACT` / `M5 FAST`) | `FP16` KV default (`FP8` KV under `M5 FAST`) | Bundled DFlash2 under `M5 FAST` (`INT8 + FP8 KV + Q8/SF4`, lossy `15.0%` greedy match) | `Inkling-2-Mini` only (proprietary `.strt` format); no `Qwen3.8-27B`; no cross-request radix prefix cache |
+| `inferrax` | `73e86594` (for `NemoChonk-Nano-95B-A7B-Preview`) | MLX `oQ3e-mtp` (`46.6 GiB`, `Q3G64` experts + `Q8` trunk + `MXFP4` MTP) | `FP16` KV / `FP32` GDP | Native MoE-MTP (`--lookahead 3`; `--lookahead 0` baseline) | Benchmarked on `NemoChonk-Nano-95B-A7B-Preview` (`64 GiB` M5 Max); no `Q6` trunk (`4bit-dynamic`) or `image_url` VLM |
 
 #### Reproduce All Suites (Prepare Models, Build Engines & Run)
 
@@ -276,7 +286,22 @@ For GGUF-only models (`mlx_repo == ""`, such as `deepseek-v4.1-flash-iq1m` and `
 
 ![Don't Lie with tok/s — AgentX Long-Horizon Coding Replay](./assets/diagrams/bench-agentx.svg)
 
-Raw single-request decode `tok/s` can look impressive while hiding concurrency serialization, prefix-cache evictions, or minute-long TTFT stalls. Measured on Apple M5 Max (`64 GiB` UMA) with `agentx-harness` replaying `semianalysis_cc_traces_weka_062126` (`--agentx-concurrency 2 --context 131072`, `--align-concurrency --concurrency 2`, `--prefix-cache on`, stochastic coding sampling `temperature = 0.6`, `top_p = 0.95`, `top_k = 20`, `seed = 42`), ordered newest model first. `Qwen4-35B-A3B` and `MiniCPM5-15B-A2.5B` run the full `900s` steady-state submission floor; `Muse-Glimmer-1.5-30B`, `Inkling-2-Mini`, and `Qwen3.8-27B` are `300s` speculative probes (`--unsafe-override`).
+Raw single-request decode `tok/s` can look impressive while hiding concurrency serialization, prefix-cache evictions, or minute-long TTFT stalls. Measured on Apple M5 Max (`64 GiB` UMA) with `agentx-harness` replaying `semianalysis_cc_traces_weka_062126` (`--agentx-concurrency 2 --context 131072`, `--align-concurrency --concurrency 2`, `--prefix-cache on`, stochastic coding sampling `temperature = 0.6`, `top_p = 0.95`, `top_k = 20`, `seed = 42`), ordered newest model first. `Qwen4-35B-A3B` and `MiniCPM5-15B-A2.5B` run the full `900s` steady-state submission floor; `NemoChonk-Nano-95B-A7B-Preview`, `Muse-Glimmer-1.5-30B`, `Inkling-2-Mini`, and `Qwen3.8-27B` are `300s` speculative probes (`--unsafe-override`).
+
+#### NemoChonk-Nano-95B-A7B-Preview (95.2B / 6.7B Latent MoE) — Speculative AgentX (`300s / c = 2 / 128K / T = 0.6`)
+
+Sorted descending by `Per-User (tok/s)` (head-to-head `genie` vs `inferrax` `73e86594` on the exact shared `mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ3e-mtp` checkpoint with NVMe-streamed MoE experts and native 3-token MoE-MTP, alongside `genie` on lossless `gpustack/NemoChonk-Nano-95B-A7B-Preview-MLX-4bit-dynamic`):
+
+| Engine | Config Basis | Per-User (tok/s) | Output (tok/s) | TTFT p50 / p90 (ms) | ITL p50 / p90 (ms) | Cache Hit | Requests (Err) | Peak RSS (GiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`genie+mtp`** | factory (`oQ3e-mtp`, `bf16` KV / `bf16` act / exact GDP+KV radix / native 3-tok MTP) | **`47.13`** | `8.93` | **`4,184.0`** / **`8,762.8`** | **`21.23`** / **`24.23`** | `97.9%` | `8 (0)` | `30.55` |
+| **`genie (4bit-dynamic)`** | factory (`4bit-dynamic` `MXFP4` + `Q6/Q8`, `bf16` KV / `bf16` act, baseline) | `46.79` | `5.33` | `10,582.7` / `18,762.3` | `21.38` / `66.61` | **`98.4%`** | `6 (0)` | **`23.38`** |
+| **`genie+mtp (4bit-dynamic)`** | factory (`4bit-dynamic` `MXFP4` + `Q6/Q8`, `bf16` KV / `bf16` act / native 3-tok MTP) | `46.25` | `9.69` | `4,765.9` / `11,104.0` | `21.62` / `27.41` | `97.7%` | `9 (0)` | `32.33` |
+| **`genie`** | factory (`oQ3e-mtp`, `bf16` KV / `bf16` act / exact GDP+KV radix, baseline) | `44.12` | `11.58` | `4,968.3` / `175,139.9` | `22.67` / `31.56` | `87.7%` | `10 (0)` | `35.63` |
+| `inferrax` ‡ | custom (`oQ3e-mtp`, `fp16` KV / `mxfp4` / SLRU `20480 MiB` / `--lookahead 0`) | `42.49` | `17.26`‡ | `5,601.4` / `21,030.7` | `23.54` / `51.13` | `92.4%` | `15 (0)`‡ | `25.06` |
+| `inferrax+mtp` ‡ | custom (`oQ3e-mtp`, `fp16` KV / `mxfp4` / SLRU `20480 MiB` / `--lookahead 3`) | `41.19` | `16.87`‡ | `5,627.8` / `21,173.8` | `24.28` / `42.91` | `92.4%` | `15 (0)`‡ | `26.28` |
+
+> **‡ `inferrax` (`73e86594`) `ignore_eos` disclosure**: `inferrax` hardcodes `ignore_eos: false` in `src/scheduler.rs:469` and ignores AIPerf's `ignore_eos = true`, terminating early on EOS on `4/15` (`26.7%`, `-9.7%` avg OSL mismatch) baseline turns and `5/15` (`33.3%`, `-11.2%` avg) MTP turns — including Turn 17 (`isl = 97,049`), which requested `4,044` output tokens but stopped at `541` (`-86.6%`) / `495` (`-87.8%`), skipping `~3,500` decode tokens (`~85 s`) and inflating `Completed` and `Output tok/s`. All `genie` rows honor `ignore_eos = true` with `0.0%` OSL mismatch.
 
 #### Muse-Glimmer-1.5-30B (4-bit Dense) — Speculative AgentX (`300s / c = 2 / 128K / T = 0.6`)
 
@@ -352,6 +377,62 @@ python3 tools/bench/run.py --model minicpm5-15b-a2.5b --engines genie,llama.cpp 
 
 # 300s Speculative AgentX probe (Inkling-2-Mini / Qwen3.8-27B)
 python3 tools/bench/run.py --model <model> --engines genie   --speculative-mode on --agentx --agentx-duration 300 --agentx-concurrency 2   --profile <profile> --concurrency 2 --cooldown-s 30 --skip-build --no-update
+```
+
+---
+
+### NemoChonk-Nano-95B-A7B-Preview (95.2B / 6.7B Latent MoE, `mistral_large5`) — Apple M5 Max
+
+![NemoChonk-Nano-95B-A7B-Preview Benchmark — Apple M5 Max](./assets/diagrams/bench-nemochonk-nano-95b.svg)
+
+`NemoChonk-Nano-95B-A7B-Preview` (`40` layers = `32` rank-3 Gated DeltaProduct + `8` NoPE Sparse-MQA with DSA top-2048 indexer, `28` LatentMoE layers with `E = 512` top-10 clamped `squared_relu` experts, `3`-stream wide residual, native 3-token MoE-MTP, and lazy `30`-layer Pixtral ViT) is evaluated on Apple M5 Max (`64 GiB` UMA, `40` GPU cores, Metal 4) comparing `genie` against `inferrax` (`73e86594`) on the exact shared [`mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ3e-mtp`](https://huggingface.co/mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ3e-mtp) checkpoint (`Q3G64` routed experts + `Q8` trunk + `MXFP4` MTP, `46.6 GiB`), alongside `genie` on lossless [`gpustack/NemoChonk-Nano-95B-A7B-Preview-MLX-4bit-dynamic`](https://huggingface.co/gpustack/NemoChonk-Nano-95B-A7B-Preview-MLX-4bit-dynamic) (`MXFP4` routed experts + `Q6/Q8` trunk, `53.7 GiB`).
+
+#### 1. NemoChonk-Nano-95B-A7B-Preview — Standard Text (`context = 8192`, `c = 1, 2, 4`, `T = 0`)
+
+Sorted ascending by `E2E Latency (s)` (`2048 / Prefill 2048 + 256 / Decode 1×`; `Decode 4×` runs `--concurrency 4 --prefix-cache off`):
+
+| Engine | Config Basis | E2E Latency (s) | Prefill 512 (tok/s / TTFT) | Prefill 2048 (tok/s / TTFT) | Decode 1× (tok/s) | Cached 2K TTFT | Decode 2× / 4× (tok/s) | Peak RSS (GiB) | Greedy Match |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`genie+mtp`** | factory (`oQ3e-mtp`, `bf16` KV / `bf16` act / exact cached / native 3-tok MTP) | **`5.07`** | `594.9` / `2,196 ms` | `1,018.8` / `3,358 ms` | **`83.62`** (`1.26×`) | `197.89 ms` | **`95.07`** / **`91.03`** | `35.22` | `100.0%` |
+| **`genie`** | factory (`oQ3e-mtp`, `bf16` KV / `bf16` act / exact cached, baseline) | `5.82` | `602.3` / `2,210 ms` | **`1,045.9`** / **`3,271 ms`** | `66.31` | `187.72 ms` | `81.14` / `88.43` | `34.86` | `100.0%` |
+| `inferrax` | custom (`oQ3e-mtp`, `fp16` KV / `mxfp4` / SLRU `20480 MiB` / `--lookahead 0`) | `5.82` | `584.6` / `1,659 ms` | `775.5` / `4,413 ms` | `80.45` | `4,570.42 ms` | `59.67` / `56.38` | **`25.64`** | `100.0%` |
+| `inferrax+mtp` | custom (`oQ3e-mtp`, `fp16` KV / `mxfp4` / SLRU `20480 MiB` / `--lookahead 3`) | `5.83` | **`613.7`** / **`1,509 ms`** | `762.5` / `4,490 ms` | `81.46` (`1.01×`) | `4,459.67 ms` | `60.02` / `61.48` | `25.86` | `100.0%` |
+| **`genie+mtp (4bit-dynamic)`** | factory (`4bit-dynamic` `MXFP4` + `Q6/Q8`, `bf16` KV / `bf16` act / native 3-tok MTP) | `6.32` | `489.2` / `2,362 ms` | `838.8` / `4,079 ms` | `66.06` (`1.08×`) | `190.99 ms` | `82.77` / — | `35.25` | `100.0%` |
+| **`genie (4bit-dynamic)`** | factory (`4bit-dynamic` `MXFP4` + `Q6/Q8`, `bf16` KV / `bf16` act, baseline) | `6.50` | `537.5` / `2,302 ms` | `879.9` / `3,888 ms` | `61.36` | **`181.03 ms`** | `82.80` / — | `35.35` | `100.0%` |
+
+*\*Note: on `oQ3e-mtp`, warm-pool repetition 2 reaches `96.70 tok/s` (`genie+mtp`) and `79.00 tok/s` (`genie`) for Decode 1×; under `c = 4` with `--prefix-cache off`, Peak RSS is `24.74–26.34 GiB` (`genie`) vs `25.48–25.81 GiB` (`inferrax`).*
+
+#### 2. NemoChonk-Nano-95B-A7B-Preview — Teacher-Forced Perplexity (`genie eval-ppl`, `1,023` tokens)
+
+| Variant | Host | KV Format | Perplexity ↓ | Delta vs 4bit-dynamic | Notes |
+| --- | --- | --- | ---: | ---: | --- |
+| `4bit-dynamic` | M5 Max (`64 GiB`) | `bf16` | **`10.65`** | ref | `mean_nll = 2.365` (`MXFP4` experts + `Q6/Q8` trunk) |
+| `oQ3e-mtp` | M5 Max (`64 GiB`) | `bf16` | `11.11` | `+4.37%` | `mean_nll = 2.408` (`Q3G64` experts + `Q8` trunk) |
+
+#### 3. NemoChonk-Nano-95B-A7B-Preview (`oQ3e-mtp`) — Coding Anti-Collapse Gate (M5 Max)
+
+Evaluated with `humaneval` (`10` items, `c = 2`, `T = 0`, `seed = 42`, paired `item_id` intersection):
+
+| Engine | Suite | Score | Passed / Graded | Aggregate (tok/s) | Repetition Collapse | CJK Drift | Empty Answer |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`genie`** (baseline) | `humaneval` | `90.0%` | `9 / 10` | `81.7` | `0` | `0` | `0` |
+| **`genie+mtp`** (`+0.00 pp`, `1.15×` lat) | `humaneval` | **`90.0%`** | `9 / 10` | **`83.9`** | `0` | `0` | `0` |
+
+Reproduction commands:
+
+```sh
+# Standard Text (8K, c=1, 2)
+python3 tools/bench/run.py --model nemochonk-nano-95b --engines genie,inferrax \
+  --speculative-mode both --genie-spec-method mtp --suites prefill,decode,cached,concurrent \
+  --context 8192 --concurrency 2 --align-concurrency --prefix-cache on \
+  --inferrax-quant mxfp4 --inferrax-kv-cache fp16 --inferrax-expert-cache-mib 20480 \
+  --cooldown-s 30 --skip-build --no-update
+
+# Coding Anti-Collapse Gate (HumanEval, 10 items, c=2, T=0)
+python3 tools/bench/run.py --model nemochonk-nano-95b --engines genie \
+  --speculative-mode both --genie-spec-method mtp --suites humaneval \
+  --eval-max-items 10 --eval-concurrency 2 --eval-temperature 0.0 --eval-seed 42 \
+  --context 8192 --concurrency 2 --align-concurrency --skip-build --no-update
 ```
 
 ---

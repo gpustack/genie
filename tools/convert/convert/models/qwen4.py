@@ -1089,7 +1089,7 @@ class RowSliceSegment:
 
 @dataclass(frozen=True)
 class VirtualTensorSpec:
-    """One canonical Qwen4 source tensor backed by one or more source segments."""
+    """One canonical source tensor backed by one or more source segments."""
 
     name: str
     dtype: str
@@ -1099,6 +1099,9 @@ class VirtualTensorSpec:
     segments: tuple[RowSliceSegment, ...]
     fold_norm_plus_one: bool = False
     transpose_conv1d: bool = False
+    qscale_segment: RowSliceSegment | None = None
+    qscale_segments: tuple[RowSliceSegment | None, ...] = ()
+    permute_rope_heads: int | None = None
 
 
 def is_qwen4_zero_centered_norm(key: str) -> bool:

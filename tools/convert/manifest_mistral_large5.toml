@@ -1,0 +1,96 @@
+version = 1
+model_type = "mistral_large5"
+mode = "affine"
+bits = 4
+group_size = 64
+
+# Native OCP MXFP4 routed experts pass through losslessly as `mode = "mxfp4"`,
+# `bits = 4`, `group_size = 32` (`U32` nibbles + `U8` UE8M0 scales, no `.biases`).
+moe_expert_projection = [
+    "language_model.model.layers.*.mlp.switch_mlp.w1.weight",
+    "language_model.model.layers.*.mlp.switch_mlp.w2.weight",
+    "language_model.mtp.layers.*.mlp.switch_mlp.w1.weight",
+    "language_model.mtp.layers.*.mlp.switch_mlp.w2.weight",
+]
+
+attention_projection = [
+    "language_model.model.layers.*.self_attn.wqkv_gate.weight",
+    "language_model.model.layers.*.self_attn.qkv_proj.weight",
+    "language_model.model.layers.*.self_attn.o_proj.weight",
+    "language_model.model.layers.*.self_attn.indexer.wq_b.weight",
+    "language_model.mtp.layers.*.self_attn.qkv_proj.weight",
+    "language_model.mtp.layers.*.self_attn.o_proj.weight",
+    "language_model.mtp.layers.*.self_attn.indexer.wq_b.weight",
+]
+
+ffn_and_moe_projection = [
+    "language_model.model.layers.*.mlp.w1.weight",
+    "language_model.model.layers.*.mlp.w2.weight",
+    "language_model.model.layers.*.mlp.shared_experts.w1.weight",
+    "language_model.model.layers.*.mlp.shared_experts.w2.weight",
+    "language_model.model.layers.*.mlp.routed_expert_down_proj.weight",
+    "language_model.model.layers.*.mlp.routed_expert_up_proj.weight",
+    "language_model.mtp.layers.*.mlp.shared_experts.w1.weight",
+    "language_model.mtp.layers.*.mlp.shared_experts.w2.weight",
+    "language_model.mtp.layers.*.mlp.routed_expert_down_proj.weight",
+    "language_model.mtp.layers.*.mlp.routed_expert_up_proj.weight",
+]
+
+embedding_and_head = [
+    "language_model.model.embed_tokens.weight",
+    "language_model.lm_head.weight",
+]
+
+preserve = [
+    # Final readout and trunk RMSNorms
+    "language_model.model.wide_residual_readout.read_logit",
+    "language_model.model.norm.weight",
+    "language_model.model.layers.*.input_layernorm.weight",
+    "language_model.model.layers.*.post_attention_layernorm.weight",
+    # 3-stream wide-residual parameters
+    "language_model.model.layers.*.attention_wide_residual.read_logit",
+    "language_model.model.layers.*.attention_wide_residual.write_logit",
+    "language_model.model.layers.*.attention_wide_residual.retention_logit",
+    "language_model.model.layers.*.ffn_wide_residual.read_logit",
+    "language_model.model.layers.*.ffn_wide_residual.write_logit",
+    "language_model.model.layers.*.ffn_wide_residual.retention_logit",
+    "language_model.model.layers.*.mlp.shortcut_wide_residual.read_logit",
+    # Gated DeltaProduct (GDP) recurrent & conv parameters
+    "language_model.model.layers.*.self_attn.conv1d.weight",
+    "language_model.model.layers.*.self_attn.A_log",
+    "language_model.model.layers.*.self_attn.dt_bias",
+    "language_model.model.layers.*.self_attn.o_norm.weight",
+    "language_model.model.layers.*.self_attn.w_decay_beta.weight",
+    # DSA sparse attention indexer norms & small projections
+    "language_model.model.layers.*.self_attn.indexer.wk.weight",
+    "language_model.model.layers.*.self_attn.indexer.weights_proj.weight",
+    "language_model.model.layers.*.self_attn.indexer.q_input_norm.weight",
+    "language_model.model.layers.*.self_attn.indexer.q_input_norm.bias",
+    "language_model.model.layers.*.self_attn.indexer.k_norm.weight",
+    "language_model.model.layers.*.self_attn.indexer.k_norm.bias",
+    # MoE routers, biases, and latent/shortcut norms
+    "language_model.model.layers.*.mlp.shortcut_norm.weight",
+    "language_model.model.layers.*.mlp.routed_expert_norm.weight",
+    "language_model.model.layers.*.mlp.gate.weight",
+    "language_model.model.layers.*.mlp.router_biases",
+    # Native 3-token MoE-MTP norms, routers, and sensitive projections
+    "language_model.mtp.eagle_linear.weight",
+    "language_model.mtp.norm_e.weight",
+    "language_model.mtp.norm_h.weight",
+    "language_model.mtp.norm.weight",
+    "language_model.mtp.layers.*.input_layernorm.weight",
+    "language_model.mtp.layers.*.post_attention_layernorm.weight",
+    "language_model.mtp.layers.*.self_attn.indexer.wk.weight",
+    "language_model.mtp.layers.*.self_attn.indexer.weights_proj.weight",
+    "language_model.mtp.layers.*.self_attn.indexer.q_input_norm.weight",
+    "language_model.mtp.layers.*.self_attn.indexer.q_input_norm.bias",
+    "language_model.mtp.layers.*.self_attn.indexer.k_norm.weight",
+    "language_model.mtp.layers.*.self_attn.indexer.k_norm.bias",
+    "language_model.mtp.layers.*.mlp.shortcut_norm.weight",
+    "language_model.mtp.layers.*.mlp.routed_expert_norm.weight",
+    "language_model.mtp.layers.*.mlp.gate.weight",
+    "language_model.mtp.layers.*.mlp.router_biases",
+    # 30-layer Pixtral vision tower and multimodal projector (preserved in BF16)
+    "vision_tower.*",
+    "multi_modal_projector.*",
+]

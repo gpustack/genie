@@ -76,17 +76,17 @@ use metal::dflash::{
     encode_capture_gather_indirect, encode_conv_residual_stage, encode_conv_residual_stage_batched,
     encode_conv_stage, encode_conv_stage_batched, encode_conv_stage_to_f16_rowsums,
     encode_draft_ahead_prepare, encode_draft_attention_bf16, encode_draft_attention_bf16_indirect,
-    encode_draft_context_kv_ring_ahead, encode_draft_context_kv_ring_bf16,
-    encode_draft_context_kv_ring_bf16_pair, encode_draft_ring_write_bf16,
-    encode_draft_split_qkv_rope, encode_fp8_block_matmul_strided, encode_rmsnorm,
-    encode_rmsnorm_to_f16_rowsums, encode_select_candidates, encode_select_candidates_batch,
-    encode_select_candidates_subset, encode_select_edges, encode_select_edges_batch,
-    encode_select_walk_configured, encode_swiglu, Bf16Shape, ConvBuffers, ConvShape, DflashError,
-    DraftAheadLaneConfig, DraftAheadLaneMeta, DraftAheadPrepareParams, DraftAttentionShape,
-    Fp8Shape, SelectGeometry, SelectVocabSubset, WalkGate, BF16_MMA_M16_KERNEL,
-    CAPTURE_GATHER_INDIRECT_KERNEL, CONTEXT_KV_RING_AHEAD_KERNEL, CONTEXT_KV_RING_BF16_PAIR_KERNEL,
-    DRAFT_AHEAD_LANE_META_BYTES, DRAFT_AHEAD_MAX_LANES, DRAFT_AHEAD_MAX_WIDTH,
-    DRAFT_AHEAD_PREPARE_KERNEL,
+    encode_draft_context_kv_ring_ahead_with_rope, encode_draft_context_kv_ring_bf16_pair,
+    encode_draft_context_kv_ring_bf16_with_rope, encode_draft_context_kv_with_rope,
+    encode_draft_ring_write_bf16, encode_draft_split_qkv, encode_draft_split_qkv_rope,
+    encode_fp8_block_matmul_strided, encode_rmsnorm, encode_rmsnorm_to_f16_rowsums,
+    encode_select_candidates, encode_select_candidates_batch, encode_select_candidates_subset,
+    encode_select_edges, encode_select_edges_batch, encode_select_walk_configured, encode_swiglu,
+    Bf16Shape, ConvBuffers, ConvShape, DflashError, DraftAheadLaneConfig, DraftAheadLaneMeta,
+    DraftAheadPrepareParams, DraftAttentionShape, Fp8Shape, SelectGeometry, SelectVocabSubset,
+    WalkGate, BF16_MMA_M16_KERNEL, CAPTURE_GATHER_INDIRECT_KERNEL, CONTEXT_KV_RING_AHEAD_KERNEL,
+    CONTEXT_KV_RING_BF16_PAIR_KERNEL, DRAFT_AHEAD_LANE_META_BYTES, DRAFT_AHEAD_MAX_LANES,
+    DRAFT_AHEAD_MAX_WIDTH, DRAFT_AHEAD_PREPARE_KERNEL,
 };
 use metal::io::{ExpertIoTransport, IoBatchOp, PreadTransport, ShardReadSpan};
 use metal::nn::moe::{
@@ -1932,6 +1932,24 @@ impl UploadPlan {
             .and_then(|q| q.shape.first().copied())
             .map(|query_dim| query_dim / config.attention_heads.query);
         let per_head = head_dim.map(|dim| vec![dim]);
+        let conv_base_shape = vec![
+            metal::dflash::CONV_STAGES,
+            config.conv_kernel_size,
+            config.hidden_size,
+        ];
+        let dynamic_width = metal::dflash::CONV_STAGES
+            .checked_mul(config.conv_kernel_size)
+            .and_then(|v| v.checked_mul(config.hidden_size / config.conv_group_size))
+            .ok_or_else(|| DrafterError::UnexpectedShape {
+                name: "conv dynamic_width".to_string(),
+                found: vec![
+                    metal::dflash::CONV_STAGES,
+                    config.conv_kernel_size,
+                    config.hidden_size / config.conv_group_size,
+                ],
+                wanted: vec![usize::MAX],
+            })?;
+        let conv_proj_shape = vec![dynamic_width, config.hidden_size];
 
         for layer in 0..config.num_hidden_layers {
             let names = LayerTensors::new(layer);
@@ -1952,6 +1970,33 @@ impl UploadPlan {
             if let Some(per_head) = per_head.as_ref() {
                 one_axis_norm(tensors.get(&names.q_norm()), &names.q_norm(), per_head)?;
                 one_axis_norm(tensors.get(&names.k_norm()), &names.k_norm(), per_head)?;
+            }
+            // Dynamic convolution base kernels `[CONV_STAGES, conv_kernel_size, hidden_size]`
+            // and kernel projections `[dynamic_width, hidden_size]`.
+            for name in [names.attention_conv_base(), names.mlp_conv_base()] {
+                if let Some(entry) = tensors.get(&name) {
+                    if entry.shape != conv_base_shape {
+                        return Err(DrafterError::UnexpectedShape {
+                            name,
+                            found: entry.shape.clone(),
+                            wanted: conv_base_shape,
+                        });
+                    }
+                }
+            }
+            for name in [
+                names.attention_conv_projection(),
+                names.mlp_conv_projection(),
+            ] {
+                if let Some(entry) = tensors.get(&name) {
+                    if entry.shape != conv_proj_shape {
+                        return Err(DrafterError::UnexpectedShape {
+                            name,
+                            found: entry.shape.clone(),
+                            wanted: conv_proj_shape,
+                        });
+                    }
+                }
             }
         }
         // Whole-model norms: `[hidden_size]`.
@@ -2424,6 +2469,12 @@ pub struct DrafterGeometry {
     pub is_causal: bool,
     /// Whether committed context carries a 1-row target final-layer hidden state for Weaver.
     pub has_weaver_anchor: bool,
+    /// Optional per-layer attention type (`None` means all layers use `SlidingAttention`).
+    pub layer_types: Option<Vec<crate::config::DflashLayerType>>,
+    /// 0-based layer indices that skip rotary positional embeddings (NoPE).
+    pub no_rope_layers: Vec<usize>,
+    /// Target hidden-state tap mode (`Default` or `BlockReadout`).
+    pub tap_mode: crate::config::DflashTapMode,
 }
 
 impl DrafterGeometry {
@@ -2455,7 +2506,46 @@ impl DrafterGeometry {
             mask_token_id: config.mask_token_id,
             is_causal: config.is_causal,
             has_weaver_anchor: false,
+            layer_types: config.layer_types.clone(),
+            no_rope_layers: config.no_rope_layers.clone(),
+            tap_mode: config.tap_mode,
         })
+    }
+
+    /// Target hidden-state tap mode (`Default` or `BlockReadout`).
+    pub fn tap_mode(&self) -> crate::config::DflashTapMode {
+        self.tap_mode
+    }
+
+    /// Target layer indices captured by this drafter.
+    pub fn target_layer_ids(&self) -> &[usize] {
+        &self.target_layer_ids
+    }
+
+    /// Mask token ID used to fill draft proposal slots.
+    pub fn mask_token_id(&self) -> u32 {
+        self.mask_token_id
+    }
+
+    /// Whether `layer_idx` applies rotary positional embeddings (`false` for `no_rope_layers`).
+    pub fn layer_uses_rope(&self, layer_idx: usize) -> bool {
+        layer_idx < self.layers && !self.no_rope_layers.contains(&layer_idx)
+    }
+
+    /// Whether `layer_idx` uses active-context-bounded full attention rather than a sliding window.
+    pub fn layer_is_full_attention(&self, layer_idx: usize) -> bool {
+        self.layer_types
+            .as_ref()
+            .and_then(|types| types.get(layer_idx))
+            .copied()
+            == Some(crate::config::DflashLayerType::FullAttention)
+    }
+
+    /// Whether any drafter layer uses full attention.
+    pub fn has_full_attention_layers(&self) -> bool {
+        self.layer_types
+            .as_ref()
+            .is_some_and(|types| types.contains(&crate::config::DflashLayerType::FullAttention))
     }
 
     /// The attention query width, from the projections.
@@ -2923,9 +3013,10 @@ pub struct StagedUzuCapture {
 }
 
 pub struct DrafterContext {
-    /// One ring per layer, keys.
+    /// One KV buffer per layer, keys (`sliding_window` ring for sliding layers;
+    /// active-context-bounded linear buffer for full-attention layers).
     pub keys: Vec<Buffer>,
-    /// One ring per layer, values.
+    /// One KV buffer per layer, values.
     pub values: Vec<Buffer>,
     /// How many rows have been committed, across the whole run.
     pub committed: u64,
@@ -2935,6 +3026,8 @@ pub struct DrafterContext {
     pub has_target_anchor: bool,
     /// Lazily allocated BF16 prefill capture staging ring for `UzuSpeculator`.
     pub staged_uzu: std::sync::Mutex<Option<StagedUzuCapture>>,
+    /// Optional active-context upper bound for `full_attention` layers.
+    max_context: Option<usize>,
 }
 
 impl fmt::Debug for DrafterContext {
@@ -2948,23 +3041,29 @@ impl fmt::Debug for DrafterContext {
     }
 }
 
-/// Host-side snapshot of a [`DrafterContext`]'s live ring prefixes.
+/// Host-side snapshot of a [`DrafterContext`]'s live per-layer BF16 KV state.
 ///
-/// Captures only the `active_rows = min(committed, sliding_window)` occupied
-/// rows per layer in compact BF16 (`2` bytes/element) so short prefixes store
-/// only a few megabytes while full windows remain bounded by
-/// `2 * layers * sliding_window * kv_heads * head_dim * 2`.
+/// Captures each layer's occupied BF16 (`2` bytes/element) KV rows:
+/// - `sliding_attention` layers store `min(committed, sliding_window)` rows.
+/// - `full_attention` layers store all `committed` rows linearly.
+///
+/// `active_rows` holds the maximum occupied row count across layers
+/// (`min(committed, sliding_window)` for sliding-only drafters; `committed`
+/// when any `full_attention` layer is present).
 #[derive(Debug, Clone)]
 pub struct DrafterContextSnapshot {
     /// Total committed rows across the run at snapshot time.
     pub committed: u64,
-    /// Number of occupied ring rows stored per layer (`<= sliding_window`).
+    /// Maximum occupied KV row count stored across layers.
     pub active_rows: usize,
-    /// Per-layer key ring bytes (`active_rows * row_bytes`).
+    /// Per-layer key bytes (`layer_rows * row_bytes`, variable across sliding vs full layers).
     pub keys: Vec<Vec<u8>>,
-    /// Per-layer value ring bytes (`active_rows * row_bytes`).
+    /// Per-layer value bytes (`layer_rows * row_bytes`, variable across sliding vs full layers).
     pub values: Vec<Vec<u8>>,
 }
+
+const DRAFTER_SNAPSHOT_MAGIC: &[u8; 4] = b"DF2S";
+const DRAFTER_SNAPSHOT_VERSION: u32 = 1;
 
 impl DrafterContextSnapshot {
     /// Total host memory bytes held by this snapshot.
@@ -2975,23 +3074,192 @@ impl DrafterContextSnapshot {
             .map(Vec::len)
             .sum()
     }
+
+    /// Number of BF16 KV rows stored for `layer_idx` given `row_bytes` per row.
+    pub fn layer_rows(&self, layer_idx: usize, row_bytes: usize) -> Option<usize> {
+        if row_bytes == 0 {
+            return None;
+        }
+        let k = self.keys.get(layer_idx)?;
+        let v = self.values.get(layer_idx)?;
+        if k.len() != v.len() || !k.len().is_multiple_of(row_bytes) {
+            return None;
+        }
+        Some(k.len() / row_bytes)
+    }
+
+    /// Serialize this snapshot (including variable per-layer KV lengths for
+    /// mixed sliding-window + full-attention drafters) into a versioned binary
+    /// byte stream for prefix-cache / SSD Cold Tier persistence.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let layers = self.keys.len().min(self.values.len());
+        let payload_bytes: usize = self
+            .keys
+            .iter()
+            .take(layers)
+            .zip(self.values.iter().take(layers))
+            .map(|(k, v)| 16 + k.len() + v.len())
+            .sum();
+        let mut out = Vec::with_capacity(28 + payload_bytes);
+        out.extend_from_slice(DRAFTER_SNAPSHOT_MAGIC);
+        out.extend_from_slice(&DRAFTER_SNAPSHOT_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.committed.to_le_bytes());
+        out.extend_from_slice(&(self.active_rows as u64).to_le_bytes());
+        out.extend_from_slice(&(layers as u32).to_le_bytes());
+        for (k, v) in self
+            .keys
+            .iter()
+            .take(layers)
+            .zip(self.values.iter().take(layers))
+        {
+            out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            out.extend_from_slice(k);
+            out.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            out.extend_from_slice(v);
+        }
+        out
+    }
+
+    /// Deserialize a versioned binary snapshot produced by [`Self::to_bytes`],
+    /// rejecting truncated, corrupt, mismatched-K/V, or trailing-byte payloads.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, DrafterError> {
+        if bytes.len() < 28 {
+            return Err(DrafterError::CaptureShape(format!(
+                "truncated drafter snapshot header: {} bytes (need >= 28)",
+                bytes.len()
+            )));
+        }
+        if &bytes[0..4] != DRAFTER_SNAPSHOT_MAGIC {
+            return Err(DrafterError::CaptureShape(
+                "invalid drafter snapshot magic".to_string(),
+            ));
+        }
+        let version = u32::from_le_bytes(bytes[4..8].try_into().expect("4 bytes"));
+        if version != DRAFTER_SNAPSHOT_VERSION {
+            return Err(DrafterError::CaptureShape(format!(
+                "unsupported drafter snapshot version {version} (expected {DRAFTER_SNAPSHOT_VERSION})"
+            )));
+        }
+        let committed = u64::from_le_bytes(bytes[8..16].try_into().expect("8 bytes"));
+        let active_rows = usize::try_from(u64::from_le_bytes(
+            bytes[16..24].try_into().expect("8 bytes"),
+        ))
+        .map_err(|_| DrafterError::CaptureShape("drafter snapshot active_rows overflow".into()))?;
+        let layers = u32::from_le_bytes(bytes[24..28].try_into().expect("4 bytes")) as usize;
+        if (active_rows as u64) > committed {
+            return Err(DrafterError::CaptureShape(format!(
+                "drafter snapshot active_rows ({active_rows}) exceeds committed ({committed})"
+            )));
+        }
+        if layers == 0 && (committed > 0 || active_rows > 0) {
+            return Err(DrafterError::CaptureShape(format!(
+                "drafter snapshot has 0 layers with committed={committed}, active_rows={active_rows}"
+            )));
+        }
+        if layers > 0 && (committed > 0) != (active_rows > 0) {
+            return Err(DrafterError::CaptureShape(format!(
+                "drafter snapshot inconsistent committed={committed} and active_rows={active_rows}"
+            )));
+        }
+        let mut cursor = 28usize;
+        let mut keys = Vec::with_capacity(layers.min(64));
+        let mut values = Vec::with_capacity(layers.min(64));
+        let mut any_non_empty = false;
+        for layer_idx in 0..layers {
+            let mut take = |buf: &[u8]| -> Result<Vec<u8>, DrafterError> {
+                if cursor.saturating_add(8) > buf.len() {
+                    return Err(DrafterError::CaptureShape(format!(
+                        "truncated drafter snapshot length at layer {layer_idx}"
+                    )));
+                }
+                let len = usize::try_from(u64::from_le_bytes(
+                    buf[cursor..cursor + 8].try_into().expect("8 bytes"),
+                ))
+                .map_err(|_| {
+                    DrafterError::CaptureShape(format!(
+                        "drafter snapshot length overflow at layer {layer_idx}"
+                    ))
+                })?;
+                cursor += 8;
+                let end = cursor.checked_add(len).ok_or_else(|| {
+                    DrafterError::CaptureShape(format!(
+                        "drafter snapshot offset overflow at layer {layer_idx}"
+                    ))
+                })?;
+                if end > buf.len() {
+                    return Err(DrafterError::CaptureShape(format!(
+                        "truncated drafter snapshot payload at layer {layer_idx}: need {end}, have {}",
+                        buf.len()
+                    )));
+                }
+                let data = buf[cursor..end].to_vec();
+                cursor = end;
+                Ok(data)
+            };
+            let k = take(bytes)?;
+            let v = take(bytes)?;
+            if k.len() != v.len() {
+                return Err(DrafterError::CaptureShape(format!(
+                    "drafter snapshot layer {layer_idx} K/V byte length mismatch: {} vs {}",
+                    k.len(),
+                    v.len()
+                )));
+            }
+            if active_rows == 0 && !k.is_empty() {
+                return Err(DrafterError::CaptureShape(format!(
+                    "drafter snapshot layer {layer_idx} has {} bytes with active_rows=0",
+                    k.len()
+                )));
+            }
+            if active_rows > 0 && k.is_empty() {
+                return Err(DrafterError::CaptureShape(format!(
+                    "drafter snapshot layer {layer_idx} is empty with active_rows={active_rows}"
+                )));
+            }
+            if !k.is_empty() {
+                any_non_empty = true;
+            }
+            keys.push(k);
+            values.push(v);
+        }
+        if layers > 0 && active_rows > 0 && !any_non_empty {
+            return Err(DrafterError::CaptureShape(
+                "drafter snapshot has active_rows > 0 with all empty layers".to_string(),
+            ));
+        }
+        if cursor != bytes.len() {
+            return Err(DrafterError::CaptureShape(format!(
+                "trailing bytes in drafter snapshot: {} unused",
+                bytes.len() - cursor
+            )));
+        }
+        Ok(Self {
+            committed,
+            active_rows,
+            keys,
+            values,
+        })
+    }
 }
 
 /// Reusable `StorageModeShared` GPU staging buffer for single-graph capture of
-/// a [`DrafterContext`]'s live BF16 K/V sliding-window rings.
+/// a [`DrafterContext`]'s live BF16 K/V buffers (supporting variable per-layer
+/// capacities for mixed sliding-window + full-attention drafters).
 ///
 /// Encoding [`DrafterContext::encode_gpu_snapshot`] inside the same Metal
-/// [`Encoder`] as prefill + drafter commit captures all live ring rows on GPU
+/// [`Encoder`] as prefill + drafter commit captures all live rows on GPU
 /// so the scheduler can hand off the capture handle to a background worker
 /// thread with zero synchronous CPU readback between Token 1 and Token 2.
 pub struct DrafterGpuStateCapture {
     staging_buf: Buffer,
     layers: usize,
-    sliding_window: usize,
     row_bytes: usize,
-    layer_stride_bytes: usize,
+    layer_max_rows: Vec<usize>,
+    layer_k_offsets: Vec<usize>,
+    layer_v_offsets: Vec<usize>,
     captured_committed: u64,
     captured_active_rows: usize,
+    captured_layer_rows: Vec<usize>,
 }
 
 impl fmt::Debug for DrafterGpuStateCapture {
@@ -2999,8 +3267,8 @@ impl fmt::Debug for DrafterGpuStateCapture {
         formatter
             .debug_struct("DrafterGpuStateCapture")
             .field("layers", &self.layers)
-            .field("sliding_window", &self.sliding_window)
             .field("row_bytes", &self.row_bytes)
+            .field("layer_max_rows", &self.layer_max_rows)
             .field("captured_committed", &self.captured_committed)
             .field("captured_active_rows", &self.captured_active_rows)
             .finish()
@@ -3009,29 +3277,74 @@ impl fmt::Debug for DrafterGpuStateCapture {
 
 impl DrafterGpuStateCapture {
     /// Allocate a contiguous `StorageModeShared` staging buffer covering all
-    /// key and value ring slots for `geometry`.
+    /// key and value ring slots for sliding-only `geometry` (`sliding_window` rows
+    /// per layer). For drafters with `full_attention` layers (`committed >
+    /// sliding_window`), use [`Self::new_with_max_context`] instead.
     pub fn new(device: &Device, geometry: &DrafterGeometry) -> Result<Self, DrafterError> {
+        Self::new_with_max_context(device, geometry, geometry.sliding_window)
+    }
+
+    /// Allocate a `StorageModeShared` staging buffer with `max_context` rows
+    /// reserved for any `full_attention` layers and `sliding_window` rows for
+    /// `sliding_attention` layers.
+    pub fn new_with_max_context(
+        device: &Device,
+        geometry: &DrafterGeometry,
+        max_context: usize,
+    ) -> Result<Self, DrafterError> {
         let row_bytes = geometry
             .attention
             .kv_heads
-            .saturating_mul(geometry.attention.head_dim)
-            .saturating_mul(2);
-        let max_layer_bytes = geometry.sliding_window.saturating_mul(row_bytes);
-        let layer_stride_bytes = max_layer_bytes.next_multiple_of(16);
-        let total_bytes = geometry
-            .layers
-            .saturating_mul(2)
-            .saturating_mul(layer_stride_bytes)
-            .max(64);
+            .checked_mul(geometry.attention.head_dim)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| {
+                DrafterError::CaptureShape("drafter gpu snapshot row_bytes overflow".to_string())
+            })?;
+        let full_cap = max_context.max(geometry.sliding_window);
+        let mut layer_max_rows = Vec::with_capacity(geometry.layers);
+        let mut layer_k_offsets = Vec::with_capacity(geometry.layers);
+        let mut layer_v_offsets = Vec::with_capacity(geometry.layers);
+        let mut offset = 0usize;
+        for layer_idx in 0..geometry.layers {
+            let max_rows = if geometry.layer_is_full_attention(layer_idx) {
+                full_cap
+            } else {
+                geometry.sliding_window
+            };
+            let stride = max_rows
+                .checked_mul(row_bytes)
+                .and_then(|b| b.checked_next_multiple_of(16))
+                .ok_or_else(|| {
+                    DrafterError::CaptureShape(format!(
+                        "drafter gpu snapshot layer {layer_idx} stride overflow"
+                    ))
+                })?;
+            layer_max_rows.push(max_rows);
+            layer_k_offsets.push(offset);
+            offset = offset.checked_add(stride).ok_or_else(|| {
+                DrafterError::CaptureShape(format!(
+                    "drafter gpu snapshot layer {layer_idx} key offset overflow"
+                ))
+            })?;
+            layer_v_offsets.push(offset);
+            offset = offset.checked_add(stride).ok_or_else(|| {
+                DrafterError::CaptureShape(format!(
+                    "drafter gpu snapshot layer {layer_idx} value offset overflow"
+                ))
+            })?;
+        }
+        let total_bytes = offset.max(64);
         let staging_buf = device.buffer(total_bytes)?;
         Ok(Self {
             staging_buf,
             layers: geometry.layers,
-            sliding_window: geometry.sliding_window,
             row_bytes,
-            layer_stride_bytes,
+            layer_max_rows,
+            layer_k_offsets,
+            layer_v_offsets,
             captured_committed: 0,
             captured_active_rows: 0,
+            captured_layer_rows: vec![0; geometry.layers],
         })
     }
 
@@ -3043,20 +3356,22 @@ impl DrafterGpuStateCapture {
     /// Materialize a host [`DrafterContextSnapshot`] from the completed GPU
     /// capture without touching any live [`DrafterContext`].
     pub fn materialize(&self) -> Result<DrafterContextSnapshot, DrafterError> {
-        let copy_bytes = self.captured_active_rows.saturating_mul(self.row_bytes);
         let mut keys = Vec::with_capacity(self.layers);
         let mut values = Vec::with_capacity(self.layers);
         for layer_idx in 0..self.layers {
+            let copy_bytes = self.captured_layer_rows[layer_idx].saturating_mul(self.row_bytes);
             if copy_bytes == 0 {
                 keys.push(Vec::new());
                 values.push(Vec::new());
             } else {
-                let k_off = layer_idx
-                    .saturating_mul(2)
-                    .saturating_mul(self.layer_stride_bytes);
-                let v_off = k_off.saturating_add(self.layer_stride_bytes);
-                keys.push(self.staging_buf.read_range(k_off, copy_bytes)?);
-                values.push(self.staging_buf.read_range(v_off, copy_bytes)?);
+                keys.push(
+                    self.staging_buf
+                        .read_range(self.layer_k_offsets[layer_idx], copy_bytes)?,
+                );
+                values.push(
+                    self.staging_buf
+                        .read_range(self.layer_v_offsets[layer_idx], copy_bytes)?,
+                );
             }
         }
         Ok(DrafterContextSnapshot {
@@ -3077,8 +3392,18 @@ impl DrafterContext {
         }
     }
 
-    /// Allocate one compact bfloat16 ring per layer.
+    /// Allocate one compact bfloat16 KV buffer per layer.
     pub fn new(device: &Device, geometry: DrafterGeometry) -> Result<Self, DrafterError> {
+        Self::new_with_max_context(device, geometry, None)
+    }
+
+    /// Allocate one compact bfloat16 KV buffer per layer, bounding any
+    /// `full_attention` layer's growth to `max_context` (when `Some`).
+    pub fn new_with_max_context(
+        device: &Device,
+        geometry: DrafterGeometry,
+        max_context: Option<usize>,
+    ) -> Result<Self, DrafterError> {
         let shape = attention_shape(&geometry, geometry.block_size, 0)?;
         let bytes = shape.ring_bf16_bytes();
         let mut keys = Vec::with_capacity(geometry.layers);
@@ -3099,11 +3424,204 @@ impl DrafterContext {
             target_anchor_hidden,
             has_target_anchor: false,
             staged_uzu: std::sync::Mutex::new(None),
+            max_context,
         })
     }
 
-    /// Snapshot the live ring rows (`0..context_rows`) so a prefix-cache hit
-    /// can restore the drafter's KV context without re-running target prefill.
+    /// Row capacity of `layer_idx`'s KV buffer (`sliding_window` for sliding
+    /// layers; current linear capacity for `full_attention` layers).
+    pub fn layer_capacity(&self, layer_idx: usize, geometry: &DrafterGeometry) -> usize {
+        if !geometry.layer_is_full_attention(layer_idx) {
+            return geometry.sliding_window;
+        }
+        let row_bytes = geometry
+            .attention
+            .kv_heads
+            .saturating_mul(geometry.attention.head_dim)
+            .saturating_mul(2);
+        if row_bytes == 0 {
+            return geometry.sliding_window;
+        }
+        self.keys
+            .get(layer_idx)
+            .map(|b| b.len() / row_bytes)
+            .unwrap_or(geometry.sliding_window)
+    }
+
+    /// Number of live committed KV rows visible to `layer_idx`.
+    ///
+    /// Sliding layers cap at `geometry.sliding_window`; `full_attention` layers
+    /// retain all committed rows up to their allocated linear capacity.
+    pub fn layer_context_rows(&self, layer_idx: usize, geometry: &DrafterGeometry) -> usize {
+        let cap = self.layer_capacity(layer_idx, geometry) as u64;
+        self.committed.min(cap) as usize
+    }
+
+    /// Build the per-layer [`DraftAttentionShape`] for `layer_idx` (`sliding_window`
+    /// ring for sliding layers; linear capacity for `full_attention` layers).
+    pub fn layer_attention_shape(
+        &self,
+        layer_idx: usize,
+        geometry: &DrafterGeometry,
+        rows: usize,
+    ) -> Result<DraftAttentionShape, DrafterError> {
+        let window = self.layer_capacity(layer_idx, geometry);
+        let context_rows = self.layer_context_rows(layer_idx, geometry);
+        Ok(DraftAttentionShape::new(
+            rows,
+            geometry.attention.query_heads,
+            geometry.attention.kv_heads,
+            geometry.attention.head_dim,
+            window,
+            context_rows,
+        )?
+        .with_causal(geometry.is_causal))
+    }
+
+    /// Validate `max_context` and compute the new byte size for a `full_attention`
+    /// layer when `needed_rows` exceeds `current_cap`.
+    ///
+    /// Enforces `self.max_context` **before** checking `needed_rows <= current_cap`
+    /// so a capped context never silently accepts rows beyond its active limit.
+    fn plan_full_attention_growth(
+        &self,
+        layer_idx: usize,
+        current_cap: usize,
+        needed_rows: usize,
+        row_bytes: usize,
+    ) -> Result<Option<usize>, DrafterError> {
+        if let Some(max_ctx) = self.max_context {
+            if needed_rows > max_ctx {
+                return Err(DrafterError::CaptureShape(format!(
+                    "full-attention drafter layer {layer_idx} needs {needed_rows} rows, \
+                     exceeding active max_context {max_ctx}"
+                )));
+            }
+        }
+        if needed_rows <= current_cap {
+            return Ok(None);
+        }
+        let target_rows = current_cap.saturating_mul(2).max(needed_rows);
+        let mut new_cap = target_rows
+            .checked_next_power_of_two()
+            .unwrap_or(target_rows);
+        if let Some(max_ctx) = self.max_context {
+            new_cap = new_cap.min(max_ctx).max(needed_rows);
+        }
+        let new_bytes = new_cap.checked_mul(row_bytes).ok_or_else(|| {
+            DrafterError::CaptureShape("full-attention KV capacity byte overflow".to_string())
+        })?;
+        Ok(Some(new_bytes))
+    }
+
+    /// Grow any `full_attention` layer KV buffers on the active Metal encoder
+    /// so `needed_rows` fits linearly without wrapping at `sliding_window`.
+    pub fn ensure_full_attention_capacity_on_encoder(
+        &mut self,
+        encoder: &Encoder<'_>,
+        geometry: &DrafterGeometry,
+        needed_rows: usize,
+    ) -> Result<(), DrafterError> {
+        if !geometry.has_full_attention_layers() {
+            return Ok(());
+        }
+        let row_bytes = geometry
+            .attention
+            .kv_heads
+            .checked_mul(geometry.attention.head_dim)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| {
+                DrafterError::CaptureShape("full-attention KV row_bytes overflow".to_string())
+            })?;
+        let mut grew_any = false;
+        for layer_idx in 0..geometry.layers {
+            if !geometry.layer_is_full_attention(layer_idx) {
+                continue;
+            }
+            let current_cap = self.layer_capacity(layer_idx, geometry);
+            let Some(new_bytes) =
+                self.plan_full_attention_growth(layer_idx, current_cap, needed_rows, row_bytes)?
+            else {
+                continue;
+            };
+            let new_k = encoder.device().buffer(new_bytes)?;
+            let new_v = encoder.device().buffer(new_bytes)?;
+            let copy_rows = (self.committed as usize).min(current_cap);
+            let copy_bytes = copy_rows.checked_mul(row_bytes).ok_or_else(|| {
+                DrafterError::CaptureShape("full-attention KV copy_bytes overflow".to_string())
+            })?;
+            if copy_bytes > 0 {
+                if !grew_any {
+                    encoder.memory_barrier_buffers();
+                    grew_any = true;
+                }
+                let elem_count = copy_bytes / 2;
+                let k_src = self.keys[layer_idx].byte_slice(0, copy_bytes)?;
+                let k_dst = new_k.byte_slice(0, copy_bytes)?;
+                encode_copy_bf16_unpadded(encoder, &k_src, &k_dst, elem_count)?;
+                let v_src = self.values[layer_idx].byte_slice(0, copy_bytes)?;
+                let v_dst = new_v.byte_slice(0, copy_bytes)?;
+                encode_copy_bf16_unpadded(encoder, &v_src, &v_dst, elem_count)?;
+            }
+            self.keys[layer_idx] = new_k;
+            self.values[layer_idx] = new_v;
+        }
+        if grew_any {
+            encoder.memory_barrier_buffers();
+        }
+        Ok(())
+    }
+
+    /// Pre-size or grow any `full_attention` layer KV buffers on the host (e.g.
+    /// before restoring a `> sliding_window` snapshot into a fresh context).
+    pub fn reserve_full_attention(
+        &mut self,
+        device: &Device,
+        geometry: &DrafterGeometry,
+        needed_rows: usize,
+    ) -> Result<(), DrafterError> {
+        if !geometry.has_full_attention_layers() {
+            return Ok(());
+        }
+        let row_bytes = geometry
+            .attention
+            .kv_heads
+            .checked_mul(geometry.attention.head_dim)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| {
+                DrafterError::CaptureShape("full-attention KV row_bytes overflow".to_string())
+            })?;
+        for layer_idx in 0..geometry.layers {
+            if !geometry.layer_is_full_attention(layer_idx) {
+                continue;
+            }
+            let current_cap = self.layer_capacity(layer_idx, geometry);
+            let Some(new_bytes) =
+                self.plan_full_attention_growth(layer_idx, current_cap, needed_rows, row_bytes)?
+            else {
+                continue;
+            };
+            let mut new_k = device.buffer(new_bytes)?;
+            let mut new_v = device.buffer(new_bytes)?;
+            let copy_rows = (self.committed as usize).min(current_cap);
+            let copy_bytes = copy_rows.checked_mul(row_bytes).ok_or_else(|| {
+                DrafterError::CaptureShape("full-attention KV copy_bytes overflow".to_string())
+            })?;
+            if copy_bytes > 0 {
+                let k_data = self.keys[layer_idx].read_range(0, copy_bytes)?;
+                let v_data = self.values[layer_idx].read_range(0, copy_bytes)?;
+                new_k.write_range(0, &k_data)?;
+                new_v.write_range(0, &v_data)?;
+            }
+            self.keys[layer_idx] = new_k;
+            self.values[layer_idx] = new_v;
+        }
+        Ok(())
+    }
+
+    /// Snapshot each layer's live KV rows (`0..layer_context_rows`) so a
+    /// prefix-cache hit can restore both `sliding_attention` and `full_attention`
+    /// layers without re-running target prefill.
     pub fn snapshot(
         &self,
         geometry: &DrafterGeometry,
@@ -3116,16 +3634,18 @@ impl DrafterContext {
                 ));
             }
         }
-        let active_rows = self.context_rows(geometry);
         let row_bytes = geometry
             .attention
             .kv_heads
             .saturating_mul(geometry.attention.head_dim)
             .saturating_mul(2);
-        let copy_bytes = active_rows.saturating_mul(row_bytes);
         let mut keys = Vec::with_capacity(self.keys.len());
         let mut values = Vec::with_capacity(self.values.len());
-        for (k, v) in self.keys.iter().zip(self.values.iter()) {
+        let mut max_active_rows = 0usize;
+        for (layer_idx, (k, v)) in self.keys.iter().zip(self.values.iter()).enumerate() {
+            let layer_rows = self.layer_context_rows(layer_idx, geometry);
+            max_active_rows = max_active_rows.max(layer_rows);
+            let copy_bytes = layer_rows.saturating_mul(row_bytes);
             if copy_bytes == 0 {
                 keys.push(Vec::new());
                 values.push(Vec::new());
@@ -3136,14 +3656,14 @@ impl DrafterContext {
         }
         Ok(DrafterContextSnapshot {
             committed: self.committed,
-            active_rows,
+            active_rows: max_active_rows,
             keys,
             values,
         })
     }
 
-    /// Encode bit-exact GPU-to-GPU copies of the live ring rows (`0..active_rows`)
-    /// into `dst` inside an active Metal [`Encoder`].
+    /// Encode bit-exact GPU-to-GPU copies of each layer's live KV rows
+    /// (`0..layer_context_rows`) into `dst` inside an active Metal [`Encoder`].
     ///
     /// Uses `copy_bf16_vec4` (`ushort`/`ushort4` integer loads/stores) so
     /// arbitrary BF16 payloads are preserved bit-for-bit without NaN
@@ -3170,52 +3690,83 @@ impl DrafterContext {
         if self.keys.len() != dst.layers
             || self.values.len() != dst.layers
             || row_bytes != dst.row_bytes
-            || geometry.sliding_window > dst.sliding_window
         {
             return Err(DrafterError::UnexpectedShape {
                 name: "drafter_gpu_state_capture.geometry".to_string(),
-                found: vec![
-                    self.keys.len(),
-                    self.values.len(),
-                    row_bytes,
-                    geometry.sliding_window,
-                ],
-                wanted: vec![dst.layers, dst.layers, dst.row_bytes, dst.sliding_window],
+                found: vec![self.keys.len(), self.values.len(), row_bytes],
+                wanted: vec![dst.layers, dst.layers, dst.row_bytes],
             });
         }
-        let active_rows = self.context_rows(geometry);
-        let copy_bytes = active_rows.saturating_mul(row_bytes);
+        let mut max_active_rows = 0usize;
+        let mut any_copy = false;
+        for layer_idx in 0..self.keys.len() {
+            let layer_rows = self.layer_context_rows(layer_idx, geometry);
+            if layer_rows > dst.layer_max_rows[layer_idx] {
+                return Err(DrafterError::UnexpectedShape {
+                    name: format!("drafter_gpu_state_capture.layer_{layer_idx}_rows"),
+                    found: vec![layer_rows],
+                    wanted: vec![dst.layer_max_rows[layer_idx]],
+                });
+            }
+            dst.captured_layer_rows[layer_idx] = layer_rows;
+            max_active_rows = max_active_rows.max(layer_rows);
+            if layer_rows > 0 {
+                any_copy = true;
+            }
+        }
         dst.captured_committed = self.committed;
-        dst.captured_active_rows = active_rows;
-        if copy_bytes == 0 {
+        dst.captured_active_rows = max_active_rows;
+        if !any_copy {
             return Ok(());
         }
-        if !copy_bytes.is_multiple_of(2) {
-            return Err(DrafterError::UnexpectedShape {
-                name: "drafter_gpu_state_capture.copy_bytes".to_string(),
-                found: vec![copy_bytes],
-                wanted: vec![copy_bytes.next_multiple_of(2)],
-            });
-        }
-        let elem_count = copy_bytes / 2;
         encoder.memory_barrier_buffers();
         for (layer_idx, (k, v)) in self.keys.iter().zip(self.values.iter()).enumerate() {
-            let k_off = layer_idx
-                .saturating_mul(2)
-                .saturating_mul(dst.layer_stride_bytes);
-            let v_off = k_off.saturating_add(dst.layer_stride_bytes);
+            let copy_bytes = dst.captured_layer_rows[layer_idx].saturating_mul(row_bytes);
+            if copy_bytes == 0 {
+                continue;
+            }
+            if !copy_bytes.is_multiple_of(2) {
+                return Err(DrafterError::UnexpectedShape {
+                    name: "drafter_gpu_state_capture.copy_bytes".to_string(),
+                    found: vec![copy_bytes],
+                    wanted: vec![copy_bytes.next_multiple_of(2)],
+                });
+            }
+            let elem_count = copy_bytes / 2;
             let k_src = k.byte_slice(0, copy_bytes)?;
-            let k_dst = dst.staging_buf.byte_slice(k_off, copy_bytes)?;
+            let k_dst = dst
+                .staging_buf
+                .byte_slice(dst.layer_k_offsets[layer_idx], copy_bytes)?;
             encode_copy_bf16_unpadded(encoder, &k_src, &k_dst, elem_count)?;
             let v_src = v.byte_slice(0, copy_bytes)?;
-            let v_dst = dst.staging_buf.byte_slice(v_off, copy_bytes)?;
+            let v_dst = dst
+                .staging_buf
+                .byte_slice(dst.layer_v_offsets[layer_idx], copy_bytes)?;
             encode_copy_bf16_unpadded(encoder, &v_src, &v_dst, elem_count)?;
         }
         Ok(())
     }
 
     /// Restore a previously captured [`DrafterContextSnapshot`] into the
-    /// live rings and reset [`Self::committed`] to match.
+    /// live KV buffers, growing any `full_attention` layer buffers via `device`
+    /// if the snapshot holds more rows than currently allocated.
+    pub fn restore_with_device(
+        &mut self,
+        device: &Device,
+        snapshot: &DrafterContextSnapshot,
+        geometry: &DrafterGeometry,
+    ) -> Result<(), DrafterError> {
+        if geometry.has_full_attention_layers() {
+            let needed = usize::try_from(snapshot.committed).map_err(|_| {
+                DrafterError::CaptureShape("snapshot committed count overflows usize".to_string())
+            })?;
+            self.reserve_full_attention(device, geometry, needed)?;
+        }
+        self.restore(snapshot, geometry)
+    }
+
+    /// Restore a previously captured [`DrafterContextSnapshot`] into the
+    /// live KV buffers and reset [`Self::committed`] to match.
     pub fn restore(
         &mut self,
         snapshot: &DrafterContextSnapshot,
@@ -3231,33 +3782,119 @@ impl DrafterContext {
         let row_bytes = geometry
             .attention
             .kv_heads
-            .saturating_mul(geometry.attention.head_dim)
-            .saturating_mul(2);
-        let expected_bytes = snapshot.active_rows.saturating_mul(row_bytes);
-        let max_bytes = geometry.sliding_window.saturating_mul(row_bytes);
-        if expected_bytes > max_bytes {
-            return Err(DrafterError::UnexpectedShape {
-                name: "drafter_context_snapshot.active_rows".to_string(),
-                found: vec![snapshot.active_rows],
-                wanted: vec![geometry.sliding_window],
-            });
+            .checked_mul(geometry.attention.head_dim)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| {
+                DrafterError::CaptureShape("drafter_context_snapshot row_bytes overflow".into())
+            })?;
+        if let Some(max_ctx) = self.max_context {
+            if snapshot.committed > max_ctx as u64 {
+                return Err(DrafterError::CaptureShape(format!(
+                    "drafter_context_snapshot committed={} exceeds active max_context={max_ctx}",
+                    snapshot.committed
+                )));
+            }
         }
-        for ((dst_k, dst_v), (src_k, src_v)) in self
-            .keys
-            .iter_mut()
-            .zip(self.values.iter_mut())
-            .zip(snapshot.keys.iter().zip(snapshot.values.iter()))
-        {
-            if src_k.len() != expected_bytes || src_v.len() != expected_bytes {
+        if !geometry.has_full_attention_layers() {
+            let expected_rows = if self.keys.is_empty() {
+                0
+            } else {
+                snapshot.committed.min(geometry.sliding_window as u64) as usize
+            };
+            if snapshot.active_rows != expected_rows {
                 return Err(DrafterError::UnexpectedShape {
-                    name: "drafter_context_snapshot.ring_bytes".to_string(),
-                    found: vec![src_k.len(), src_v.len()],
-                    wanted: vec![expected_bytes, expected_bytes],
+                    name: "drafter_context_snapshot.active_rows".to_string(),
+                    found: vec![snapshot.active_rows],
+                    wanted: vec![expected_rows],
                 });
             }
-            if expected_bytes > 0 {
-                dst_k.write_range(0, src_k)?;
-                dst_v.write_range(0, src_v)?;
+            let expected_bytes = expected_rows.checked_mul(row_bytes).ok_or_else(|| {
+                DrafterError::CaptureShape("drafter_context_snapshot byte length overflow".into())
+            })?;
+            let max_bytes = geometry
+                .sliding_window
+                .checked_mul(row_bytes)
+                .ok_or_else(|| {
+                    DrafterError::CaptureShape(
+                        "drafter_context_snapshot sliding_window byte length overflow".into(),
+                    )
+                })?;
+            if expected_bytes > max_bytes {
+                return Err(DrafterError::UnexpectedShape {
+                    name: "drafter_context_snapshot.active_rows".to_string(),
+                    found: vec![snapshot.active_rows],
+                    wanted: vec![geometry.sliding_window],
+                });
+            }
+            for ((dst_k, dst_v), (src_k, src_v)) in self
+                .keys
+                .iter_mut()
+                .zip(self.values.iter_mut())
+                .zip(snapshot.keys.iter().zip(snapshot.values.iter()))
+            {
+                if src_k.len() != expected_bytes || src_v.len() != expected_bytes {
+                    return Err(DrafterError::UnexpectedShape {
+                        name: "drafter_context_snapshot.ring_bytes".to_string(),
+                        found: vec![src_k.len(), src_v.len()],
+                        wanted: vec![expected_bytes, expected_bytes],
+                    });
+                }
+                if expected_bytes > 0 {
+                    dst_k.write_range(0, src_k)?;
+                    dst_v.write_range(0, src_v)?;
+                }
+            }
+        } else {
+            let committed_rows = usize::try_from(snapshot.committed).map_err(|_| {
+                DrafterError::CaptureShape("snapshot committed count overflows usize".to_string())
+            })?;
+            let expected_max_rows = if self.keys.is_empty() {
+                0
+            } else {
+                committed_rows
+            };
+            if snapshot.active_rows != expected_max_rows {
+                return Err(DrafterError::UnexpectedShape {
+                    name: "drafter_context_snapshot.active_rows".to_string(),
+                    found: vec![snapshot.active_rows],
+                    wanted: vec![expected_max_rows],
+                });
+            }
+            for (layer_idx, ((dst_k, dst_v), (src_k, src_v))) in self
+                .keys
+                .iter_mut()
+                .zip(self.values.iter_mut())
+                .zip(snapshot.keys.iter().zip(snapshot.values.iter()))
+                .enumerate()
+            {
+                let expected_rows = if geometry.layer_is_full_attention(layer_idx) {
+                    committed_rows
+                } else {
+                    committed_rows.min(geometry.sliding_window)
+                };
+                let expected_bytes = expected_rows.checked_mul(row_bytes).ok_or_else(|| {
+                    DrafterError::CaptureShape(format!(
+                        "drafter_context_snapshot layer {layer_idx} byte length overflow"
+                    ))
+                })?;
+                if src_k.len() != expected_bytes || src_v.len() != expected_bytes {
+                    return Err(DrafterError::UnexpectedShape {
+                        name: format!("drafter_context_snapshot.layer_{layer_idx}_bytes"),
+                        found: vec![src_k.len(), src_v.len()],
+                        wanted: vec![expected_bytes, expected_bytes],
+                    });
+                }
+                if expected_bytes > dst_k.len() || expected_bytes > dst_v.len() {
+                    return Err(DrafterError::UnexpectedShape {
+                        name: format!("drafter_context_snapshot.layer_{layer_idx}_capacity"),
+                        found: vec![expected_bytes],
+                        wanted: vec![dst_k.len().min(dst_v.len())],
+                    });
+                }
+                if expected_bytes > 0 {
+                    dst_k.write_range(0, src_k)?;
+                    dst_v.write_range(0, src_v)?;
+                }
             }
         }
         self.clear_staged();
@@ -3266,35 +3903,22 @@ impl DrafterContext {
         Ok(())
     }
 
-    /// The live prefix of every ring: the committed rows the window holds.
-    ///
-    /// Capped at the window because a ring holds exactly that many slots and the
-    /// attention reads the first `context_rows` of them: a longer prefix would
-    /// read slots that were written over and hold no committed row.
+    /// The live prefix of sliding-window rings: `min(committed, sliding_window)`.
     pub fn context_rows(&self, geometry: &DrafterGeometry) -> usize {
         self.committed.min(geometry.sliding_window as u64) as usize
     }
 
-    /// The rings' live bytes, which is what the context really costs.
-    ///
-    /// The weight ledger does not cover this: the rings are allocated buffers,
-    /// not checkpoint tensors, so a budget that counted only weights would price
-    /// a drafter with no context at all. It sums the buffers that were allocated,
-    /// where [`Self::planned_bytes`] reaches the same number from the geometry.
-    pub fn resident_bytes(&self, geometry: &DrafterGeometry) -> usize {
-        let shape = match attention_shape(geometry, geometry.block_size, 0) {
-            Ok(shape) => shape,
-            Err(_) => return 0,
-        };
-        (self.keys.len() + self.values.len()) * shape.ring_bf16_bytes()
+    /// The live KV buffer bytes currently resident on the device.
+    pub fn resident_bytes(&self, _geometry: &DrafterGeometry) -> usize {
+        self.keys
+            .iter()
+            .chain(self.values.iter())
+            .map(Buffer::len)
+            .sum::<usize>()
             + self.target_anchor_hidden.as_ref().map_or(0, Buffer::len)
     }
 
-    /// The rings' bytes, from the geometry alone.
-    ///
-    /// Two rings per layer — a key ring and a value ring — each the sliding
-    /// window of slots the attention reads. This is what a caller budgets
-    /// against before allocating, and [`Self::new`] then allocates exactly this.
+    /// Initial KV buffer bytes from the geometry alone (at `sliding_window` per layer).
     pub fn planned_bytes(geometry: &DrafterGeometry) -> Result<usize, DrafterError> {
         let shape = attention_shape(geometry, geometry.block_size, 0)?;
         let anchor_bytes = if geometry.has_weaver_anchor {
@@ -3303,6 +3927,53 @@ impl DrafterContext {
             0
         };
         Ok(geometry.layers.saturating_mul(2) * shape.ring_bf16_bytes() + anchor_bytes)
+    }
+
+    /// Peak KV buffer bytes from the geometry at `max_context` (counting
+    /// `max_context.max(sliding_window)` rows for `full_attention` layers and
+    /// `sliding_window` rows for `sliding_attention` layers).
+    pub fn planned_bytes_with_max_context(
+        geometry: &DrafterGeometry,
+        max_context: usize,
+    ) -> Result<usize, DrafterError> {
+        let row_bytes = geometry
+            .attention
+            .kv_heads
+            .checked_mul(geometry.attention.head_dim)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| {
+                DrafterError::CaptureShape(
+                    "planned_bytes_with_max_context row_bytes overflow".into(),
+                )
+            })?;
+        let full_cap = max_context.max(geometry.sliding_window);
+        let mut total = 0usize;
+        for layer_idx in 0..geometry.layers {
+            let cap = if geometry.layer_is_full_attention(layer_idx) {
+                full_cap
+            } else {
+                geometry.sliding_window
+            };
+            let layer_bytes = cap
+                .checked_mul(row_bytes)
+                .and_then(|v| v.checked_mul(2))
+                .ok_or_else(|| {
+                    DrafterError::CaptureShape(format!(
+                        "planned_bytes_with_max_context layer {layer_idx} overflow"
+                    ))
+                })?;
+            total = total.checked_add(layer_bytes).ok_or_else(|| {
+                DrafterError::CaptureShape("planned_bytes_with_max_context total overflow".into())
+            })?;
+        }
+        let anchor_bytes = if geometry.has_weaver_anchor {
+            allocation(geometry.hidden * 4)
+        } else {
+            0
+        };
+        total.checked_add(anchor_bytes).ok_or_else(|| {
+            DrafterError::CaptureShape("planned_bytes_with_max_context anchor overflow".into())
+        })
     }
 }
 
@@ -3507,6 +4178,31 @@ impl Drafter {
     /// The checkpoint's configuration.
     pub fn config(&self) -> &DflashConfig {
         &self.config
+    }
+
+    /// Target hidden-state tap mode (`Default` or `BlockReadout`).
+    pub fn tap_mode(&self) -> crate::config::DflashTapMode {
+        self.config.tap_mode()
+    }
+
+    /// Target layer indices captured by this drafter.
+    pub fn target_layer_ids(&self) -> &[usize] {
+        self.config.target_layer_ids()
+    }
+
+    /// Mask token ID used to fill draft proposal slots.
+    pub fn mask_token_id(&self) -> u32 {
+        self.config.mask_token_id()
+    }
+
+    /// Whether `layer_idx` applies rotary positional embeddings (`false` for `no_rope_layers`).
+    pub fn layer_uses_rope(&self, layer_idx: usize) -> bool {
+        self.config.layer_uses_rope(layer_idx)
+    }
+
+    /// Whether `layer_idx` uses active-context-bounded full attention rather than a sliding window.
+    pub fn layer_is_full_attention(&self, layer_idx: usize) -> bool {
+        self.config.layer_is_full_attention(layer_idx)
     }
 
     /// The derived geometry.
@@ -4102,9 +4798,22 @@ impl Drafter {
         Ok(scratch)
     }
 
-    /// Allocate the drafter's committed context.
+    /// Allocate the drafter's committed context with no explicit `max_context`
+    /// ceiling. For drafters with `full_attention` layers, prefer
+    /// [`Self::new_context_with_max_context`] with `Some(max_context)` so KV
+    /// growth stays bounded to the active serving context budget.
     pub fn new_context(&self, device: &Device) -> Result<DrafterContext, DrafterError> {
-        let ctx = DrafterContext::new(device, self.geometry.clone())?;
+        self.new_context_with_max_context(device, None)
+    }
+
+    /// Allocate the drafter's committed context with an optional `max_context`
+    /// upper bound for `full_attention` layers.
+    pub fn new_context_with_max_context(
+        &self,
+        device: &Device,
+        max_context: Option<usize>,
+    ) -> Result<DrafterContext, DrafterError> {
+        let ctx = DrafterContext::new_with_max_context(device, self.geometry.clone(), max_context)?;
         if let Some(uzu) = self.uzu.as_ref() {
             let window = self.geometry.sliding_window.max(1);
             let cap_width = uzu.draft_capture_layers() * self.geometry.hidden;
@@ -4173,6 +4882,28 @@ impl Drafter {
         }
         let rings = DrafterContext::planned_bytes(&self.geometry)?;
         Ok(self.resident_weight_bytes() + scratch + rings)
+    }
+
+    /// Peak resident bytes at active `max_context`, pricing `full_attention`
+    /// layers at `max_context.max(sliding_window)` and `sliding_attention`
+    /// layers at `sliding_window`.
+    pub fn planned_resident_bytes_with_max_context(
+        &self,
+        max_context: usize,
+    ) -> Result<usize, DrafterError> {
+        let mut scratch = DrafterScratch::planned_bytes(&self.geometry, self.selector)?;
+        if let Some(uzu) = self.uzu.as_ref() {
+            scratch += uzu.scratch_layout().total();
+        }
+        let rings = DrafterContext::planned_bytes_with_max_context(&self.geometry, max_context)?;
+        self.resident_weight_bytes()
+            .checked_add(scratch)
+            .and_then(|v| v.checked_add(rings))
+            .ok_or_else(|| {
+                DrafterError::CaptureShape(
+                    "planned_resident_bytes_with_max_context overflow".into(),
+                )
+            })
     }
 
     /// Run one block forward and return the logits and selector rows.
@@ -4244,9 +4975,17 @@ impl Drafter {
             });
         }
 
-        let shape = attention_shape(geometry, rows, context.context_rows(geometry))?;
         self.fill_rope_tables(scratch, rotary_position, rows)?;
-        let conv_stage = |stage: usize| ConvShape::checkpoint(rows, geometry.hidden, stage);
+        let conv_stage = |stage: usize| {
+            ConvShape::new(
+                rows,
+                geometry.hidden,
+                stage,
+                geometry.conv_kernel_size,
+                metal::dflash::CONV_STAGES,
+                geometry.conv_group_size,
+            )
+        };
 
         // The block's first hidden row is the **target's embedding of the block's
         // input tokens**, which is what the reference does and what the drafter
@@ -4403,7 +5142,8 @@ impl Drafter {
                     )?;
                 }
             }
-            self.encode_attention(encoder, layer, shape, scratch, context, index)?;
+            let layer_shape = context.layer_attention_shape(index, geometry, rows)?;
+            self.encode_attention(encoder, layer, layer_shape, scratch, context, index)?;
             // The output projection reads the attention's own output directly.
             // The reference reorders that output back over the fused row first;
             // the reorder is a relabelling of which head wrote where, and the
@@ -5129,8 +5869,18 @@ impl Drafter {
             None
         };
 
+        // Ensure any `full_attention` layer KV buffers fit `ring_position + rows`
+        // linearly without wrapping at `sliding_window`.
+        let needed_rows =
+            usize::try_from(ring_position.saturating_add(rows as u64)).map_err(|_| {
+                DrafterError::CaptureShape(
+                    "commit ring_position + rows overflows usize".to_string(),
+                )
+            })?;
+        context.ensure_full_attention_capacity_on_encoder(encoder, geometry, needed_rows)?;
+
         // Three and four: each layer projects its own keys and values and writes
-        // them directly into its compact BF16 rings.
+        // them directly into its compact BF16 KV buffer.
         let attention = &geometry.attention;
         let kv_offset = attention.query_dim;
         let qkv_stride = attention.qkv_width();
@@ -5225,9 +5975,17 @@ impl Drafter {
                     )?;
                     (kv_offset, kv_offset + attention.kv_dim, qkv_stride)
                 };
-            encode_draft_context_kv_ring_bf16(
+            let layer_shape = DraftAttentionShape::new(
+                rows,
+                attention.query_heads,
+                attention.kv_heads,
+                attention.head_dim,
+                context.layer_capacity(index, geometry),
+                context.layer_context_rows(index, geometry),
+            )?;
+            encode_draft_context_kv_ring_bf16_with_rope(
                 encoder,
-                shape,
+                layer_shape,
                 layer.k_norm.norm_buffer()?,
                 rope_cosine,
                 rope_sine,
@@ -5238,6 +5996,7 @@ impl Drafter {
                 v_off,
                 stride,
                 ring_position,
+                geometry.layer_uses_rope(index),
             )?;
         }
         context.committed = context.committed.saturating_add(rows as u64);
@@ -5469,21 +6228,19 @@ impl Drafter {
 
         let encoder = device.encode()?;
         let outcome = (|| -> Result<(), DrafterError> {
+            let total_needed = usize::try_from(context.committed.saturating_add(rows as u64))
+                .map_err(|_| {
+                    DrafterError::CaptureShape(
+                        "batched commit committed + rows overflows usize".to_string(),
+                    )
+                })?;
+            context.ensure_full_attention_capacity_on_encoder(&encoder, geometry, total_needed)?;
             let mut done = 0usize;
             while done < rows {
                 let chunk = (rows - done).min(chunk_cap);
                 let cos_view = cos_buf.f32_rows(done, chunk, pairs)?;
                 let sin_view = sin_buf.f32_rows(done, chunk, pairs)?;
                 let ring_slot_base = context.committed;
-                let context_rows = (context.committed as usize).min(geometry.sliding_window);
-                let shape = DraftAttentionShape::new(
-                    chunk,
-                    attention.query_heads,
-                    attention.kv_heads,
-                    attention.head_dim,
-                    geometry.sliding_window,
-                    context_rows,
-                )?;
 
                 for (slot_idx, slot) in slots.iter().enumerate() {
                     encode_capture_gather_at(
@@ -5951,9 +6708,17 @@ impl Drafter {
                         (kv_offset, kv_offset + attention.kv_dim, qkv_stride)
                     };
 
-                    encode_draft_context_kv_ring_bf16(
+                    let layer_shape = DraftAttentionShape::new(
+                        chunk,
+                        attention.query_heads,
+                        attention.kv_heads,
+                        attention.head_dim,
+                        context.layer_capacity(index, geometry),
+                        context.layer_context_rows(index, geometry),
+                    )?;
+                    encode_draft_context_kv_ring_bf16_with_rope(
                         &encoder,
-                        shape,
+                        layer_shape,
                         layer.k_norm.norm_buffer()?,
                         &cos_view,
                         &sin_view,
@@ -5964,6 +6729,7 @@ impl Drafter {
                         v_off,
                         stride,
                         ring_slot_base,
+                        geometry.layer_uses_rope(index),
                     )?;
                 }
                 context.committed = context.committed.saturating_add(chunk as u64);
@@ -6370,20 +7136,35 @@ impl Drafter {
         let key_offset = split.query_dim;
         let value_offset = split.query_dim + split.kv_dim;
 
-        encode_draft_split_qkv_rope(
-            encoder,
-            shape,
-            &scratch.qkv,
-            layer.q_norm.norm_buffer()?,
-            layer.k_norm.norm_buffer()?,
-            &scratch.rope_cosine,
-            &scratch.rope_sine,
-            &scratch.query,
-            &scratch.block_keys,
-            &scratch.block_values,
-            key_offset,
-            value_offset,
-        )?;
+        if self.geometry.layer_uses_rope(layer_index) {
+            encode_draft_split_qkv_rope(
+                encoder,
+                shape,
+                &scratch.qkv,
+                layer.q_norm.norm_buffer()?,
+                layer.k_norm.norm_buffer()?,
+                &scratch.rope_cosine,
+                &scratch.rope_sine,
+                &scratch.query,
+                &scratch.block_keys,
+                &scratch.block_values,
+                key_offset,
+                value_offset,
+            )?;
+        } else {
+            encode_draft_split_qkv(
+                encoder,
+                shape,
+                &scratch.qkv,
+                layer.q_norm.norm_buffer()?,
+                layer.k_norm.norm_buffer()?,
+                &scratch.query,
+                &scratch.block_keys,
+                &scratch.block_values,
+                key_offset,
+                value_offset,
+            )?;
+        }
 
         let ring_keys =
             context
@@ -6787,14 +7568,37 @@ impl Drafter {
         encoder: &Encoder<'_>,
         scratch: &DrafterScratch,
     ) -> Result<SelectGeometry, DrafterError> {
+        self.encode_select_candidates_and_edges_for_positions(
+            encoder,
+            scratch,
+            self.selector.positions,
+        )
+    }
+
+    fn encode_select_candidates_and_edges_for_positions(
+        &self,
+        encoder: &Encoder<'_>,
+        scratch: &DrafterScratch,
+        active_positions: usize,
+    ) -> Result<SelectGeometry, DrafterError> {
+        if active_positions == 0 || active_positions > self.selector.positions {
+            return Err(DrafterError::UnexpectedShape {
+                name: "active_positions".to_string(),
+                found: vec![active_positions],
+                wanted: vec![self.selector.positions],
+            });
+        }
         let weights = self.weights.as_ref().ok_or(DrafterError::NotUploaded)?;
-        let edge_geometry = self.select_geometry()?;
+        let edge_geometry = SelectGeometry::new(
+            active_positions,
+            self.selector.candidates,
+            self.selector.rank,
+            self.geometry.vocab_size,
+        )?;
         let subset_lead = self.active_subset_leading.load(Ordering::Relaxed);
-        if subset_lead > 0
-            && subset_lead <= QWEN_DRAFT_VOCAB_TRAILING_START
-            && self.geometry.block_size > 2
+        if subset_lead > 0 && subset_lead <= QWEN_DRAFT_VOCAB_TRAILING_START && active_positions > 1
         {
-            let positions = self.selector.positions;
+            let positions = active_positions;
             let trail_rows = QWEN_DRAFT_VOCAB_FULL - QWEN_DRAFT_VOCAB_TRAILING_START;
             let lead_bytes = positions * subset_lead * 4;
             let trail_bytes = positions * trail_rows * 4;
@@ -6824,16 +7628,16 @@ impl Drafter {
                 .load(Ordering::Relaxed)
                 .clamp(1, self.geometry.vocab_size);
             let cand_geometry = SelectGeometry::new(
-                self.selector.positions,
+                active_positions,
                 self.selector.candidates,
                 self.selector.rank,
                 valid_vocab,
             )?;
 
-            // When `block_size == 2` (`positions == 1`), `forward` projected both
+            // When `active_positions == 1` (`rows == 2`), `forward` projected both
             // rows into `scratch.logits`, so row 1 holds the single mask slot.
             let logits_view;
-            let logits_for_select = if self.geometry.block_size == 2 {
+            let logits_for_select = if active_positions == 1 {
                 logits_view = scratch.logits.f32_rows(1, 1, cand_geometry.vocab_size)?;
                 &logits_view
             } else {
@@ -6886,9 +7690,29 @@ impl Drafter {
         gate: WalkGate,
         cumulative_gate: bool,
     ) -> Result<(), DrafterError> {
+        self.select_positions_with_gate(
+            encoder,
+            scratch,
+            self.selector.positions,
+            gate,
+            cumulative_gate,
+        )
+    }
+
+    /// Dispatch candidate top-k, pair edge scoring, and GPU greedy lattice walk
+    /// over `active_positions` (`1 <= active_positions <= self.selector.positions`),
+    /// matching a narrowed [`Self::forward`] call of `rows = 1 + active_positions`.
+    pub fn select_positions_with_gate(
+        &self,
+        encoder: &Encoder<'_>,
+        scratch: &DrafterScratch,
+        active_positions: usize,
+        gate: WalkGate,
+        cumulative_gate: bool,
+    ) -> Result<(), DrafterError> {
         if self.uzu.is_some() {
             let uzu_s = scratch.uzu.as_ref().ok_or(DrafterError::NotUploaded)?;
-            let lookahead = self.geometry.block_size.saturating_sub(1);
+            let lookahead = active_positions.clamp(1, self.geometry.block_size.saturating_sub(1));
             metal::dflash::encode_top_k_pool(
                 encoder,
                 lookahead,
@@ -6904,7 +7728,11 @@ impl Drafter {
             .store(gate.threshold_bits(), Ordering::Relaxed);
         self.last_walk_cumulative
             .store(cumulative_gate, Ordering::Relaxed);
-        let geometry = self.encode_select_candidates_and_edges(encoder, scratch)?;
+        let geometry = self.encode_select_candidates_and_edges_for_positions(
+            encoder,
+            scratch,
+            active_positions,
+        )?;
         Ok(encode_select_walk_configured(
             encoder,
             geometry,
@@ -6925,15 +7753,34 @@ impl Drafter {
     /// or [`Self::select_with_gate`] (`4` bytes of `select_count` + `4 * written`
     /// bytes of `select_tokens`), skipping `ids`/`unary`/`pairs`/`confidence` readbacks.
     pub fn read_selected_tokens(&self, scratch: &DrafterScratch) -> Result<Vec<u32>, DrafterError> {
+        self.read_selected_tokens_bounded(scratch, self.selector.positions)
+    }
+
+    /// Read back up to `max_positions` (`1 <= max_positions <= self.selector.positions`)
+    /// selected tokens produced by [`Self::select_positions_with_gate`].
+    pub fn read_selected_tokens_bounded(
+        &self,
+        scratch: &DrafterScratch,
+        max_positions: usize,
+    ) -> Result<Vec<u32>, DrafterError> {
         if let Some(uzu) = self.uzu.as_ref() {
-            let lookahead = self.geometry.block_size.saturating_sub(1);
+            let lookahead = max_positions.clamp(1, self.geometry.block_size.saturating_sub(1));
             return uzu.readback_argmax_chain(scratch, lookahead);
         }
-        let positions = self.selector.positions;
+        if max_positions == 0 || max_positions > self.selector.positions {
+            return Err(DrafterError::UnexpectedShape {
+                name: "max_positions".to_string(),
+                found: vec![max_positions],
+                wanted: vec![self.selector.positions],
+            });
+        }
         let count = scratch.select_count.read_u32()?;
         let written = count[0] as usize;
-        if written > positions {
-            return Err(DrafterError::WalkCount { written, positions });
+        if written > max_positions {
+            return Err(DrafterError::WalkCount {
+                written,
+                positions: max_positions,
+            });
         }
         if written == 0 {
             return Ok(Vec::new());
@@ -8170,6 +9017,15 @@ impl Drafter {
                     wanted: vec![geometry.layers, geometry.layers],
                 });
             }
+            if geometry.has_full_attention_layers()
+                && lane.snap_pos.saturating_add(config.max_commit_rows) > geometry.sliding_window
+            {
+                return Err(DrafterError::CaptureShape(format!(
+                    "draft_ahead lane {l} snap_pos {} + max_commit_rows {} exceeds sliding_window {} \
+                     with full_attention layers (use standard batched commit/forward past sliding_window)",
+                    lane.snap_pos, config.max_commit_rows, geometry.sliding_window
+                )));
+            }
         }
 
         let device = vocabulary.device();
@@ -8286,7 +9142,7 @@ impl Drafter {
                 lanes.iter().map(|l| &l.context.keys[layer_idx]).collect();
             let ring_values: Vec<&Buffer> =
                 lanes.iter().map(|l| &l.context.values[layer_idx]).collect();
-            encode_draft_context_kv_ring_ahead(
+            encode_draft_context_kv_ring_ahead_with_rope(
                 encoder,
                 num_lanes,
                 config.max_commit_rows,
@@ -8303,6 +9159,7 @@ impl Drafter {
                 &batch.draft_ahead_meta,
                 &ring_keys,
                 &ring_values,
+                geometry.layer_uses_rope(layer_idx),
             )?;
         }
 
@@ -8310,8 +9167,22 @@ impl Drafter {
         vocabulary.encode_embed(encoder, &batch.tokens, &batch.hidden[0], total_block_rows)?;
 
         let total_shape = attention_shape(geometry, total_block_rows, 0)?;
-        let conv_s0 = ConvShape::checkpoint(total_block_rows, hidden, 0)?;
-        let conv_s1 = ConvShape::checkpoint(total_block_rows, hidden, 1)?;
+        let conv_s0 = ConvShape::new(
+            total_block_rows,
+            hidden,
+            0,
+            geometry.conv_kernel_size,
+            metal::dflash::CONV_STAGES,
+            geometry.conv_group_size,
+        )?;
+        let conv_s1 = ConvShape::new(
+            total_block_rows,
+            hidden,
+            1,
+            geometry.conv_kernel_size,
+            metal::dflash::CONV_STAGES,
+            geometry.conv_group_size,
+        )?;
 
         for (index, layer) in weights.layers.iter().enumerate() {
             let current = index & 1;
@@ -8385,20 +9256,35 @@ impl Drafter {
                 )?;
             }
 
-            encode_draft_split_qkv_rope(
-                encoder,
-                total_shape,
-                &batch.qkv,
-                layer.q_norm.norm_buffer()?,
-                layer.k_norm.norm_buffer()?,
-                &batch.rope_cosine,
-                &batch.rope_sine,
-                &batch.query,
-                &batch.block_keys,
-                &batch.block_values,
-                key_offset,
-                value_offset,
-            )?;
+            if geometry.layer_uses_rope(index) {
+                encode_draft_split_qkv_rope(
+                    encoder,
+                    total_shape,
+                    &batch.qkv,
+                    layer.q_norm.norm_buffer()?,
+                    layer.k_norm.norm_buffer()?,
+                    &batch.rope_cosine,
+                    &batch.rope_sine,
+                    &batch.query,
+                    &batch.block_keys,
+                    &batch.block_values,
+                    key_offset,
+                    value_offset,
+                )?;
+            } else {
+                encode_draft_split_qkv(
+                    encoder,
+                    total_shape,
+                    &batch.qkv,
+                    layer.q_norm.norm_buffer()?,
+                    layer.k_norm.norm_buffer()?,
+                    &batch.query,
+                    &batch.block_keys,
+                    &batch.block_values,
+                    key_offset,
+                    value_offset,
+                )?;
+            }
 
             for (l, lane) in lanes.iter().enumerate() {
                 let off = l * block;
@@ -9647,7 +10533,17 @@ impl Drafter {
             total_rows,
         )?;
 
+        for (ctx, spec) in entries.iter_mut() {
+            let needed =
+                usize::try_from(ctx.committed.saturating_add(spec.rows as u64)).map_err(|_| {
+                    DrafterError::CaptureShape("batched commit rows overflow usize".to_string())
+                })?;
+            ctx.ensure_full_attention_capacity_on_encoder(encoder, geometry, needed)?;
+        }
+
         for (layer_idx, layer) in weights.layers.iter().enumerate() {
+            let apply_rope = geometry.layer_uses_rope(layer_idx);
+            let is_full_attn = geometry.layer_is_full_attention(layer_idx);
             let (k_off, v_off, stride) = if let Some(kv) = layer.kv_fused.as_ref() {
                 self.encode_projection_batched(
                     encoder,
@@ -9686,7 +10582,11 @@ impl Drafter {
                 && v_off.is_multiple_of(4)
                 && stride.is_multiple_of(4);
             if can_fused_ring {
-                let use_pair = entries.len() >= 2
+                // `_pair` hardcodes RoPE (`pairs == 64`) and sliding-window rings; never
+                // fuse across NoPE or `full_attention` layers.
+                let use_pair = apply_rope
+                    && !is_full_attn
+                    && entries.len() >= 2
                     && encoder
                         .device()
                         .max_threads_per_threadgroup(CONTEXT_KV_RING_BF16_PAIR_KERNEL)
@@ -9703,16 +10603,16 @@ impl Drafter {
                             attention.query_heads,
                             attention.kv_heads,
                             attention.head_dim,
-                            geometry.sliding_window,
-                            ctx0.context_rows(geometry),
+                            ctx0.layer_capacity(layer_idx, geometry),
+                            ctx0.layer_context_rows(layer_idx, geometry),
                         )?;
                         let shape1 = DraftAttentionShape::new(
                             spec1.rows,
                             attention.query_heads,
                             attention.kv_heads,
                             attention.head_dim,
-                            geometry.sliding_window,
-                            ctx1.context_rows(geometry),
+                            ctx1.layer_capacity(layer_idx, geometry),
+                            ctx1.layer_context_rows(layer_idx, geometry),
                         )?;
                         let qkv_pair = batch.qkv.f32_rows(row_off, pair_rows, stride)?;
                         let cos_pair = batch
@@ -9747,15 +10647,15 @@ impl Drafter {
                             attention.query_heads,
                             attention.kv_heads,
                             attention.head_dim,
-                            geometry.sliding_window,
-                            ctx.context_rows(geometry),
+                            ctx.layer_capacity(layer_idx, geometry),
+                            ctx.layer_context_rows(layer_idx, geometry),
                         )?;
                         let qkv_v = batch.qkv.f32_rows(row_off, spec.rows, stride)?;
                         let cos_v = batch
                             .commit_rope_cosine
                             .f32_rows(row_off, spec.rows, pairs)?;
                         let sin_v = batch.commit_rope_sine.f32_rows(row_off, spec.rows, pairs)?;
-                        encode_draft_context_kv_ring_bf16(
+                        encode_draft_context_kv_ring_bf16_with_rope(
                             encoder,
                             shape,
                             layer.k_norm.norm_buffer()?,
@@ -9768,6 +10668,7 @@ impl Drafter {
                             v_off,
                             stride,
                             ctx.committed,
+                            apply_rope,
                         )?;
                         row_off += spec.rows;
                         idx += 1;
@@ -9789,7 +10690,7 @@ impl Drafter {
                 let bv_all = batch
                     .block_values
                     .f32_rows(0, total_rows, attention.kv_dim)?;
-                metal::dflash::encode_draft_context_kv(
+                encode_draft_context_kv_with_rope(
                     encoder,
                     total_commit_shape,
                     layer.k_norm.norm_buffer()?,
@@ -9801,6 +10702,7 @@ impl Drafter {
                     k_off,
                     v_off,
                     stride,
+                    apply_rope,
                 )?;
 
                 let mut row_off = 0usize;
@@ -9810,8 +10712,8 @@ impl Drafter {
                         attention.query_heads,
                         attention.kv_heads,
                         attention.head_dim,
-                        geometry.sliding_window,
-                        ctx.context_rows(geometry),
+                        ctx.layer_capacity(layer_idx, geometry),
+                        ctx.layer_context_rows(layer_idx, geometry),
                     )?;
                     let bk_v = batch
                         .block_keys
@@ -9867,8 +10769,22 @@ impl Drafter {
         vocabulary.encode_embed(encoder, &batch.tokens, &batch.hidden[0], total_rows)?;
 
         let total_shape = attention_shape(geometry, total_rows, 0)?;
-        let conv_s0 = ConvShape::checkpoint(total_rows, hidden, 0)?;
-        let conv_s1 = ConvShape::checkpoint(total_rows, hidden, 1)?;
+        let conv_s0 = ConvShape::new(
+            total_rows,
+            hidden,
+            0,
+            geometry.conv_kernel_size,
+            metal::dflash::CONV_STAGES,
+            geometry.conv_group_size,
+        )?;
+        let conv_s1 = ConvShape::new(
+            total_rows,
+            hidden,
+            1,
+            geometry.conv_kernel_size,
+            metal::dflash::CONV_STAGES,
+            geometry.conv_group_size,
+        )?;
 
         for (index, layer) in weights.layers.iter().enumerate() {
             let current = index & 1;
@@ -9942,25 +10858,39 @@ impl Drafter {
                 )?;
             }
 
-            encode_draft_split_qkv_rope(
-                encoder,
-                total_shape,
-                &batch.qkv,
-                layer.q_norm.norm_buffer()?,
-                layer.k_norm.norm_buffer()?,
-                &batch.rope_cosine,
-                &batch.rope_sine,
-                &batch.query,
-                &batch.block_keys,
-                &batch.block_values,
-                key_offset,
-                value_offset,
-            )?;
+            if geometry.layer_uses_rope(index) {
+                encode_draft_split_qkv_rope(
+                    encoder,
+                    total_shape,
+                    &batch.qkv,
+                    layer.q_norm.norm_buffer()?,
+                    layer.k_norm.norm_buffer()?,
+                    &batch.rope_cosine,
+                    &batch.rope_sine,
+                    &batch.query,
+                    &batch.block_keys,
+                    &batch.block_values,
+                    key_offset,
+                    value_offset,
+                )?;
+            } else {
+                encode_draft_split_qkv(
+                    encoder,
+                    total_shape,
+                    &batch.qkv,
+                    layer.q_norm.norm_buffer()?,
+                    layer.k_norm.norm_buffer()?,
+                    &batch.query,
+                    &batch.block_keys,
+                    &batch.block_values,
+                    key_offset,
+                    value_offset,
+                )?;
+            }
 
             for (l, lane) in lanes.iter().enumerate() {
                 let off = l * block;
-                let lane_shape =
-                    attention_shape(geometry, block, lane.context.context_rows(geometry))?;
+                let lane_shape = lane.context.layer_attention_shape(index, geometry, block)?;
                 let q_v = batch.query.f32_rows(off, block, split.query_dim)?;
                 let bk_v = batch.block_keys.f32_rows(off, block, split.kv_dim)?;
                 let bv_v = batch.block_values.f32_rows(off, block, split.kv_dim)?;
@@ -11381,7 +12311,14 @@ pub fn encode_conv_prepare(
     rows: usize,
     buffers: ConvBuffers<'_>,
 ) -> Result<(), DrafterError> {
-    let shape = ConvShape::checkpoint(rows, geometry.hidden, stage)?;
+    let shape = ConvShape::new(
+        rows,
+        geometry.hidden,
+        stage,
+        geometry.conv_kernel_size,
+        metal::dflash::CONV_STAGES,
+        geometry.conv_group_size,
+    )?;
     Ok(encode_conv_stage(encoder, shape, buffers)?)
 }
 
@@ -11397,7 +12334,14 @@ pub fn encode_conv_residual(
     rows: usize,
     buffers: ConvBuffers<'_>,
 ) -> Result<(), DrafterError> {
-    let shape = ConvShape::checkpoint(rows, geometry.hidden, stage)?;
+    let shape = ConvShape::new(
+        rows,
+        geometry.hidden,
+        stage,
+        geometry.conv_kernel_size,
+        metal::dflash::CONV_STAGES,
+        geometry.conv_group_size,
+    )?;
     Ok(encode_conv_residual_stage(encoder, shape, buffers)?)
 }
 
@@ -11435,6 +12379,9 @@ mod tests {
             },
             final_logit_softcapping: None,
             selector_softcap_mode: crate::config::SelectorSoftcapMode::BeforeCorrection,
+            layer_types: None,
+            no_rope_layers: Vec::new(),
+            tap_mode: crate::config::DflashTapMode::Default,
         }
     }
 
@@ -11862,6 +12809,9 @@ mod tests {
             quant: config().quant,
             final_logit_softcapping: None,
             selector_softcap_mode: crate::config::SelectorSoftcapMode::BeforeCorrection,
+            layer_types: None,
+            no_rope_layers: Vec::new(),
+            tap_mode: crate::config::DflashTapMode::Default,
         }
     }
 
@@ -12655,6 +13605,9 @@ mod tests {
             mask_token_id: 0,
             is_causal: true,
             has_weaver_anchor: false,
+            layer_types: None,
+            no_rope_layers: Vec::new(),
+            tap_mode: crate::config::DflashTapMode::Default,
         };
         let mut ctx = DrafterContext::new(&device, geometry.clone()).unwrap();
         let mut cap = DrafterGpuStateCapture::new(&device, &geometry).unwrap();

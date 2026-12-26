@@ -66,6 +66,16 @@ struct RawConfig {
     /// read because neither is assumed.
     #[serde(default)]
     rope_theta: Option<f32>,
+    /// Optional per-layer attention type (`"sliding_attention"` or `"full_attention"`).
+    /// When absent, all layers default to sliding-window attention.
+    #[serde(default)]
+    layer_types: Option<Vec<String>>,
+    /// Optional 0-based layer indices that omit rotary embeddings (NoPE).
+    #[serde(default)]
+    no_rope_layers: Option<Vec<usize>>,
+    /// Optional target hidden-state tap mode (`"block_readout"` or `"default"`).
+    #[serde(default)]
+    tap_mode: Option<String>,
     dflash_config: RawDflashConfig,
     /// Optional FP8 blockwise quantization config. Absent on unquantized BF16
     /// DFlash2 checkpoints, which Genie quantizes selectively on load.
@@ -191,6 +201,26 @@ fn default_rope_type() -> String {
 /// with no scaling of the angle positions.
 const ROPE_TYPE_DEFAULT: &str = "default";
 
+/// Per-layer attention window mode for a DFlash2 drafter layer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DflashLayerType {
+    /// Fixed `sliding_window` ring-buffer attention (existing default).
+    #[default]
+    SlidingAttention,
+    /// Full-context linear attention bounded by active `max_context` rather than `sliding_window`.
+    FullAttention,
+}
+
+/// How the target model taps hidden states for the drafter's capture projection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DflashTapMode {
+    /// Standard per-layer residual-stream tap (`default` / omitted).
+    #[default]
+    Default,
+    /// Block-readout tap mode (`"block_readout"`, e.g. wide-residual targets).
+    BlockReadout,
+}
+
 /// How `final_logit_softcapping` is ordered relative to pairwise edge scores.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SelectorSoftcapMode {
@@ -221,6 +251,15 @@ struct RawDflashConfig {
     /// Optional ordering of `final_logit_softcapping` (`before_correction` vs `after_correction`).
     #[serde(default)]
     selector_softcap_mode: Option<String>,
+    /// Optional per-layer attention type override inside `dflash_config`.
+    #[serde(default)]
+    layer_types: Option<Vec<String>>,
+    /// Optional 0-based layer indices that omit rotary embeddings inside `dflash_config`.
+    #[serde(default)]
+    no_rope_layers: Option<Vec<usize>>,
+    /// Optional target hidden-state tap mode (`"block_readout"` or `"default"`).
+    #[serde(default)]
+    tap_mode: Option<String>,
     /// Unsupported scoring/scaling keys inside `dflash_config`, parsed so
     /// non-trivial values fail closed instead of being silently ignored.
     #[serde(flatten)]
@@ -312,6 +351,12 @@ pub struct DflashConfig {
     pub final_logit_softcapping: Option<f32>,
     /// Whether softcapping runs before or after pairwise codebook correction.
     pub selector_softcap_mode: SelectorSoftcapMode,
+    /// Optional per-layer attention type (`None` means all layers are `SlidingAttention`).
+    pub layer_types: Option<Vec<DflashLayerType>>,
+    /// 0-based layer indices that skip rotary positional embeddings (NoPE).
+    pub no_rope_layers: Vec<usize>,
+    /// Target hidden-state tap mode (`Default` when omitted, `BlockReadout` for `"block_readout"`).
+    pub tap_mode: DflashTapMode,
 }
 
 /// The query and key-value head counts a checkpoint states.
@@ -368,6 +413,42 @@ impl DflashConfig {
     /// has been running.
     pub fn context_limit(&self) -> u64 {
         self.sliding_window as u64
+    }
+
+    /// Target hidden-state tap mode (`Default` or `BlockReadout`).
+    pub fn tap_mode(&self) -> DflashTapMode {
+        self.tap_mode
+    }
+
+    /// Target layer indices captured by this drafter.
+    pub fn target_layer_ids(&self) -> &[usize] {
+        &self.target_layer_ids
+    }
+
+    /// Mask token ID used to fill draft proposal slots.
+    pub fn mask_token_id(&self) -> u32 {
+        self.mask_token_id
+    }
+
+    /// Whether `layer_idx` applies rotary positional embeddings (`false` for `no_rope_layers`).
+    pub fn layer_uses_rope(&self, layer_idx: usize) -> bool {
+        layer_idx < self.num_hidden_layers && !self.no_rope_layers.contains(&layer_idx)
+    }
+
+    /// Whether `layer_idx` uses active-context-bounded full attention rather than a sliding window.
+    pub fn layer_is_full_attention(&self, layer_idx: usize) -> bool {
+        self.layer_types
+            .as_ref()
+            .and_then(|types| types.get(layer_idx))
+            .copied()
+            == Some(DflashLayerType::FullAttention)
+    }
+
+    /// Whether any drafter layer uses full attention.
+    pub fn has_full_attention_layers(&self) -> bool {
+        self.layer_types
+            .as_ref()
+            .is_some_and(|types| types.contains(&DflashLayerType::FullAttention))
     }
 }
 
@@ -681,6 +762,129 @@ impl DflashConfig {
             }
         };
 
+        let parse_layer_types = |raw_types: Vec<String>,
+                                 field: &'static str|
+         -> Result<Vec<DflashLayerType>, ConfigError> {
+            if raw_types.len() != raw.num_hidden_layers {
+                return Err(ConfigError::Invalid {
+                    field,
+                    value: format!("length {}", raw_types.len()),
+                    reason: "does not match num_hidden_layers",
+                });
+            }
+            let mut parsed = Vec::with_capacity(raw_types.len());
+            for entry in raw_types {
+                match entry.as_str() {
+                    "sliding_attention" => parsed.push(DflashLayerType::SlidingAttention),
+                    "full_attention" => parsed.push(DflashLayerType::FullAttention),
+                    _ => {
+                        return Err(ConfigError::Unsupported {
+                            field,
+                            found: entry,
+                        });
+                    }
+                }
+            }
+            Ok(parsed)
+        };
+        let top_layer_types = raw
+            .layer_types
+            .map(|v| parse_layer_types(v, "layer_types"))
+            .transpose()?;
+        let nested_layer_types = dflash
+            .layer_types
+            .map(|v| parse_layer_types(v, "dflash_config.layer_types"))
+            .transpose()?;
+        let layer_types = match (top_layer_types, nested_layer_types) {
+            (Some(top), Some(nested)) => {
+                if top != nested {
+                    return Err(ConfigError::Invalid {
+                        field: "layer_types",
+                        value: format!("{top:?} vs {nested:?}"),
+                        reason: "top-level layer_types and dflash_config.layer_types disagree",
+                    });
+                }
+                Some(top)
+            }
+            (Some(v), None) | (None, Some(v)) => Some(v),
+            (None, None) => None,
+        };
+
+        let validate_no_rope =
+            |layers: Vec<usize>, field: &'static str| -> Result<Vec<usize>, ConfigError> {
+                for &layer_idx in &layers {
+                    if layer_idx >= raw.num_hidden_layers {
+                        return Err(ConfigError::Invalid {
+                            field,
+                            value: layer_idx.to_string(),
+                            reason: "layer index is outside 0..num_hidden_layers",
+                        });
+                    }
+                }
+                Ok(layers)
+            };
+        let top_no_rope = raw
+            .no_rope_layers
+            .map(|v| validate_no_rope(v, "no_rope_layers"))
+            .transpose()?;
+        let nested_no_rope = dflash
+            .no_rope_layers
+            .map(|v| validate_no_rope(v, "dflash_config.no_rope_layers"))
+            .transpose()?;
+        let no_rope_layers = match (top_no_rope, nested_no_rope) {
+            (Some(top), Some(nested)) => {
+                let top_set: BTreeSet<usize> = top.iter().copied().collect();
+                let nested_set: BTreeSet<usize> = nested.iter().copied().collect();
+                if top_set != nested_set {
+                    return Err(ConfigError::Invalid {
+                        field: "no_rope_layers",
+                        value: format!("{top:?} vs {nested:?}"),
+                        reason:
+                            "top-level no_rope_layers and dflash_config.no_rope_layers disagree",
+                    });
+                }
+                top
+            }
+            (Some(v), None) | (None, Some(v)) => v,
+            (None, None) => Vec::new(),
+        };
+
+        let parse_tap_mode =
+            |raw_mode: &str, field: &'static str| -> Result<DflashTapMode, ConfigError> {
+                match raw_mode {
+                    "default" => Ok(DflashTapMode::Default),
+                    "block_readout" => Ok(DflashTapMode::BlockReadout),
+                    other => Err(ConfigError::Unsupported {
+                        field,
+                        found: other.to_string(),
+                    }),
+                }
+            };
+        let top_tap_mode = raw
+            .tap_mode
+            .as_deref()
+            .map(|v| parse_tap_mode(v, "tap_mode"))
+            .transpose()?;
+        let nested_tap_mode = dflash
+            .tap_mode
+            .as_deref()
+            .map(|v| parse_tap_mode(v, "dflash_config.tap_mode"))
+            .transpose()?;
+        let tap_mode = match (top_tap_mode, nested_tap_mode) {
+            (Some(top), Some(nested)) => {
+                if top != nested {
+                    return Err(ConfigError::Invalid {
+                        field: "dflash_config.tap_mode",
+                        value: format!("{top:?} vs {nested:?}"),
+                        reason: "top-level tap_mode and dflash_config.tap_mode disagree",
+                    });
+                }
+                top
+            }
+            (Some(v), None) | (None, Some(v)) => v,
+            (None, None) => DflashTapMode::Default,
+        };
+
         // Fail closed on scoring/scaling keys this drafter does not apply.
         raw.unsupported.validate(false)?;
         reject_unsupported_option("final_logit_softcapping", raw.final_logit_softcapping)?;
@@ -731,6 +935,9 @@ impl DflashConfig {
             quant,
             final_logit_softcapping: dflash.final_logit_softcapping,
             selector_softcap_mode,
+            layer_types,
+            no_rope_layers,
+            tap_mode,
         })
     }
 }

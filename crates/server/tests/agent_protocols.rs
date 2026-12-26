@@ -1762,3 +1762,465 @@ async fn responses_endpoint_maps_engine_client_errors_to_400_on_json_and_stream(
         }
     }
 }
+
+#[tokio::test]
+async fn mistral_large5_sse_json_tools_thinking_effort_and_truncation_across_handlers() {
+    let engine = FakeEngine::new();
+    let shared = Arc::new(
+        Shared::new(engine.clone(), MODEL.to_string(), Limits::default())
+            .with_output_format(server::parsers::OutputFormat::MistralLarge5),
+    );
+    let app = api::router(shared.clone());
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let token = CancellationToken::new();
+    let shutdown = token.clone();
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown.cancelled_owned())
+            .await
+            .unwrap();
+    });
+
+    let push_byte_stream = |engine: &FakeEngine, text: &str, reason: FinishReason| {
+        let mut events: Vec<StreamEvent> = text
+            .chars()
+            .map(|ch| {
+                let mut buf = [0u8; 4];
+                StreamEvent::Delta(ch.encode_utf8(&mut buf).to_string())
+            })
+            .collect();
+        events.push(StreamEvent::Finished {
+            reason,
+            usage: Usage::new(14, 24),
+        });
+        engine.push_fixed(events);
+    };
+
+    // 1. reasoning_effort normalization & rejection across OpenAI Chat, OpenAI Responses, and Anthropic.
+    for (raw, expected) in [
+        ("none", "low"),
+        ("minimal", "low"),
+        ("low", "low"),
+        ("high", "high"),
+        ("max", "max"),
+    ] {
+        // OpenAI Chat Completions
+        push_byte_stream(
+            &engine,
+            if expected == "low" {
+                "Direct low."
+            } else {
+                "Plan[/THINK]High."
+            },
+            FinishReason::Stop,
+        );
+        let (status, val) = http_post_json(
+            addr,
+            "/v1/chat/completions",
+            &json!({
+                "model": MODEL,
+                "reasoning_effort": raw,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        )
+        .await;
+        assert_eq!(status, 200, "chat effort={raw} failed: {val}");
+        assert_eq!(
+            engine.last_params().unwrap().reasoning_effort.as_deref(),
+            Some(expected)
+        );
+        if expected == "low" {
+            assert_eq!(val["choices"][0]["message"]["content"], "Direct low.");
+            assert!(val["choices"][0]["message"]["reasoning_content"].is_null());
+        } else {
+            assert_eq!(val["choices"][0]["message"]["reasoning_content"], "Plan");
+            assert_eq!(val["choices"][0]["message"]["content"], "High.");
+        }
+
+        // Anthropic Messages (`output_config.effort`)
+        push_byte_stream(
+            &engine,
+            if expected == "low" {
+                "Direct anthropic."
+            } else {
+                "Think[/THINK]Done."
+            },
+            FinishReason::Stop,
+        );
+        let (status_a, val_a) = http_post_json(
+            addr,
+            "/v1/messages",
+            &json!({
+                "model": MODEL,
+                "max_tokens": 64,
+                "output_config": {"effort": raw},
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        )
+        .await;
+        assert_eq!(status_a, 200, "anthropic effort={raw} failed: {val_a}");
+        assert_eq!(
+            engine.last_params().unwrap().reasoning_effort.as_deref(),
+            Some(expected)
+        );
+        if expected == "low" {
+            assert_eq!(val_a["content"][0]["type"], "text");
+            assert_eq!(val_a["content"][0]["text"], "Direct anthropic.");
+        } else {
+            assert_eq!(val_a["content"][0]["type"], "thinking");
+            assert_eq!(val_a["content"][0]["thinking"], "Think");
+            assert_eq!(val_a["content"][1]["type"], "text");
+            assert_eq!(val_a["content"][1]["text"], "Done.");
+        }
+    }
+
+    // Default (omitted reasoning_effort) starts in thinking (`high` default).
+    push_byte_stream(&engine, "Default think[/THINK]Answer.", FinishReason::Stop);
+    let (status_def, val_def) = http_post_json(
+        addr,
+        "/v1/chat/completions",
+        &json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(status_def, 200);
+    assert_eq!(engine.last_params().unwrap().reasoning_effort, None);
+    assert_eq!(
+        val_def["choices"][0]["message"]["reasoning_content"],
+        "Default think"
+    );
+    assert_eq!(val_def["choices"][0]["message"]["content"], "Answer.");
+
+    // Invalid effort rejected cleanly on all three endpoints.
+    for rejected in ["medium", "xhigh", "off", "no_think", "bogus"] {
+        let (s_chat, _) = http_post_json(
+            addr,
+            "/v1/chat/completions",
+            &json!({"model": MODEL, "reasoning_effort": rejected, "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+        assert_eq!(s_chat, 400, "chat must reject {rejected}");
+
+        let (s_resp, _) = http_post_json(
+            addr,
+            "/v1/responses",
+            &json!({"model": MODEL, "reasoning": {"effort": rejected}, "input": "hi"}),
+        )
+        .await;
+        assert_eq!(s_resp, 400, "responses must reject {rejected}");
+
+        let (s_anth, _) = http_post_json(
+            addr,
+            "/v1/messages",
+            &json!({"model": MODEL, "max_tokens": 64, "output_config": {"effort": rejected}, "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+        assert_eq!(s_anth, 400, "anthropic must reject {rejected}");
+    }
+
+    // 2. 1-byte-at-a-time SSE split across `[THINK]...[/THINK][TOOL_CALLS]fn1[ARGS]...`
+    //    for BOTH schema-declared AND unoffered (`schema == None`) tools across OpenAI & Anthropic.
+    let raw_stream = concat!(
+        "[THINK]need fn1 and fn2[/THINK]",
+        "[TOOL_CALLS]fn1[ARGS]{\"id\":\"123\",\"flag\":\"true\",\"empty\":\"null\",\"nested\":{\"a\":\"}\"}}",
+        "[TOOL_CALLS]fn2[ARGS]{\"n\":42}"
+    );
+    let declared_openai_tools = json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "fn1",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+                        "flag": {"anyOf": [{"type": "string"}, {"type": "boolean"}]},
+                        "empty": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "nested": {"type": "object"}
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "fn2",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"n": {"type": "integer"}}
+                }
+            }
+        }
+    ]);
+    let unoffered_openai_tools = json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "other_tool",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        }
+    ]);
+
+    for tools in [&declared_openai_tools, &unoffered_openai_tools] {
+        // 2a. OpenAI Chat Completions 1-byte SSE
+        push_byte_stream(&engine, raw_stream, FinishReason::Stop);
+        let mut chat_sse = http_open_sse(
+            addr,
+            "/v1/chat/completions",
+            &json!({
+                "model": MODEL,
+                "stream": true,
+                "reasoning_effort": "low",
+                "tools": tools,
+                "messages": [{"role": "user", "content": "run"}]
+            }),
+        )
+        .await;
+        let chat_raw = read_sse_to_end(&mut chat_sse).await;
+        let mut reasoning = String::new();
+        let mut args_by_idx: [String; 2] = [String::new(), String::new()];
+        let mut names_by_idx: [Option<String>; 2] = [None, None];
+        let mut finish_reason = None;
+        for (_, v) in parse_sse_events(&chat_raw) {
+            let delta = &v["choices"][0]["delta"];
+            if let Some(r) = delta["reasoning_content"].as_str() {
+                reasoning.push_str(r);
+            }
+            if let Some(tcs) = delta["tool_calls"].as_array() {
+                for tc in tcs {
+                    let idx = tc["index"].as_u64().unwrap() as usize;
+                    if let Some(name) = tc["function"]["name"].as_str() {
+                        names_by_idx[idx] = Some(name.to_string());
+                    }
+                    if let Some(part) = tc["function"]["arguments"].as_str() {
+                        args_by_idx[idx].push_str(part);
+                    }
+                }
+            }
+            if let Some(fr) = v["choices"][0]["finish_reason"].as_str() {
+                finish_reason = Some(fr.to_string());
+            }
+        }
+        assert_eq!(reasoning, "need fn1 and fn2");
+        assert_eq!(finish_reason.as_deref(), Some("tool_calls"));
+        assert_eq!(names_by_idx[0].as_deref(), Some("fn1"));
+        assert_eq!(names_by_idx[1].as_deref(), Some("fn2"));
+        let fn1_args: Value = serde_json::from_str(&args_by_idx[0]).unwrap();
+        assert_eq!(fn1_args["id"], json!("123"));
+        assert_eq!(fn1_args["flag"], json!("true"));
+        assert_eq!(fn1_args["empty"], json!("null"));
+        assert_eq!(fn1_args["nested"], json!({"a": "}"}));
+        let fn2_args: Value = serde_json::from_str(&args_by_idx[1]).unwrap();
+        assert_eq!(fn2_args["n"], json!(42));
+
+        // 2b. OpenAI Responses 1-byte SSE
+        let resp_tools = if std::ptr::eq(tools, &declared_openai_tools) {
+            json!([
+                {
+                    "type": "function",
+                    "name": "fn1",
+                    "parameters": declared_openai_tools[0]["function"]["parameters"]
+                },
+                {
+                    "type": "function",
+                    "name": "fn2",
+                    "parameters": declared_openai_tools[1]["function"]["parameters"]
+                }
+            ])
+        } else {
+            json!([{"type": "function", "name": "other_tool", "parameters": {"type": "object"}}])
+        };
+        push_byte_stream(&engine, raw_stream, FinishReason::Stop);
+        let mut resp_sse = http_open_sse(
+            addr,
+            "/v1/responses",
+            &json!({
+                "model": MODEL,
+                "stream": true,
+                "reasoning": {"effort": "low"},
+                "tools": resp_tools,
+                "input": "run"
+            }),
+        )
+        .await;
+        let resp_raw = read_sse_to_end(&mut resp_sse).await;
+        let resp_events = parse_sse_events(&resp_raw);
+        let calls: Vec<&Value> = resp_events
+            .iter()
+            .filter(|(n, v)| {
+                n.as_deref() == Some("response.output_item.done")
+                    && v["item"]["type"] == "function_call"
+            })
+            .map(|(_, v)| &v["item"])
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["name"], "fn1");
+        let r_fn1: Value = serde_json::from_str(calls[0]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(r_fn1["id"], json!("123"));
+        assert_eq!(r_fn1["flag"], json!("true"));
+        assert_eq!(r_fn1["empty"], json!("null"));
+        assert_eq!(r_fn1["nested"], json!({"a": "}"}));
+        assert_eq!(calls[1]["name"], "fn2");
+        let r_fn2: Value = serde_json::from_str(calls[1]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(r_fn2["n"], json!(42));
+    }
+
+    let declared_anth_tools = json!([
+        {
+            "name": "fn1",
+            "input_schema": declared_openai_tools[0]["function"]["parameters"]
+        },
+        {
+            "name": "fn2",
+            "input_schema": declared_openai_tools[1]["function"]["parameters"]
+        }
+    ]);
+    let unoffered_anth_tools = json!([
+        {
+            "name": "other_tool",
+            "input_schema": {"type": "object", "properties": {}}
+        }
+    ]);
+    for tools in [&declared_anth_tools, &unoffered_anth_tools] {
+        // 2c. Anthropic Messages 1-byte SSE
+        push_byte_stream(&engine, raw_stream, FinishReason::Stop);
+        let mut anth_sse = http_open_sse(
+            addr,
+            "/v1/messages",
+            &json!({
+                "model": MODEL,
+                "max_tokens": 128,
+                "stream": true,
+                "output_config": {"effort": "low"},
+                "tools": tools,
+                "messages": [{"role": "user", "content": "run"}]
+            }),
+        )
+        .await;
+        let anth_raw = read_sse_to_end(&mut anth_sse).await;
+        let anth_events = parse_sse_events(&anth_raw);
+        let mut tool_names = Vec::new();
+        let mut tool_inputs = Vec::new();
+        let mut cur_json = String::new();
+        let mut in_tool = false;
+        for (name, val) in &anth_events {
+            match name.as_deref() {
+                Some("content_block_start") if val["content_block"]["type"] == "tool_use" => {
+                    tool_names.push(val["content_block"]["name"].as_str().unwrap().to_string());
+                    cur_json.clear();
+                    in_tool = true;
+                }
+                Some("content_block_delta")
+                    if in_tool && val["delta"]["type"] == "input_json_delta" =>
+                {
+                    cur_json.push_str(val["delta"]["partial_json"].as_str().unwrap());
+                }
+                Some("content_block_stop") if in_tool => {
+                    tool_inputs.push(serde_json::from_str::<Value>(&cur_json).unwrap());
+                    in_tool = false;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(tool_names, vec!["fn1", "fn2"]);
+        assert_eq!(tool_inputs[0]["id"], json!("123"));
+        assert_eq!(tool_inputs[0]["flag"], json!("true"));
+        assert_eq!(tool_inputs[0]["empty"], json!("null"));
+        assert_eq!(tool_inputs[0]["nested"], json!({"a": "}"}));
+        assert_eq!(tool_inputs[1]["n"], json!(42));
+        let msg_delta = anth_events
+            .iter()
+            .find(|(n, _)| n.as_deref() == Some("message_delta"))
+            .map(|(_, v)| v)
+            .unwrap();
+        assert_eq!(msg_delta["delta"]["stop_reason"], "tool_use");
+    }
+
+    // 3. Truncated `[TOOL_CALLS]fn[ARGS]{"k":"unclosed` at `max_tokens` -> 0 fabricated calls, FinishReason::Length.
+    push_byte_stream(
+        &engine,
+        "[TOOL_CALLS]fn[ARGS]{\"k\":\"unclosed",
+        FinishReason::Length,
+    );
+    let (s_trunc_chat, v_trunc_chat) = http_post_json(
+        addr,
+        "/v1/chat/completions",
+        &json!({
+            "model": MODEL,
+            "reasoning_effort": "low",
+            "tools": declared_openai_tools,
+            "messages": [{"role": "user", "content": "run"}]
+        }),
+    )
+    .await;
+    assert_eq!(s_trunc_chat, 200);
+    assert_eq!(v_trunc_chat["choices"][0]["finish_reason"], "length");
+    assert!(v_trunc_chat["choices"][0]["message"]["tool_calls"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    push_byte_stream(
+        &engine,
+        "[TOOL_CALLS]fn[ARGS]{\"k\":\"unclosed",
+        FinishReason::Length,
+    );
+    let (s_trunc_resp, v_trunc_resp) = http_post_json(
+        addr,
+        "/v1/responses",
+        &json!({
+            "model": MODEL,
+            "reasoning": {"effort": "low"},
+            "tools": [{
+                "type": "function",
+                "name": "fn1",
+                "parameters": declared_openai_tools[0]["function"]["parameters"]
+            }],
+            "input": "run"
+        }),
+    )
+    .await;
+    assert_eq!(s_trunc_resp, 200);
+    assert_eq!(v_trunc_resp["status"], "incomplete");
+    assert_eq!(
+        v_trunc_resp["incomplete_details"]["reason"],
+        "max_output_tokens"
+    );
+    assert!(v_trunc_resp["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| item["type"] != "function_call"));
+
+    push_byte_stream(
+        &engine,
+        "[TOOL_CALLS]fn[ARGS]{\"k\":\"unclosed",
+        FinishReason::Length,
+    );
+    let (s_trunc_anth, v_trunc_anth) = http_post_json(
+        addr,
+        "/v1/messages",
+        &json!({
+            "model": MODEL,
+            "max_tokens": 64,
+            "output_config": {"effort": "low"},
+            "tools": declared_anth_tools,
+            "messages": [{"role": "user", "content": "run"}]
+        }),
+    )
+    .await;
+    assert_eq!(s_trunc_anth, 200);
+    assert_eq!(v_trunc_anth["stop_reason"], "max_tokens");
+    assert!(v_trunc_anth["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|b| b["type"] != "tool_use"));
+
+    token.cancel();
+    handle.await.unwrap();
+}

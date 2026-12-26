@@ -69,8 +69,12 @@ pub struct EngineOpenOptions {
     /// are unaffected.
     pub mask_eos_on_ignore_eos: bool,
     /// Optional upper bound on draft proposals verified per self-speculative
-    /// round (`--speculative-max-proposals <N>` for `clover_moe`).
+    /// or native MTP/lookup round (`--speculative-max-proposals <N>`).
     pub speculative_max_proposals: Option<usize>,
+    /// Optional suffix-lookup window (`--speculative-lookup-window <N>`, or
+    /// `Some(0)` for `--no-speculative-lookup`) when running native lookup-only
+    /// speculation without an external drafter checkpoint.
+    pub speculative_lookup_window: Option<usize>,
     /// Optional override for Clover self-speculative acceptance mode
     /// (beats `GENIE_CLOVER_ACCEPTANCE`).
     pub clover_acceptance: Option<CloverAcceptanceMode>,
@@ -129,6 +133,12 @@ impl EngineOpenOptions {
     /// Return a copy configured with `speculative_max_proposals`.
     pub fn with_speculative_max_proposals(mut self, max_proposals: Option<usize>) -> Self {
         self.speculative_max_proposals = max_proposals;
+        self
+    }
+
+    /// Return a copy configured with `speculative_lookup_window`.
+    pub fn with_speculative_lookup_window(mut self, lookup_window: Option<usize>) -> Self {
+        self.speculative_lookup_window = lookup_window;
         self
     }
 

@@ -436,15 +436,22 @@ def render_model_card(
 
     if is_mixed:
         bf16_overrides: list[str] = []
+        mxfp4_overrides: list[str] = []
         by_bits: dict[int, list[str]] = {}
         for module_base, spec in sorted(overrides.items()):
             if spec is False:
                 bf16_overrides.append(module_base)
+            elif isinstance(spec, dict) and spec.get("mode") == "mxfp4":
+                mxfp4_overrides.append(module_base)
             elif isinstance(spec, dict) and isinstance(spec.get("bits"), int):
                 by_bits.setdefault(spec["bits"], []).append(module_base)
         if bf16_overrides:
             lines.append(
                 f"| **BF16 (unquantized)** | {_summarize_override_modules(bf16_overrides)} | `{len(bf16_overrides)}` |"
+            )
+        if mxfp4_overrides:
+            lines.append(
+                f"| **4-bit OCP MXFP4 (`G32`, lossless)** | {_summarize_override_modules(mxfp4_overrides)} | `{len(mxfp4_overrides)}` |"
             )
         for ov_bits in sorted(by_bits, reverse=True):
             mod_list = by_bits[ov_bits]

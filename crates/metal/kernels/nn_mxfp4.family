@@ -1,0 +1,10 @@
+# Supported GPU families for kernel nn_mxfp4.
+#
+# Universal Metal 3 OCP MXFP4 (`E2M1` + per-32 `UE8M0`) dense linear and
+# grouped 512-expert MoE kernels (`genie.metallib`, Apple7-Apple11).
+apple7
+apple8
+apple9
+apple10
+apple11
+mac2

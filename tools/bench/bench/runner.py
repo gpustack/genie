@@ -339,16 +339,18 @@ def plan_arms(
 
         if cap == "toggleable":
             kapitsa_uses_mtp = engine == "kapitsa" and model.kapitsa_uses_mtp
+            genie_uses_mtp = engine == "genie" and config.genie_spec_method == "mtp" and dpath is None
+            inferrax_uses_mtp = engine == "inferrax" and model.inferrax_uses_mtp and dpath is None
             if engine == "omlx" and config.omlx_spec_method == "mtp":
                 spec_label = "mtp"
                 spec_pretty = "Lightning MTP"
-            elif kapitsa_uses_mtp:
+            elif kapitsa_uses_mtp or genie_uses_mtp or inferrax_uses_mtp:
                 spec_label = "mtp"
                 spec_pretty = "MTP"
             else:
                 spec_label = model.speculator_label or "dflash2"
                 spec_pretty = "DFly2" if spec_label == "dfly2" else "DFlash2"
-            if dpath is None:
+            if dpath is None and not genie_uses_mtp and not inferrax_uses_mtp:
                 subdirs: list[str] = []
                 if model.bundled_speculator_subdir:
                     subdirs.append(model.bundled_speculator_subdir)
@@ -383,6 +385,8 @@ def plan_arms(
                     or engine == "strata"
                     or (engine == "omlx" and config.omlx_spec_method == "mtp")
                     or kapitsa_uses_mtp
+                    or genie_uses_mtp
+                    or inferrax_uses_mtp
                 ):
                     arms.append(
                         BenchArm(
@@ -396,6 +400,8 @@ def plan_arms(
                                 model.is_self_speculative
                                 or (engine == "omlx" and config.omlx_spec_method == "mtp")
                                 or kapitsa_uses_mtp
+                                or genie_uses_mtp
+                                or inferrax_uses_mtp
                             )
                             else dpath,
                         )
@@ -762,7 +768,7 @@ def server_command(
         if dflash2:
             if draft_path is not None:
                 cmd.extend(["--speculative", str(draft_path)])
-            elif not active_model.is_self_speculative:
+            elif not active_model.is_self_speculative and config.genie_spec_method != "mtp":
                 raise ValueError("genie dflash2 mode requires draft_path")
         else:
             cmd.append("--no-speculative")
@@ -1142,6 +1148,45 @@ def server_command(
             env_overrides["NI_KV_I8"] = "1"
         return cmd, active_model.key, env_overrides
 
+    if name == "inferrax":
+        cmd = [
+            exe,
+            "serve",
+            str(model_path),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--model-name",
+            active_model.key,
+            "--max-model-len",
+            str(config.context_length),
+            "--plain",
+        ]
+        if config.align_concurrency:
+            max_conc = max(1, min(_effective_max_concurrency(config), 64))
+            cmd.extend(["--cc", str(max_conc)])
+        if config.inferrax_quant is not None:
+            cmd.extend(["--quant", config.inferrax_quant])
+        if config.inferrax_expert_cache_mib is not None:
+            cmd.extend(["--expert-cache-mib", str(config.inferrax_expert_cache_mib)])
+        if config.inferrax_kv_cache is not None:
+            cmd.extend(["--kv-cache", config.inferrax_kv_cache])
+        if not prefix_cache:
+            cmd.extend(["--prefix-cache-entries", "0"])
+        if dflash2:
+            if draft_path is not None:
+                cmd.extend(["--draft", str(draft_path)])
+                if config.inferrax_lookahead is not None:
+                    cmd.extend(["--lookahead", str(config.inferrax_lookahead)])
+            else:
+                lookahead = config.inferrax_lookahead if config.inferrax_lookahead is not None else 3
+                cmd.extend(["--lookahead", str(lookahead)])
+        else:
+            lookahead = config.inferrax_lookahead if config.inferrax_lookahead is not None else 0
+            cmd.extend(["--lookahead", str(lookahead)])
+        return cmd, active_model.key, {}
+
     raise ValueError(f"unsupported engine: {name}")
 
 
@@ -1152,6 +1197,7 @@ def _compact_server_flags(cmd: list[str]) -> str:
         "--model",
         "--model-dir",
         "--draft-model",
+        "--draft",
         "--speculative",
         "--mmproj",
         "--ple",
@@ -1417,6 +1463,34 @@ def describe_arm_alignment(
             "prefix_cache": pc_desc,
             "concurrency": conc,
             "flags": flags,
+        }
+
+    if engine_name == "inferrax":
+        kv = config.inferrax_kv_cache or "fp16"
+        quant = config.inferrax_quant or "native"
+        conc = str(max(1, min(max_conc, 64))) if config.align_concurrency else "default (8)"
+        pc_desc = "on (4 slots)" if prefix_cache else "off (--prefix-cache-entries 0)"
+        exp_desc = (
+            f"SLRU {config.inferrax_expert_cache_mib} MiB"
+            if config.inferrax_expert_cache_mib is not None
+            else "SLRU auto"
+        )
+        if config.inferrax_quant is None and config.inferrax_kv_cache is None and config.inferrax_expert_cache_mib is None:
+            basis = f"factory ({kv} KV / {quant} weights / {exp_desc})"
+        else:
+            basis = f"custom ({kv} KV / {quant} weights / {exp_desc})"
+        return {
+            "config_basis": basis,
+            "kv_format": kv,
+            "state_format": "fp32 live" if has_gdn_state else "n/a",
+            "activation_format": "auto",
+            "verify_rows": "mtp"
+            if (model_spec and model_spec.inferrax_uses_mtp and not any(a == "--draft" for a in cmd))
+            else "dflash2",
+            "ane": "off (Metal GPU)",
+            "prefix_cache": pc_desc,
+            "concurrency": conc,
+            "flags": _compact_server_flags(cmd),
         }
 
     repo = ENGINE_REPOS.get(engine_name)
@@ -1974,7 +2048,7 @@ def benchmark_engine(
             advertised = wait_server_ready(port, proc, config.ready_timeout_s)
             model_id = advertised or default_model_id
 
-            include_usage = engine.name in ("mlx-lm", "mlx-vlm", "mlx-dspark", "splash", "omlx", "kapitsa")
+            include_usage = engine.name in ("mlx-lm", "mlx-vlm", "mlx-dspark", "splash", "omlx", "kapitsa", "inferrax")
             use_cache_salt = (engine.name == "splash") and (not need_prefix_cache)
 
             def _next_salt() -> str | None:
@@ -2488,6 +2562,9 @@ def benchmark_engine(
                 metrics.update(eval_metrics)
                 eval_items[eval_suite] = suite_records
                 peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+
+            if "ppl" in allowed_suites and engine.name == "genie" and config.eval_ppl_corpus is None:
+                raise RuntimeError("--suites ppl requires --eval-ppl-corpus <path>")
 
             if engine.name == "genie" and config.eval_ppl_corpus is not None and model_path is not None:
                 ppl_res = run_genie_eval_ppl(

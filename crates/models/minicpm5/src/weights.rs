@@ -1105,6 +1105,7 @@ impl MiniCpm5Weights {
                 WeightFormat::F32 => 5,
                 WeightFormat::Fp8E4M3 => 6,
                 WeightFormat::Fwht32Q4G64 => 7,
+                WeightFormat::Mxfp4 => 8,
             };
             set.insert(tag);
         };
@@ -1143,7 +1144,9 @@ impl MiniCpm5Weights {
                 4 => WeightFormat::Bf16,
                 5 => WeightFormat::F32,
                 6 => WeightFormat::Fp8E4M3,
-                _ => WeightFormat::Fwht32Q4G64,
+                7 => WeightFormat::Fwht32Q4G64,
+                8 => WeightFormat::Mxfp4,
+                other => unreachable!("unexpected internal WeightFormat tag {other}"),
             })
             .collect()
     }

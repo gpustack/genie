@@ -64,7 +64,10 @@ mod ggml_suites;
 mod hc_bf16_suites;
 mod metal4_tree_suites;
 mod mla_moe_suites;
+mod mtp_draft_suites;
+mod mxfp4_gdp_dsa_suites;
 mod planar_w8a8_suites;
+mod q3_moe_suites;
 mod sandwich_swa_suites;
 
 /// Every kernel verification suite supported by `genie-verify kernels`.
@@ -109,6 +112,10 @@ pub const KERNEL_SUITES: &[&str] = &[
     "ggml_dense_linear",
     "ggml_moe_iq_and_router",
     "hybrid_kv_twolevel_dsa_mhc_engram",
+    "mxfp4_linear_moe",
+    "gdp_wide_residual_dsa_mqa",
+    "mtp_draft_remap_q2_q6_skinny",
+    "q3_g64_moe",
 ];
 
 /// Full JSON report emitted by `genie-verify kernels`.
@@ -296,6 +303,14 @@ fn run_one_suite(name: &str, inject_perturbation: bool) -> SuiteResult {
         "hybrid_kv_twolevel_dsa_mhc_engram" => {
             ggml_suites::verify_hybrid_kv_twolevel_dsa_mhc_engram(inject_perturbation)
         }
+        "mxfp4_linear_moe" => mxfp4_gdp_dsa_suites::verify_mxfp4_linear_moe(inject_perturbation),
+        "gdp_wide_residual_dsa_mqa" => {
+            mxfp4_gdp_dsa_suites::verify_gdp_wide_residual_dsa_mqa(inject_perturbation)
+        }
+        "mtp_draft_remap_q2_q6_skinny" => {
+            mtp_draft_suites::verify_mtp_draft_remap_q2_q6_skinny(inject_perturbation)
+        }
+        "q3_g64_moe" => q3_moe_suites::verify_q3_g64_moe(inject_perturbation),
         other => Err(format!("unknown suite '{other}'")),
     };
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -4035,6 +4050,40 @@ fn verify_linear_matrix(inject_perturbation: bool) -> Result<SuiteOutcome, Strin
         y_rot
     };
 
+    // Deterministic OCP MXFP4 weight (group_size = 32, E2M1 + UE8M0).
+    let (mxfp4_p_bytes, mxfp4_s_bytes) = {
+        let groups = K / 32;
+        let packed_row = K / 2;
+        let mut p = vec![0u8; N * packed_row];
+        let mut s = vec![127u8; N * groups];
+        for r in 0..N {
+            for b in 0..packed_row {
+                let lo = ((r * 7 + b * 3 + 1) & 0xF) as u8;
+                let hi = ((r * 5 + b * 11 + 2) & 0xF) as u8;
+                p[r * packed_row + b] = lo | (hi << 4);
+            }
+            for g in 0..groups {
+                s[r * groups + g] = 124 + ((r + g * 3) % 5) as u8;
+            }
+        }
+        (p, s)
+    };
+    let mxfp4_p = device
+        .buffer_from_bytes(&mxfp4_p_bytes)
+        .map_err(|e| gpu_err("mxfp4_p", e))?;
+    let mxfp4_s = device
+        .buffer_from_bytes(&mxfp4_s_bytes)
+        .map_err(|e| gpu_err("mxfp4_s", e))?;
+    let x_all_f64: Vec<f64> = x_all.iter().map(|&v| f64::from(v)).collect();
+    let mxfp4_ref_full = metal::nn::mxfp4::mxfp4_matmul_reference_f64(
+        &x_all_f64,
+        &mxfp4_p_bytes,
+        &mxfp4_s_bytes,
+        MAX_ROWS,
+        N,
+        K,
+    );
+
     let mut cases = 0usize;
     let mut worst_abs = 0.0f32;
     let mut worst_rel = 0.0f32;
@@ -4095,6 +4144,10 @@ fn verify_linear_matrix(inject_perturbation: bool) -> Result<SuiteOutcome, Strin
                     in_signs: &in_signs_buf,
                     out_signs: Some(&out_signs_buf),
                 },
+                WeightFormat::Mxfp4 => LinearWeight::Mxfp4 {
+                    packed: &mxfp4_p,
+                    scales: &mxfp4_s,
+                },
             };
             let label = format!(
                 "linear_matrix({},{},{:?},M={rows})",
@@ -4130,6 +4183,7 @@ fn verify_linear_matrix(inject_perturbation: bool) -> Result<SuiteOutcome, Strin
                 WeightFormat::Fp8E4M3 => &fp8_ref_full[..rows * N],
                 WeightFormat::F32 => &f32_ref_full[..rows * N],
                 WeightFormat::Fwht32Q4G64 => &fwht32_ref_full[..rows * N],
+                WeightFormat::Mxfp4 => &mxfp4_ref_full[..rows * N],
             };
             let want: Vec<f32> = ref_slice.iter().map(|&v| v as f32).collect();
             let mut got = out_view.read_f32().map_err(|e| gpu_err(&label, e))?;
@@ -4601,6 +4655,56 @@ fn verify_moe_matrix(inject_perturbation: bool) -> Result<SuiteOutcome, String> 
         .buffer_from_bytes(&f32_bytes(&f32_w2_f))
         .map_err(|e| gpu_err("moe f32 w2", e))?;
 
+    // Single-matrix MXFP4 MoE weights for `MoeWeightFormat::Mxfp4` cells.
+    let (mxfp4_w1_p_bytes, mxfp4_w1_s_bytes) = {
+        let rows_w1 = NUM_EXPERTS * INTER;
+        let groups = D / 32;
+        let packed_row = D / 2;
+        let mut p = vec![0u8; rows_w1 * packed_row];
+        let mut s = vec![127u8; rows_w1 * groups];
+        for r in 0..rows_w1 {
+            for b in 0..packed_row {
+                let lo = ((r * 3 + b * 5 + 1) & 0xF) as u8;
+                let hi = ((r * 7 + b * 11 + 2) & 0xF) as u8;
+                p[r * packed_row + b] = lo | (hi << 4);
+            }
+            for g in 0..groups {
+                s[r * groups + g] = 125 + ((r + g) % 3) as u8;
+            }
+        }
+        (p, s)
+    };
+    let (mxfp4_w2_p_bytes, mxfp4_w2_s_bytes) = {
+        let rows_w2 = NUM_EXPERTS * D;
+        let groups = INTER / 32;
+        let packed_row = INTER / 2;
+        let mut p = vec![0u8; rows_w2 * packed_row];
+        let mut s = vec![127u8; rows_w2 * groups];
+        for r in 0..rows_w2 {
+            for b in 0..packed_row {
+                let lo = ((r * 5 + b * 3 + 2) & 0xF) as u8;
+                let hi = ((r * 11 + b * 7 + 1) & 0xF) as u8;
+                p[r * packed_row + b] = lo | (hi << 4);
+            }
+            for g in 0..groups {
+                s[r * groups + g] = 123 + ((r + g) % 3) as u8;
+            }
+        }
+        (p, s)
+    };
+    let mxfp4_w1_p = device
+        .buffer_from_bytes(&mxfp4_w1_p_bytes)
+        .map_err(|e| gpu_err("moe mxfp4 w1_p", e))?;
+    let mxfp4_w1_s = device
+        .buffer_from_bytes(&mxfp4_w1_s_bytes)
+        .map_err(|e| gpu_err("moe mxfp4 w1_s", e))?;
+    let mxfp4_w2_p = device
+        .buffer_from_bytes(&mxfp4_w2_p_bytes)
+        .map_err(|e| gpu_err("moe mxfp4 w2_p", e))?;
+    let mxfp4_w2_s = device
+        .buffer_from_bytes(&mxfp4_w2_s_bytes)
+        .map_err(|e| gpu_err("moe mxfp4 w2_s", e))?;
+
     let make_routing = |t_count: usize| -> (Vec<u32>, Vec<f32>) {
         let mut ids = Vec::with_capacity(t_count * TOP_K);
         let mut wts = Vec::with_capacity(t_count * TOP_K);
@@ -4643,6 +4747,145 @@ fn verify_moe_matrix(inject_perturbation: bool) -> Result<SuiteOutcome, String> 
         .iter()
         .filter(|entry| entry.tier == local_tier)
     {
+        if entry.weight == MoeWeightFormat::Mxfp4 {
+            let mxfp4_act = MoeActivationKind::ClampedSquaredRelu {
+                tanh_clamp_scale: 16.0,
+            };
+            let token_counts: &[usize] = match entry.regime {
+                MoeRegime::IndirectGemv => &[1, 8],
+                MoeRegime::BucketedGemm => &[MAX_T],
+            };
+            for &t_count in token_counts {
+                let (topk_ids, topk_weights) = make_routing(t_count);
+                ws.topk_ids
+                    .write_u32(&topk_ids)
+                    .map_err(|e| gpu_err("moe_matrix mxfp4 topk_ids", e))?;
+                ws.topk_weights
+                    .write_f32(&topk_weights)
+                    .map_err(|e| gpu_err("moe_matrix mxfp4 topk_weights", e))?;
+                let x_view = x_buf_full
+                    .f32_rows(0, t_count, D)
+                    .map_err(|e| gpu_err("moe_matrix mxfp4 x_view", e))?;
+                let out_view = out_buf_full
+                    .f32_rows(0, t_count, D)
+                    .map_err(|e| gpu_err("moe_matrix mxfp4 out_view", e))?;
+                let label = format!(
+                    "moe_matrix({},{},{:?},T={t_count})",
+                    entry.weight.as_str(),
+                    entry.regime.as_str(),
+                    entry.backend
+                );
+                let enc = device.encode().map_err(|e| gpu_err(&label, e))?;
+                match entry.backend {
+                    MoeBackend::IndirectGemvMxfp4 => {
+                        metal::nn::mxfp4::encode_moe_mxfp4_single_indirect_gemv(
+                            &enc,
+                            &x_view,
+                            &mxfp4_w1_p,
+                            &mxfp4_w1_s,
+                            &mxfp4_w2_p,
+                            &mxfp4_w2_s,
+                            &ws,
+                            &out_view,
+                            t_count,
+                            mxfp4_act,
+                        )
+                        .map_err(|e| gpu_err(&label, e))?;
+                    }
+                    MoeBackend::BucketedGemmMxfp4 => {
+                        metal::nn::mxfp4::encode_moe_mxfp4_single_bucketed_mma(
+                            &enc,
+                            &x_view,
+                            &mxfp4_w1_p,
+                            &mxfp4_w1_s,
+                            &mxfp4_w2_p,
+                            &mxfp4_w2_s,
+                            &ws,
+                            &out_view,
+                            t_count,
+                            mxfp4_act,
+                        )
+                        .map_err(|e| gpu_err(&label, e))?;
+                    }
+                    MoeBackend::BucketedTensorGemmMxfp4 => {
+                        let ts = tensor_scratch.as_ref().ok_or_else(|| {
+                            format!("{label}: Apple10 tensor MoE scratch unavailable")
+                        })?;
+                        metal::nn::mxfp4::encode_moe_mxfp4_single_bucketed_tensor(
+                            &enc,
+                            &x_view,
+                            &mxfp4_w1_p,
+                            &mxfp4_w1_s,
+                            &mxfp4_w2_p,
+                            &mxfp4_w2_s,
+                            &ws,
+                            ts,
+                            &out_view,
+                            t_count,
+                            mxfp4_act,
+                        )
+                        .map_err(|e| gpu_err(&label, e))?;
+                    }
+                    other => {
+                        return Err(format!("{label}: unexpected Mxfp4 backend {other:?}"));
+                    }
+                }
+                enc.finish().map_err(|e| gpu_err(&label, e))?;
+                let w1_ps = INTER * (D / 2);
+                let w1_ss = INTER * (D / 32);
+                let w2_ps = D * (INTER / 2);
+                let w2_ss = D * (INTER / 32);
+                let mut want_f64 = vec![0.0f64; t_count * D];
+                for t in 0..t_count {
+                    let xr: Vec<f64> = x_all[t * D..(t + 1) * D]
+                        .iter()
+                        .map(|&v| f64::from(v))
+                        .collect();
+                    for k in 0..TOP_K {
+                        let e = topk_ids[t * TOP_K + k] as usize;
+                        let wt = f64::from(topk_weights[t * TOP_K + k]);
+                        let pre = metal::nn::mxfp4::mxfp4_matmul_reference_f64(
+                            &xr,
+                            &mxfp4_w1_p_bytes[e * w1_ps..(e + 1) * w1_ps],
+                            &mxfp4_w1_s_bytes[e * w1_ss..(e + 1) * w1_ss],
+                            1,
+                            INTER,
+                            D,
+                        );
+                        let inter: Vec<f64> = pre
+                            .iter()
+                            .map(|&v| metal::nn::mxfp4::clamped_squared_relu_f64(v, 16.0))
+                            .collect();
+                        let ye = metal::nn::mxfp4::mxfp4_matmul_reference_f64(
+                            &inter,
+                            &mxfp4_w2_p_bytes[e * w2_ps..(e + 1) * w2_ps],
+                            &mxfp4_w2_s_bytes[e * w2_ss..(e + 1) * w2_ss],
+                            1,
+                            D,
+                            INTER,
+                        );
+                        for d in 0..D {
+                            want_f64[t * D + d] += wt * ye[d];
+                        }
+                    }
+                }
+                let want: Vec<f32> = want_f64.into_iter().map(|v| v as f32).collect();
+                let mut got = out_view.read_f32().map_err(|e| gpu_err(&label, e))?;
+                let (a, r) = check_parity(
+                    &label,
+                    &want,
+                    &mut got,
+                    TOL_ABS,
+                    TOL_REL,
+                    inject_perturbation && cases == 0,
+                )?;
+                worst_abs = worst_abs.max(a);
+                worst_rel = worst_rel.max(r);
+                cases += 1;
+            }
+            continue;
+        }
+
         let (w13_view, w2_view, w13_ref, w2_ref): (
             MoeExpertWeights<'_>,
             MoeExpertWeights<'_>,
@@ -4733,6 +4976,7 @@ fn verify_moe_matrix(inject_perturbation: bool) -> Result<SuiteOutcome, String> 
                 &f32_w13_f,
                 &f32_w2_f,
             ),
+            MoeWeightFormat::Mxfp4 => unreachable!("handled above"),
         };
 
         let token_counts: &[usize] = match entry.regime {
@@ -4812,6 +5056,9 @@ fn verify_moe_matrix(inject_perturbation: bool) -> Result<SuiteOutcome, String> 
                     )
                     .map_err(|e| gpu_err(&label, e))?;
                 }
+                MoeBackend::IndirectGemvMxfp4
+                | MoeBackend::BucketedGemmMxfp4
+                | MoeBackend::BucketedTensorGemmMxfp4 => unreachable!("handled above"),
             }
             enc.finish().map_err(|e| gpu_err(&label, e))?;
 
@@ -5784,6 +6031,11 @@ fn verify_moe_split_w13_streaming(
                         && biases_offset.is_multiple_of(16)
                 }
                 MoeSlotWriteTarget::Dense { weight_offset, .. } => weight_offset.is_multiple_of(16),
+                MoeSlotWriteTarget::Mxfp4 {
+                    packed_offset,
+                    scales_offset,
+                    ..
+                } => packed_offset.is_multiple_of(16) && scales_offset.is_multiple_of(16),
             };
             if !aligned {
                 return Err(format!(

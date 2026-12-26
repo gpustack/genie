@@ -214,6 +214,102 @@ impl ThinkingBoundary {
         })
     }
 
+    /// Resolve a `ThinkingBoundary` for Mistral 5 (`mistral_large5`, `[THINK]` / `[/THINK]`).
+    ///
+    /// Under `reasoning_effort = "high"` or `"max"` (the default), the chat
+    /// template ends the prompt with `[THINK]`, so [`Self::starts_in_thinking_for_prompt`]
+    /// sees an unclosed `[THINK]` and begins in [`ThinkingPhase::InThinking`].
+    /// Under `reasoning_effort = "low"` (`none`/`minimal`), the chat template
+    /// ends at `[/INST]` without an unclosed `[THINK]`, so generation begins in
+    /// [`ThinkingPhase::Outside`] and transitions into [`ThinkingPhase::InThinking`]
+    /// only if the model explicitly emits `[THINK]`.
+    ///
+    /// Returns `None` when `close_id` (`[/THINK]`) is absent from the tokenizer.
+    pub fn from_mistral_large5(
+        open_id: Option<u32>,
+        close_id: Option<u32>,
+        close_inject_tokens: Vec<u32>,
+    ) -> Option<Self> {
+        let close = close_id?;
+        let inject = if close_inject_tokens.is_empty() {
+            vec![close]
+        } else {
+            close_inject_tokens
+        };
+        Some(Self {
+            open_tokens: open_id.into_iter().collect(),
+            close_tokens: vec![close],
+            close_inject_tokens: inject,
+            starts_in_thinking_by_default: true,
+        })
+    }
+
+    /// Determine whether Mistral 5 generation begins inside `[THINK]` given the
+    /// normalized `reasoning_effort` (`"low"` vs `"high"`/`"max"`), optional
+    /// `enable_thinking`, and tokenized `prompt_tokens`.
+    ///
+    /// Matches `normalize_reasoning_effort` in `crates/models/mistral_large5/src/chat.rs`:
+    /// - `enable_thinking == Some(false)` or `reasoning_effort == "low"` (normalized from
+    ///   `"none"`/`"minimal"`) on chat requests never starts inside `[THINK]`,
+    /// - `"high"` / `"max"` / default on chat requests starts inside `[THINK]`
+    ///   when the prompt ends with an unclosed `[THINK]` (or when `open_tokens`
+    ///   is empty).
+    pub fn starts_in_thinking_for_mistral_effort(
+        &self,
+        is_chat: bool,
+        enable_thinking: Option<bool>,
+        reasoning_effort: Option<&str>,
+        prompt_tokens: &[u32],
+    ) -> bool {
+        if enable_thinking == Some(false) {
+            return false;
+        }
+        if is_chat
+            && reasoning_effort.is_some_and(|e| {
+                let trimmed = e.trim();
+                trimmed.eq_ignore_ascii_case("low")
+                    || trimmed.eq_ignore_ascii_case("none")
+                    || trimmed.eq_ignore_ascii_case("minimal")
+            })
+        {
+            return false;
+        }
+        self.starts_in_thinking_for_prompt(is_chat, enable_thinking, prompt_tokens)
+    }
+
+    /// Build a [`ThinkingBudgetState`] for Mistral 5 respecting `reasoning_effort`
+    /// (`"low"` starts outside `[THINK]`, `"high"`/`"max"` starts inside `[THINK]`).
+    ///
+    /// Mirrors [`Self::build_budget_state`]: chat requests with
+    /// `enable_thinking == Some(false)` synthesize a `0`-token thinking budget;
+    /// non-chat requests only activate budget enforcement when an explicit
+    /// `thinking_budget` is provided.
+    pub fn build_mistral_budget_state(
+        &self,
+        is_chat: bool,
+        enable_thinking: Option<bool>,
+        reasoning_effort: Option<&str>,
+        thinking_budget: Option<usize>,
+        prompt_tokens: &[u32],
+    ) -> Option<ThinkingBudgetState> {
+        let budget = if is_chat && enable_thinking == Some(false) {
+            Some(0)
+        } else {
+            thinking_budget
+        }?;
+        let starts_in_thinking = self.starts_in_thinking_for_mistral_effort(
+            is_chat,
+            enable_thinking,
+            reasoning_effort,
+            prompt_tokens,
+        );
+        Some(ThinkingBudgetState::new(
+            self.clone(),
+            budget,
+            starts_in_thinking,
+        ))
+    }
+
     /// Determine whether generation starts inside thinking for `prompt_tokens`.
     ///
     /// Handles:
@@ -796,5 +892,92 @@ mod tests {
         assert_eq!(state.observe_token(43), ThinkingStepOutcome::TriggerClose);
         assert_eq!(state.take_pending_close(), vec![12, 11, 12]);
         assert!(state.is_closed());
+    }
+
+    #[test]
+    fn mistral_large5_boundary_handles_low_high_max_efforts() {
+        const M_THINK_OPEN: u32 = 34;
+        const M_THINK_CLOSE: u32 = 35;
+        const M_INST_CLOSE: u32 = 4;
+
+        let b = ThinkingBoundary::from_mistral_large5(
+            Some(M_THINK_OPEN),
+            Some(M_THINK_CLOSE),
+            vec![M_THINK_CLOSE],
+        )
+        .expect("mistral boundary");
+
+        // `high` / `max` chat prompt ends with `[THINK]`.
+        let high_prompt = vec![1, 3, 100, M_INST_CLOSE, M_THINK_OPEN];
+        // Multi-turn `low` chat prompt has a closed earlier `[THINK]...[/THINK]` and ends with `[/INST]`.
+        let low_prompt = vec![
+            1,
+            3,
+            100,
+            M_INST_CLOSE,
+            M_THINK_OPEN,
+            50,
+            M_THINK_CLOSE,
+            2,
+            3,
+            101,
+            M_INST_CLOSE,
+        ];
+
+        assert!(b.starts_in_thinking_for_mistral_effort(true, None, None, &high_prompt));
+        assert!(b.starts_in_thinking_for_mistral_effort(true, None, Some("high"), &high_prompt));
+        assert!(b.starts_in_thinking_for_mistral_effort(true, None, Some("max"), &high_prompt));
+        assert!(!b.starts_in_thinking_for_mistral_effort(true, None, Some("low"), &low_prompt));
+        assert!(!b.starts_in_thinking_for_mistral_effort(true, None, Some("none"), &high_prompt));
+        assert!(!b.starts_in_thinking_for_mistral_effort(
+            true,
+            None,
+            Some("minimal"),
+            &high_prompt
+        ));
+        assert!(!b.starts_in_thinking_for_mistral_effort(
+            true,
+            Some(false),
+            Some("high"),
+            &high_prompt
+        ));
+
+        // Under `high` with budget=2, starts in thinking and injects `[/THINK]` on token 2.
+        let mut high_state = b
+            .build_mistral_budget_state(true, None, Some("high"), Some(2), &high_prompt)
+            .expect("high budget active");
+        assert!(high_state.is_in_thinking());
+        assert_eq!(high_state.observe_token(40), ThinkingStepOutcome::Continue);
+        assert_eq!(
+            high_state.observe_token(41),
+            ThinkingStepOutcome::TriggerClose
+        );
+        assert_eq!(high_state.take_pending_close(), vec![M_THINK_CLOSE]);
+        assert!(high_state.is_closed());
+
+        // Under `low` with budget=2, starts outside thinking; direct answer never triggers close.
+        let mut low_state = b
+            .build_mistral_budget_state(true, None, Some("low"), Some(2), &low_prompt)
+            .expect("low budget active");
+        assert!(!low_state.is_in_thinking());
+        assert_eq!(low_state.observe_token(60), ThinkingStepOutcome::Continue);
+        assert_eq!(low_state.observe_token(61), ThinkingStepOutcome::Continue);
+        assert!(!low_state.has_pending_close());
+
+        // If the model explicitly emits `[THINK]` under `low`, budget=2 still enforces closure.
+        assert_eq!(
+            low_state.observe_token(M_THINK_OPEN),
+            ThinkingStepOutcome::Continue
+        );
+        assert!(low_state.is_in_thinking());
+        assert_eq!(low_state.observe_token(70), ThinkingStepOutcome::Continue);
+        assert_eq!(
+            low_state.observe_token(71),
+            ThinkingStepOutcome::TriggerClose
+        );
+        assert_eq!(low_state.take_pending_close(), vec![M_THINK_CLOSE]);
+
+        // Missing close token returns None.
+        assert!(ThinkingBoundary::from_mistral_large5(Some(M_THINK_OPEN), None, vec![]).is_none());
     }
 }

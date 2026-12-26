@@ -967,6 +967,20 @@ def prepare_drafts(
         if engine == "omlx" and config.omlx_spec_method == "mtp":
             resolved[engine] = None
             continue
+        if (
+            engine == "genie"
+            and config.genie_spec_method == "mtp"
+            and engine not in config.draft_overrides
+        ):
+            resolved[engine] = None
+            continue
+        if (
+            engine == "inferrax"
+            and active_model.inferrax_uses_mtp
+            and engine not in config.draft_overrides
+        ):
+            resolved[engine] = None
+            continue
         needs_draft = mode == "always-on" or (
             mode == "toggleable" and config.speculative_mode in ("on", "both")
         )

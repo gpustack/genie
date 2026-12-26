@@ -219,6 +219,28 @@ pub fn total_memory_bytes() -> Option<u64> {
     None
 }
 
+/// Read the real XNU managed physical memory pool (`vm.pages * hw.pagesize`)
+/// in bytes via `sysctlbyname`, excluding Apple Silicon firmware and MTE
+/// `tag-storage` carveouts that are never available to user or Metal pages.
+///
+/// Falls back to [`total_memory_bytes`] (`hw.memsize`) if `vm.pages` is
+/// unavailable, or returns `None` on non-macOS targets.
+#[cfg(target_os = "macos")]
+pub fn managed_memory_bytes() -> Option<u64> {
+    let total_bytes = total_memory_bytes()?;
+    let managed = sysctl_uint(c"hw.pagesize")
+        .filter(|&ps| ps > 0)
+        .and_then(|ps| sysctl_uint(c"vm.pages").and_then(|pages| pages.checked_mul(ps)))
+        .filter(|&bytes| bytes > 0 && bytes <= total_bytes);
+    Some(managed.unwrap_or(total_bytes))
+}
+
+/// Non-macOS fallback for [`managed_memory_bytes`].
+#[cfg(not(target_os = "macos"))]
+pub fn managed_memory_bytes() -> Option<u64> {
+    None
+}
+
 /// Read an unsigned 32-bit or 64-bit integer sysctl value in-process via
 /// `sysctlbyname`, avoiding child-process `fork`/`exec` overhead.
 #[cfg(target_os = "macos")]
@@ -390,6 +412,247 @@ pub fn process_phys_footprint_bytes() -> Option<u64> {
     None
 }
 
+/// Snapshot of host unified-memory page classes from Darwin `host_statistics64`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostVmSnapshot {
+    pub page_size_bytes: u64,
+    pub total_bytes: u64,
+    /// XNU managed page pool (`vm.pages * page_size_bytes`), excluding firmware
+    /// and MTE `tag-storage` carveouts (`<= total_bytes`).
+    pub managed_ram_bytes: u64,
+    pub wired_bytes: u64,
+    pub compressor_bytes: u64,
+    pub free_bytes: u64,
+    pub external_file_bytes: u64,
+    pub internal_anon_bytes: u64,
+    pub purgeable_reclaimable_bytes: u64,
+}
+
+/// Read live host VM page-class statistics via Mach `host_statistics64`
+/// (`HOST_VM_INFO64`, rev1 prefix) in-process with zero `fork`/`exec`.
+///
+/// Releases the `mach_host_self()` send right via `mach_port_deallocate` on
+/// every call so long-lived server processes never leak Mach ports.
+#[cfg(target_os = "macos")]
+pub fn host_vm_snapshot() -> Option<HostVmSnapshot> {
+    const HOST_VM_INFO64: i32 = 4;
+    const KERN_SUCCESS: i32 = 0;
+
+    /// Rev1 prefix of Darwin `<mach/vm_statistics.h>` `struct vm_statistics64`
+    /// (`HOST_VM_INFO64_REV1_COUNT = 38` `natural_t` words, `152` bytes).
+    #[repr(C)]
+    struct VmStatistics64Rev1 {
+        free_count: u32,
+        active_count: u32,
+        inactive_count: u32,
+        wire_count: u32,
+        zero_fill_count: u64,
+        reactivations: u64,
+        pageins: u64,
+        pageouts: u64,
+        faults: u64,
+        cow_faults: u64,
+        lookups: u64,
+        hits: u64,
+        purges: u64,
+        purgeable_count: u32,
+        speculative_count: u32,
+        decompressions: u64,
+        compressions: u64,
+        swapins: u64,
+        swapouts: u64,
+        compressor_page_count: u32,
+        throttled_count: u32,
+        external_page_count: u32,
+        internal_page_count: u32,
+        total_uncompressed_pages_in_compressor: u64,
+    }
+
+    extern "C" {
+        static mach_task_self_: u32;
+        fn mach_host_self() -> u32;
+        fn mach_port_deallocate(task: u32, name: u32) -> i32;
+        fn host_statistics64(
+            host_priv: u32,
+            flavor: i32,
+            host_info64_out: *mut i32,
+            host_info64_out_cnt: *mut u32,
+        ) -> i32;
+    }
+
+    let page_size_bytes = sysctl_uint(c"hw.pagesize")?;
+    if page_size_bytes == 0 {
+        return None;
+    }
+    let total_bytes = total_memory_bytes()?;
+
+    let mut stats = std::mem::MaybeUninit::<VmStatistics64Rev1>::zeroed();
+    let mut count = (std::mem::size_of::<VmStatistics64Rev1>() / std::mem::size_of::<u32>()) as u32;
+
+    // SAFETY: `mach_host_self()` returns a send right for the host port that we
+    // unconditionally release via `mach_port_deallocate` immediately after the
+    // `host_statistics64` query; `stats` matches `HOST_VM_INFO64_REV1_COUNT`.
+    let rc = unsafe {
+        let host_port = mach_host_self();
+        let status = host_statistics64(
+            host_port,
+            HOST_VM_INFO64,
+            stats.as_mut_ptr().cast::<i32>(),
+            &mut count,
+        );
+        let _ = mach_port_deallocate(mach_task_self_, host_port);
+        status
+    };
+    if rc != KERN_SUCCESS {
+        return None;
+    }
+    // SAFETY: `host_statistics64` returned `KERN_SUCCESS` and populated `stats`.
+    let stats = unsafe { stats.assume_init() };
+    let purgeable_wired_pages = sysctl_uint(c"vm.page_purgeable_wired_count").unwrap_or(0);
+    let purgeable_reclaimable_pages =
+        u64::from(stats.purgeable_count).saturating_sub(purgeable_wired_pages);
+    let managed_ram_bytes = sysctl_uint(c"vm.pages")
+        .and_then(|pages| pages.checked_mul(page_size_bytes))
+        .filter(|&bytes| bytes > 0 && bytes <= total_bytes)
+        .unwrap_or(total_bytes);
+
+    Some(HostVmSnapshot {
+        page_size_bytes,
+        total_bytes,
+        managed_ram_bytes,
+        wired_bytes: u64::from(stats.wire_count).saturating_mul(page_size_bytes),
+        compressor_bytes: u64::from(stats.compressor_page_count).saturating_mul(page_size_bytes),
+        free_bytes: u64::from(stats.free_count).saturating_mul(page_size_bytes),
+        external_file_bytes: u64::from(stats.external_page_count).saturating_mul(page_size_bytes),
+        internal_anon_bytes: u64::from(stats.internal_page_count).saturating_mul(page_size_bytes),
+        purgeable_reclaimable_bytes: purgeable_reclaimable_pages.saturating_mul(page_size_bytes),
+    })
+}
+
+/// Non-macOS fallback for [`host_vm_snapshot`].
+#[cfg(not(target_os = "macos"))]
+pub fn host_vm_snapshot() -> Option<HostVmSnapshot> {
+    None
+}
+
+/// Minimum UBC file-cache floor (`1 GiB`) used when bounding XNU's
+/// `vm_page_filecache_min` reserve during active shard streaming.
+const MIN_STREAMING_UBC_RESERVE_BYTES: u64 = 1 << 30;
+
+/// Compute the maximum live wireable unified-memory ceiling available to Genie
+/// from a [`HostVmSnapshot`] with explicit Metal working-set and shard-streaming
+/// conservation:
+///
+/// - Uses XNU's real managed page pool (`managed_ram_bytes = vm.pages * page_size`,
+///   falling back to `total_bytes` when `managed_ram_bytes == 0`) so firmware and
+///   Apple10 MTE `tag-storage` carveouts are never treated as allocatable RAM.
+/// - Subtracts other processes' non-purgeable footprint
+///   `occupied_other = (wired + internal_anon + compressor).saturating_sub(already_wired_by_process_bytes)`.
+/// - When `is_streaming_shards` is true, reserves XNU's protected VFS file-cache
+///   floor `ubc_reserve = min(managed_ram_bytes / 10, max(external_file_bytes, 1 GiB))`
+///   so cold shard reads do not drive `vm_page_free_count` into VM compressor / NVMe swap thrash.
+/// - When `recommended_max_working_set_bytes` is supplied, also enforces the
+///   system-wide IOGPU ceiling `recommended_max_working_set_bytes - wired_other`.
+///
+/// Returns `None` if `snapshot.total_bytes == 0` or `snapshot.page_size_bytes == 0`.
+pub fn compute_live_wireable_genie_ceiling_for_device(
+    snapshot: HostVmSnapshot,
+    already_wired_by_process_bytes: u64,
+    os_reserve_bytes: u64,
+    recommended_max_working_set_bytes: Option<u64>,
+    is_streaming_shards: bool,
+) -> Option<u64> {
+    if snapshot.total_bytes == 0 || snapshot.page_size_bytes == 0 {
+        return None;
+    }
+    let managed_ram_bytes = if snapshot.managed_ram_bytes > 0 {
+        snapshot.managed_ram_bytes.min(snapshot.total_bytes)
+    } else {
+        snapshot.total_bytes
+    };
+    let wired_other = snapshot
+        .wired_bytes
+        .saturating_sub(already_wired_by_process_bytes);
+    let occupied_other = snapshot
+        .wired_bytes
+        .saturating_add(snapshot.internal_anon_bytes)
+        .saturating_add(snapshot.compressor_bytes)
+        .saturating_sub(already_wired_by_process_bytes);
+    let ubc_reserve = if is_streaming_shards {
+        (managed_ram_bytes / 10).min(
+            snapshot
+                .external_file_bytes
+                .max(MIN_STREAMING_UBC_RESERVE_BYTES),
+        )
+    } else {
+        0
+    };
+    let ram_safe = managed_ram_bytes
+        .saturating_sub(occupied_other)
+        .saturating_sub(ubc_reserve)
+        .saturating_sub(os_reserve_bytes);
+    let ceiling = match recommended_max_working_set_bytes.filter(|&ws| ws > 0) {
+        Some(ws) => ram_safe.min(ws.saturating_sub(wired_other)),
+        None => ram_safe,
+    };
+    Some(ceiling)
+}
+
+/// Compute the maximum live wireable unified-memory ceiling available to Genie
+/// from a [`HostVmSnapshot`]:
+///
+/// `B_occupied_other = (B_wired + B_internal_anon + B_compressor).saturating_sub(already_wired_by_process_bytes)`
+/// `B_live_genie_ceil = B_managed - B_occupied_other - os_reserve_bytes`
+///
+/// Backward-compatible wrapper around [`compute_live_wireable_genie_ceiling_for_device`]
+/// without an IOGPU working-set cap or streaming UBC reserve.
+pub fn compute_live_wireable_genie_ceiling_bytes(
+    snapshot: HostVmSnapshot,
+    already_wired_by_process_bytes: u64,
+    os_reserve_bytes: u64,
+) -> Option<u64> {
+    compute_live_wireable_genie_ceiling_for_device(
+        snapshot,
+        already_wired_by_process_bytes,
+        os_reserve_bytes,
+        None,
+        false,
+    )
+}
+
+/// Query the live host VM state and compute the maximum wireable unified-memory
+/// ceiling available to Genie with Metal device working-set and shard-streaming
+/// UBC conservation.
+pub fn live_wireable_genie_ceiling_for_device(
+    already_wired_by_process_bytes: u64,
+    os_reserve_bytes: u64,
+    recommended_max_working_set_bytes: Option<u64>,
+    is_streaming_shards: bool,
+) -> Option<u64> {
+    let snapshot = host_vm_snapshot()?;
+    compute_live_wireable_genie_ceiling_for_device(
+        snapshot,
+        already_wired_by_process_bytes,
+        os_reserve_bytes,
+        recommended_max_working_set_bytes,
+        is_streaming_shards,
+    )
+}
+
+/// Query the live host VM state and compute the maximum wireable unified-memory
+/// ceiling available to Genie (`B_managed - B_occupied_other - os_reserve_bytes`).
+pub fn live_wireable_genie_ceiling_bytes(
+    already_wired_by_process_bytes: u64,
+    os_reserve_bytes: u64,
+) -> Option<u64> {
+    let snapshot = host_vm_snapshot()?;
+    compute_live_wireable_genie_ceiling_bytes(
+        snapshot,
+        already_wired_by_process_bytes,
+        os_reserve_bytes,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,6 +716,249 @@ mod tests {
         assert!(
             avail <= total,
             "available UMA bytes ({avail}) must not exceed total physical memory ({total})"
+        );
+    }
+
+    #[test]
+    fn compute_live_wireable_genie_ceiling_clamps_monotonically_and_rejects_zero() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let snap = HostVmSnapshot {
+            page_size_bytes: 16_384,
+            total_bytes: 64 * GIB,
+            managed_ram_bytes: 64 * GIB,
+            wired_bytes: 18 * GIB,
+            compressor_bytes: 7 * GIB,
+            free_bytes: 20 * GIB,
+            external_file_bytes: 10 * GIB,
+            internal_anon_bytes: 9 * GIB,
+            purgeable_reclaimable_bytes: 0,
+        };
+        let os_reserve = 6 * GIB;
+        // 64 - (18 + 9 + 7 - 0) - 6 = 24 GiB
+        let c0 = compute_live_wireable_genie_ceiling_bytes(snap, 0, os_reserve).unwrap();
+        assert_eq!(c0, 24 * GIB);
+
+        // Process already allocated 5 GiB of the 34 GiB occupied -> occupied_other = 29 GiB -> ceiling = 29 GiB.
+        let c_proc = compute_live_wireable_genie_ceiling_bytes(snap, 5 * GIB, os_reserve).unwrap();
+        assert_eq!(c_proc, 29 * GIB);
+
+        // Rising wired, internal_anon, or compressor memory monotonically reduces the ceiling.
+        let more_wired = HostVmSnapshot {
+            wired_bytes: 28 * GIB,
+            ..snap
+        };
+        let c_wired = compute_live_wireable_genie_ceiling_bytes(more_wired, 0, os_reserve).unwrap();
+        assert!(c_wired < c0);
+        assert_eq!(c_wired, 14 * GIB);
+
+        let more_anon = HostVmSnapshot {
+            internal_anon_bytes: 19 * GIB,
+            ..snap
+        };
+        let c_anon = compute_live_wireable_genie_ceiling_bytes(more_anon, 0, os_reserve).unwrap();
+        assert!(c_anon < c0);
+        assert_eq!(c_anon, 14 * GIB);
+
+        let more_comp = HostVmSnapshot {
+            compressor_bytes: 20 * GIB,
+            ..snap
+        };
+        let c_comp = compute_live_wireable_genie_ceiling_bytes(more_comp, 0, os_reserve).unwrap();
+        assert!(c_comp < c0);
+        assert_eq!(c_comp, 11 * GIB);
+
+        // Saturates cleanly to 0 when wired + compressor + reserve exceed total.
+        let saturated = HostVmSnapshot {
+            wired_bytes: 40 * GIB,
+            compressor_bytes: 30 * GIB,
+            ..snap
+        };
+        assert_eq!(
+            compute_live_wireable_genie_ceiling_bytes(saturated, 0, os_reserve),
+            Some(0)
+        );
+
+        // Negative controls: zero total or zero page size are rejected.
+        assert_eq!(
+            compute_live_wireable_genie_ceiling_bytes(
+                HostVmSnapshot {
+                    total_bytes: 0,
+                    ..snap
+                },
+                0,
+                os_reserve,
+            ),
+            None
+        );
+        assert_eq!(
+            compute_live_wireable_genie_ceiling_bytes(
+                HostVmSnapshot {
+                    page_size_bytes: 0,
+                    ..snap
+                },
+                0,
+                os_reserve,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn compute_live_wireable_genie_ceiling_for_device_models_m5_max_and_m2_ultra() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+
+        // 64 GiB M5 Max (Apple10): vm.pages = 62.53 GiB (excluding MTE tag-storage carveout),
+        // recommendedMaxWorkingSetSize = 48 GiB, idle desktop wired + anon + compressor.
+        let m5_managed = 4_098_212u64 * 16_384; // 62.5337 GiB
+        let m5_snap = HostVmSnapshot {
+            page_size_bytes: 16_384,
+            total_bytes: 64 * GIB,
+            managed_ram_bytes: m5_managed,
+            wired_bytes: 5_837 * MIB,          // 5.70 GiB
+            compressor_bytes: 2_540 * MIB,     // 2.48 GiB
+            free_bytes: 22_804 * MIB,          // 22.27 GiB
+            external_file_bytes: 20_541 * MIB, // 20.06 GiB
+            internal_anon_bytes: 13_855 * MIB, // 13.53 GiB
+            purgeable_reclaimable_bytes: 0,
+        };
+        let m5_os_reserve = m5_managed / 10;
+        let m5_ceil_streaming = compute_live_wireable_genie_ceiling_for_device(
+            m5_snap,
+            0,
+            m5_os_reserve,
+            Some(48 * GIB),
+            true,
+        )
+        .unwrap();
+        // 62.53 - (5.70 + 13.53 + 2.48) - 6.25 (UBC) - 6.25 (OS) ~= 28.3 GiB
+        // (leaving ~19-20 GiB MoE pool after ~8.5-9.2 GiB fixed trunk/KV/spec).
+        assert!(
+            (27 * GIB..=30 * GIB).contains(&m5_ceil_streaming),
+            "expected M5 Max streaming ceiling in [27, 30] GiB, got {:.2} GiB",
+            m5_ceil_streaming as f64 / GIB as f64
+        );
+
+        // When IOGPU working set minus wired_other is tighter than RAM safe ceiling,
+        // `B_iogpu_safe` enforces the cap.
+        let m5_heavy_wired = HostVmSnapshot {
+            wired_bytes: 18 * GIB,
+            internal_anon_bytes: 2 * GIB,
+            compressor_bytes: 0,
+            ..m5_snap
+        };
+        let iogpu_bound = compute_live_wireable_genie_ceiling_for_device(
+            m5_heavy_wired,
+            0,
+            m5_os_reserve,
+            Some(48 * GIB),
+            false,
+        )
+        .unwrap();
+        assert_eq!(iogpu_bound, 30 * GIB);
+
+        // 192 GiB M2 Ultra: FullResident (~54 GiB total) easily fits inside ceiling (~132 GiB).
+        let m2u_snap = HostVmSnapshot {
+            page_size_bytes: 16_384,
+            total_bytes: 192 * GIB,
+            managed_ram_bytes: 190 * GIB,
+            wired_bytes: 12 * GIB,
+            compressor_bytes: 0,
+            free_bytes: 120 * GIB,
+            external_file_bytes: 40 * GIB,
+            internal_anon_bytes: 15 * GIB,
+            purgeable_reclaimable_bytes: 0,
+        };
+        let m2u_os_reserve = 19 * GIB;
+        let m2u_ceil_full = compute_live_wireable_genie_ceiling_for_device(
+            m2u_snap,
+            0,
+            m2u_os_reserve,
+            Some(144 * GIB),
+            false,
+        )
+        .unwrap();
+        // ram_safe = 190 - 27 - 19 = 144 GiB, iogpu_safe = 144 - 12 = 132 GiB -> 132 GiB.
+        assert_eq!(m2u_ceil_full, 132 * GIB);
+        let m2u_ceil_streaming = compute_live_wireable_genie_ceiling_for_device(
+            m2u_snap,
+            0,
+            m2u_os_reserve,
+            Some(144 * GIB),
+            true,
+        )
+        .unwrap();
+        // ram_safe = 190 - 27 - 19 (UBC) - 19 (OS) = 125 GiB -> still >> 54 GiB checkpoint!
+        assert_eq!(m2u_ceil_streaming, 125 * GIB);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn host_vm_snapshot_returns_valid_counters_on_macos() {
+        let snap = host_vm_snapshot().expect("host_statistics64 must succeed on macOS");
+        assert!(snap.page_size_bytes >= 4096);
+        assert!(snap.total_bytes >= 1024 * 1024 * 1024);
+        assert!(
+            snap.managed_ram_bytes > 0 && snap.managed_ram_bytes <= snap.total_bytes,
+            "expected 0 < managed_ram_bytes ({}) <= total_bytes ({})",
+            snap.managed_ram_bytes,
+            snap.total_bytes
+        );
+        let managed = managed_memory_bytes().expect("managed_memory_bytes must succeed on macOS");
+        assert_eq!(managed, snap.managed_ram_bytes);
+        assert!(
+            snap.wired_bytes > 0 && snap.wired_bytes < snap.total_bytes,
+            "expected 0 < wired_bytes ({}) < total_bytes ({})",
+            snap.wired_bytes,
+            snap.total_bytes
+        );
+        let os_reserve = (snap.managed_ram_bytes / 10).max(2 * 1024 * 1024 * 1024);
+        let ceil = live_wireable_genie_ceiling_bytes(0, os_reserve)
+            .expect("live ceiling must succeed on macOS");
+        assert!(ceil <= snap.managed_ram_bytes);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn host_vm_snapshot_does_not_leak_mach_port_send_rights() {
+        const MACH_PORT_RIGHT_SEND: u32 = 0;
+        const KERN_SUCCESS: i32 = 0;
+        extern "C" {
+            static mach_task_self_: u32;
+            fn mach_host_self() -> u32;
+            fn mach_port_deallocate(task: u32, name: u32) -> i32;
+            fn mach_port_get_refs(task: u32, name: u32, right: u32, refs: *mut u32) -> i32;
+        }
+
+        // Obtain the host port name once and check its send-right refcount before
+        // and after 10,000 `host_vm_snapshot()` calls.
+        let read_host_send_refs = || -> u32 {
+            let mut refs: u32 = 0;
+            // SAFETY: `mach_host_self()` increments send refs by 1, we read the
+            // count, and immediately release our temporary ref.
+            unsafe {
+                let host = mach_host_self();
+                let rc = mach_port_get_refs(mach_task_self_, host, MACH_PORT_RIGHT_SEND, &mut refs);
+                let _ = mach_port_deallocate(mach_task_self_, host);
+                assert_eq!(rc, KERN_SUCCESS, "mach_port_get_refs failed with {rc}");
+            }
+            refs
+        };
+
+        let before = read_host_send_refs();
+        const CALLS: u32 = 10_000;
+        for _ in 0..CALLS {
+            let snap = host_vm_snapshot().expect("host_vm_snapshot failed inside leak test");
+            assert!(snap.total_bytes > 0);
+        }
+        let after = read_host_send_refs();
+        // Parallel test threads (e.g. Metal device initialization) may legitimately
+        // acquire a few process-global `mach_host_self()` send rights concurrently;
+        // any per-call leak across 10,000 calls would increase `after` by ~10,000.
+        let delta = after.saturating_sub(before);
+        assert!(
+            delta < 64,
+            "host_vm_snapshot leaked Mach host port send rights over {CALLS} calls: before={before}, after={after} (delta={delta})"
         );
     }
 }

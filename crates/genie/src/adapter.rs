@@ -33,6 +33,7 @@ pub fn detect_output_format(path: &std::path::Path) -> server::parsers::OutputFo
         engine::ModelFamily::MiniCpm5 => server::parsers::OutputFormat::MiniCpm5Xml,
         engine::ModelFamily::Qwen4 => server::parsers::OutputFormat::Qwen4,
         engine::ModelFamily::MuseGlimmer => server::parsers::OutputFormat::MuseGlimmer,
+        engine::ModelFamily::MistralLarge5 => server::parsers::OutputFormat::MistralLarge5,
         engine::ModelFamily::Clover | engine::ModelFamily::Qwen3_5 => {
             server::parsers::OutputFormat::QwenXml
         }
@@ -991,6 +992,27 @@ mod tests {
         assert_eq!(
             detect_output_format(&dir),
             server::parsers::OutputFormat::DeepSeekV4
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mistral_large5_directory_selects_mistral_large5_output_format() {
+        let dir = std::env::temp_dir().join(format!(
+            "genie-adapter-mistral-large5-fmt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"mistral_large5","architectures":["MistralLarge5ForConditionalGeneration"],"text_config":{"model_type":"mistral_large5"}}"#,
+        )
+        .expect("write mistral_large5 config");
+        assert!(engine::is_mistral_large5_directory(&dir));
+        assert_eq!(
+            detect_output_format(&dir),
+            server::parsers::OutputFormat::MistralLarge5
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

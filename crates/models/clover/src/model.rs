@@ -8720,6 +8720,12 @@ fn build_layer_disk_index(
                     .to_owned(),
             ));
         }
+        MoeSlotPrecision::Mxfp4 { .. } => {
+            return Err(CloverModelError::InvalidShape {
+                context: "build_layer_disk_index",
+                detail: "MXFP4 MoE slots are unsupported in clover".into(),
+            });
+        }
     };
 
     let mut w13_gate_or_fused = Vec::with_capacity(spec.num_experts);

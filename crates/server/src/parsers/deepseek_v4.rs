@@ -664,14 +664,16 @@ fn typed_to_untyped(outcomes: Vec<TypedOutcome>) -> Vec<Outcome> {
         .map(|item| match item {
             TypedOutcome::Reasoning(r) => Outcome::Reasoning(r),
             TypedOutcome::Content(c) => Outcome::Content(c),
-            TypedOutcome::Call(call) => Outcome::Call(ParsedCall {
-                name: call.name,
-                parameters: call
-                    .parameters
+            TypedOutcome::Call(call) => Outcome::Call(ParsedCall::xml(
+                call.name,
+                call.parameters
                     .into_iter()
                     .map(|p| (p.name, p.value))
                     .collect(),
-            }),
+            )),
+            TypedOutcome::JsonCall { name, arguments } => {
+                Outcome::Call(ParsedCall::json(name, arguments))
+            }
         })
         .collect()
 }

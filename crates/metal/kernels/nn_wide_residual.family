@@ -1,0 +1,10 @@
+# Supported GPU families for kernel nn_wide_residual.
+#
+# Universal Metal 3 N-stream wide residual reader, writer, retention, fused
+# write+read+RMSNorm, and final readout kernels (`genie.metallib`).
+apple7
+apple8
+apple9
+apple10
+apple11
+mac2

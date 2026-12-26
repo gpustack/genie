@@ -1,0 +1,306 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 790" role="img" aria-labelledby="title desc">
+<title id="title">NemoChonk-Nano-95B-A7B-Preview Benchmark — Apple M5 Max</title>
+<desc id="desc">Apple M5 Max (64 GiB) Standard Text (8K, c=1,2,4, T=0 greedy) and AgentX 128K Long-Horizon Coding Replay (c=2, 300s, T=0.6) comparing Genie (oQ3e-mtp and 4bit-dynamic) against inferrax (oQ3e-mtp).</desc>
+<style>
+:root{color-scheme:light dark;--bg:#fafbfd;--bg-stroke:#e4e9f0;--card:#ffffff;--ink:#111827;--muted:#5c6d82;--subtle:#7f8fa4;--stroke:#dce3ed;--dash:#b8c5d6;--track:#eef2f7;--indigo:#5b4b9e;--indigo-soft:#b9b0e2;--indigo-bg:#f2f0fa;--indigo-stroke:#cdc6ea;--teal:#247b91;--teal-soft:#95cfd9;--teal-bg:#ecf6f9;--teal-stroke:#b7dce6;--slate:#7f90a6;--slate-soft:#c5d0de;--row-alt:rgba(15,23,42,0.02)}
+@media(prefers-color-scheme:dark){:root{--bg:#0d121a;--bg-stroke:#1f2a38;--card:#131b26;--ink:#edf2f8;--muted:#9cb0c7;--subtle:#7488a1;--stroke:#263446;--dash:#4a5f7a;--track:#1c2838;--indigo:#9e90f0;--indigo-soft:#4f4585;--indigo-bg:#1e1c33;--indigo-stroke:#453d73;--teal:#57bed6;--teal-soft:#255b69;--teal-bg:#11262f;--teal-stroke:#2a5c6b;--slate:#7e92ab;--slate-soft:#3d4d63;--row-alt:rgba(255,255,255,0.025)}}
+text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text",system-ui,sans-serif;fill:var(--ink)}
+.kicker{font-size:10px;font-weight:700;letter-spacing:1.05px;fill:var(--muted)}
+.title{font-size:23px;font-weight:740;letter-spacing:-0.35px}
+.sub{font-size:11.5px;fill:var(--muted)}
+.ct{font-size:14.5px;font-weight:700;letter-spacing:-0.15px}
+.col-h{font-size:11px;font-weight:700;fill:var(--ink)}
+.col-s{font-size:9.5px;font-weight:540;fill:var(--subtle)}
+.chip-lbl{font-size:10.5px;font-weight:700;letter-spacing:0.2px}
+.leg{font-size:10.5px;font-weight:560;fill:var(--muted)}
+.leg-note{font-size:10px;font-weight:540;fill:var(--subtle)}
+.note{font-size:10px;fill:var(--subtle)}
+.row{font-size:11.5px;font-weight:500;fill:var(--muted)}
+.row-hi{font-size:11.5px;font-weight:700;fill:var(--ink)}
+.val{font-size:11px;font-weight:560;fill:var(--muted);font-variant-numeric:tabular-nums}
+.val-hi{font-size:11px;font-weight:740;fill:var(--ink);font-variant-numeric:tabular-nums}
+.box{fill:var(--card);stroke:var(--stroke);stroke-width:1}
+.track{fill:var(--track)}
+.rule{stroke:var(--stroke);stroke-width:1}
+.col-sep{stroke:var(--stroke);stroke-width:0.8;opacity:0.6}
+</style>
+<defs>
+  <symbol id="genie-logo" viewBox="0 0 128 128"><image width="128" height="128" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAMAAAD04JH5AAADAFBMVEUMFy8AAAACCyYtJ09NN3AqJjdvt9xSR4xlh8gyNmpup9VONVFxRXBuR4oYJEmRVpAXHEMyNU2qWZBTRkuyZJIAAFUMFy1ql80kHDVOV5NyueIwRnFbiMdWdrELFy3IaJZoZ69vVZJmdrdVaa1rWKhHK09uVk8MFy0MFi5pOm0mHUXpeKlzw+X2x4o3LGUbITZnesIMFy3yt3KNSog5MzgBBB3TpnbUdadPQ3aQVHWHSnRKZpEMFixaV6Y6V4ewh2yIaVbJmXFYhK/PdJiuZ6iOWqZpSVKJaGm4lW3Na6bwuIqUY6xGOTmVdWt3Y1IAAD9TPYSTd1lFLWhuVmvTp5JmiLXpg6llOljwqHA2VXerh5DOmYyzdI/jdppNc5VTRDuUZZBzZmuydbOpem9plbKlWHr7xnOxmaaQytFbeMFQVm44SYKqZ3bGiHEAAH93wtxxrOFXU1CPeY+p5/Dtg5u3k5GQh62CyOoAHh5nPYEbM1SOmLSahWbasnULFy4xRFetXqfXg6iNhY/NiI5rZZSR1+qjfFxrTaKtp7CV4fCohFun1u6EWVRZlbfrppFNZnJcksmPpce30rjaspCKeLCX0tfsmJpriJP44o+t2dDJ1qy25NX02ZRveZGXfMSzh7NDLDzlbaJcbMJ9lpLBXZRja8Kvxa7H6M2KlIk7Yor/1H7GpKGl8P5xgXmSo5D0lKqap66hzMm8fsO+o3H12aNepc/xesF+rLu4hcx/0euIvcqFuuOgS5HEmF61lF7BnaTNzqPGk8+egF2PuLxmTT+fk3ReSKH/rKOATqPAf27rmndetdlZcHb6rl9+t7jO8NaEjMGyyObc1ZxbhJs/XaDt8/O7sqyKn8HKuOAMEB0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABw+/3IAAABAHRSTlP+AP////////////////////////8D0f////////9M//////////+NEP//////////sv////////////8p////////////////////////BP///////////////////////////////////////wL///////////8I//////93/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMUPaugAAHKVJREFUeNrdWwd7G8eZnszscrHYhiYCSxBEIyABIECKJAiAEHuvZhElUqR6b5asajmWux33bieO03u9JJeeXOr13tu/uW9mCxYU1Wzfk3tuHokECXDn3fd7vzLfzKKP3c/Y9gD7tmNXy2PbdzY2InM0Nu7c/ljLrh3szQe23dcl0X3Mzq68q2X7TnSbsXN7y67aJz9iAPTed7Rsb0R3GY3bW3aYH/+IGYDZ0T0OA8NHB4ASuuvu917Pwy7zDz8aBlp2ovseO1s+MgYc02MYxlds/VzEtR8/AAR0V/ZbGu3JEe8ffG5gcmhy8vfzswjm5OcmBwYGnhtM+2d5tAWKxpa72gHdZfpd1t1jNDvXM52n40TnKrzqXOzGmMwBgKGhnunp6Z7JxXGKYhMLu+4CAd1x/h3b7enHh6anh+bm0+nBo/TV0YnFnvwkb9HP8/704lBnZ8/iwc0Ytu+4I4I7MmCxj1H61emBgyF4GYIvmE8P5XdPSOl8fh6bwmA4QrODAG5gvB5DY8sHYuCBjz1s3z5/fvroFxCRKxsbG/v27ZtbDhVnh6avcvxkfgDen1icHzc0QGUyPznNrOMk4eHbByZ0W/p32eIbf/VpKcvF43EFRjx+6BBg4PFc/jdlNJCfRDjdAxro7JkcPGig4OfBOgedEBp33dYMt2Wgxfa8ib+cIJyiaYcCQMAhLQ4Y4pdOnsGD0/sI2ZdfNERwMD0AGhga7GbecHAy33Ow6IDQcr8M1MLuuXfHYfrAyNNPj2xsPL3+6vohWWiNxa4Bgt2HUPlq3o/NiABe+vuezp55Js3uyfxktwPB9vsCsMMOPfjcuzKnbTy5UeGWCoUCxy0fXV/XOB0QlPHASS96+60e5IhTqHvxJvBP8cz25BdRDcLOHfcKALyvscb/u70ZrRSQs8bPHk+2wE3s3seV9UTCw+9+Bsc/n08bFNgY/EPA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"/></symbol>
+</defs>
+<rect x="0.5" y="0.5" width="1199" height="789" rx="18" fill="var(--bg)" stroke="var(--bg-stroke)" stroke-width="1"/>
+<use href="#genie-logo" x="32" y="20" width="44" height="44"/>
+<circle cx="54" cy="42" r="22" fill="none" stroke="var(--stroke)" stroke-width="1"/>
+<text class="kicker" x="88" y="31">GENIE  ·  BENCHMARK  ·  NEMOCHONK-NANO-95B-A7B-PREVIEW (95.2B / 6.7B LATENT MOE)</text>
+<text class="title" x="88" y="57">NemoChonk-Nano-95B · Standard Text &amp; AgentX 128K</text>
+<text class="sub" x="32" y="82">Apple M5 Max (64 GiB) · NVMe-streamed MoE · +mtp = native 3-token MoE-MTP on · oQ3e = oQ3e-mtp weights (Q3G64 + Q8) · 4bit-dyn = MXFP4 + Q6/Q8</text>
+<rect x="1002" y="20" width="166" height="28" rx="14" fill="var(--indigo-bg)" stroke="var(--indigo-stroke)" stroke-width="1"/>
+<polygon points="1018,29 1023,34 1018,39 1013,34" fill="var(--indigo)"/>
+<text class="chip-lbl" x="1030" y="38" style="fill:var(--indigo)">M5 Max · 64G · 40c</text>
+<rect x="32" y="92" width="1136" height="26" rx="8" fill="var(--card)" stroke="var(--stroke)" stroke-width="1"/>
+<rect x="48" y="101" width="10" height="8" rx="2" fill="var(--indigo)"/>
+<text class="leg" x="64" y="108.5">Genie (BF16 KV · exact radix cache)</text>
+<rect x="280" y="101" width="10" height="8" rx="2" fill="var(--slate)"/>
+<text class="leg" x="296" y="108.5">inferrax (FP16 KV · 20 GiB SLRU)</text>
+<rect x="506" y="101" width="12" height="8" rx="2" fill="var(--indigo)"/>
+<rect x="519" y="101" width="12" height="8" rx="2" fill="var(--indigo-soft)"/>
+<text class="leg" x="537" y="108.5">E2E: Prefill / Decode</text>
+<text class="leg-note" x="1152" y="108.5" text-anchor="end">HumanEval 90.0% (9/10, 0 collapse) · PPL 10.65 (4bit) / 11.11 (oQ3e)</text>
+<rect class="box" x="32" y="136" width="1136" height="304" rx="14"/>
+<text class="kicker" x="50" y="157">CARD 1 · STANDARD TEXT &amp; CONCURRENCY (8K CONTEXT · c = 1, 2, 4 · T = 0 GREEDY · 100.0% MATCH)</text>
+<text class="ct" x="50" y="177">M5 Max · Standard Text &amp; Multi-Lane Scaling</text>
+<line x1="32" y1="188" x2="1168" y2="188" class="rule"/>
+<text class="col-h" x="50" y="204">Engine / Checkpoint</text>
+<text class="col-s" x="50" y="217">sorted by E2E ↑ · oQ3e = same weights</text>
+<text class="col-h" x="234" y="204">E2E Latency</text>
+<text class="col-s" x="234" y="217">2048 in + 256 out · s ↓</text>
+<text class="col-h" x="394" y="204">Cached 2K TTFT</text>
+<text class="col-s" x="394" y="217">prefix hit · ms ↓</text>
+<text class="col-h" x="554" y="204">Decode 4×</text>
+<text class="col-s" x="554" y="217">c=4 agg · tok/s ↑</text>
+<text class="col-h" x="704" y="204">Decode 2×</text>
+<text class="col-s" x="704" y="217">c=2 agg · tok/s ↑</text>
+<text class="col-h" x="854" y="204">Decode 1×</text>
+<text class="col-s" x="854" y="217">single · tok/s ↑</text>
+<text class="col-h" x="1004" y="204">Prefill 2048</text>
+<text class="col-s" x="1004" y="217">cold · tok/s ↑</text>
+<line x1="224" y1="192" x2="224" y2="404" class="col-sep"/>
+<line x1="384" y1="192" x2="384" y2="404" class="col-sep"/>
+<line x1="544" y1="192" x2="544" y2="404" class="col-sep"/>
+<line x1="694" y1="192" x2="694" y2="404" class="col-sep"/>
+<line x1="844" y1="192" x2="844" y2="404" class="col-sep"/>
+<line x1="994" y1="192" x2="994" y2="404" class="col-sep"/>
+<polygon points="54.0,234.2 57.8,238.0 54.0,241.8 50.2,238.0" fill="var(--indigo)"/>
+<text class="row-hi" x="66" y="242.0">genie+mtp (oQ3e)</text>
+<rect class="track" x="234" y="232.5" width="88" height="10" rx="3"/>
+<rect x="234" y="232.5" width="66" height="10" rx="3" fill="var(--indigo-soft)"/>
+<rect x="234" y="232.5" width="26" height="10" rx="2.5" fill="var(--indigo)"/>
+<text class="val-hi" x="374" y="242.0" text-anchor="end">5.07 s</text>
+<rect class="track" x="394" y="232.5" width="80" height="10" rx="3"/>
+<rect x="394" y="232.5" width="3" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="534" y="242.0" text-anchor="end">197.9 ms</text>
+<rect class="track" x="554" y="232.5" width="76" height="10" rx="3"/>
+<rect x="554" y="232.5" width="73" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="684" y="242.0" text-anchor="end">91.0</text>
+<rect class="track" x="704" y="232.5" width="76" height="10" rx="3"/>
+<rect x="704" y="232.5" width="72" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="834" y="242.0" text-anchor="end">95.1</text>
+<rect class="track" x="854" y="232.5" width="76" height="10" rx="3"/>
+<rect x="854" y="232.5" width="71" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="984" y="242.0" text-anchor="end">83.6</text>
+<rect class="track" x="1004" y="232.5" width="86" height="10" rx="3"/>
+<rect x="1004" y="232.5" width="80" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="1152" y="242.0" text-anchor="end">1,019</text>
+<rect x="42" y="252" width="1116" height="25" rx="4" fill="var(--row-alt)"/>
+<polygon points="54.0,262.2 57.8,266.0 54.0,269.8 50.2,266.0" fill="var(--indigo)"/>
+<text class="row-hi" x="66" y="270.0">genie (oQ3e)</text>
+<rect class="track" x="234" y="260.5" width="88" height="10" rx="3"/>
+<rect x="234" y="260.5" width="75" height="10" rx="3" fill="var(--indigo-soft)"/>
+<rect x="234" y="260.5" width="25" height="10" rx="2.5" fill="var(--indigo)"/>
+<text class="val" x="374" y="270.0" text-anchor="end">5.82 s</text>
+<rect class="track" x="394" y="260.5" width="80" height="10" rx="3"/>
+<rect x="394" y="260.5" width="3" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="534" y="270.0" text-anchor="end">187.7 ms</text>
+<rect class="track" x="554" y="260.5" width="76" height="10" rx="3"/>
+<rect x="554" y="260.5" width="71" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="684" y="270.0" text-anchor="end">88.4</text>
+<rect class="track" x="704" y="260.5" width="76" height="10" rx="3"/>
+<rect x="704" y="260.5" width="62" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="834" y="270.0" text-anchor="end">81.1</text>
+<rect class="track" x="854" y="260.5" width="76" height="10" rx="3"/>
+<rect x="854" y="260.5" width="56" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="984" y="270.0" text-anchor="end">66.3</text>
+<rect class="track" x="1004" y="260.5" width="86" height="10" rx="3"/>
+<rect x="1004" y="260.5" width="82" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="1152" y="270.0" text-anchor="end">1,046</text>
+<polygon points="54.0,290.2 57.8,294.0 54.0,297.8 50.2,294.0" fill="var(--slate)"/>
+<text class="row" x="66" y="298.0">inferrax (oQ3e)</text>
+<rect class="track" x="234" y="288.5" width="88" height="10" rx="3"/>
+<rect x="234" y="288.5" width="75" height="10" rx="3" fill="var(--slate-soft)"/>
+<rect x="234" y="288.5" width="34" height="10" rx="2.5" fill="var(--slate)"/>
+<text class="val" x="374" y="298.0" text-anchor="end">5.82 s</text>
+<rect class="track" x="394" y="288.5" width="80" height="10" rx="3"/>
+<rect x="394" y="288.5" width="79" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="534" y="298.0" text-anchor="end">4,570 ms</text>
+<rect class="track" x="554" y="288.5" width="76" height="10" rx="3"/>
+<rect x="554" y="288.5" width="45" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="684" y="298.0" text-anchor="end">56.4</text>
+<rect class="track" x="704" y="288.5" width="76" height="10" rx="3"/>
+<rect x="704" y="288.5" width="45" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="834" y="298.0" text-anchor="end">59.7</text>
+<rect class="track" x="854" y="288.5" width="76" height="10" rx="3"/>
+<rect x="854" y="288.5" width="68" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="984" y="298.0" text-anchor="end">80.5</text>
+<rect class="track" x="1004" y="288.5" width="86" height="10" rx="3"/>
+<rect x="1004" y="288.5" width="61" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="1152" y="298.0" text-anchor="end">776</text>
+<rect x="42" y="308" width="1116" height="25" rx="4" fill="var(--row-alt)"/>
+<polygon points="54.0,318.2 57.8,322.0 54.0,325.8 50.2,322.0" fill="var(--slate)"/>
+<text class="row" x="66" y="326.0">inferrax+mtp (oQ3e)</text>
+<rect class="track" x="234" y="316.5" width="88" height="10" rx="3"/>
+<rect x="234" y="316.5" width="75" height="10" rx="3" fill="var(--slate-soft)"/>
+<rect x="234" y="316.5" width="35" height="10" rx="2.5" fill="var(--slate)"/>
+<text class="val" x="374" y="326.0" text-anchor="end">5.83 s</text>
+<rect class="track" x="394" y="316.5" width="80" height="10" rx="3"/>
+<rect x="394" y="316.5" width="78" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="534" y="326.0" text-anchor="end">4,460 ms</text>
+<rect class="track" x="554" y="316.5" width="76" height="10" rx="3"/>
+<rect x="554" y="316.5" width="49" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="684" y="326.0" text-anchor="end">61.5</text>
+<rect class="track" x="704" y="316.5" width="76" height="10" rx="3"/>
+<rect x="704" y="316.5" width="46" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="834" y="326.0" text-anchor="end">60.0</text>
+<rect class="track" x="854" y="316.5" width="76" height="10" rx="3"/>
+<rect x="854" y="316.5" width="69" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="984" y="326.0" text-anchor="end">81.5</text>
+<rect class="track" x="1004" y="316.5" width="86" height="10" rx="3"/>
+<rect x="1004" y="316.5" width="60" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="1152" y="326.0" text-anchor="end">763</text>
+<polygon points="54.0,346.2 57.8,350.0 54.0,353.8 50.2,350.0" fill="var(--indigo)"/>
+<text class="row-hi" x="66" y="354.0">genie+mtp (4bit-dyn)</text>
+<rect class="track" x="234" y="344.5" width="88" height="10" rx="3"/>
+<rect x="234" y="344.5" width="82" height="10" rx="3" fill="var(--indigo-soft)"/>
+<rect x="234" y="344.5" width="32" height="10" rx="2.5" fill="var(--indigo)"/>
+<text class="val" x="374" y="354.0" text-anchor="end">6.32 s</text>
+<rect class="track" x="394" y="344.5" width="80" height="10" rx="3"/>
+<rect x="394" y="344.5" width="3" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="534" y="354.0" text-anchor="end">191.0 ms</text>
+<rect class="track" x="554" y="344.5" width="76" height="10" rx="3"/>
+<text class="val" x="684" y="354.0" text-anchor="end">—</text>
+<rect class="track" x="704" y="344.5" width="76" height="10" rx="3"/>
+<rect x="704" y="344.5" width="63" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="834" y="354.0" text-anchor="end">82.8</text>
+<rect class="track" x="854" y="344.5" width="76" height="10" rx="3"/>
+<rect x="854" y="344.5" width="56" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="984" y="354.0" text-anchor="end">66.1</text>
+<rect class="track" x="1004" y="344.5" width="86" height="10" rx="3"/>
+<rect x="1004" y="344.5" width="66" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="1152" y="354.0" text-anchor="end">839</text>
+<rect x="42" y="364" width="1116" height="25" rx="4" fill="var(--row-alt)"/>
+<polygon points="54.0,374.2 57.8,378.0 54.0,381.8 50.2,378.0" fill="var(--indigo)"/>
+<text class="row-hi" x="66" y="382.0">genie (4bit-dyn)</text>
+<rect class="track" x="234" y="372.5" width="88" height="10" rx="3"/>
+<rect x="234" y="372.5" width="84" height="10" rx="3" fill="var(--indigo-soft)"/>
+<rect x="234" y="372.5" width="30" height="10" rx="2.5" fill="var(--indigo)"/>
+<text class="val" x="374" y="382.0" text-anchor="end">6.50 s</text>
+<rect class="track" x="394" y="372.5" width="80" height="10" rx="3"/>
+<rect x="394" y="372.5" width="3" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="534" y="382.0" text-anchor="end">181.0 ms</text>
+<rect class="track" x="554" y="372.5" width="76" height="10" rx="3"/>
+<text class="val" x="684" y="382.0" text-anchor="end">—</text>
+<rect class="track" x="704" y="372.5" width="76" height="10" rx="3"/>
+<rect x="704" y="372.5" width="63" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="834" y="382.0" text-anchor="end">82.8</text>
+<rect class="track" x="854" y="372.5" width="76" height="10" rx="3"/>
+<rect x="854" y="372.5" width="52" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="984" y="382.0" text-anchor="end">61.4</text>
+<rect class="track" x="1004" y="372.5" width="86" height="10" rx="3"/>
+<rect x="1004" y="372.5" width="69" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="1152" y="382.0" text-anchor="end">880</text>
+<text class="note" x="50" y="424">Peak RSS (8K): genie oQ3e 34.9–35.2 GiB (c=4: 24.7–26.3 GiB) · genie 4bit-dyn 35.1–35.4 GiB · inferrax oQ3e 25.5–25.9 GiB. All rows 100.0% greedy match.</text>
+<rect class="box" x="32" y="458" width="1136" height="308" rx="14"/>
+<text class="kicker" x="50" y="479">CARD 2 · AGENTX LONG-HORIZON CODING REPLAY (semianalysis_cc_traces_weka_062126 · 128K · c = 2 · 300s · T = 0.6 · 0 ERRORS)</text>
+<text class="ct" x="50" y="499">M5 Max · AgentX 128K Coding Replay (Real-World Multi-Turn Concurrency)</text>
+<line x1="32" y1="510" x2="1168" y2="510" class="rule"/>
+<text class="col-h" x="50" y="526">Engine / Checkpoint</text>
+<text class="col-s" x="50" y="539">sorted by Per-User p50 ↓</text>
+<text class="col-h" x="254" y="526">Per-User p50</text>
+<text class="col-s" x="254" y="539">decode · tok/s ↑</text>
+<text class="col-h" x="484" y="526">TTFT p50 / p90</text>
+<text class="col-s" x="484" y="539">prefill latency · ms ↓</text>
+<text class="col-h" x="744" y="526">ITL p50 / p90</text>
+<text class="col-s" x="744" y="539">inter-token · ms ↓</text>
+<text class="col-h" x="974" y="526">Prefix Cache Hit</text>
+<text class="col-s" x="974" y="539">prompt read · % ↑</text>
+<line x1="244" y1="514" x2="244" y2="726" class="col-sep"/>
+<line x1="474" y1="514" x2="474" y2="726" class="col-sep"/>
+<line x1="734" y1="514" x2="734" y2="726" class="col-sep"/>
+<line x1="964" y1="514" x2="964" y2="726" class="col-sep"/>
+<polygon points="54.0,556.2 57.8,560.0 54.0,563.8 50.2,560.0" fill="var(--indigo)"/>
+<text class="row-hi" x="66" y="564.0">genie+mtp (oQ3e)</text>
+<rect class="track" x="254" y="554.5" width="140" height="10" rx="3"/>
+<rect x="254" y="554.5" width="132" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="462" y="564.0" text-anchor="end">47.13</text>
+<rect class="track" x="484" y="554.5" width="100" height="10" rx="3"/>
+<rect x="484" y="554.5" width="38" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="722" y="564.0" text-anchor="end">4,184 / 8,763</text>
+<rect class="track" x="744" y="554.5" width="100" height="10" rx="3"/>
+<rect x="744" y="554.5" width="35" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="952" y="564.0" text-anchor="end">21.2 / 24.2</text>
+<rect class="track" x="974" y="554.5" width="105" height="10" rx="3"/>
+<rect x="974" y="554.5" width="103" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="1152" y="564.0" text-anchor="end">97.9%</text>
+<rect x="42" y="574" width="1116" height="25" rx="4" fill="var(--row-alt)"/>
+<polygon points="54.0,584.2 57.8,588.0 54.0,591.8 50.2,588.0" fill="var(--indigo)"/>
+<text class="row-hi" x="66" y="592.0">genie (4bit-dyn)</text>
+<rect class="track" x="254" y="582.5" width="140" height="10" rx="3"/>
+<rect x="254" y="582.5" width="131" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="462" y="592.0" text-anchor="end">46.79</text>
+<rect class="track" x="484" y="582.5" width="100" height="10" rx="3"/>
+<rect x="484" y="582.5" width="96" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="722" y="592.0" text-anchor="end">10,583 / 18,762</text>
+<rect class="track" x="744" y="582.5" width="100" height="10" rx="3"/>
+<rect x="744" y="582.5" width="95" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="952" y="592.0" text-anchor="end">21.4 / 66.6</text>
+<rect class="track" x="974" y="582.5" width="105" height="10" rx="3"/>
+<rect x="974" y="582.5" width="103" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="1152" y="592.0" text-anchor="end">98.4%</text>
+<polygon points="54.0,612.2 57.8,616.0 54.0,619.8 50.2,616.0" fill="var(--indigo)"/>
+<text class="row-hi" x="66" y="620.0">genie+mtp (4bit-dyn)</text>
+<rect class="track" x="254" y="610.5" width="140" height="10" rx="3"/>
+<rect x="254" y="610.5" width="130" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="462" y="620.0" text-anchor="end">46.25</text>
+<rect class="track" x="484" y="610.5" width="100" height="10" rx="3"/>
+<rect x="484" y="610.5" width="43" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="722" y="620.0" text-anchor="end">4,766 / 11,104</text>
+<rect class="track" x="744" y="610.5" width="100" height="10" rx="3"/>
+<rect x="744" y="610.5" width="39" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="952" y="620.0" text-anchor="end">21.6 / 27.4</text>
+<rect class="track" x="974" y="610.5" width="105" height="10" rx="3"/>
+<rect x="974" y="610.5" width="103" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="1152" y="620.0" text-anchor="end">97.7%</text>
+<rect x="42" y="630" width="1116" height="25" rx="4" fill="var(--row-alt)"/>
+<polygon points="54.0,640.2 57.8,644.0 54.0,647.8 50.2,644.0" fill="var(--indigo)"/>
+<text class="row-hi" x="66" y="648.0">genie (oQ3e)</text>
+<rect class="track" x="254" y="638.5" width="140" height="10" rx="3"/>
+<rect x="254" y="638.5" width="124" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="462" y="648.0" text-anchor="end">44.12</text>
+<rect class="track" x="484" y="638.5" width="100" height="10" rx="3"/>
+<rect x="484" y="638.5" width="45" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="722" y="648.0" text-anchor="end">4,968 / 175.1s</text>
+<rect class="track" x="744" y="638.5" width="100" height="10" rx="3"/>
+<rect x="744" y="638.5" width="45" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="952" y="648.0" text-anchor="end">22.7 / 31.6</text>
+<rect class="track" x="974" y="638.5" width="105" height="10" rx="3"/>
+<rect x="974" y="638.5" width="92" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="1152" y="648.0" text-anchor="end">87.7%</text>
+<polygon points="54.0,668.2 57.8,672.0 54.0,675.8 50.2,672.0" fill="var(--slate)"/>
+<text class="row" x="66" y="676.0">inferrax (oQ3e) ‡</text>
+<rect class="track" x="254" y="666.5" width="140" height="10" rx="3"/>
+<rect x="254" y="666.5" width="119" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="462" y="676.0" text-anchor="end">42.49</text>
+<rect class="track" x="484" y="666.5" width="100" height="10" rx="3"/>
+<rect x="484" y="666.5" width="51" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="722" y="676.0" text-anchor="end">5,601 / 21,031</text>
+<rect class="track" x="744" y="666.5" width="100" height="10" rx="3"/>
+<rect x="744" y="666.5" width="73" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="952" y="676.0" text-anchor="end">23.5 / 51.1</text>
+<rect class="track" x="974" y="666.5" width="105" height="10" rx="3"/>
+<rect x="974" y="666.5" width="97" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="1152" y="676.0" text-anchor="end">92.4%</text>
+<rect x="42" y="686" width="1116" height="25" rx="4" fill="var(--row-alt)"/>
+<polygon points="54.0,696.2 57.8,700.0 54.0,703.8 50.2,700.0" fill="var(--slate)"/>
+<text class="row" x="66" y="704.0">inferrax+mtp (oQ3e) ‡</text>
+<rect class="track" x="254" y="694.5" width="140" height="10" rx="3"/>
+<rect x="254" y="694.5" width="115" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="462" y="704.0" text-anchor="end">41.19</text>
+<rect class="track" x="484" y="694.5" width="100" height="10" rx="3"/>
+<rect x="484" y="694.5" width="51" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="722" y="704.0" text-anchor="end">5,628 / 21,174</text>
+<rect class="track" x="744" y="694.5" width="100" height="10" rx="3"/>
+<rect x="744" y="694.5" width="61" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="952" y="704.0" text-anchor="end">24.3 / 42.9</text>
+<rect class="track" x="974" y="694.5" width="105" height="10" rx="3"/>
+<rect x="974" y="694.5" width="97" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="1152" y="704.0" text-anchor="end">92.4%</text>
+<text class="note" x="50" y="748">AgentX Peak RSS: genie oQ3e 30.55–35.63 GiB · genie 4bit-dyn 23.38–32.33 GiB · inferrax oQ3e 25.06–26.28 GiB. Zero errors. ‡ inferrax terminates early on EOS.</text>
+</svg>

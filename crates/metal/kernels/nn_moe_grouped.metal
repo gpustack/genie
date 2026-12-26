@@ -1101,6 +1101,274 @@ kernel void moe_route_topk_plan_indirect_gemv_e512_f32(device const float* logit
     }
 }
 
+struct MoeRouteRemapPlanParams {
+    uint rows;
+    uint num_experts;
+    uint top_k;
+    uint norm_topk_prob;
+    uint scoring_func;
+    float routed_scaling_factor;
+    uint w1_tiles_per_expert;
+    uint w2_tiles_per_expert;
+    uint layer_tag;
+    uint pad0; // bit 0: has_bias
+};
+
+// Transactional 512-thread (16-SG, 1-lane-per-expert) register top-k router +
+// GPU `expert_to_slot` lookup + indirect grouped GEMV planner (`E <= 512, M <= 16, top_k <= 32`).
+// Eliminates `chosen_ids[32]` / `chosen_probs[32]` stack spills, writes `raw_topk_ids_out`,
+// and atomically latches `abort_layer` (0 -> layer_tag) + zeroes indirect args on any miss.
+kernel void moe_route_remap_plan_e512_f32(device const float* logits [[buffer(0)]],
+                                          device const float* bias [[buffer(1)]],
+                                          device const uint* expert_to_slot [[buffer(2)]],
+                                          device atomic_uint* abort_layer [[buffer(3)]],
+                                          device uint* raw_topk_ids_out [[buffer(4)]],
+                                          device uint* remapped_slots_out [[buffer(5)]],
+                                          device float* topk_probs_out [[buffer(6)]],
+                                          device uint* active_experts [[buffer(7)]],
+                                          device uint* expert_offsets [[buffer(8)]],
+                                          device uint* grouped_tokens [[buffer(9)]],
+                                          device float* grouped_weights [[buffer(10)]],
+                                          device uint* w1_indirect_args [[buffer(11)]],
+                                          device uint* w2_indirect_args [[buffer(12)]],
+                                          constant MoeRouteRemapPlanParams& p [[buffer(13)]],
+                                          uint tid [[thread_index_in_threadgroup]]) {
+    if (atomic_load_explicit(abort_layer, memory_order_relaxed) != 0u
+        || p.rows == 0u || p.rows > MOEG_MAX_GEMV_TOKENS
+        || p.num_experts == 0u || p.num_experts > 512u
+        || p.top_k == 0u || p.top_k > MOEG_MAX_TOPK || p.top_k > p.num_experts) {
+        if (tid == 0u) {
+            w1_indirect_args[0] = 0u;
+            w1_indirect_args[1] = 0u;
+            w1_indirect_args[2] = 0u;
+            w2_indirect_args[0] = 0u;
+            w2_indirect_args[1] = 0u;
+            w2_indirect_args[2] = 0u;
+        }
+        return;
+    }
+
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint num_e = p.num_experts;
+    uint k_sel = p.top_k;
+    bool has_bias = (p.pad0 & 1u) != 0u;
+
+    alignas(16) threadgroup uint sh_ids[16u * MOEG_MAX_TOPK];
+    threadgroup uint sh_slots[16u * MOEG_MAX_TOPK];
+    threadgroup float sh_probs[16u * MOEG_MAX_TOPK];
+    threadgroup float tg_red_f[16];
+    threadgroup uint tg_best_eid[16];
+    threadgroup float tg_scalar_f;
+    threadgroup uint tg_win_eid;
+    threadgroup uint tg_miss;
+    threadgroup uint sg_act_sums[16];
+    threadgroup uint sg_cnt_sums[16];
+
+    for (uint tok = 0u; tok < p.rows; ++tok) {
+        device const float* row = logits + ulong(tok) * ulong(num_e);
+        float z = (tid < num_e) ? row[tid] : -INFINITY;
+        float prob = 0.0f;
+        float sel = -INFINITY;
+
+        if (p.scoring_func == 0u) {
+            if (tid < num_e) {
+                prob = moeg_sigmoid(z);
+                sel = has_bias ? (prob + bias[tid]) : prob;
+            }
+        } else {
+            float sg_max = simd_max(z);
+            if (lane == 0u) {
+                tg_red_f[sg] = sg_max;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {
+                float v = (lane < 16u) ? tg_red_f[lane] : -INFINITY;
+                float m = simd_max(v);
+                if (lane == 0u) {
+                    tg_scalar_f = m;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float max_z = tg_scalar_f;
+            float e = (tid < num_e) ? precise::exp(z - max_z) : 0.0f;
+            float sg_sum = simd_sum(e);
+            if (lane == 0u) {
+                tg_red_f[sg] = sg_sum;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {
+                float v = (lane < 16u) ? tg_red_f[lane] : 0.0f;
+                float s = simd_sum(v);
+                if (lane == 0u) {
+                    tg_scalar_f = 1.0f / s;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < num_e) {
+                prob = e * tg_scalar_f;
+                sel = has_bias ? (prob + bias[tid]) : prob;
+            }
+        }
+
+        bool active = (tid < num_e);
+        for (uint j = 0u; j < k_sel; ++j) {
+            float best_val = active ? sel : -INFINITY;
+            uint best_eid = active ? tid : 0xFFFFFFFFu;
+
+            #pragma unroll
+            for (ushort mask = 16; mask >= 1; mask >>= 1) {
+                float o_val = simd_shuffle_xor(best_val, mask);
+                uint o_eid = simd_shuffle_xor(best_eid, mask);
+                if (o_val > best_val || (o_val == best_val && o_eid < best_eid)) {
+                    best_val = o_val;
+                    best_eid = o_eid;
+                }
+            }
+
+            if (lane == 0u) {
+                tg_red_f[sg] = best_val;
+                tg_best_eid[sg] = best_eid;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (sg == 0u) {
+                float sv = (lane < 16u) ? tg_red_f[lane] : -INFINITY;
+                uint se = (lane < 16u) ? tg_best_eid[lane] : 0xFFFFFFFFu;
+                #pragma unroll
+                for (ushort mask = 8; mask >= 1; mask >>= 1) {
+                    float o_val = simd_shuffle_xor(sv, mask);
+                    uint o_eid = simd_shuffle_xor(se, mask);
+                    if (o_val > sv || (o_val == sv && o_eid < se)) {
+                        sv = o_val;
+                        se = o_eid;
+                    }
+                }
+                if (lane == 0u) {
+                    tg_win_eid = se;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            uint win_eid = tg_win_eid;
+            if (tid == win_eid) {
+                uint out_idx = tok * k_sel + j;
+                sh_ids[out_idx] = win_eid;
+                sh_probs[out_idx] = prob;
+                active = false;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (tid == 0u) {
+        tg_miss = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint tok = sg; tok < p.rows; tok += 16u) {
+        uint row_base = tok * k_sel;
+        float pr = (lane < k_sel) ? sh_probs[row_base + lane] : 0.0f;
+        float wsum = simd_sum(pr);
+        float scale = (p.norm_topk_prob != 0u)
+            ? (p.routed_scaling_factor / max(wsum, 1.0e-20f))
+            : p.routed_scaling_factor;
+        if (lane < k_sel) {
+            uint eid = sh_ids[row_base + lane];
+            float wt = pr * scale;
+            uint slot = expert_to_slot[eid];
+            uint out_idx = row_base + lane;
+            raw_topk_ids_out[out_idx] = eid;
+            topk_probs_out[out_idx] = wt;
+            sh_probs[out_idx] = wt;
+            sh_slots[out_idx] = slot;
+            if (slot == 0xFFFFFFFFu) {
+                tg_miss = 1u;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tg_miss != 0u) {
+        if (tid == 0u) {
+            uint expected = 0u;
+            while (expected == 0u
+                   && !atomic_compare_exchange_weak_explicit(
+                       abort_layer, &expected, p.layer_tag,
+                       memory_order_relaxed, memory_order_relaxed)) {
+            }
+            w1_indirect_args[0] = 0u;
+            w1_indirect_args[1] = 0u;
+            w1_indirect_args[2] = 0u;
+            w2_indirect_args[0] = 0u;
+            w2_indirect_args[1] = 0u;
+            w2_indirect_args[2] = 0u;
+        }
+        return;
+    }
+
+    uint total_assign = p.rows * k_sel;
+    for (uint a = tid; a < total_assign; a += 512u) {
+        remapped_slots_out[a] = sh_slots[a];
+    }
+
+    uint cnt = 0u;
+    if (tid < num_e) {
+        for (uint a = 0u; a < total_assign; ++a) {
+            if (sh_ids[a] == tid) {
+                ++cnt;
+            }
+        }
+    }
+    uint is_act = (cnt != 0u) ? 1u : 0u;
+
+    uint act_pre = simd_prefix_exclusive_sum(is_act);
+    uint cnt_pre = simd_prefix_exclusive_sum(cnt);
+    if (lane == 31u) {
+        sg_act_sums[sg] = act_pre + is_act;
+        sg_cnt_sums[sg] = cnt_pre + cnt;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        uint a_val = (lane < 16u) ? sg_act_sums[lane] : 0u;
+        uint c_val = (lane < 16u) ? sg_cnt_sums[lane] : 0u;
+        uint a_exc = simd_prefix_exclusive_sum(a_val);
+        uint c_exc = simd_prefix_exclusive_sum(c_val);
+        if (lane < 16u) {
+            sg_act_sums[lane] = a_exc;
+            sg_cnt_sums[lane] = c_exc;
+        }
+        if (lane == 15u) {
+            uint num_active = a_exc + a_val;
+            expert_offsets[num_active] = c_exc + c_val;
+            w1_indirect_args[0] = p.w1_tiles_per_expert;
+            w1_indirect_args[1] = num_active;
+            w1_indirect_args[2] = 1u;
+            w2_indirect_args[0] = p.w2_tiles_per_expert;
+            w2_indirect_args[1] = num_active;
+            w2_indirect_args[2] = 1u;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (is_act != 0u) {
+        uint act_idx = sg_act_sums[sg] + act_pre;
+        uint dst_off = sg_cnt_sums[sg] + cnt_pre;
+        active_experts[act_idx] = expert_to_slot[tid];
+        expert_offsets[act_idx] = dst_off;
+
+        uint cursor = dst_off;
+        for (uint a = 0u; a < total_assign; ++a) {
+            if (sh_ids[a] == tid) {
+                grouped_tokens[cursor] = a / k_sel;
+                grouped_weights[cursor] = sh_probs[a];
+                ++cursor;
+            }
+        }
+    }
+}
+
 // Prefill Pass 1: Deterministic per-expert token histogram (`grid = num_experts`, 128 threads/TG).
 kernel void moe_hist_experts(device const uint* topk_ids [[buffer(0)]],
                              device uint* expert_counts [[buffer(1)]],

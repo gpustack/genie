@@ -360,6 +360,7 @@ class BenchSuiteTests(unittest.TestCase):
                 "splash": root / "model.gguf",
                 "omlx": root / "mlx",
                 "kapitsa": root / "mlx",
+                "inferrax": root / "mlx",
             }
             draft_paths_q38 = {
                 "genie": root / "draft-fp8",
@@ -371,6 +372,7 @@ class BenchSuiteTests(unittest.TestCase):
                 "splash": root / "draft-bf16",
                 "omlx": root / "draft-bf16",
                 "kapitsa": root / "draft-bf16",
+                "inferrax": root / "draft-bf16",
             }
 
             # 1. speculative_mode == "off"
@@ -390,6 +392,7 @@ class BenchSuiteTests(unittest.TestCase):
                     ("strata", "baseline", False, "strata-inkling only supports Inkling-2-Mini (.strata)"),
                     ("omlx", "baseline", False, None),
                     ("kapitsa", "baseline", False, None),
+                    ("inferrax", "baseline", False, None),
                 ],
             )
             # uzu with <model>/speculator/ detected even under "off"
@@ -416,6 +419,7 @@ class BenchSuiteTests(unittest.TestCase):
                     ("strata", "baseline", False, True),
                     ("omlx+dflash2", "dflash2", True, False),
                     ("kapitsa+dflash2", "dflash2", True, False),
+                    ("inferrax+dflash2", "dflash2", True, False),
                 ],
             )
             mlx_arm_on = next(a for a in arms_on if a.engine == "mlx-lm")
@@ -443,6 +447,8 @@ class BenchSuiteTests(unittest.TestCase):
                     "omlx+dflash2",
                     "kapitsa",
                     "kapitsa+dflash2",
+                    "inferrax",
+                    "inferrax+dflash2",
                 ],
             )
 
@@ -1735,6 +1741,7 @@ class BenchSuiteTests(unittest.TestCase):
                     "omlx+dflash2",
                     "kapitsa",
                     "kapitsa+dflash2",
+                    "inferrax",
                 ],
             )
             self.assertIsNone(by_name["omlx"].skip_reason)

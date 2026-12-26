@@ -1,0 +1,7 @@
+# Supported GPU families for kernel nn_mxfp4_tensor.
+#
+# Apple10+ Metal 4 `mpp::tensor_ops::matmul2d` OCP MXFP4 dense linear and
+# grouped 512-expert MoE kernels (`genie-tensor.metallib`).
+apple10
+apple11
+metal4

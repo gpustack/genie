@@ -1252,6 +1252,289 @@ kernel void dflash_draft_attention(device const float* q [[buffer(0)]],         
     uint repeat = qheads / kheads;
     uint visible = context + rows;
 
+    // Shared-KV GQA repeat == 3 fast paths (`head_dim == 128`, e.g., `24 Q / 8 KV`):
+    // 8-simdgroup (`256`-thread) Split-KV online softmax streaming each KV slot once
+    // across all 3 query heads of a KV group instead of dropping onto the 1-warp loop.
+    if (ring_mode == 1u && head_dim == 128u && repeat == 3u && qheads == kheads * 3u) {
+        constexpr uint GQA3_SG = 8u;
+        uint t0 = group.x * 2u;
+        uint t1 = t0 + 1u;
+        bool has_t1 = t1 < rows;
+        uint kvh = group.y;
+        uint sg = lane >> 5u;
+        uint sl = lane & 31u;
+        if (t0 >= rows || kvh >= kheads || sg >= GQA3_SG) {
+            return;
+        }
+        uint h0 = kvh * 3u;
+        uint vis0 = is_causal ? (context + t0 + 1u) : visible;
+        uint vis1 = is_causal ? (context + t1 + 1u) : visible;
+        uint vis_max = has_t1 ? vis1 : vis0;
+        if (vis_max == 0u) {
+            if (sg == 0u) {
+                #pragma unroll
+                for (uint qi = 0u; qi < 3u; ++qi) {
+                    device float* orow = out + (ulong(t0) * qheads + (h0 + qi)) * 128ul;
+                    reinterpret_cast<device float4*>(orow)[sl] = float4(0.0f);
+                }
+            } else if (sg == 1u && has_t1) {
+                #pragma unroll
+                for (uint qi = 0u; qi < 3u; ++qi) {
+                    device float* orow = out + (ulong(t1) * qheads + (h0 + qi)) * 128ul;
+                    reinterpret_cast<device float4*>(orow)[sl] = float4(0.0f);
+                }
+            }
+            return;
+        }
+        device const ushort* ring_k_bf16 = reinterpret_cast<device const ushort*>(keys);
+        device const ushort* ring_v_bf16 = reinterpret_cast<device const ushort*>(values);
+        const float scale_log2e = scale * 1.4426950408889634f;
+        float4 qv0[3];
+        float4 acc0[3];
+        float rmax0[3];
+        float denom0[3];
+        float4 qv1[3];
+        float4 acc1[3];
+        float rmax1[3];
+        float denom1[3];
+        #pragma unroll
+        for (uint qi = 0u; qi < 3u; ++qi) {
+            device const float* qrow0 = q + (ulong(t0) * qheads + (h0 + qi)) * 128ul;
+            qv0[qi] = reinterpret_cast<device const float4*>(qrow0)[sl] * scale_log2e;
+            acc0[qi] = float4(0.0f);
+            rmax0[qi] = -INFINITY;
+            denom0[qi] = 0.0f;
+            if (has_t1) {
+                device const float* qrow1 = q + (ulong(t1) * qheads + (h0 + qi)) * 128ul;
+                qv1[qi] = reinterpret_cast<device const float4*>(qrow1)[sl] * scale_log2e;
+            } else {
+                qv1[qi] = float4(0.0f);
+            }
+            acc1[qi] = float4(0.0f);
+            rmax1[qi] = -INFINITY;
+            denom1[qi] = 0.0f;
+        }
+        for (uint j = sg; j < vis_max; j += GQA3_SG) {
+            float4 kv;
+            float4 vv;
+            if (j < context) {
+                ulong off = (ulong(j) * kheads + kvh) * 128ul;
+                ushort4 kb = reinterpret_cast<device const ushort4*>(ring_k_bf16 + off)[sl];
+                ushort4 vb = reinterpret_cast<device const ushort4*>(ring_v_bf16 + off)[sl];
+                kv = float4(
+                    dflash_bf16_to_f32(kb.x),
+                    dflash_bf16_to_f32(kb.y),
+                    dflash_bf16_to_f32(kb.z),
+                    dflash_bf16_to_f32(kb.w));
+                vv = float4(
+                    dflash_bf16_to_f32(vb.x),
+                    dflash_bf16_to_f32(vb.y),
+                    dflash_bf16_to_f32(vb.z),
+                    dflash_bf16_to_f32(vb.w));
+            } else {
+                ulong boff = (ulong(j - context) * kheads + kvh) * 128ul;
+                kv = reinterpret_cast<device const float4*>(block_keys + boff)[sl];
+                vv = reinterpret_cast<device const float4*>(block_values + boff)[sl];
+            }
+            if (j < vis0) {
+                #pragma unroll
+                for (uint qi = 0u; qi < 3u; ++qi) {
+                    float partial = fma(qv0[qi].x, kv.x, fma(qv0[qi].y, kv.y, fma(qv0[qi].z, kv.z, qv0[qi].w * kv.w)));
+                    float score = simd_sum(partial);
+                    if (score > rmax0[qi]) {
+                        float rescale = (denom0[qi] > 0.0f) ? fast::exp2(rmax0[qi] - score) : 0.0f;
+                        denom0[qi] = fma(denom0[qi], rescale, 1.0f);
+                        acc0[qi] = fma(acc0[qi], float4(rescale), vv);
+                        rmax0[qi] = score;
+                    } else {
+                        float weight = fast::exp2(score - rmax0[qi]);
+                        denom0[qi] += weight;
+                        acc0[qi] = fma(float4(weight), vv, acc0[qi]);
+                    }
+                }
+            }
+            if (has_t1 && j < vis1) {
+                #pragma unroll
+                for (uint qi = 0u; qi < 3u; ++qi) {
+                    float partial = fma(qv1[qi].x, kv.x, fma(qv1[qi].y, kv.y, fma(qv1[qi].z, kv.z, qv1[qi].w * kv.w)));
+                    float score = simd_sum(partial);
+                    if (score > rmax1[qi]) {
+                        float rescale = (denom1[qi] > 0.0f) ? fast::exp2(rmax1[qi] - score) : 0.0f;
+                        denom1[qi] = fma(denom1[qi], rescale, 1.0f);
+                        acc1[qi] = fma(acc1[qi], float4(rescale), vv);
+                        rmax1[qi] = score;
+                    } else {
+                        float weight = fast::exp2(score - rmax1[qi]);
+                        denom1[qi] += weight;
+                        acc1[qi] = fma(float4(weight), vv, acc1[qi]);
+                    }
+                }
+            }
+        }
+        threadgroup float4 sm_acc[2][GQA3_SG][32];
+        threadgroup float sm_max[2][GQA3_SG];
+        threadgroup float sm_den[2][GQA3_SG];
+        #pragma unroll
+        for (uint qi = 0u; qi < 3u; ++qi) {
+            sm_acc[0][sg][sl] = acc0[qi];
+            sm_acc[1][sg][sl] = acc1[qi];
+            if (sl == 0u) {
+                sm_max[0][sg] = rmax0[qi];
+                sm_den[0][sg] = denom0[qi];
+                sm_max[1][sg] = rmax1[qi];
+                sm_den[1][sg] = denom1[qi];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u || (sg == 1u && has_t1)) {
+                uint r_idx = sg;
+                uint row_out = t0 + r_idx;
+                float gmax = -INFINITY;
+                #pragma unroll
+                for (uint s = 0u; s < GQA3_SG; ++s) {
+                    if (sm_den[r_idx][s] > 0.0f) {
+                        gmax = max(gmax, sm_max[r_idx][s]);
+                    }
+                }
+                float gden = 0.0f;
+                float4 gacc = float4(0.0f);
+                #pragma unroll
+                for (uint s = 0u; s < GQA3_SG; ++s) {
+                    if (sm_den[r_idx][s] > 0.0f) {
+                        float w = fast::exp2(sm_max[r_idx][s] - gmax);
+                        gden = fma(sm_den[r_idx][s], w, gden);
+                        gacc = fma(sm_acc[r_idx][s][sl], float4(w), gacc);
+                    }
+                }
+                float inv = gden > 0.0f ? 1.0f / gden : 0.0f;
+                device float* orow = out + (ulong(row_out) * qheads + (h0 + qi)) * 128ul;
+                reinterpret_cast<device float4*>(orow)[sl] = gacc * inv;
+            }
+            if (qi < 2u) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        return;
+    }
+
+    if ((ring_mode == 3u || ring_mode == 0u) && head_dim == 128u && repeat == 3u && qheads == kheads * 3u) {
+        constexpr uint GQA3_SG = 8u;
+        uint t = group.x;
+        uint kvh = group.y;
+        uint sg = lane >> 5u;
+        uint sl = lane & 31u;
+        if (t >= rows || kvh >= kheads || sg >= GQA3_SG) {
+            return;
+        }
+        uint h0 = kvh * 3u;
+        uint row_vis = is_causal ? (context + t + 1u) : visible;
+        if (row_vis == 0u) {
+            if (sg == 0u) {
+                #pragma unroll
+                for (uint qi = 0u; qi < 3u; ++qi) {
+                    device float* orow = out + (ulong(t) * qheads + (h0 + qi)) * 128ul;
+                    reinterpret_cast<device float4*>(orow)[sl] = float4(0.0f);
+                }
+            }
+            return;
+        }
+        device const ushort* ring_k_bf16 = reinterpret_cast<device const ushort*>(keys);
+        device const ushort* ring_v_bf16 = reinterpret_cast<device const ushort*>(values);
+        const float scale_log2e = scale * 1.4426950408889634f;
+        float4 qv[3];
+        float4 acc[3];
+        float rmax[3];
+        float denom[3];
+        #pragma unroll
+        for (uint qi = 0u; qi < 3u; ++qi) {
+            device const float* qrow = q + (ulong(t) * qheads + (h0 + qi)) * 128ul;
+            qv[qi] = reinterpret_cast<device const float4*>(qrow)[sl] * scale_log2e;
+            acc[qi] = float4(0.0f);
+            rmax[qi] = -INFINITY;
+            denom[qi] = 0.0f;
+        }
+        for (uint j = sg; j < row_vis; j += GQA3_SG) {
+            float4 kv;
+            float4 vv;
+            if (j < context && ring_mode == 3u) {
+                ulong off = (ulong(j) * kheads + kvh) * 128ul;
+                ushort4 kb = reinterpret_cast<device const ushort4*>(ring_k_bf16 + off)[sl];
+                ushort4 vb = reinterpret_cast<device const ushort4*>(ring_v_bf16 + off)[sl];
+                kv = float4(
+                    dflash_bf16_to_f32(kb.x),
+                    dflash_bf16_to_f32(kb.y),
+                    dflash_bf16_to_f32(kb.z),
+                    dflash_bf16_to_f32(kb.w));
+                vv = float4(
+                    dflash_bf16_to_f32(vb.x),
+                    dflash_bf16_to_f32(vb.y),
+                    dflash_bf16_to_f32(vb.z),
+                    dflash_bf16_to_f32(vb.w));
+            } else {
+                device const float* krow = (j < context)
+                    ? keys + (ulong(j) * kheads + kvh) * 128ul
+                    : block_keys + (ulong(j - context) * kheads + kvh) * 128ul;
+                device const float* vrow = (j < context)
+                    ? values + (ulong(j) * kheads + kvh) * 128ul
+                    : block_values + (ulong(j - context) * kheads + kvh) * 128ul;
+                kv = reinterpret_cast<device const float4*>(krow)[sl];
+                vv = reinterpret_cast<device const float4*>(vrow)[sl];
+            }
+            #pragma unroll
+            for (uint qi = 0u; qi < 3u; ++qi) {
+                float partial = fma(qv[qi].x, kv.x, fma(qv[qi].y, kv.y, fma(qv[qi].z, kv.z, qv[qi].w * kv.w)));
+                float score = simd_sum(partial);
+                if (score > rmax[qi]) {
+                    float rescale = (denom[qi] > 0.0f) ? fast::exp2(rmax[qi] - score) : 0.0f;
+                    denom[qi] = fma(denom[qi], rescale, 1.0f);
+                    acc[qi] = fma(acc[qi], float4(rescale), vv);
+                    rmax[qi] = score;
+                } else {
+                    float weight = fast::exp2(score - rmax[qi]);
+                    denom[qi] += weight;
+                    acc[qi] = fma(float4(weight), vv, acc[qi]);
+                }
+            }
+        }
+        threadgroup float4 sm_acc[GQA3_SG][32];
+        threadgroup float sm_max[GQA3_SG];
+        threadgroup float sm_den[GQA3_SG];
+        #pragma unroll
+        for (uint qi = 0u; qi < 3u; ++qi) {
+            sm_acc[sg][sl] = acc[qi];
+            if (sl == 0u) {
+                sm_max[sg] = rmax[qi];
+                sm_den[sg] = denom[qi];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {
+                float gmax = -INFINITY;
+                #pragma unroll
+                for (uint s = 0u; s < GQA3_SG; ++s) {
+                    if (sm_den[s] > 0.0f) {
+                        gmax = max(gmax, sm_max[s]);
+                    }
+                }
+                float gden = 0.0f;
+                float4 gacc = float4(0.0f);
+                #pragma unroll
+                for (uint s = 0u; s < GQA3_SG; ++s) {
+                    if (sm_den[s] > 0.0f) {
+                        float w = fast::exp2(sm_max[s] - gmax);
+                        gden = fma(sm_den[s], w, gden);
+                        gacc = fma(sm_acc[s][sl], float4(w), gacc);
+                    }
+                }
+                float inv = gden > 0.0f ? 1.0f / gden : 0.0f;
+                device float* orow = out + (ulong(t) * qheads + (h0 + qi)) * 128ul;
+                reinterpret_cast<device float4*>(orow)[sl] = gacc * inv;
+            }
+            if (qi < 2u) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        return;
+    }
+
     // Shared-KV 2-row-per-threadgroup + BF16 ring fast path (`ring_mode == 1u`):
     // Dispatched as `(ceil_div(rows, 2), qheads / 4, 256)` for any GQA ratio that is
     // a multiple of 4 (`repeat = 4, 8, 16, ...`). Each threadgroup streams the compact
@@ -2080,9 +2363,10 @@ kernel void dflash_draft_context_kv(device const float* qkv [[buffer(0)]],      
     device const float* value_source =
         qkv + ulong(row) * qkv_width + value_offset + head * head_dim;
 
-    // Fused zero-barrier 32-lane simdgroup path writing directly to BF16 rings:
+    // Fused zero-barrier 32-lane simdgroup path writing directly to BF16 rings
+    // (supports both `pairs == 64` RoPE and `pairs == 0` NoPE per-layer mode):
     uint window = ring_cfg.x;
-    if (window > 0u && head_dim == 128u && pairs == 64u
+    if (window > 0u && head_dim == 128u && (pairs == 64u || pairs == 0u)
         && ((key_offset & 3u) == 0u) && ((value_offset & 3u) == 0u) && ((qkv_width & 3u) == 0u)) {
         if (lane >= 32u) {
             return;
@@ -2097,11 +2381,16 @@ kernel void dflash_draft_context_kv(device const float* qkv [[buffer(0)]],      
             dflash_bf16_to_f32(nw.z),
             dflash_bf16_to_f32(nw.w));
         float4 normed = (v * inv) * w;
-        float4 partner = simd_shuffle_xor(normed, 16u);
-        uint pair_vec = lane & 15u;
-        float4 c = reinterpret_cast<device const float4*>(rope_cosine + ulong(row) * 64ul)[pair_vec];
-        float4 s = reinterpret_cast<device const float4*>(rope_sine + ulong(row) * 64ul)[pair_vec];
-        float4 rotated = (lane < 16u) ? (normed * c - partner * s) : (normed * c + partner * s);
+        float4 rotated;
+        if (pairs == 64u) {
+            float4 partner = simd_shuffle_xor(normed, 16u);
+            uint pair_vec = lane & 15u;
+            float4 c = reinterpret_cast<device const float4*>(rope_cosine + ulong(row) * 64ul)[pair_vec];
+            float4 s = reinterpret_cast<device const float4*>(rope_sine + ulong(row) * 64ul)[pair_vec];
+            rotated = (lane < 16u) ? (normed * c - partner * s) : (normed * c + partner * s);
+        } else {
+            rotated = normed;
+        }
         float4 val4 = reinterpret_cast<device const float4*>(value_source)[lane];
 
         uint slot = (ring_cfg.y + row) % window;
@@ -2381,27 +2670,312 @@ inline bool dflash_cand_better(float a_val, uint a_id, float b_val, uint b_id) {
     return (a_val > b_val) || (a_val == b_val && a_id < b_id);
 }
 
-inline void dflash_insert_top4(thread float tv[4],
-                               thread uint tid[4],
+template <uint CACHE_K>
+inline void dflash_insert_topk(thread float tv[CACHE_K],
+                               thread uint tid[CACHE_K],
                                float value,
                                uint index) {
-    if (!dflash_cand_better(value, index, tv[3], tid[3])) {
+    if (!dflash_cand_better(value, index, tv[CACHE_K - 1u], tid[CACHE_K - 1u])) {
         return;
     }
-    if (dflash_cand_better(value, index, tv[0], tid[0])) {
-        tv[3] = tv[2]; tid[3] = tid[2];
-        tv[2] = tv[1]; tid[2] = tid[1];
-        tv[1] = tv[0]; tid[1] = tid[0];
-        tv[0] = value; tid[0] = index;
-    } else if (dflash_cand_better(value, index, tv[1], tid[1])) {
-        tv[3] = tv[2]; tid[3] = tid[2];
-        tv[2] = tv[1]; tid[2] = tid[1];
-        tv[1] = value; tid[1] = index;
-    } else if (dflash_cand_better(value, index, tv[2], tid[2])) {
-        tv[3] = tv[2]; tid[3] = tid[2];
-        tv[2] = value; tid[2] = index;
+    uint pos = CACHE_K - 1u;
+    #pragma unroll
+    for (uint k = CACHE_K - 1u; k > 0u; --k) {
+        if (dflash_cand_better(value, index, tv[k - 1u], tid[k - 1u])) {
+            tv[k] = tv[k - 1u];
+            tid[k] = tid[k - 1u];
+            pos = k - 1u;
+        }
+    }
+    tv[pos] = value;
+    tid[pos] = index;
+}
+
+template <uint CACHE_K>
+inline void dflash_scan_candidates_initial(device const float* row,
+                                           device const float* row_tail,
+                                           uint lead_vocab,
+                                           uint trail_start,
+                                           uint trail_vocab,
+                                           uint shards,
+                                           uint lane_index,
+                                           uint sentinel_id,
+                                           thread float tv[CACHE_K],
+                                           thread uint tid[CACHE_K],
+                                           thread bool& has_more) {
+    #pragma unroll
+    for (uint k = 0u; k < CACHE_K; ++k) {
+        tv[k] = -INFINITY;
+        tid[k] = sentinel_id;
+    }
+    has_more = false;
+    if (lane_index >= shards) {
+        return;
+    }
+
+    // Coalesced float4 scan when row pointers are 16-byte aligned (`lead_vocab % 4 == 0`).
+    if ((lead_vocab & 3u) == 0u) {
+        uint lead_quads = lead_vocab >> 2u;
+        device const float4* row4 = reinterpret_cast<device const float4*>(row);
+        ulong seen_cnt = 0ul;
+        for (uint q = lane_index; q < lead_quads; q += shards) {
+            float4 v = row4[q];
+            seen_cnt += 4ul;
+            float m4 = max(max(v.x, v.y), max(v.z, v.w));
+            if (m4 >= tv[CACHE_K - 1u]) {
+                uint base = q * 4u;
+                if (v.x >= tv[CACHE_K - 1u]) dflash_insert_topk<CACHE_K>(tv, tid, v.x, base);
+                if (v.y >= tv[CACHE_K - 1u]) dflash_insert_topk<CACHE_K>(tv, tid, v.y, base + 1u);
+                if (v.z >= tv[CACHE_K - 1u]) dflash_insert_topk<CACHE_K>(tv, tid, v.z, base + 2u);
+                if (v.w >= tv[CACHE_K - 1u]) dflash_insert_topk<CACHE_K>(tv, tid, v.w, base + 3u);
+            }
+        }
+        if (trail_vocab > 0u) {
+            if ((trail_vocab & 3u) == 0u) {
+                uint trail_quads = trail_vocab >> 2u;
+                device const float4* tail4 = reinterpret_cast<device const float4*>(row_tail);
+                for (uint q = lane_index; q < trail_quads; q += shards) {
+                    float4 v = tail4[q];
+                    seen_cnt += 4ul;
+                    float m4 = max(max(v.x, v.y), max(v.z, v.w));
+                    if (m4 >= tv[CACHE_K - 1u]) {
+                        uint base = trail_start + q * 4u;
+                        if (v.x >= tv[CACHE_K - 1u]) dflash_insert_topk<CACHE_K>(tv, tid, v.x, base);
+                        if (v.y >= tv[CACHE_K - 1u]) dflash_insert_topk<CACHE_K>(tv, tid, v.y, base + 1u);
+                        if (v.z >= tv[CACHE_K - 1u]) dflash_insert_topk<CACHE_K>(tv, tid, v.z, base + 2u);
+                        if (v.w >= tv[CACHE_K - 1u]) dflash_insert_topk<CACHE_K>(tv, tid, v.w, base + 3u);
+                    }
+                }
+            } else {
+                for (uint j = lane_index; j < trail_vocab; j += shards) {
+                    float v = row_tail[j];
+                    seen_cnt += 1ul;
+                    if (v >= tv[CACHE_K - 1u]) dflash_insert_topk<CACHE_K>(tv, tid, v, trail_start + j);
+                }
+            }
+        }
+        has_more = seen_cnt > ulong(CACHE_K);
     } else {
-        tv[3] = value; tid[3] = index;
+        uint stride4 = shards * 4u;
+        uint index = lane_index;
+        for (; index + 3u * shards < lead_vocab; index += stride4) {
+            float v0 = row[index];
+            float v1 = row[index + shards];
+            float v2 = row[index + 2u * shards];
+            float v3 = row[index + 3u * shards];
+            if (v0 >= tv[CACHE_K - 1u]) dflash_insert_topk<CACHE_K>(tv, tid, v0, index);
+            if (v1 >= tv[CACHE_K - 1u]) dflash_insert_topk<CACHE_K>(tv, tid, v1, index + shards);
+            if (v2 >= tv[CACHE_K - 1u]) dflash_insert_topk<CACHE_K>(tv, tid, v2, index + 2u * shards);
+            if (v3 >= tv[CACHE_K - 1u]) dflash_insert_topk<CACHE_K>(tv, tid, v3, index + 3u * shards);
+        }
+        for (; index < lead_vocab; index += shards) {
+            float v = row[index];
+            if (v >= tv[CACHE_K - 1u]) dflash_insert_topk<CACHE_K>(tv, tid, v, index);
+        }
+        if (trail_vocab > 0u) {
+            for (uint j = lane_index; j < trail_vocab; j += shards) {
+                float v = row_tail[j];
+                if (v >= tv[CACHE_K - 1u]) dflash_insert_topk<CACHE_K>(tv, tid, v, trail_start + j);
+            }
+        }
+        ulong lead_cnt = lane_index < lead_vocab
+            ? (1ul + ulong(lead_vocab - 1u - lane_index) / ulong(shards))
+            : 0ul;
+        ulong tail_cnt = (trail_vocab > 0u && lane_index < trail_vocab)
+            ? (1ul + ulong(trail_vocab - 1u - lane_index) / ulong(shards))
+            : 0ul;
+        has_more = (lead_cnt + tail_cnt) > ulong(CACHE_K);
+    }
+}
+
+template <uint CACHE_K>
+inline void dflash_refill_candidates(device const float* row,
+                                     device const float* row_tail,
+                                     uint lead_vocab,
+                                     uint trail_start,
+                                     uint trail_vocab,
+                                     uint shards,
+                                     uint lane_index,
+                                     uint sentinel_id,
+                                     float prev_score,
+                                     uint prev_id,
+                                     thread float tv[CACHE_K],
+                                     thread uint tid[CACHE_K],
+                                     thread uint& cursor,
+                                     thread bool& has_more) {
+    #pragma unroll
+    for (uint k = 0u; k < CACHE_K; ++k) {
+        tv[k] = -INFINITY;
+        tid[k] = sentinel_id;
+    }
+    cursor = 0u;
+    uint seen = 0u;
+    if ((lead_vocab & 3u) == 0u) {
+        uint lead_quads = lead_vocab >> 2u;
+        device const float4* row4 = reinterpret_cast<device const float4*>(row);
+        for (uint q = lane_index; q < lead_quads; q += shards) {
+            uint base = q * 4u;
+            float4 v = row4[q];
+            if ((v.x < prev_score) || (v.x == prev_score && base > prev_id)) {
+                seen += 1u;
+                if (v.x >= tv[CACHE_K - 1u]) dflash_insert_topk<CACHE_K>(tv, tid, v.x, base);
+            }
+            if ((v.y < prev_score) || (v.y == prev_score && (base + 1u) > prev_id)) {
+                seen += 1u;
+                if (v.y >= tv[CACHE_K - 1u]) dflash_insert_topk<CACHE_K>(tv, tid, v.y, base + 1u);
+            }
+            if ((v.z < prev_score) || (v.z == prev_score && (base + 2u) > prev_id)) {
+                seen += 1u;
+                if (v.z >= tv[CACHE_K - 1u]) dflash_insert_topk<CACHE_K>(tv, tid, v.z, base + 2u);
+            }
+            if ((v.w < prev_score) || (v.w == prev_score && (base + 3u) > prev_id)) {
+                seen += 1u;
+                if (v.w >= tv[CACHE_K - 1u]) dflash_insert_topk<CACHE_K>(tv, tid, v.w, base + 3u);
+            }
+        }
+        if (trail_vocab > 0u) {
+            if ((trail_vocab & 3u) == 0u) {
+                uint trail_quads = trail_vocab >> 2u;
+                device const float4* tail4 = reinterpret_cast<device const float4*>(row_tail);
+                for (uint q = lane_index; q < trail_quads; q += shards) {
+                    uint base = q * 4u;
+                    float4 v = tail4[q];
+                    uint t0 = trail_start + base;
+                    if ((v.x < prev_score) || (v.x == prev_score && t0 > prev_id)) {
+                        seen += 1u;
+                        if (v.x >= tv[CACHE_K - 1u]) dflash_insert_topk<CACHE_K>(tv, tid, v.x, t0);
+                    }
+                    if ((v.y < prev_score) || (v.y == prev_score && (t0 + 1u) > prev_id)) {
+                        seen += 1u;
+                        if (v.y >= tv[CACHE_K - 1u]) dflash_insert_topk<CACHE_K>(tv, tid, v.y, t0 + 1u);
+                    }
+                    if ((v.z < prev_score) || (v.z == prev_score && (t0 + 2u) > prev_id)) {
+                        seen += 1u;
+                        if (v.z >= tv[CACHE_K - 1u]) dflash_insert_topk<CACHE_K>(tv, tid, v.z, t0 + 2u);
+                    }
+                    if ((v.w < prev_score) || (v.w == prev_score && (t0 + 3u) > prev_id)) {
+                        seen += 1u;
+                        if (v.w >= tv[CACHE_K - 1u]) dflash_insert_topk<CACHE_K>(tv, tid, v.w, t0 + 3u);
+                    }
+                }
+            } else {
+                for (uint j = lane_index; j < trail_vocab; j += shards) {
+                    float value = row_tail[j];
+                    uint token_id = trail_start + j;
+                    if ((value < prev_score) || (value == prev_score && token_id > prev_id)) {
+                        seen += 1u;
+                        if (value >= tv[CACHE_K - 1u]) dflash_insert_topk<CACHE_K>(tv, tid, value, token_id);
+                    }
+                }
+            }
+        }
+    } else {
+        for (uint idx = lane_index; idx < lead_vocab; idx += shards) {
+            float value = row[idx];
+            if ((value < prev_score) || (value == prev_score && idx > prev_id)) {
+                seen += 1u;
+                if (value >= tv[CACHE_K - 1u]) dflash_insert_topk<CACHE_K>(tv, tid, value, idx);
+            }
+        }
+        if (trail_vocab > 0u) {
+            for (uint j = lane_index; j < trail_vocab; j += shards) {
+                float value = row_tail[j];
+                uint token_id = trail_start + j;
+                if ((value < prev_score) || (value == prev_score && token_id > prev_id)) {
+                    seen += 1u;
+                    if (value >= tv[CACHE_K - 1u]) dflash_insert_topk<CACHE_K>(tv, tid, value, token_id);
+                }
+            }
+        }
+    }
+    has_more = seen > CACHE_K;
+}
+
+template <uint CACHE_K>
+inline void dflash_select_candidates_fast(device const float* row,
+                                          device const float* row_tail,
+                                          device uint* id_row,
+                                          device float* score_row,
+                                          uint lead_vocab,
+                                          uint trail_start,
+                                          uint trail_vocab,
+                                          uint keep,
+                                          uint shards,
+                                          uint active_sgs,
+                                          uint lane_index,
+                                          uint sentinel_id,
+                                          threadgroup uint sg_top_ids[16][32],
+                                          threadgroup float sg_top_scores[16][32]) {
+    uint sg = lane_index / 32u;
+    uint sg_lane = lane_index % 32u;
+
+    float tv[CACHE_K];
+    uint tid[CACHE_K];
+    bool has_more = false;
+    uint cursor = 0u;
+
+    dflash_scan_candidates_initial<CACHE_K>(
+        row, row_tail, lead_vocab, trail_start, trail_vocab,
+        shards, lane_index, sentinel_id, tv, tid, has_more);
+
+    if (sg < active_sgs) {
+        for (uint slot = 0u; slot < keep; ++slot) {
+            float best = (cursor < CACHE_K) ? tv[cursor] : -INFINITY;
+            uint best_token = (cursor < CACHE_K) ? tid[cursor] : sentinel_id;
+            for (uint offset = 16u; offset > 0u; offset >>= 1u) {
+                float other_best = simd_shuffle_xor(best, offset);
+                uint other_token = simd_shuffle_xor(best_token, offset);
+                if (other_best > best
+                    || (other_best == best && other_token < best_token)) {
+                    best = other_best;
+                    best_token = other_token;
+                }
+            }
+            if (sg_lane == 0u) {
+                sg_top_ids[sg][slot] = best_token;
+                sg_top_scores[sg][slot] = best;
+            }
+            bool lane_need_refill = false;
+            if (cursor < CACHE_K && tid[cursor] == best_token && best_token < sentinel_id) {
+                cursor += 1u;
+                if (cursor == CACHE_K && has_more) {
+                    lane_need_refill = true;
+                }
+            }
+            if (simd_any(lane_need_refill) && (slot + 1u) < keep) {
+                if (lane_need_refill) {
+                    dflash_refill_candidates<CACHE_K>(
+                        row, row_tail, lead_vocab, trail_start, trail_vocab,
+                        shards, lane_index, sentinel_id, best, best_token,
+                        tv, tid, cursor, has_more);
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        uint sg_cur = 0u;
+        bool valid_sg = sg_lane < active_sgs;
+        for (uint slot = 0u; slot < keep; ++slot) {
+            float best = (valid_sg && sg_cur < keep) ? sg_top_scores[sg_lane][sg_cur] : -INFINITY;
+            uint best_token = (valid_sg && sg_cur < keep) ? sg_top_ids[sg_lane][sg_cur] : sentinel_id;
+            for (uint offset = 16u; offset > 0u; offset >>= 1u) {
+                float other_best = simd_shuffle_xor(best, offset);
+                uint other_token = simd_shuffle_xor(best_token, offset);
+                if (other_best > best
+                    || (other_best == best && other_token < best_token)) {
+                    best = other_best;
+                    best_token = other_token;
+                }
+            }
+            if (sg_lane == 0u) {
+                id_row[slot] = best_token;
+                score_row[slot] = best_token < sentinel_id ? best : -INFINITY;
+            }
+            if (valid_sg && sg_cur < keep && sg_top_ids[sg_lane][sg_cur] == best_token && best_token < sentinel_id) {
+                sg_cur += 1u;
+            }
+        }
     }
 }
 
@@ -2440,6 +3014,9 @@ kernel void dflash_select_candidates(device const float* logits [[buffer(0)]],  
     device uint* id_row = ids + ids_off;
     device float* score_row = unary + unary_off;
 
+    // 4 KiB TG SRAM for 1-barrier two-level reduction (`keep <= 32`, up to 16 SGs).
+    threadgroup uint sg_top_ids[16][32];
+    threadgroup float sg_top_scores[16][32];
     threadgroup uint sg_ids[SELECT_CANDIDATE_MAX_SIMDGROUPS];
     threadgroup float sg_scores[SELECT_CANDIDATE_MAX_SIMDGROUPS];
     threadgroup uint prev_id_shared;
@@ -2451,208 +3028,33 @@ kernel void dflash_select_candidates(device const float* logits [[buffer(0)]],  
     uint sg_lane = lane_index % 32u;
     uint active_sgs = max(min(shards / 32u, SELECT_CANDIDATE_MAX_SIMDGROUPS), 1u);
 
-    float tv[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
-    uint tid[4] = {sentinel_id, sentinel_id, sentinel_id, sentinel_id};
-    bool has_more = false;
-    uint cursor = 0u;
-
-    if (lane_index < shards) {
-        // Coalesced float4 scan when row pointers are 16-byte aligned (`lead_vocab % 4 == 0`).
-        if ((lead_vocab & 3u) == 0u) {
-            uint lead_quads = lead_vocab >> 2u;
-            device const float4* row4 = reinterpret_cast<device const float4*>(row);
-            ulong seen_cnt = 0ul;
-            for (uint q = lane_index; q < lead_quads; q += shards) {
-                float4 v = row4[q];
-                seen_cnt += 4ul;
-                float m4 = max(max(v.x, v.y), max(v.z, v.w));
-                if (m4 >= tv[3]) {
-                    uint base = q * 4u;
-                    if (v.x >= tv[3]) dflash_insert_top4(tv, tid, v.x, base);
-                    if (v.y >= tv[3]) dflash_insert_top4(tv, tid, v.y, base + 1u);
-                    if (v.z >= tv[3]) dflash_insert_top4(tv, tid, v.z, base + 2u);
-                    if (v.w >= tv[3]) dflash_insert_top4(tv, tid, v.w, base + 3u);
-                }
-            }
-            if (trail_vocab > 0u) {
-                if ((trail_vocab & 3u) == 0u) {
-                    uint trail_quads = trail_vocab >> 2u;
-                    device const float4* tail4 = reinterpret_cast<device const float4*>(row_tail);
-                    for (uint q = lane_index; q < trail_quads; q += shards) {
-                        float4 v = tail4[q];
-                        seen_cnt += 4ul;
-                        float m4 = max(max(v.x, v.y), max(v.z, v.w));
-                        if (m4 >= tv[3]) {
-                            uint base = trail_start + q * 4u;
-                            if (v.x >= tv[3]) dflash_insert_top4(tv, tid, v.x, base);
-                            if (v.y >= tv[3]) dflash_insert_top4(tv, tid, v.y, base + 1u);
-                            if (v.z >= tv[3]) dflash_insert_top4(tv, tid, v.z, base + 2u);
-                            if (v.w >= tv[3]) dflash_insert_top4(tv, tid, v.w, base + 3u);
-                        }
-                    }
-                } else {
-                    for (uint j = lane_index; j < trail_vocab; j += shards) {
-                        float v = row_tail[j];
-                        seen_cnt += 1ul;
-                        if (v >= tv[3]) dflash_insert_top4(tv, tid, v, trail_start + j);
-                    }
-                }
-            }
-            has_more = seen_cnt > 4ul;
-        } else {
-            uint stride4 = shards * 4u;
-            uint index = lane_index;
-            for (; index + 3u * shards < lead_vocab; index += stride4) {
-                float v0 = row[index];
-                float v1 = row[index + shards];
-                float v2 = row[index + 2u * shards];
-                float v3 = row[index + 3u * shards];
-                if (v0 >= tv[3]) dflash_insert_top4(tv, tid, v0, index);
-                if (v1 >= tv[3]) dflash_insert_top4(tv, tid, v1, index + shards);
-                if (v2 >= tv[3]) dflash_insert_top4(tv, tid, v2, index + 2u * shards);
-                if (v3 >= tv[3]) dflash_insert_top4(tv, tid, v3, index + 3u * shards);
-            }
-            for (; index < lead_vocab; index += shards) {
-                float v = row[index];
-                if (v >= tv[3]) dflash_insert_top4(tv, tid, v, index);
-            }
-            if (trail_vocab > 0u) {
-                for (uint j = lane_index; j < trail_vocab; j += shards) {
-                    float v = row_tail[j];
-                    if (v >= tv[3]) dflash_insert_top4(tv, tid, v, trail_start + j);
-                }
-            }
-            ulong lead_cnt = lane_index < lead_vocab
-                ? (1ul + ulong(lead_vocab - 1u - lane_index) / ulong(shards))
-                : 0ul;
-            ulong tail_cnt = (trail_vocab > 0u && lane_index < trail_vocab)
-                ? (1ul + ulong(trail_vocab - 1u - lane_index) / ulong(shards))
-                : 0ul;
-            has_more = (lead_cnt + tail_cnt) > 4ul;
-        }
-    }
-
-    // Single-barrier two-level simdgroup reduction for `keep <= 16` (`48 -> 1` TG barrier):
-    if (keep <= 16u && active_sgs <= SELECT_CANDIDATE_MAX_SIMDGROUPS && (shards % 32u) == 0u) {
-        threadgroup uint sg_top_ids[SELECT_CANDIDATE_MAX_SIMDGROUPS][16];
-        threadgroup float sg_top_scores[SELECT_CANDIDATE_MAX_SIMDGROUPS][16];
-        if (sg < active_sgs) {
-            for (uint slot = 0u; slot < keep; ++slot) {
-                float best = (cursor < 4u) ? tv[cursor] : -INFINITY;
-                uint best_token = (cursor < 4u) ? tid[cursor] : sentinel_id;
-                for (uint offset = 16u; offset > 0u; offset >>= 1u) {
-                    float other_best = simd_shuffle_xor(best, offset);
-                    uint other_token = simd_shuffle_xor(best_token, offset);
-                    if (other_best > best
-                        || (other_best == best && other_token < best_token)) {
-                        best = other_best;
-                        best_token = other_token;
-                    }
-                }
-                if (sg_lane == 0u) {
-                    sg_top_ids[sg][slot] = best_token;
-                    sg_top_scores[sg][slot] = best;
-                }
-                bool lane_need_refill = false;
-                if (cursor < 4u && tid[cursor] == best_token && best_token < sentinel_id) {
-                    cursor += 1u;
-                    if (cursor == 4u && has_more) {
-                        lane_need_refill = true;
-                    }
-                }
-                if (simd_any(lane_need_refill) && (slot + 1u) < keep) {
-                    if (lane_need_refill) {
-                        float prev_score = best;
-                        uint prev_id = best_token;
-                        tv[0] = -INFINITY; tv[1] = -INFINITY; tv[2] = -INFINITY; tv[3] = -INFINITY;
-                        tid[0] = sentinel_id; tid[1] = sentinel_id; tid[2] = sentinel_id; tid[3] = sentinel_id;
-                        cursor = 0u;
-                        uint seen = 0u;
-                        if ((lead_vocab & 3u) == 0u) {
-                            uint lead_quads = lead_vocab >> 2u;
-                            for (uint q = lane_index; q < lead_quads; q += shards) {
-                                uint base = q * 4u;
-                                for (uint c = 0u; c < 4u; ++c) {
-                                    uint idx = base + c;
-                                    float value = row[idx];
-                                    if ((value < prev_score) || (value == prev_score && idx > prev_id)) {
-                                        seen += 1u;
-                                        if (value >= tv[3]) dflash_insert_top4(tv, tid, value, idx);
-                                    }
-                                }
-                            }
-                            if ((trail_vocab & 3u) == 0u) {
-                                uint trail_quads = trail_vocab >> 2u;
-                                for (uint q = lane_index; q < trail_quads; q += shards) {
-                                    uint base = q * 4u;
-                                    for (uint c = 0u; c < 4u; ++c) {
-                                        float value = row_tail[base + c];
-                                        uint token_id = trail_start + base + c;
-                                        if ((value < prev_score) || (value == prev_score && token_id > prev_id)) {
-                                            seen += 1u;
-                                            if (value >= tv[3]) dflash_insert_top4(tv, tid, value, token_id);
-                                        }
-                                    }
-                                }
-                            } else {
-                                for (uint j = lane_index; j < trail_vocab; j += shards) {
-                                    float value = row_tail[j];
-                                    uint token_id = trail_start + j;
-                                    if ((value < prev_score) || (value == prev_score && token_id > prev_id)) {
-                                        seen += 1u;
-                                        if (value >= tv[3]) dflash_insert_top4(tv, tid, value, token_id);
-                                    }
-                                }
-                            }
-                        } else {
-                            for (uint idx = lane_index; idx < lead_vocab; idx += shards) {
-                                float value = row[idx];
-                                if ((value < prev_score) || (value == prev_score && idx > prev_id)) {
-                                    seen += 1u;
-                                    if (value >= tv[3]) dflash_insert_top4(tv, tid, value, idx);
-                                }
-                            }
-                            for (uint j = lane_index; j < trail_vocab; j += shards) {
-                                float value = row_tail[j];
-                                uint token_id = trail_start + j;
-                                if ((value < prev_score) || (value == prev_score && token_id > prev_id)) {
-                                    seen += 1u;
-                                    if (value >= tv[3]) dflash_insert_top4(tv, tid, value, token_id);
-                                }
-                            }
-                        }
-                        has_more = seen > 4u;
-                    }
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0u) {
-            uint sg_cur = 0u;
-            bool valid_sg = sg_lane < active_sgs;
-            for (uint slot = 0u; slot < keep; ++slot) {
-                float best = (valid_sg && sg_cur < keep) ? sg_top_scores[sg_lane][sg_cur] : -INFINITY;
-                uint best_token = (valid_sg && sg_cur < keep) ? sg_top_ids[sg_lane][sg_cur] : sentinel_id;
-                for (uint offset = 16u; offset > 0u; offset >>= 1u) {
-                    float other_best = simd_shuffle_xor(best, offset);
-                    uint other_token = simd_shuffle_xor(best_token, offset);
-                    if (other_best > best
-                        || (other_best == best && other_token < best_token)) {
-                        best = other_best;
-                        best_token = other_token;
-                    }
-                }
-                if (sg_lane == 0u) {
-                    id_row[slot] = best_token;
-                    score_row[slot] = best_token < sentinel_id ? best : -INFINITY;
-                }
-                if (valid_sg && sg_cur < keep && sg_top_ids[sg_lane][sg_cur] == best_token && best_token < sentinel_id) {
-                    sg_cur += 1u;
-                }
-            }
-        }
+    // Single-barrier two-level simdgroup reduction for `keep <= 32` (`shards == 512`):
+    // `keep <= 16` holds top-4 per lane; `16 < keep <= 32` holds top-8 per lane
+    // (`8 * 32 = 256` per simdgroup, zero full-vocab DRAM re-scans on normal inputs).
+    if (keep <= 16u && active_sgs <= 16u && (shards % 32u) == 0u) {
+        dflash_select_candidates_fast<4u>(
+            row, row_tail, id_row, score_row,
+            lead_vocab, trail_start, trail_vocab,
+            keep, shards, active_sgs, lane_index, sentinel_id,
+            sg_top_ids, sg_top_scores);
         return;
     }
+    if (keep <= 32u && active_sgs <= 16u && (shards % 32u) == 0u) {
+        dflash_select_candidates_fast<8u>(
+            row, row_tail, id_row, score_row,
+            lead_vocab, trail_start, trail_vocab,
+            keep, shards, active_sgs, lane_index, sentinel_id,
+            sg_top_ids, sg_top_scores);
+        return;
+    }
+
+    float tv[4];
+    uint tid[4];
+    bool has_more = false;
+    uint cursor = 0u;
+    dflash_scan_candidates_initial<4u>(
+        row, row_tail, lead_vocab, trail_start, trail_vocab,
+        shards, lane_index, sentinel_id, tv, tid, has_more);
 
     for (uint slot = 0u; slot < keep; ++slot) {
         float best = (cursor < 4u) ? tv[cursor] : -INFINITY;
@@ -2720,7 +3122,7 @@ kernel void dflash_select_candidates(device const float* logits [[buffer(0)]],  
                         || (value == prev_score && index > prev_id);
                     if (eligible) {
                         seen += 1u;
-                        if (value >= tv[3]) dflash_insert_top4(tv, tid, value, index);
+                        if (value >= tv[3]) dflash_insert_topk<4u>(tv, tid, value, index);
                     }
                 }
                 if (trail_vocab > 0u) {
@@ -2731,7 +3133,7 @@ kernel void dflash_select_candidates(device const float* logits [[buffer(0)]],  
                             || (value == prev_score && token_id > prev_id);
                         if (eligible) {
                             seen += 1u;
-                            if (value >= tv[3]) dflash_insert_top4(tv, tid, value, token_id);
+                            if (value >= tv[3]) dflash_insert_topk<4u>(tv, tid, value, token_id);
                         }
                     }
                 }
@@ -2741,12 +3143,15 @@ kernel void dflash_select_candidates(device const float* logits [[buffer(0)]],  
     }
 }
 
-// One threadgroup per `(position, batch_lane)` writes that position's pair table.
+// One threadgroup per `(position, pred_tile, batch_lane)` writes pair scores.
 //
-// The predecessor of position `p`'s candidate `i` is **position `p-1`'s
-// candidate `i`**, and position zero's predecessor is the anchor. Each
-// simdgroup coalesces codebook reads across the 32 lanes along `rank` and
-// reuses `context[8]` across 8 successor candidates in registers.
+// When `candidates in [8..64]` (multiple of 8), `rank == 256`, and `lanes >= 256`:
+// - `gid.x` = position (`0..positions - 1`)
+// - `gid.y` = predecessor tile (`0..candidates/8 - 1`; at `pos == 0`, tile `0` writes all rows)
+// - `gid.z` = `batch_lane` (`0..batch_lanes - 1`)
+// Each 256-thread TG caches 8 predecessor contexts in registers (`1x` codebook load per
+// predecessor across all `candidates` successors) and cooperatively stages 8-row successor
+// tiles into `4 KiB` TG SRAM.
 kernel void dflash_select_edges(device const uint* ids [[buffer(0)]],                    // [batch_lanes, ids_stride]
                                 device const float* unary [[buffer(2)]],                 // [batch_lanes, unary_stride]
                                 device const uint* anchor_tokens [[buffer(1)]],          // [batch_lanes, block_rows]
@@ -2757,8 +3162,8 @@ kernel void dflash_select_edges(device const uint* ids [[buffer(0)]],           
                                 constant uint4& dims [[buffer(7)]],                      // (positions, top_k, rank, vocab)
                                 constant uint& lanes [[buffer(8)]],                      // dispatched thread count
                                 constant uint4& batch_strides [[buffer(9)]],             // (block_rows, ids_stride, pairs_stride, hidden_stride)
-                                uint2 gid [[threadgroup_position_in_grid]],
-                                uint2 lane [[thread_position_in_threadgroup]],
+                                uint3 gid [[threadgroup_position_in_grid]],
+                                uint3 lane [[thread_position_in_threadgroup]],
                                 uint simdgroup [[simdgroup_index_in_threadgroup]]) {
     (void)unary;
     uint positions = dims.x;
@@ -2772,7 +3177,8 @@ kernel void dflash_select_edges(device const uint* ids [[buffer(0)]],           
         return;
     }
     uint lane_index = lane.x & 31u;
-    uint batch_lane = gid.y;
+    uint pred_tile = gid.y;
+    uint batch_lane = gid.z;
     uint block_rows = batch_strides.x > 0u ? batch_strides.x : (positions + 1u);
     ulong ids_base = ulong(batch_lane)
         * ulong(batch_strides.y > 0u ? batch_strides.y : (positions * candidates));
@@ -2790,70 +3196,117 @@ kernel void dflash_select_edges(device const uint* ids [[buffer(0)]],           
     bool at_anchor = gid.x == 0u;
     uint simdgroups = max(lanes / 32u, 1u);
 
-    if (candidates == 16u && rank == 256u && simdgroups >= 2u) {
-        threadgroup uint shared_pred[16];
-        threadgroup uint shared_succ[16];
-        threadgroup float shared_row0[16];
-        if (simdgroup == 0u && lane_index < 16u) {
-            shared_succ[lane_index] = min(id_row[lane_index], vocabulary - 1u);
-            shared_pred[lane_index] = min(
-                at_anchor ? anchor : previous_id_row[lane_index],
-                vocabulary - 1u
-            );
+    if (candidates >= 8u && candidates <= 64u && (candidates & 7u) == 0u
+        && rank == 256u && lanes >= 256u && simdgroups >= 8u) {
+        threadgroup uint shared_pred[64];
+        threadgroup uint shared_succ[64];
+        threadgroup float shared_row0[64];
+        threadgroup ushort succ_tile[8][256];
+
+        if (at_anchor) {
+            if (pred_tile > 0u) {
+                return;
+            }
+            if (lane.x < candidates) {
+                shared_succ[lane.x] = min(id_row[lane.x], vocabulary - 1u);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            constexpr uint DIMS = 8u;
+            ulong anchor_off = ulong(anchor) * 256ul;
+            float context[DIMS];
+            #pragma unroll
+            for (uint i = 0u; i < DIMS; ++i) {
+                uint dim = lane_index + i * 32u;
+                context[i] = dflash_bf16_to_f32(predecessor_codebook[anchor_off + dim]) * row_hidden[dim];
+            }
+
+            for (uint succ_base = 0u; succ_base < candidates; succ_base += 8u) {
+                if (simdgroup < 8u) {
+                    uint c_idx = succ_base + simdgroup;
+                    ulong succ_off = ulong(shared_succ[c_idx]) * 256ul;
+                    float partial = 0.0f;
+                    #pragma unroll
+                    for (uint i = 0u; i < DIMS; ++i) {
+                        partial = fma(
+                            context[i],
+                            dflash_bf16_to_f32(successor_codebook[succ_off + lane_index + i * 32u]),
+                            partial);
+                    }
+                    float score = simd_sum(partial);
+                    if (lane_index == 0u) {
+                        shared_row0[c_idx] = score;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint full_elems = candidates * candidates;
+            for (uint idx = lane.x; idx < full_elems; idx += lanes) {
+                table[idx] = shared_row0[idx % candidates];
+            }
+            return;
+        }
+
+        uint pred_base = pred_tile * 8u;
+        if (pred_base >= candidates) {
+            return;
+        }
+        if (lane.x < candidates) {
+            shared_succ[lane.x] = min(id_row[lane.x], vocabulary - 1u);
+            shared_pred[lane.x] = min(previous_id_row[lane.x], vocabulary - 1u);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        constexpr uint TASK_CANDS = 8u;
         constexpr uint DIMS = 8u;
-        uint tasks = (at_anchor ? 1u : 16u) * (16u / TASK_CANDS);
-        for (uint task = simdgroup; task < tasks; task += simdgroups) {
-            uint pred_idx = task >> 1u;
-            uint first_cand = (task & 1u) * TASK_CANDS;
-            ulong pred_off = ulong(shared_pred[pred_idx]) * 256ul;
-
-            float context[DIMS];
+        float context[DIMS];
+        if (simdgroup < 8u) {
+            ulong pred_off = ulong(shared_pred[pred_base + simdgroup]) * 256ul;
             #pragma unroll
             for (uint i = 0u; i < DIMS; ++i) {
                 uint dim = lane_index + i * 32u;
                 context[i] = dflash_bf16_to_f32(predecessor_codebook[pred_off + dim]) * row_hidden[dim];
             }
+        }
 
-            float succ[TASK_CANDS][DIMS];
-            #pragma unroll
-            for (uint j = 0u; j < TASK_CANDS; ++j) {
-                ulong succ_off = ulong(shared_succ[first_cand + j]) * 256ul;
+        for (uint succ_base = 0u; succ_base < candidates; succ_base += 8u) {
+            if (simdgroup < 8u) {
+                ulong succ_off = ulong(shared_succ[succ_base + simdgroup]) * 256ul;
                 #pragma unroll
                 for (uint i = 0u; i < DIMS; ++i) {
-                    succ[j][i] = dflash_bf16_to_f32(successor_codebook[succ_off + lane_index + i * 32u]);
+                    succ_tile[simdgroup][lane_index + i * 32u] =
+                        successor_codebook[succ_off + lane_index + i * 32u];
                 }
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            #pragma unroll
-            for (uint j = 0u; j < TASK_CANDS; ++j) {
-                float partial = 0.0f;
+            if (simdgroup < 8u) {
+                ulong pred_idx = ulong(pred_base + simdgroup);
                 #pragma unroll
-                for (uint i = 0u; i < DIMS; ++i) {
-                    partial = fma(context[i], succ[j][i], partial);
-                }
-                float score = simd_sum(partial);
-                if (lane_index == 0u) {
-                    if (at_anchor) {
-                        shared_row0[first_cand + j] = score;
-                    } else {
-                        table[pred_idx * 16u + first_cand + j] = score;
+                for (uint j = 0u; j < 8u; ++j) {
+                    float partial = 0.0f;
+                    #pragma unroll
+                    for (uint i = 0u; i < DIMS; ++i) {
+                        partial = fma(
+                            context[i],
+                            dflash_bf16_to_f32(succ_tile[j][lane_index + i * 32u]),
+                            partial);
+                    }
+                    float score = simd_sum(partial);
+                    if (lane_index == 0u) {
+                        table[pred_idx * candidates + succ_base + j] = score;
                     }
                 }
             }
-        }
-        if (at_anchor) {
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint idx = lane.x; idx < 256u; idx += lanes) {
-                table[idx] = shared_row0[idx & 15u];
+            if (succ_base + 8u < candidates) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
         return;
     }
 
+    if (pred_tile > 0u) {
+        return;
+    }
     uint total_pairs = (at_anchor ? 1u : candidates) * candidates;
     for (uint pair_idx = simdgroup; pair_idx < total_pairs; pair_idx += simdgroups) {
         uint predecessor_index = pair_idx / candidates;
@@ -5390,8 +5843,8 @@ kernel void dflash_draft_context_kv_ring_ahead(
     device const float* value_source =
         qkv + ulong(row) * ulong(p.qkv_width) + ulong(p.value_offset) + ulong(head) * ulong(p.head_dim);
 
-    // Zero-barrier 32-lane simdgroup fast path for `head_dim == 128, pairs == 64`.
-    if (p.head_dim == 128u && p.pairs == 64u
+    // Zero-barrier 32-lane simdgroup fast path for `head_dim == 128, pairs in {64, 0}`.
+    if (p.head_dim == 128u && (p.pairs == 64u || p.pairs == 0u)
         && ((p.key_offset & 3u) == 0u) && ((p.value_offset & 3u) == 0u) && ((p.qkv_width & 3u) == 0u)) {
         if (lane_tid >= 32u) {
             return;
@@ -5406,11 +5859,16 @@ kernel void dflash_draft_context_kv_ring_ahead(
             dflash_bf16_to_f32(nw.z),
             dflash_bf16_to_f32(nw.w));
         const float4 normed = (v * inv) * w;
-        const float4 partner = simd_shuffle_xor(normed, 16u);
-        const uint pair_vec = lane_tid & 15u;
-        const float4 c = reinterpret_cast<device const float4*>(rope_cosine + ulong(row) * 64ul)[pair_vec];
-        const float4 s = reinterpret_cast<device const float4*>(rope_sine + ulong(row) * 64ul)[pair_vec];
-        const float4 rotated = (lane_tid < 16u) ? (normed * c - partner * s) : (normed * c + partner * s);
+        float4 rotated;
+        if (p.pairs == 64u) {
+            const float4 partner = simd_shuffle_xor(normed, 16u);
+            const uint pair_vec = lane_tid & 15u;
+            const float4 c = reinterpret_cast<device const float4*>(rope_cosine + ulong(row) * 64ul)[pair_vec];
+            const float4 s = reinterpret_cast<device const float4*>(rope_sine + ulong(row) * 64ul)[pair_vec];
+            rotated = (lane_tid < 16u) ? (normed * c - partner * s) : (normed * c + partner * s);
+        } else {
+            rotated = normed;
+        }
         const float4 val4 = reinterpret_cast<device const float4*>(value_source)[lane_tid];
 
         const ulong dst_off = (ulong(slot) * ulong(p.kheads) + ulong(head)) * 128ul + ulong(lane_tid) * 4ul;

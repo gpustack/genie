@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .minicpm5 import StackedExpertSpec
-    from .qwen4 import VirtualTensorSpec
+    from .qwen4 import RowSliceSegment, VirtualTensorSpec
 
 CONVERT_ROOT = Path(__file__).resolve().parent.parent.parent
 PRESERVE_SENSITIVE_TIERS = ("gates", "sensitive", "trunk", "non-expert")
@@ -132,12 +132,28 @@ class PrecisionRule:
 
 
 @dataclass(frozen=True)
+class Mxfp4PassthroughSpec:
+    """One native OCP MXFP4 tensor pair (`U32` nibbles + `U8` UE8M0 scales) streamed losslessly."""
+
+    weight_key: str
+    scales_key: str
+    shape_u32: tuple[int, ...]
+    scales_shape: tuple[int, ...]
+    weight_nbytes: int
+    scales_nbytes: int
+    host_shard: str
+    weight_segments: tuple[RowSliceSegment, ...]
+    scale_segments: tuple[RowSliceSegment, ...]
+
+
+@dataclass(frozen=True)
 class DiscoveredSources:
     """Optional architecture-synthesized source tensors discovered before planning."""
 
     stacked_experts: dict[str, StackedExpertSpec] = field(default_factory=dict)
     unstacked_raw_keys: frozenset[str] = frozenset()
     virtual_tensors: dict[str, VirtualTensorSpec] = field(default_factory=dict)
+    mxfp4_passthrough: dict[str, Mxfp4PassthroughSpec] = field(default_factory=dict)
 
 
 def text_config_of(config: dict) -> dict:
@@ -346,6 +362,7 @@ from . import (  # noqa: E402
     cohere_asr_v2,
     inkling2,
     minicpm5,
+    mistral_large5,
     muse_glimmer,
     qwen3_5,
     qwen4,
@@ -358,6 +375,7 @@ QWEN4 = qwen4.ADAPTER
 CLOVER = clover.ADAPTER
 COHERE_ASR_V2 = cohere_asr_v2.ADAPTER
 MUSE_GLIMMER = muse_glimmer.ADAPTER
+MISTRAL_LARGE5 = mistral_large5.ADAPTER
 
 MODEL_ADAPTERS: tuple[ModelAdapter, ...] = (
     QWEN3_5,
@@ -367,6 +385,7 @@ MODEL_ADAPTERS: tuple[ModelAdapter, ...] = (
     CLOVER,
     COHERE_ASR_V2,
     MUSE_GLIMMER,
+    MISTRAL_LARGE5,
 )
 
 SUPPORTED_ARCHITECTURES: tuple[str, ...] = tuple(
@@ -435,9 +454,11 @@ __all__ = [
     "JOINT_HEAD_WEIGHTS_NAME",
     "JOINT_SCHEMA_MODULE_NAME",
     "MINICPM5",
+    "MISTRAL_LARGE5",
     "MODEL_ADAPTERS",
     "MUSE_GLIMMER",
     "ModelAdapter",
+    "Mxfp4PassthroughSpec",
     "PREPROCESSOR_CONFIG_NAME",
     "PRESERVE_SENSITIVE_TIERS",
     "PROCESSOR_CONFIG_NAME",

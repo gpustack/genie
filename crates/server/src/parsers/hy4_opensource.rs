@@ -263,7 +263,7 @@ impl Hy4OpensourceToolParser {
             if rest.starts_with(CALL_CLOSE) {
                 cursor = head + CALL_CLOSE.len();
                 self.raw.drain(..cursor);
-                return Ok(Some(ParsedCall { name, parameters }));
+                return Ok(Some(ParsedCall::xml(name, parameters)));
             }
             if rest.starts_with(ARG_KEY_OPEN) {
                 cursor = head + ARG_KEY_OPEN.len();
@@ -377,6 +377,7 @@ fn skip_ws(raw: &str, cursor: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parsers::ParsedArguments;
 
     fn single_call(name: &str, args: &[(&str, &str)]) -> String {
         let mut out = format!("<tool_call:opensource>{name}");
@@ -440,16 +441,16 @@ mod tests {
             assert_eq!(calls.len(), 2, "chunk_size={chunk_size}");
             assert_eq!(calls[0].name, "get_weather");
             assert_eq!(
-                calls[0].parameters,
-                vec![
+                calls[0].arguments,
+                ParsedArguments::XmlStrings(vec![
                     ("city".to_string(), "Tokyo".to_string()),
                     ("days".to_string(), "3".to_string()),
-                ]
+                ])
             );
             assert_eq!(calls[1].name, "get_time");
             assert_eq!(
-                calls[1].parameters,
-                vec![("tz".to_string(), "Asia/Tokyo".to_string())]
+                calls[1].arguments,
+                ParsedArguments::XmlStrings(vec![("tz".to_string(), "Asia/Tokyo".to_string())])
             );
         }
     }
@@ -467,13 +468,13 @@ mod tests {
         outcomes.extend(tail);
         assert_eq!(
             outcomes,
-            vec![Outcome::Call(ParsedCall {
-                name: "write_snippet".to_string(),
-                parameters: vec![(
+            vec![Outcome::Call(ParsedCall::xml(
+                "write_snippet",
+                vec![(
                     "body".to_string(),
                     "example </tool_call:opensource> literal".to_string(),
                 )],
-            })]
+            ))]
         );
     }
 
@@ -521,14 +522,14 @@ mod tests {
         outcomes.extend(tail);
         assert_eq!(
             outcomes,
-            vec![Outcome::Call(ParsedCall {
-                name: "fn_dup".to_string(),
-                parameters: vec![
+            vec![Outcome::Call(ParsedCall::xml(
+                "fn_dup",
+                vec![
                     ("x".to_string(), "1".to_string()),
                     ("y".to_string(), "keep".to_string()),
                     ("x".to_string(), "2".to_string()),
                 ],
-            })]
+            ))]
         );
 
         let mut assembler = crate::parsers::Assembler::new(

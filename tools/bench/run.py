@@ -40,6 +40,9 @@ from bench.config import (
     GENIE_ACTIVATION_FORMATS,
     GENIE_CACHED_STATE_FORMATS,
     GENIE_KV_FORMATS,
+    GENIE_SPEC_METHODS,
+    INFERRAX_KV_FORMATS,
+    INFERRAX_QUANTS,
     KAPITSA_PROFILES,
     MLX_DYNAMIC_VARIANTS,
     MODEL_CATALOG,
@@ -385,10 +388,40 @@ def build_parser() -> argparse.ArgumentParser:
         help="Cold-tier SSD quota forwarded to genie serve when --genie-prefix-cache-cold is set (default: 8g).",
     )
     parser.add_argument(
+        "--genie-spec-method",
+        default="dflash2",
+        choices=GENIE_SPEC_METHODS,
+        help="Speculative method for Genie speculative arm: dflash2 (default) or mtp (native MTP auto-discovery).",
+    )
+    parser.add_argument(
+        "--inferrax-quant",
+        default=None,
+        choices=INFERRAX_QUANTS,
+        help="Optional --quant value forwarded to inferrax serve (e.g. native, mxfp4, nvfp4, int4-row).",
+    )
+    parser.add_argument(
+        "--inferrax-kv-cache",
+        default=None,
+        choices=INFERRAX_KV_FORMATS,
+        help="Optional --kv-cache value forwarded to inferrax serve (fp16 or fp32).",
+    )
+    parser.add_argument(
+        "--inferrax-expert-cache-mib",
+        type=int,
+        default=None,
+        help="Optional --expert-cache-mib SLRU budget forwarded to inferrax serve.",
+    )
+    parser.add_argument(
+        "--inferrax-lookahead",
+        type=int,
+        default=None,
+        help="Optional --lookahead depth (0..15) forwarded to inferrax serve.",
+    )
+    parser.add_argument(
         "--mlx-variant",
         default=None,
         choices=MLX_DYNAMIC_VARIANTS,
-        help="Optional MLX dynamic checkpoint variant (e.g. 4bit-dynamic, 5bit-dynamic, 8bit-dynamic for clover-35b-a3b).",
+        help="Optional MLX dynamic checkpoint variant (e.g. 4bit-dynamic, 5bit-dynamic, 8bit-dynamic, oq4e-mtp).",
     )
     parser.add_argument(
         "--clover-acceptance",
@@ -643,6 +676,10 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
         parser.error("--eval-max-tokens must be >= 1")
     if args.max_images is not None and args.max_images < 1:
         parser.error("--max-images must be >= 1")
+    if args.inferrax_expert_cache_mib is not None and args.inferrax_expert_cache_mib < 0:
+        parser.error("--inferrax-expert-cache-mib must be >= 0")
+    if args.inferrax_lookahead is not None and not (0 <= args.inferrax_lookahead <= 15):
+        parser.error("--inferrax-lookahead must be in [0, 15]")
     systemone_image_counts: tuple[int, ...] | None = None
     if args.systemone_image_counts is not None:
         raw_img_counts = [x.strip() for x in args.systemone_image_counts.split(",") if x.strip()]
@@ -789,6 +826,9 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
             if agentx_seed is None:
                 agentx_seed = int(prof["agentx_seed"])  # type: ignore[arg-type]
 
+    if "ppl" in suites and not args.eval_ppl_corpus and not args.dry_run:
+        parser.error("--suites ppl requires --eval-ppl-corpus <path>")
+
     return BenchConfig(
         paths=paths,
         models=models,
@@ -832,6 +872,11 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
         genie_mask_eos_on_ignore_eos=genie_mask_eos_on_ignore_eos,
         genie_prefix_cache_cold=genie_prefix_cache_cold,
         genie_prefix_cache_disk_quota=genie_prefix_cache_disk_quota,
+        genie_spec_method=args.genie_spec_method,
+        inferrax_quant=args.inferrax_quant,
+        inferrax_kv_cache=args.inferrax_kv_cache,
+        inferrax_expert_cache_mib=args.inferrax_expert_cache_mib,
+        inferrax_lookahead=args.inferrax_lookahead,
         mlx_variant=args.mlx_variant,
         clover_acceptance=args.clover_acceptance,
         clover_verify_experts=args.clover_verify_experts,

@@ -183,6 +183,19 @@ impl HostProfile {
             .saturating_sub(self.safe_budget_bytes())
     }
 
+    /// Query the live wireable UMA ceiling on the current macOS host via
+    /// `metal::os::live_wireable_genie_ceiling_for_device`, bounding against
+    /// XNU's managed page pool (`vm.pages`), Metal's `working_set_bytes`, and
+    /// reserving XNU's VFS UBC file-cache floor when `is_streaming_shards` is true.
+    pub fn live_genie_ceiling_bytes_for_streaming(&self, is_streaming_shards: bool) -> Option<u64> {
+        metal::os::live_wireable_genie_ceiling_for_device(
+            0,
+            self.os_reserve_bytes(),
+            Some(self.working_set_bytes),
+            is_streaming_shards,
+        )
+    }
+
     /// Hardware-derived `(uma_bandwidth_bytes_per_sec, nvme_bandwidth_bytes_per_sec)`
     /// pair for empirical [`ExpertHotsetProfile`] v2 mass-knee sizing.
     pub fn estimated_uma_and_nvme_bandwidth_bytes_per_sec(&self) -> (f64, f64) {
@@ -258,6 +271,7 @@ pub enum ModelArchitecture {
     CohereAsrV2,
     MuseGlimmer,
     DeepSeekV4Flash,
+    MistralLarge5,
 }
 
 impl ModelArchitecture {
@@ -272,6 +286,7 @@ impl ModelArchitecture {
             Self::CohereAsrV2 => "cohere_asr_v2",
             Self::MuseGlimmer => "muse_glimmer",
             Self::DeepSeekV4Flash => deepseek_v4_flash::ARCHITECTURE,
+            Self::MistralLarge5 => "mistral_large5",
         }
     }
 
@@ -295,6 +310,7 @@ impl ModelArchitecture {
                 | Self::Qwen4Moe
                 | Self::MiniCpm5Moe
                 | Self::DeepSeekV4Flash
+                | Self::MistralLarge5
         )
     }
 }
@@ -315,6 +331,12 @@ pub struct ModelProfile {
     /// Fixed per-token KV bytes override for architectures whose KV layout is
     /// not `2 * layers * kv_heads * head_dim * elem_bytes` (e.g. `hy_v4_flash` DSA).
     pub fixed_kv_bytes_per_token: Option<u64>,
+    /// Additional per-token KV-side bytes (e.g. `mistral_large5` FP16 DSA indexer
+    /// keys across full-attention layers) added on top of `kv_bytes_per_token(kv_format)`.
+    pub extra_kv_bytes_per_token: u64,
+    /// Lazy-loaded vision tower weight reserve (e.g. `~3.11 GiB` Pixtral ViT on
+    /// `mistral_large5`, excluded from text-only GPU UMA and transparently displayed).
+    pub lazy_vision_weight_bytes: u64,
     pub gdn_layers: usize,
     /// Per-layer FP32 GDN convolution state bytes (`0` for non-GDN architectures).
     pub gdn_conv_bytes_per_layer: u64,
@@ -355,6 +377,17 @@ pub struct ModelProfile {
     pub moe_shared_staging_bytes: u64,
     pub bundled_speculator_bytes: u64,
     pub bundled_speculator_label: Option<String>,
+    /// True when `bundled_speculator_bytes` / `bundled_speculator_label`
+    /// describe built-in native MTP weights (already inside top-level shards)
+    /// rather than an external bundled drafter directory.
+    pub bundled_speculator_is_native_mtp: bool,
+    /// Optional built-in native MTP fallback bytes/label when a dual-speculator
+    /// checkpoint carries BOTH `mtp.*` weights and a bundled external drafter
+    /// (`speculator/`). On hosts where the bundled drafter cannot stay 100%
+    /// `FullResident` alongside all routed MoE experts under static physical UMA,
+    /// `plan_runtime` automatically selects this built-in MTP fallback.
+    pub native_mtp_fallback_bytes: u64,
+    pub native_mtp_fallback_label: Option<String>,
     pub total_download_bytes: u64,
     /// Per-chunk FastConformer encoder, alignment, and decoder self/cross-KV workspace bytes
     /// (`0` for non-ASR models).
@@ -424,7 +457,7 @@ impl ModelProfile {
             .saturating_mul(self.kv_heads as u64)
             .saturating_mul(self.head_dim as u64)
             .saturating_mul(elem);
-        if kv_format == KvFormat::Int8 && self.full_attention_layers > 0 {
+        let kv_with_scales = if kv_format == KvFormat::Int8 && self.full_attention_layers > 0 {
             // Per-head (k_scale, v_scale) float2 pairs = 8 bytes per head per layer.
             let scale_bytes = (self.full_attention_layers as u64)
                 .saturating_mul(self.kv_heads as u64)
@@ -432,7 +465,8 @@ impl ModelProfile {
             base.saturating_add(scale_bytes)
         } else {
             base
-        }
+        };
+        kv_with_scales.saturating_add(self.extra_kv_bytes_per_token)
     }
 
     /// Per-layer recurrent/SWA state bytes per concurrent lane.
@@ -509,16 +543,21 @@ impl ModelProfile {
         };
 
         let top_safetensors = local_safetensors_bytes_for_arch(model_dir, arch);
-        let (bundled_spec_bytes, bundled_spec_label) =
+        let (mut bundled_spec_bytes, mut bundled_spec_label) =
             if matches!(kind, ModelKind::Decision | ModelKind::Transcription) {
                 (0u64, None)
             } else {
                 detect_local_bundled_speculator(model_dir)
             };
+        let mut bundled_spec_download_bytes = bundled_spec_bytes;
+        let mut bundled_spec_is_native_mtp = false;
+        let mut native_mtp_fallback_bytes = 0u64;
+        let mut native_mtp_fallback_label = None;
 
         let mut resident_weight_bytes = top_safetensors;
         let mut disk_backed_weight_bytes = 0u64;
         let mut disk_backed_label = None;
+        let mut lazy_vision_weight_bytes = 0u64;
         let mut non_expert_weight_bytes = None;
         let mut routed_expert_weight_bytes = None;
         let mut moe_layer_specs = Vec::new();
@@ -687,6 +726,78 @@ impl ModelProfile {
                 asr_per_chunk_workspace_bytes = planning.per_chunk_workspace_bytes;
                 asr_per_stream_decoder_bytes = planning.per_stream_decoder_bytes;
             }
+            ModelArchitecture::MistralLarge5 => {
+                if let Ok(cfg) = mistral_large5::MistralLarge5Config::from_dir(model_dir) {
+                    let tc = &cfg.text_config;
+                    if let Ok(weights) = mistral_large5::MistralLarge5Weights::open_dir(model_dir) {
+                        lazy_vision_weight_bytes = weights.estimate_vision_bytes() as u64;
+                        let default_ctx = tc
+                            .max_position_embeddings
+                            .clamp(PLANNER_CONTEXT_ALIGN, DEFAULT_TARGET_CONTEXT);
+                        let scratch_bytes =
+                            mistral_large5::MistralLarge5Model::estimate_scratch_arena_bytes(
+                                &cfg,
+                                default_ctx,
+                                mistral_large5::DEFAULT_MAX_BATCH_TOKENS,
+                                metal::nn::dsa::DEFAULT_DSA_TOK_MICRO_BATCH,
+                                true,
+                            ) as u64;
+                        let extra_scratch = scratch_bytes.saturating_sub(SCRATCH_RESERVE_BYTES);
+                        let non_expert = (weights.estimate_non_expert_trunk_bytes() as u64)
+                            .saturating_add(extra_scratch);
+                        if let Ok(index) = weights.build_expert_disk_index(&cfg) {
+                            let routed_trunk = index.total_trunk_expert_bytes() as u64;
+                            let top_k = tc.num_experts_per_tok;
+                            moe_layer_specs = index
+                                .trunk_layers
+                                .iter()
+                                .flatten()
+                                .map(|bank| LayerExpertSpec {
+                                    num_experts: bank.num_experts,
+                                    top_k,
+                                    bytes_per_expert: bank.bytes_per_expert(),
+                                    visit_weight: 1,
+                                })
+                                .collect();
+                            moe_shared_staging_bytes = 0;
+                            non_expert_weight_bytes = Some(non_expert);
+                            routed_expert_weight_bytes = Some(routed_trunk);
+                            resident_weight_bytes = non_expert.saturating_add(routed_trunk);
+
+                            // Dual-speculator metadata: record both bundled external drafter
+                            // (`speculator/` / `dflash2/`) and built-in native MTP when both
+                            // exist so `plan_runtime` can auto-select DFlash2 on static
+                            // FullResident hosts and native MTP on streamed hosts.
+                            let native_mtp_info = if cfg.has_mtp() && weights.has_mtp_weights() {
+                                let mtp_experts = index.total_mtp_expert_bytes() as u64;
+                                let mtp_total = (weights.estimate_mtp_non_expert_bytes() as u64)
+                                    .saturating_add(mtp_experts);
+                                Some((mtp_total, format!("native mtp (depth={})", cfg.mtp_depth())))
+                            } else {
+                                None
+                            };
+                            if let Some(found) = discover_local_bundled_speculator(model_dir) {
+                                let default_ctx = tc
+                                    .max_position_embeddings
+                                    .clamp(PLANNER_CONTEXT_ALIGN, DEFAULT_TARGET_CONTEXT);
+                                bundled_spec_download_bytes = found.bytes;
+                                bundled_spec_bytes =
+                                    estimate_local_drafter_bytes(&found.dir, default_ctx);
+                                bundled_spec_label = Some(found.label);
+                                if let Some((mtp_total, mtp_lbl)) = native_mtp_info {
+                                    native_mtp_fallback_bytes = mtp_total;
+                                    native_mtp_fallback_label = Some(mtp_lbl);
+                                }
+                            } else if let Some((mtp_total, mtp_lbl)) = native_mtp_info {
+                                bundled_spec_download_bytes = 0;
+                                bundled_spec_bytes = mtp_total;
+                                bundled_spec_label = Some(mtp_lbl);
+                                bundled_spec_is_native_mtp = true;
+                            }
+                        }
+                    }
+                }
+            }
             ModelArchitecture::Qwen35
             | ModelArchitecture::MuseGlimmer
             | ModelArchitecture::DeepSeekV4Flash => {}
@@ -705,7 +816,7 @@ impl ModelProfile {
             } else {
                 0
             })
-            .saturating_add(bundled_spec_bytes);
+            .saturating_add(bundled_spec_download_bytes);
 
         build_profile_from_config(
             model_dir.display().to_string(),
@@ -719,12 +830,16 @@ impl ModelProfile {
             joint_head_weight_bytes,
             disk_backed_weight_bytes,
             disk_backed_label,
+            lazy_vision_weight_bytes,
             non_expert_weight_bytes,
             routed_expert_weight_bytes,
             moe_layer_specs,
             moe_shared_staging_bytes,
             bundled_spec_bytes,
             bundled_spec_label,
+            bundled_spec_is_native_mtp,
+            native_mtp_fallback_bytes,
+            native_mtp_fallback_label,
             total_download_bytes,
             asr_per_chunk_workspace_bytes,
             asr_per_stream_decoder_bytes,
@@ -800,16 +915,20 @@ impl ModelProfile {
             }
         };
 
-        let (bundled_spec_bytes, bundled_spec_label) =
+        let (mut bundled_spec_bytes, mut bundled_spec_label) =
             if matches!(kind, ModelKind::Decision | ModelKind::Transcription) {
                 (0u64, None)
             } else {
                 detect_remote_bundled_speculator(meta, &parsed, arch)
             };
+        let mut bundled_spec_is_native_mtp = false;
+        let mut native_mtp_fallback_bytes = 0u64;
+        let mut native_mtp_fallback_label = None;
 
         let mut resident_weight_bytes = top_safetensors;
         let mut disk_backed_weight_bytes = 0u64;
         let mut disk_backed_label = None;
+        let mut lazy_vision_weight_bytes = 0u64;
         let mut non_expert_weight_bytes = None;
         let mut routed_expert_weight_bytes = None;
         let mut moe_layer_specs = Vec::new();
@@ -935,6 +1054,85 @@ impl ModelProfile {
                         ));
                 asr_per_stream_decoder_bytes = cohere_asr_v2::decoder_fixed_overhead_bytes(&cfg);
             }
+            ModelArchitecture::MistralLarge5 => {
+                if let Ok(cfg) = mistral_large5::MistralLarge5Config::from_json_str(
+                    &meta.config_json,
+                    Path::new("config.json"),
+                ) {
+                    let tc = &cfg.text_config;
+                    let header_vision =
+                        sum_matching_tensor_bytes(&meta.safetensors_headers, |name| {
+                            name.contains("vision_tower.")
+                                || name.contains("multi_modal_projector.")
+                        });
+                    lazy_vision_weight_bytes = if header_vision > 0 {
+                        header_vision
+                    } else {
+                        estimate_pixtral_vision_bf16_bytes(&cfg)
+                    };
+                    let header_mtp = sum_matching_tensor_bytes(&meta.safetensors_headers, |name| {
+                        name.starts_with("mtp.") || name.contains(".mtp.")
+                    });
+                    let moe_layers = tc.moe_layer_count();
+                    let bytes_per_expert = cfg.estimated_trunk_bytes_per_expert();
+                    let trunk_routed_geo = (moe_layers as u64)
+                        .saturating_mul(tc.n_routed_experts as u64)
+                        .saturating_mul(bytes_per_expert as u64);
+                    let header_trunk_routed =
+                        sum_matching_tensor_bytes(&meta.safetensors_headers, |name| {
+                            !(name.starts_with("mtp.") || name.contains(".mtp."))
+                                && (name.contains(".switch_mlp.") || name.contains(".experts."))
+                        });
+                    let routed = if header_trunk_routed > 0 {
+                        header_trunk_routed
+                    } else {
+                        trunk_routed_geo
+                    };
+                    let effective_bytes_per_expert =
+                        if header_trunk_routed > 0 && moe_layers > 0 && tc.n_routed_experts > 0 {
+                            let denom =
+                                (moe_layers as u64).saturating_mul(tc.n_routed_experts as u64);
+                            (header_trunk_routed / denom).max(1) as usize
+                        } else {
+                            bytes_per_expert
+                        };
+                    let mtp_bytes = if header_mtp > 0 {
+                        header_mtp
+                    } else if cfg.has_mtp() {
+                        (tc.n_routed_experts as u64)
+                            .saturating_mul(cfg.estimated_mtp_bytes_per_expert() as u64)
+                    } else {
+                        0
+                    };
+                    let non_expert = top_safetensors
+                        .saturating_sub(routed)
+                        .saturating_sub(lazy_vision_weight_bytes)
+                        .saturating_sub(mtp_bytes);
+                    moe_layer_specs = (0..moe_layers)
+                        .map(|_| LayerExpertSpec {
+                            num_experts: tc.n_routed_experts,
+                            top_k: tc.num_experts_per_tok,
+                            bytes_per_expert: effective_bytes_per_expert,
+                            visit_weight: 1,
+                        })
+                        .collect();
+                    moe_shared_staging_bytes = 0;
+                    non_expert_weight_bytes = Some(non_expert);
+                    routed_expert_weight_bytes = Some(routed);
+                    resident_weight_bytes = non_expert.saturating_add(routed);
+                    if cfg.has_mtp() && mtp_bytes > 0 {
+                        let mtp_lbl = format!("native mtp (depth={})", cfg.mtp_depth());
+                        if bundled_spec_bytes == 0 {
+                            bundled_spec_bytes = mtp_bytes;
+                            bundled_spec_label = Some(mtp_lbl);
+                            bundled_spec_is_native_mtp = true;
+                        } else {
+                            native_mtp_fallback_bytes = mtp_bytes;
+                            native_mtp_fallback_label = Some(mtp_lbl);
+                        }
+                    }
+                }
+            }
             ModelArchitecture::Qwen35
             | ModelArchitecture::MuseGlimmer
             | ModelArchitecture::DeepSeekV4Flash => {}
@@ -949,7 +1147,11 @@ impl ModelProfile {
         let total_download_bytes = top_safetensors
             .saturating_add(joint_head_weight_bytes)
             .saturating_add(engram_safetensors)
-            .saturating_add(bundled_spec_bytes);
+            .saturating_add(if bundled_spec_is_native_mtp {
+                0
+            } else {
+                bundled_spec_bytes
+            });
 
         build_profile_from_config(
             format!("hf:{}", meta.spec),
@@ -963,12 +1165,16 @@ impl ModelProfile {
             joint_head_weight_bytes,
             disk_backed_weight_bytes,
             disk_backed_label,
+            lazy_vision_weight_bytes,
             non_expert_weight_bytes,
             routed_expert_weight_bytes,
             moe_layer_specs,
             moe_shared_staging_bytes,
             bundled_spec_bytes,
             bundled_spec_label,
+            bundled_spec_is_native_mtp,
+            native_mtp_fallback_bytes,
+            native_mtp_fallback_label,
             total_download_bytes,
             asr_per_chunk_workspace_bytes,
             asr_per_stream_decoder_bytes,
@@ -1032,6 +1238,8 @@ impl ModelProfile {
             kv_heads: 1,
             head_dim: cfg.head_dim,
             fixed_kv_bytes_per_token: Some(fixed_kv_bytes_per_token),
+            extra_kv_bytes_per_token: 0,
+            lazy_vision_weight_bytes: 0,
             gdn_layers: 1,
             gdn_conv_bytes_per_layer: 0,
             gdn_state_bytes_per_layer_bf16: swa_and_carry_bytes,
@@ -1047,6 +1255,9 @@ impl ModelProfile {
             moe_shared_staging_bytes: 0,
             bundled_speculator_bytes: 0,
             bundled_speculator_label: None,
+            bundled_speculator_is_native_mtp: false,
+            native_mtp_fallback_bytes: 0,
+            native_mtp_fallback_label: None,
             total_download_bytes: backbone_bytes.saturating_add(engram_nvme_bytes),
             asr_per_chunk_workspace_bytes: 0,
             asr_per_stream_decoder_bytes: 0,
@@ -1089,6 +1300,10 @@ pub struct PlannerConstraints {
     /// Optional `(uma_bandwidth_bytes_per_sec, nvme_bandwidth_bytes_per_sec)` pair
     /// for empirical hotset mass-knee `B_moe_sustain` sizing.
     pub hotset_knee_bandwidths: Option<(f64, f64)>,
+    /// Optional live host wireable UMA ceiling (`B_live_genie_ceil`) sensed
+    /// via Darwin `host_statistics64`. When set, clamps both `Auto` and
+    /// `CappedBytes` budgets to live wireable headroom.
+    pub live_genie_ceiling_bytes: Option<u64>,
 }
 
 impl PlannerConstraints {
@@ -1246,6 +1461,11 @@ fn resolve_local_weights_digest_for_hotset(
         ModelArchitecture::Hy4Flash => hy4_flash::Hy4Weights::open(model_dir)
             .ok()
             .and_then(|w| w.weight_identity().ok()),
+        ModelArchitecture::MistralLarge5 => {
+            mistral_large5::MistralLarge5Weights::open_dir(model_dir)
+                .ok()
+                .map(|w| w.weight_identity().to_string())
+        }
         _ => None,
     }
 }
@@ -1266,6 +1486,7 @@ impl Default for PlannerConstraints {
             mode: PlannerMode::Serve,
             hotset_profile: None,
             hotset_knee_bandwidths: None,
+            live_genie_ceiling_bytes: None,
         }
     }
 }
@@ -1312,6 +1533,9 @@ pub struct RuntimePlan {
     pub expert_identity_full_capacity: bool,
     pub effective_weight_bytes: u64,
     pub drafter_weight_bytes: u64,
+    /// Active speculator label selected for this plan (e.g. `"speculator/"` or
+    /// `"native mtp (depth=3)"`, or `None` when disabled/absent).
+    pub active_speculator_label: Option<String>,
     pub kv_bytes_per_token: u64,
     pub prefix_cache_budget_bytes: u64,
     pub estimated_peak_uma_bytes: u64,
@@ -1457,6 +1681,12 @@ impl MoeGeometryBounds {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpeculativeBudgetMode {
+    disabled: bool,
+    native_mtp_active: bool,
+}
+
 /// Pure, deterministic Context-First Default-Lazy two-phase solver for Genie's
 /// runtime configuration.
 pub fn plan_runtime(
@@ -1471,21 +1701,124 @@ pub fn plan_runtime(
     let target_context = constraints
         .context
         .unwrap_or_else(|| model.default_target_context());
-    let drafter_weight_bytes = if is_decision || constraints.speculative_disabled {
-        0
-    } else if constraints.external_drafter_bytes > 0 {
-        constraints.external_drafter_bytes
-    } else {
-        model.bundled_speculator_bytes
-    };
     let effective_lookup_window = if is_decision {
         0
     } else {
         constraints.lookup_window_tokens
     };
+    let mut bundled_local_drafter_dir = if !is_decision
+        && !constraints.speculative_disabled
+        && constraints.external_drafter_bytes == 0
+        && !model.is_remote
+        && !model.bundled_speculator_is_native_mtp
+    {
+        discover_local_bundled_speculator(Path::new(&model.source_label)).map(|f| f.dir)
+    } else {
+        None
+    };
+    let drafter_pricing_ctx = constraints.context.unwrap_or(target_context);
+    let mut dual_spec_selected_dflash2 = false;
+    let mut dual_spec_fell_back_to_mtp = false;
+    let (mut drafter_weight_bytes, active_speculator_label, native_mtp_active) =
+        if is_decision || constraints.speculative_disabled {
+            bundled_local_drafter_dir = None;
+            (0u64, None, false)
+        } else if constraints.external_drafter_bytes > 0 {
+            bundled_local_drafter_dir = None;
+            (
+                constraints.external_drafter_bytes,
+                Some("speculator".to_string()),
+                false,
+            )
+        } else {
+            let candidate_bytes = if let Some(ref dir) = bundled_local_drafter_dir {
+                estimate_local_drafter_bytes(dir, drafter_pricing_ctx)
+            } else {
+                model.bundled_speculator_bytes
+            };
+            if let Some(ref fallback_label) = model.native_mtp_fallback_label {
+                // Conservative static-UMA probe matching `mistral_large5_resident.rs`
+                // (`Bf16` KV unless explicitly constrained, `concurrency >= 1`) so
+                // `genie plan` and `genie serve` select the exact same speculator.
+                let probe_kv = constraints.kv_format.unwrap_or(KvFormat::Bf16);
+                let probe_cached =
+                    constraints
+                        .cached_state_format
+                        .unwrap_or(if probe_kv == KvFormat::Int8 {
+                            CachedStateFormat::Int8
+                        } else {
+                            CachedStateFormat::Exact
+                        });
+                let probe_conc = constraints.concurrency.unwrap_or(1).max(1);
+                let probe_ctx = constraints.context.unwrap_or(target_context);
+                let probe_spec_mode = SpeculativeBudgetMode {
+                    disabled: false,
+                    native_mtp_active: false,
+                };
+                let non_expert = model
+                    .non_expert_weight_bytes
+                    .unwrap_or(model.resident_weight_bytes);
+                let routed_experts = model.routed_expert_weight_bytes.unwrap_or(0);
+                let probe_fixed_non_expert = estimate_non_moe_runtime_bytes(
+                    model,
+                    non_expert,
+                    0,
+                    probe_kv,
+                    probe_cached,
+                    probe_conc,
+                    probe_ctx,
+                    constraints.prefix_cache_enabled,
+                    probe_spec_mode,
+                    constraints.mode,
+                    effective_lookup_window,
+                );
+                let dflash2_fits = blocks::static_full_resident_moe_fits(
+                    host.working_set_bytes,
+                    host.total_uma_bytes,
+                    constraints.expert_residency,
+                    probe_fixed_non_expert,
+                    routed_experts,
+                    candidate_bytes,
+                );
+                if dflash2_fits {
+                    dual_spec_selected_dflash2 = true;
+                    (
+                        candidate_bytes,
+                        model.bundled_speculator_label.clone(),
+                        false,
+                    )
+                } else {
+                    dual_spec_fell_back_to_mtp = true;
+                    bundled_local_drafter_dir = None;
+                    (
+                        model.native_mtp_fallback_bytes,
+                        Some(fallback_label.clone()),
+                        true,
+                    )
+                }
+            } else {
+                let lbl = if candidate_bytes > 0 {
+                    model.bundled_speculator_label.clone()
+                } else {
+                    None
+                };
+                let is_mtp = lbl.is_some() && model.bundled_speculator_is_native_mtp;
+                (candidate_bytes, lbl, is_mtp)
+            }
+        };
+    let spec_mode = SpeculativeBudgetMode {
+        disabled: constraints.speculative_disabled,
+        native_mtp_active,
+    };
 
-    let safe_budget = host.safe_budget_bytes();
-    let anon_ceil = host.anon_vm_ceiling_bytes();
+    let mut safe_budget = host.safe_budget_bytes();
+    let mut anon_ceil = host.anon_vm_ceiling_bytes();
+    let mut usable_uma = host.usable_uma_bytes();
+    if let Some(live_ceil) = constraints.live_genie_ceiling_bytes {
+        safe_budget = safe_budget.min(live_ceil.saturating_sub(SCRATCH_RESERVE_BYTES));
+        anon_ceil = anon_ceil.min(live_ceil);
+        usable_uma = usable_uma.min(live_ceil);
+    }
     // Plan each model against the full host UMA budget without static 1/N
     // halving under `--max-loaded-models >= 2`: when combined footprints fit
     // (e.g. a 35B MoE + a small ASR/decision model, or models with explicit
@@ -1560,6 +1893,7 @@ pub fn plan_runtime(
                 host,
                 model,
                 drafter_weight_bytes,
+                spec_mode,
                 &tiers,
                 &conc_candidates,
                 constraints,
@@ -1580,6 +1914,7 @@ pub fn plan_runtime(
                     model,
                     phase1_weights,
                     drafter_weight_bytes,
+                    spec_mode,
                     &tiers,
                     &conc_candidates,
                     constraints,
@@ -1599,6 +1934,7 @@ pub fn plan_runtime(
                     model,
                     full_weights,
                     drafter_weight_bytes,
+                    spec_mode,
                     &tiers,
                     &conc_candidates,
                     constraints,
@@ -1614,6 +1950,7 @@ pub fn plan_runtime(
                 model,
                 model.resident_weight_bytes,
                 drafter_weight_bytes,
+                spec_mode,
                 &tiers,
                 &conc_candidates,
                 constraints,
@@ -1623,6 +1960,12 @@ pub fn plan_runtime(
                 constraints.context,
             ),
         };
+
+    // Re-price local bundled DFlash2 Layer-4 full-attention KV against the solved
+    // `context` (matching external `--speculative <dir>` pricing).
+    if let Some(ref dir) = bundled_local_drafter_dir {
+        drafter_weight_bytes = estimate_local_drafter_bytes(dir, context);
+    }
 
     // Phase 2: Post-Context Elastic Pool Expansion.
     let non_moe_runtime_bytes = if let Some(ref bounds) = moe_bounds {
@@ -1635,7 +1978,7 @@ pub fn plan_runtime(
             concurrency,
             context,
             constraints.prefix_cache_enabled,
-            constraints.speculative_disabled,
+            spec_mode,
             constraints.mode,
             effective_lookup_window,
         )
@@ -1666,9 +2009,7 @@ pub fn plan_runtime(
         (Some(bounds), ExpertResidencyPolicy::CappedBytes(cap)) => {
             let cap_u64 = cap as u64;
             let routed_plus_staging = bounds.routed_plus_staging_bytes();
-            let usable_headroom = host
-                .usable_uma_bytes()
-                .saturating_sub(non_moe_runtime_bytes);
+            let usable_headroom = usable_uma.saturating_sub(non_moe_runtime_bytes);
             let effective_cap = cap_u64.min(routed_plus_staging).min(usable_headroom);
             let below_min = effective_cap < bounds.moe_min_bytes;
             let pool_bytes = if below_min {
@@ -1735,7 +2076,7 @@ pub fn plan_runtime(
     };
 
     let weights_total = effective_weight_bytes.saturating_add(drafter_weight_bytes);
-    let kv_bytes_per_token = model.kv_bytes_per_token(kv_format);
+    let kv_bytes_per_token = effective_kv_bytes_per_token(model, kv_format, spec_mode);
     let prefix_cache_budget_bytes = compute_prefix_cache_budget(
         host,
         model,
@@ -1746,6 +2087,7 @@ pub fn plan_runtime(
         concurrency,
         context,
         constraints.speculative_disabled,
+        spec_mode,
         constraints.mode,
         effective_lookup_window,
     );
@@ -1758,7 +2100,7 @@ pub fn plan_runtime(
         concurrency,
         context,
         constraints.prefix_cache_enabled,
-        constraints.speculative_disabled,
+        spec_mode,
         constraints.mode,
         effective_lookup_window,
     );
@@ -1819,6 +2161,25 @@ pub fn plan_runtime(
                 .push("Enabled MoE expert streaming so routed experts stay within UMA".to_string());
         }
     }
+    if dual_spec_fell_back_to_mtp {
+        rationale.push(format!(
+            "Auto-selected built-in {} over bundled {} (streamed MoE under static UMA)",
+            active_speculator_label.as_deref().unwrap_or("native mtp"),
+            model
+                .bundled_speculator_label
+                .as_deref()
+                .unwrap_or("speculator/"),
+        ));
+    } else if dual_spec_selected_dflash2 {
+        rationale.push(format!(
+            "Auto-selected bundled {} over built-in {} (FullResident MoE fits static UMA)",
+            active_speculator_label.as_deref().unwrap_or("speculator/"),
+            model
+                .native_mtp_fallback_label
+                .as_deref()
+                .unwrap_or("native mtp"),
+        ));
+    }
     if model.architecture == ModelArchitecture::CloverMoe
         && !constraints.speculative_disabled
         && model.kind != ModelKind::Decision
@@ -1845,6 +2206,24 @@ pub fn plan_runtime(
             hub::format_bytes(session_bytes),
             format_context_tokens(context),
         ));
+    }
+    if model.architecture == ModelArchitecture::MistralLarge5 {
+        let gdp_per_lane =
+            (model.gdn_layers as u64).saturating_mul(model.state_bytes_per_layer(kv_format));
+        rationale.push(format!(
+            "Hybrid state: {} MQA+DSA layers ({:.1} KiB/tok incl. {:.1} KiB/tok DSA) + {} GDP layers ({}/lane)",
+            model.full_attention_layers,
+            kv_bytes_per_token as f64 / 1024.0,
+            model.extra_kv_bytes_per_token as f64 / 1024.0,
+            model.gdn_layers,
+            hub::format_bytes(gdp_per_lane),
+        ));
+        if model.lazy_vision_weight_bytes > 0 {
+            rationale.push(format!(
+                "Lazy Pixtral vision reserve: {} (0 B UMA for text-only serving; loaded on first image request)",
+                hub::format_bytes(model.lazy_vision_weight_bytes),
+            ));
+        }
     }
     if model.kind == ModelKind::Decision {
         rationale.push(format!(
@@ -1928,7 +2307,7 @@ pub fn plan_runtime(
                         m_cached,
                         m_conc,
                         constraints.prefix_cache_enabled,
-                        constraints.speculative_disabled,
+                        spec_mode,
                         constraints.mode,
                         effective_lookup_window,
                         matrix_cap,
@@ -1942,7 +2321,7 @@ pub fn plan_runtime(
                         m_conc,
                         cell_ctx,
                         constraints.prefix_cache_enabled,
-                        constraints.speculative_disabled,
+                        spec_mode,
                         constraints.mode,
                         effective_lookup_window,
                     );
@@ -1969,7 +2348,7 @@ pub fn plan_runtime(
                         m_cached,
                         m_conc,
                         constraints.prefix_cache_enabled,
-                        constraints.speculative_disabled,
+                        spec_mode,
                         constraints.mode,
                         effective_lookup_window,
                         matrix_cap,
@@ -1986,7 +2365,7 @@ pub fn plan_runtime(
                 m_conc,
                 m_ctx,
                 constraints.prefix_cache_enabled,
-                constraints.speculative_disabled,
+                spec_mode,
                 constraints.mode,
                 effective_lookup_window,
             );
@@ -2020,6 +2399,7 @@ pub fn plan_runtime(
         expert_identity_full_capacity,
         effective_weight_bytes,
         drafter_weight_bytes,
+        active_speculator_label,
         kv_bytes_per_token,
         prefix_cache_budget_bytes,
         estimated_peak_uma_bytes,
@@ -2085,6 +2465,7 @@ fn solve_auto_moe_joint(
     host: &HostProfile,
     model: &ModelProfile,
     drafter_weight_bytes: u64,
+    spec_mode: SpeculativeBudgetMode,
     tiers: &[(KvFormat, CachedStateFormat, ActivationFormat)],
     conc_candidates: &[usize],
     constraints: &PlannerConstraints,
@@ -2139,7 +2520,7 @@ fn solve_auto_moe_joint(
             conc,
             ctx,
             constraints.prefix_cache_enabled,
-            constraints.speculative_disabled,
+            spec_mode,
             constraints.mode,
             effective_lookup_window,
         );
@@ -2208,7 +2589,7 @@ fn solve_auto_moe_joint(
                     cached,
                     conc,
                     constraints.prefix_cache_enabled,
-                    constraints.speculative_disabled,
+                    spec_mode,
                     constraints.mode,
                     effective_lookup_window,
                     max_cap,
@@ -2269,7 +2650,7 @@ fn solve_auto_moe_joint(
                         cached,
                         conc,
                         constraints.prefix_cache_enabled,
-                        constraints.speculative_disabled,
+                        spec_mode,
                         constraints.mode,
                         effective_lookup_window,
                         max_cap,
@@ -2294,6 +2675,7 @@ fn search_phase1_tiers(
     model: &ModelProfile,
     fixed_weight_bytes: u64,
     drafter_weight_bytes: u64,
+    spec_mode: SpeculativeBudgetMode,
     tiers: &[(KvFormat, CachedStateFormat, ActivationFormat)],
     conc_candidates: &[usize],
     constraints: &PlannerConstraints,
@@ -2317,7 +2699,7 @@ fn search_phase1_tiers(
                 cached,
                 conc,
                 constraints.prefix_cache_enabled,
-                constraints.speculative_disabled,
+                spec_mode,
                 constraints.mode,
                 effective_lookup_window,
                 max_cap,
@@ -2451,6 +2833,7 @@ fn plan_asr_runtime(
         expert_identity_full_capacity: false,
         effective_weight_bytes,
         drafter_weight_bytes: 0,
+        active_speculator_label: None,
         kv_bytes_per_token: 0,
         prefix_cache_budget_bytes: 0,
         estimated_peak_uma_bytes,
@@ -2501,9 +2884,9 @@ pub fn format_plan_report(plan: &RuntimePlan, cli_source_flags: &str) -> String 
     };
     let spec_note = if plan.drafter_weight_bytes > 0 {
         let label = plan
-            .model
-            .bundled_speculator_label
+            .active_speculator_label
             .as_deref()
+            .or(plan.model.bundled_speculator_label.as_deref())
             .unwrap_or("speculator");
         format!(
             " + {} {label}",
@@ -2520,6 +2903,14 @@ pub fn format_plan_report(plan: &RuntimePlan, cli_source_flags: &str) -> String 
     } else {
         String::new()
     };
+    let lazy_vision_note = if plan.model.lazy_vision_weight_bytes > 0 {
+        format!(
+            " [+ {} lazy vision]",
+            hub::format_bytes(plan.model.lazy_vision_weight_bytes)
+        )
+    } else {
+        String::new()
+    };
     out.push_str(&format!(
         "  MODEL   {}  [{} · {} · {}]\n",
         plan.model.source_label,
@@ -2528,11 +2919,12 @@ pub fn format_plan_report(plan: &RuntimePlan, cli_source_flags: &str) -> String 
         plan.model.kind.as_str(),
     ));
     out.push_str(&format!(
-        "          GPU resident {}{}{}{}  •  Target ctx {} (model max {})\n",
+        "          GPU resident {}{}{}{}{}  •  Target ctx {} (model max {})\n",
         hub::format_bytes(plan.effective_weight_bytes),
         head_note,
         spec_note,
         disk_note,
+        lazy_vision_note,
         format_context_tokens(plan.target_context),
         if plan.model.max_position_embeddings > 0 {
             format_context_tokens(plan.model.max_position_embeddings)
@@ -2773,7 +3165,9 @@ pub fn format_plan_json(plan: &RuntimePlan) -> String {
             } else {
                 None
             },
+            "lazy_vision_weight_bytes": plan.model.lazy_vision_weight_bytes,
             "drafter_weight_bytes": plan.drafter_weight_bytes,
+            "active_speculator": plan.active_speculator_label,
             "total_download_bytes": plan.model.total_download_bytes,
         },
         "recommended": {
@@ -2902,6 +3296,38 @@ fn gdn_cache_overhead_bytes(
     cached_gdn_snapshot_bytes(model, cached_state_format).saturating_mul(concurrency.max(1) as u64)
 }
 
+fn effective_kv_bytes_per_token(
+    model: &ModelProfile,
+    kv_format: KvFormat,
+    spec_mode: SpeculativeBudgetMode,
+) -> u64 {
+    let base = model.kv_bytes_per_token(kv_format);
+    if !spec_mode.disabled
+        && spec_mode.native_mtp_active
+        && model.architecture == ModelArchitecture::MistralLarge5
+    {
+        // Account for active native MTP 9th MQA+DSA layer KV pool identically
+        // to `MistralLarge5Resident` (`mtp_kv_pool` + `mtp.dsa_k_cache`).
+        let elem = kv_format.element_bytes() as u64;
+        let mtp_kv = 2u64
+            .saturating_mul(model.kv_heads as u64)
+            .saturating_mul(model.head_dim as u64)
+            .saturating_mul(elem)
+            .saturating_add(if kv_format == KvFormat::Int8 {
+                (model.kv_heads as u64).saturating_mul(8)
+            } else {
+                0
+            });
+        let mtp_dsa = model
+            .extra_kv_bytes_per_token
+            .checked_div(model.full_attention_layers.max(1) as u64)
+            .unwrap_or(0);
+        base.saturating_add(mtp_kv).saturating_add(mtp_dsa)
+    } else {
+        base
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn max_context_for_budget(
     budget_bytes: u64,
@@ -2912,7 +3338,7 @@ fn max_context_for_budget(
     cached_state_format: CachedStateFormat,
     concurrency: usize,
     prefix_cache_enabled: bool,
-    speculative_disabled: bool,
+    spec_mode: SpeculativeBudgetMode,
     mode: PlannerMode,
     lookup_window_tokens: usize,
     cap: usize,
@@ -2920,7 +3346,7 @@ fn max_context_for_budget(
     let live_state_bytes = live_state_lanes(model.kind, concurrency)
         .saturating_mul(model.gdn_layers as u64)
         .saturating_mul(model.state_bytes_per_layer(kv_format));
-    let lane_spec_staging = self_spec_staging_bytes(model, concurrency, speculative_disabled);
+    let lane_spec_staging = self_spec_staging_bytes(model, concurrency, spec_mode.disabled);
     let cached_gdn_bytes = gdn_cache_overhead_bytes(
         model,
         cached_state_format,
@@ -2936,7 +3362,7 @@ fn max_context_for_budget(
         return 0;
     }
     let remaining = budget_bytes - fixed_bytes;
-    let kv_per_tok = model.kv_bytes_per_token(kv_format);
+    let kv_per_tok = effective_kv_bytes_per_token(model, kv_format, spec_mode);
     if model.full_attention_layers == 0 || kv_per_tok == 0 {
         return if cap < PLANNER_CONTEXT_ALIGN {
             cap.max(1)
@@ -2984,14 +3410,14 @@ fn estimate_non_moe_runtime_bytes(
     concurrency: usize,
     context: usize,
     prefix_cache_enabled: bool,
-    speculative_disabled: bool,
+    spec_mode: SpeculativeBudgetMode,
     mode: PlannerMode,
     lookup_window_tokens: usize,
 ) -> u64 {
     let live_state_bytes = live_state_lanes(model.kind, concurrency)
         .saturating_mul(model.gdn_layers as u64)
         .saturating_mul(model.state_bytes_per_layer(kv_format));
-    let lane_spec_staging = self_spec_staging_bytes(model, concurrency, speculative_disabled);
+    let lane_spec_staging = self_spec_staging_bytes(model, concurrency, spec_mode.disabled);
     let cached_gdn_bytes = gdn_cache_overhead_bytes(
         model,
         cached_state_format,
@@ -3000,7 +3426,7 @@ fn estimate_non_moe_runtime_bytes(
     );
     let lookup_bytes = lookup_index_bytes(lookup_window_tokens, concurrency, context);
     let kv_pool_bytes = (context as u64)
-        .saturating_mul(model.kv_bytes_per_token(kv_format))
+        .saturating_mul(effective_kv_bytes_per_token(model, kv_format, spec_mode))
         .saturating_mul(pool_factor(model.kind, mode, prefix_cache_enabled));
     non_expert_weight_bytes
         .saturating_add(drafter_weight_bytes)
@@ -3021,7 +3447,7 @@ fn estimate_peak_uma_bytes(
     concurrency: usize,
     context: usize,
     prefix_cache_enabled: bool,
-    speculative_disabled: bool,
+    spec_mode: SpeculativeBudgetMode,
     mode: PlannerMode,
     lookup_window_tokens: usize,
 ) -> u64 {
@@ -3034,7 +3460,7 @@ fn estimate_peak_uma_bytes(
         concurrency,
         context,
         prefix_cache_enabled,
-        speculative_disabled,
+        spec_mode,
         mode,
         lookup_window_tokens,
     )
@@ -3052,6 +3478,7 @@ fn compute_prefix_cache_budget(
     concurrency: usize,
     context: usize,
     speculative_disabled: bool,
+    spec_mode: SpeculativeBudgetMode,
     mode: PlannerMode,
     lookup_window_tokens: usize,
 ) -> u64 {
@@ -3075,7 +3502,7 @@ fn compute_prefix_cache_budget(
     let base = (remaining / divisor).clamp(GIB, 16 * GIB);
     let one_prefix_kv = (context.div_ceil(DEFAULT_PAGE_SIZE) as u64)
         .saturating_mul(DEFAULT_PAGE_SIZE as u64)
-        .saturating_mul(model.kv_bytes_per_token(kv_format));
+        .saturating_mul(effective_kv_bytes_per_token(model, kv_format, spec_mode));
     let one_prefix_state = cached_gdn_snapshot_bytes(model, cached_state_format);
     base.max(one_prefix_kv.saturating_add(one_prefix_state))
 }
@@ -3096,6 +3523,13 @@ fn detect_architecture(config: &Value) -> Result<ModelArchitecture, String> {
         .map(|arr| arr.iter().filter_map(Value::as_str).collect::<Vec<_>>())
         .unwrap_or_default();
 
+    if top_type == mistral_large5::MODEL_TYPE
+        || text_type == mistral_large5::MODEL_TYPE
+        || archs.contains(&mistral_large5::ARCHITECTURE)
+        || archs.contains(&mistral_large5::TEXT_ONLY_ARCHITECTURE)
+    {
+        return Ok(ModelArchitecture::MistralLarge5);
+    }
     if top_type == muse_glimmer::MODEL_TYPE
         || top_type == muse_glimmer::TEXT_MODEL_TYPE
         || text_type == muse_glimmer::TEXT_MODEL_TYPE
@@ -3180,12 +3614,16 @@ fn build_profile_from_config(
     joint_head_weight_bytes: u64,
     disk_backed_weight_bytes: u64,
     disk_backed_label: Option<&'static str>,
+    lazy_vision_weight_bytes: u64,
     non_expert_weight_bytes: Option<u64>,
     routed_expert_weight_bytes: Option<u64>,
     moe_layer_specs: Vec<LayerExpertSpec>,
     moe_shared_staging_bytes: u64,
     bundled_speculator_bytes: u64,
     bundled_speculator_label: Option<String>,
+    bundled_speculator_is_native_mtp: bool,
+    native_mtp_fallback_bytes: u64,
+    native_mtp_fallback_label: Option<String>,
     total_download_bytes: u64,
     asr_per_chunk_workspace_bytes: u64,
     asr_per_stream_decoder_bytes: u64,
@@ -3229,6 +3667,8 @@ fn build_profile_from_config(
                 kv_heads: cfg.text.num_key_value_heads,
                 head_dim: cfg.text.head_dim,
                 fixed_kv_bytes_per_token: None,
+                extra_kv_bytes_per_token: 0,
+                lazy_vision_weight_bytes: 0,
                 gdn_layers,
                 gdn_conv_bytes_per_layer: conv_bytes,
                 gdn_state_bytes_per_layer_bf16: gdn_state_bytes,
@@ -3244,6 +3684,9 @@ fn build_profile_from_config(
                 moe_shared_staging_bytes,
                 bundled_speculator_bytes,
                 bundled_speculator_label,
+                bundled_speculator_is_native_mtp,
+                native_mtp_fallback_bytes: 0,
+                native_mtp_fallback_label: None,
                 total_download_bytes,
                 asr_per_chunk_workspace_bytes: 0,
                 asr_per_stream_decoder_bytes: 0,
@@ -3273,6 +3716,8 @@ fn build_profile_from_config(
                     .checked_div(dsa_layers.max(1) * 4)
                     .unwrap_or(0),
                 fixed_kv_bytes_per_token: Some(dsa_kv_per_tok),
+                extra_kv_bytes_per_token: 0,
+                lazy_vision_weight_bytes: 0,
                 gdn_layers: swa_layers,
                 gdn_conv_bytes_per_layer: 0,
                 gdn_state_bytes_per_layer_bf16: swa_bytes_per_layer,
@@ -3288,6 +3733,9 @@ fn build_profile_from_config(
                 moe_shared_staging_bytes,
                 bundled_speculator_bytes,
                 bundled_speculator_label,
+                bundled_speculator_is_native_mtp,
+                native_mtp_fallback_bytes: 0,
+                native_mtp_fallback_label: None,
                 total_download_bytes,
                 asr_per_chunk_workspace_bytes: 0,
                 asr_per_stream_decoder_bytes: 0,
@@ -3307,6 +3755,8 @@ fn build_profile_from_config(
                 kv_heads: cfg.num_key_value_heads,
                 head_dim: cfg.head_dim,
                 fixed_kv_bytes_per_token: None,
+                extra_kv_bytes_per_token: 0,
+                lazy_vision_weight_bytes: 0,
                 gdn_layers: 0,
                 gdn_conv_bytes_per_layer: 0,
                 gdn_state_bytes_per_layer_bf16: 0,
@@ -3322,6 +3772,9 @@ fn build_profile_from_config(
                 moe_shared_staging_bytes,
                 bundled_speculator_bytes,
                 bundled_speculator_label,
+                bundled_speculator_is_native_mtp,
+                native_mtp_fallback_bytes: 0,
+                native_mtp_fallback_label: None,
                 total_download_bytes,
                 asr_per_chunk_workspace_bytes: 0,
                 asr_per_stream_decoder_bytes: 0,
@@ -3372,6 +3825,8 @@ fn build_profile_from_config(
                 kv_heads: cfg.text.num_key_value_heads,
                 head_dim: cfg.text.head_dim,
                 fixed_kv_bytes_per_token: None,
+                extra_kv_bytes_per_token: 0,
+                lazy_vision_weight_bytes: 0,
                 gdn_layers: local_visits,
                 gdn_conv_bytes_per_layer: 0,
                 gdn_state_bytes_per_layer_bf16: swa_bf16,
@@ -3387,6 +3842,9 @@ fn build_profile_from_config(
                 moe_shared_staging_bytes,
                 bundled_speculator_bytes,
                 bundled_speculator_label,
+                bundled_speculator_is_native_mtp,
+                native_mtp_fallback_bytes: 0,
+                native_mtp_fallback_label: None,
                 total_download_bytes,
                 asr_per_chunk_workspace_bytes: 0,
                 asr_per_stream_decoder_bytes: 0,
@@ -3422,6 +3880,8 @@ fn build_profile_from_config(
                 kv_heads: cfg.text.num_key_value_heads,
                 head_dim: cfg.text.head_dim,
                 fixed_kv_bytes_per_token: None,
+                extra_kv_bytes_per_token: 0,
+                lazy_vision_weight_bytes: 0,
                 gdn_layers,
                 gdn_conv_bytes_per_layer: conv_bytes,
                 gdn_state_bytes_per_layer_bf16: gdn_bytes,
@@ -3437,6 +3897,9 @@ fn build_profile_from_config(
                 moe_shared_staging_bytes: 0,
                 bundled_speculator_bytes,
                 bundled_speculator_label,
+                bundled_speculator_is_native_mtp,
+                native_mtp_fallback_bytes: 0,
+                native_mtp_fallback_label: None,
                 total_download_bytes,
                 asr_per_chunk_workspace_bytes: 0,
                 asr_per_stream_decoder_bytes: 0,
@@ -3466,6 +3929,8 @@ fn build_profile_from_config(
                 kv_heads: cfg.num_key_value_heads,
                 head_dim: cfg.head_dim,
                 fixed_kv_bytes_per_token: None,
+                extra_kv_bytes_per_token: 0,
+                lazy_vision_weight_bytes: 0,
                 gdn_layers,
                 gdn_conv_bytes_per_layer: conv_bytes,
                 gdn_state_bytes_per_layer_bf16: gdn_state_bytes,
@@ -3481,6 +3946,9 @@ fn build_profile_from_config(
                 moe_shared_staging_bytes,
                 bundled_speculator_bytes,
                 bundled_speculator_label,
+                bundled_speculator_is_native_mtp,
+                native_mtp_fallback_bytes: 0,
+                native_mtp_fallback_label: None,
                 total_download_bytes,
                 asr_per_chunk_workspace_bytes: 0,
                 asr_per_stream_decoder_bytes: 0,
@@ -3512,6 +3980,8 @@ fn build_profile_from_config(
                 kv_heads: tc.num_key_value_heads,
                 head_dim: tc.head_dim,
                 fixed_kv_bytes_per_token: None,
+                extra_kv_bytes_per_token: 0,
+                lazy_vision_weight_bytes: 0,
                 gdn_layers: local_layers,
                 gdn_conv_bytes_per_layer: 0,
                 gdn_state_bytes_per_layer_bf16: swa_bytes_per_layer,
@@ -3527,6 +3997,9 @@ fn build_profile_from_config(
                 moe_shared_staging_bytes: 0,
                 bundled_speculator_bytes,
                 bundled_speculator_label,
+                bundled_speculator_is_native_mtp,
+                native_mtp_fallback_bytes: 0,
+                native_mtp_fallback_label: None,
                 total_download_bytes,
                 asr_per_chunk_workspace_bytes: 0,
                 asr_per_stream_decoder_bytes: 0,
@@ -3548,6 +4021,8 @@ fn build_profile_from_config(
                 kv_heads: cfg.decoder_config.num_key_value_heads,
                 head_dim: cfg.decoder_config.head_dim,
                 fixed_kv_bytes_per_token: Some(0),
+                extra_kv_bytes_per_token: 0,
+                lazy_vision_weight_bytes: 0,
                 gdn_layers: 0,
                 gdn_conv_bytes_per_layer: 0,
                 gdn_state_bytes_per_layer_bf16: 0,
@@ -3563,6 +4038,9 @@ fn build_profile_from_config(
                 moe_shared_staging_bytes: 0,
                 bundled_speculator_bytes: 0,
                 bundled_speculator_label: None,
+                bundled_speculator_is_native_mtp: false,
+                native_mtp_fallback_bytes: 0,
+                native_mtp_fallback_label: None,
                 total_download_bytes,
                 asr_per_chunk_workspace_bytes,
                 asr_per_stream_decoder_bytes,
@@ -3572,6 +4050,57 @@ fn build_profile_from_config(
             "DeepSeek-V4.1-Flash GGUF checkpoints are inspected directly from GGUF metadata, not config.json"
                 .to_string(),
         ),
+        ModelArchitecture::MistralLarge5 => {
+            let cfg = mistral_large5::MistralLarge5Config::from_json_str(
+                config_json,
+                Path::new("config.json"),
+            )
+            .map_err(|err| format!("cannot parse mistral_large5 config: {err}"))?;
+            let tc = &cfg.text_config;
+            let full_attention_layers = tc.full_attention_layer_count();
+            let gdp_layers = tc.linear_layer_count();
+            let conv_bytes = (tc.gdp_conv_history_elems_per_layer() as u64)
+                .saturating_mul(std::mem::size_of::<f32>() as u64);
+            let gdp_per_layer = (tc.total_gdp_state_bytes() as u64)
+                .checked_div(gdp_layers.max(1) as u64)
+                .unwrap_or(0);
+            let dsa_bytes_per_tok = tc.dsa_indexer_bytes_per_token() as u64;
+            Ok(ModelProfile {
+                source_label,
+                is_remote,
+                kind,
+                architecture,
+                quant_label,
+                max_position_embeddings: tc.max_position_embeddings,
+                full_attention_layers,
+                kv_heads: tc.num_key_value_heads,
+                head_dim: tc.head_dim,
+                fixed_kv_bytes_per_token: None,
+                extra_kv_bytes_per_token: dsa_bytes_per_tok,
+                lazy_vision_weight_bytes,
+                gdn_layers: gdp_layers,
+                gdn_conv_bytes_per_layer: conv_bytes,
+                gdn_state_bytes_per_layer_bf16: gdp_per_layer,
+                gdn_state_bytes_per_layer_int8: gdp_per_layer,
+                self_spec_staging_bytes_per_lane: 0,
+                resident_weight_bytes,
+                joint_head_weight_bytes,
+                disk_backed_weight_bytes,
+                disk_backed_label,
+                non_expert_weight_bytes,
+                routed_expert_weight_bytes,
+                moe_layer_specs,
+                moe_shared_staging_bytes,
+                bundled_speculator_bytes,
+                bundled_speculator_label,
+                bundled_speculator_is_native_mtp,
+                native_mtp_fallback_bytes,
+                native_mtp_fallback_label,
+                total_download_bytes,
+                asr_per_chunk_workspace_bytes: 0,
+                asr_per_stream_decoder_bytes: 0,
+            })
+        }
     }
 }
 
@@ -3650,6 +4179,50 @@ pub(crate) fn detect_gguf_quant_label(shards: &blocks::gguf::GgufShardSet) -> St
         }
     }
     "GGUF".to_string()
+}
+
+/// Estimate active-context resident GPU bytes for a local speculative drafter directory.
+///
+/// For valid DFlash2 drafters (including mixed sliding + full-attention Layer 4),
+/// uses [`dflash2::Drafter::planned_resident_bytes_with_max_context`] so Layer 4
+/// full-attention KV scales accurately with `max_context`. Falls back to raw
+/// `.safetensors` byte sum for non-DFlash2 drafters (e.g. `dfly/`).
+pub(crate) fn estimate_local_drafter_bytes(drafter_dir: &Path, max_context: usize) -> u64 {
+    if let Ok(drafter) = dflash2::Drafter::open(drafter_dir) {
+        if let Ok(bytes) = drafter.planned_resident_bytes_with_max_context(max_context) {
+            return bytes as u64;
+        }
+    }
+    local_safetensors_bytes(drafter_dir)
+}
+
+/// Estimate BF16 Pixtral vision encoder + projector weight bytes from `vision_config`
+/// when remote safetensors headers omit vision tensors (`~3.11 GiB` for 30L Pixtral).
+fn estimate_pixtral_vision_bf16_bytes(cfg: &mistral_large5::MistralLarge5Config) -> u64 {
+    let Some(vc) = &cfg.vision_config else {
+        return 0;
+    };
+    let vh = vc.hidden_size as u64;
+    let vi = vc.intermediate_size as u64;
+    let th = cfg.text_config.hidden_size as u64;
+    let p = vc.patch_size as u64;
+    let patch_conv = vh.saturating_mul(3).saturating_mul(p).saturating_mul(p);
+    let per_layer = 4u64
+        .saturating_mul(vh)
+        .saturating_mul(vh)
+        .saturating_add(3u64.saturating_mul(vh).saturating_mul(vi))
+        .saturating_add(2u64.saturating_mul(vh));
+    let merged_in = vc.merged_hidden_size() as u64;
+    let projector = vh
+        .saturating_mul(merged_in)
+        .saturating_add(th.saturating_mul(vh))
+        .saturating_add(th.saturating_mul(th))
+        .saturating_add(vh);
+    let total_params = patch_conv
+        .saturating_add(vh)
+        .saturating_add((vc.num_hidden_layers as u64).saturating_mul(per_layer))
+        .saturating_add(projector);
+    total_params.saturating_mul(2)
 }
 
 /// Parsed tensor entry extracted from remote safetensors JSON headers.
@@ -4940,6 +5513,8 @@ pub(crate) mod tests {
             kv_heads: 2,
             head_dim: 256,
             fixed_kv_bytes_per_token: None,
+            extra_kv_bytes_per_token: 0,
+            lazy_vision_weight_bytes: 0,
             gdn_layers: 30,
             gdn_conv_bytes_per_layer: 0,
             gdn_state_bytes_per_layer_bf16: 13 * MIB,
@@ -4955,6 +5530,9 @@ pub(crate) mod tests {
             moe_shared_staging_bytes: 0,
             bundled_speculator_bytes: 750 * MIB,
             bundled_speculator_label: Some("speculator/".to_string()),
+            bundled_speculator_is_native_mtp: false,
+            native_mtp_fallback_bytes: 0,
+            native_mtp_fallback_label: None,
             total_download_bytes: (resident_gib + 11) * GIB + 750 * MIB,
             asr_per_chunk_workspace_bytes: 0,
             asr_per_stream_decoder_bytes: 0,
@@ -4973,6 +5551,8 @@ pub(crate) mod tests {
             kv_heads: 4,
             head_dim: 256,
             fixed_kv_bytes_per_token: None,
+            extra_kv_bytes_per_token: 0,
+            lazy_vision_weight_bytes: 0,
             gdn_layers: 48,
             gdn_conv_bytes_per_layer: 0,
             gdn_state_bytes_per_layer_bf16: 16 * MIB,
@@ -4988,6 +5568,9 @@ pub(crate) mod tests {
             moe_shared_staging_bytes: 0,
             bundled_speculator_bytes: 0,
             bundled_speculator_label: None,
+            bundled_speculator_is_native_mtp: false,
+            native_mtp_fallback_bytes: 0,
+            native_mtp_fallback_label: None,
             total_download_bytes: 15 * GIB,
             asr_per_chunk_workspace_bytes: 0,
             asr_per_stream_decoder_bytes: 0,
@@ -6249,6 +6832,8 @@ pub(crate) mod tests {
             } else {
                 None
             },
+            extra_kv_bytes_per_token: 0,
+            lazy_vision_weight_bytes: 0,
             gdn_layers,
             gdn_conv_bytes_per_layer: 0,
             gdn_state_bytes_per_layer_bf16: gdn_state_per_layer,
@@ -6277,6 +6862,9 @@ pub(crate) mod tests {
             },
             bundled_speculator_label: (bundled_speculator_bytes > 0 && kind != ModelKind::Decision)
                 .then(|| "speculator/".to_string()),
+            bundled_speculator_is_native_mtp: false,
+            native_mtp_fallback_bytes: 0,
+            native_mtp_fallback_label: None,
             total_download_bytes: non_expert_with_head
                 .saturating_add(routed)
                 .saturating_add(disk_backed_weight_bytes)
@@ -8305,6 +8893,10 @@ pub(crate) mod tests {
             1,
             262_144,
             false,
+            SpeculativeBudgetMode {
+                disabled: false,
+                native_mtp_active: false,
+            },
             PlannerMode::Serve,
             131_072,
         );
@@ -8863,6 +9455,8 @@ pub(crate) mod tests {
             kv_heads: 1,
             head_dim: 512,
             fixed_kv_bytes_per_token: Some(4_608),
+            extra_kv_bytes_per_token: 0,
+            lazy_vision_weight_bytes: 0,
             gdn_layers: 1,
             gdn_conv_bytes_per_layer: 0,
             gdn_state_bytes_per_layer_bf16: 64 * 1024 * 1024,
@@ -8878,6 +9472,9 @@ pub(crate) mod tests {
             moe_shared_staging_bytes: 0,
             bundled_speculator_bytes: 0,
             bundled_speculator_label: None,
+            bundled_speculator_is_native_mtp: false,
+            native_mtp_fallback_bytes: 0,
+            native_mtp_fallback_label: None,
             total_download_bytes: non_expert_bytes + routed_expert_bytes + 110_600_000_000,
             asr_per_chunk_workspace_bytes: 0,
             asr_per_stream_decoder_bytes: 0,
@@ -8931,5 +9528,686 @@ pub(crate) mod tests {
             "192 GiB M2 Ultra must fit DeepSeek-V4.1-Flash without warning: {:?}",
             plan_192.warning
         );
+    }
+
+    #[test]
+    fn mistral_large5_planner_geometry_lazy_vision_and_dflash2_layer4_pricing() {
+        // 1. Canonical 40-layer Mistral 5 Nano (95B/A7B) remote metadata with 28 MoE layers,
+        //    8 MQA+DSA layers, 32 GDP layers, 30L Pixtral vision, and native MTP.
+        let mut layer_types = Vec::with_capacity(40);
+        let mut ffn_types = Vec::with_capacity(40);
+        for l in 0..40usize {
+            let is_full = matches!(l, 4 | 9 | 14 | 19 | 24 | 29 | 34 | 39);
+            layer_types.push(if is_full {
+                "full_attention"
+            } else {
+                "linear_attention"
+            });
+            ffn_types.push(if l < 4 {
+                "dense"
+            } else if l < 12 {
+                "none"
+            } else {
+                "moe"
+            });
+        }
+        assert_eq!(
+            layer_types
+                .iter()
+                .filter(|&&t| t == "full_attention")
+                .count(),
+            8
+        );
+        assert_eq!(ffn_types.iter().filter(|&&t| t == "moe").count(), 28);
+
+        let cfg_val = json!({
+            "architectures": ["MistralLarge5ForConditionalGeneration"],
+            "model_type": "mistral_large5",
+            "quantization": { "bits": 4, "group_size": 64, "mode": "affine" },
+            "text_config": {
+                "model_type": "mistral_large5",
+                "vocab_size": 262_144,
+                "hidden_size": 3072,
+                "num_hidden_layers": 40,
+                "layer_types": layer_types,
+                "ffn_layer_types": ffn_types,
+                "num_residual_streams": 3,
+                "linear_num_key_heads": 24,
+                "linear_num_value_heads": 24,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 64,
+                "linear_num_householder": 3,
+                "linear_conv_kernel_dim": 4,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 1,
+                "head_dim": 256,
+                "v_head_dim": 256,
+                "index_topk": 2048,
+                "index_n_heads": 4,
+                "index_head_dim": 128,
+                "n_routed_experts": 512,
+                "num_experts_per_tok": 10,
+                "n_shared_experts": 1,
+                "moe_latent_size": 768,
+                "moe_intermediate_size": 4096,
+                "intermediate_size": 12288,
+                "max_position_embeddings": 1_048_576,
+                "tie_word_embeddings": false,
+                "mtp_config": {
+                    "num_nextn_predict_layers": 1,
+                    "depth": 3,
+                    "shortcut_moe": true,
+                    "index_topk": 2048
+                }
+            },
+            "vision_config": {
+                "model_type": "pixtral",
+                "hidden_size": 2048,
+                "intermediate_size": 6144,
+                "num_hidden_layers": 30,
+                "num_attention_heads": 16,
+                "head_dim": 128,
+                "patch_size": 14,
+                "max_image_size": 1540,
+                "spatial_merge_size": 2,
+                "rope_theta": 10000.0
+            }
+        });
+        let cfg_str = cfg_val.to_string();
+        let parsed_ml5 =
+            mistral_large5::MistralLarge5Config::from_json_str(&cfg_str, Path::new("config.json"))
+                .expect("parse canonical mistral_large5 config");
+        let tc = &parsed_ml5.text_config;
+
+        let remote_meta = RemoteModelMetadata {
+            spec: hub::parse_hf_repo_spec(
+                "gpustack/NemoChonk-Nano-95B-A7B-Preview-MLX-4bit-dynamic",
+            )
+            .unwrap(),
+            config_json: cfg_str,
+            index_json: None,
+            files: vec![RemoteRepoFile {
+                path: "model.safetensors".to_string(),
+                size_bytes: 54 * GIB,
+            }],
+            safetensors_headers: HashMap::new(),
+        };
+        let profile = ModelProfile::from_remote_metadata(&remote_meta)
+            .expect("build remote mistral_large5 profile");
+
+        assert_eq!(profile.architecture, ModelArchitecture::MistralLarge5);
+        assert!(profile.architecture.supports_expert_streaming());
+        assert!(profile.architecture.supports_int8_kv());
+        assert_eq!(profile.moe_layer_specs.len(), 28);
+        assert_eq!(profile.moe_layer_specs[0].num_experts, 512);
+        assert_eq!(profile.moe_layer_specs[0].top_k, 10);
+        assert_eq!(
+            profile.moe_layer_specs[0].bytes_per_expert,
+            tc.mxfp4_bytes_per_expert()
+        );
+        assert_eq!(profile.moe_shared_staging_bytes, 0);
+
+        // Exact 8 MQA + DSA per-token KV bytes (Bf16 and Int8) and 32 GDP state bytes.
+        assert_eq!(
+            profile.kv_bytes_per_token(KvFormat::Bf16),
+            8 * 2 * 256 * 2 + tc.dsa_indexer_bytes_per_token() as u64
+        );
+        assert_eq!(
+            profile.kv_bytes_per_token(KvFormat::Int8),
+            8 * 2 * 256 + 8 * 8 + tc.dsa_indexer_bytes_per_token() as u64
+        );
+        assert_eq!(
+            (profile.gdn_layers as u64) * profile.gdn_state_bytes_per_layer_bf16,
+            tc.total_gdp_state_bytes() as u64
+        );
+
+        // Lazy Pixtral vision (~3.11 GiB) is excluded from text-only resident_weight_bytes
+        // and transparently displayed in report + JSON.
+        assert!(
+            profile.lazy_vision_weight_bytes > 3 * GIB
+                && profile.lazy_vision_weight_bytes < 4 * GIB,
+            "expected ~3.11 GiB lazy Pixtral vision reserve, got {}",
+            profile.lazy_vision_weight_bytes
+        );
+        let non_exp = profile.non_expert_weight_bytes.expect("non-expert bytes");
+        let routed = profile.routed_expert_weight_bytes.expect("routed bytes");
+        assert_eq!(profile.resident_weight_bytes, non_exp + routed);
+        assert!(profile.bundled_speculator_bytes > 0);
+        assert!(profile
+            .bundled_speculator_label
+            .as_deref()
+            .is_some_and(|l| l.contains("native mtp")));
+
+        let host = mock_host(64, true);
+        let plan_with_spec = plan_runtime(&host, &profile, &PlannerConstraints::default());
+        assert!(plan_with_spec.expert_streaming_expected);
+        assert!(plan_with_spec.drafter_weight_bytes > 0);
+        let report_txt = format_plan_report(&plan_with_spec, "--model-hf test/ml5");
+        assert!(report_txt.contains("lazy vision"), "{report_txt}");
+        let report_json: Value = serde_json::from_str(&format_plan_json(&plan_with_spec)).unwrap();
+        assert_eq!(
+            report_json["model"]["lazy_vision_weight_bytes"].as_u64(),
+            Some(profile.lazy_vision_weight_bytes)
+        );
+
+        let plan_no_spec = plan_runtime(
+            &host,
+            &profile,
+            &PlannerConstraints {
+                speculative_disabled: true,
+                ..PlannerConstraints::default()
+            },
+        );
+        assert_eq!(plan_no_spec.drafter_weight_bytes, 0);
+
+        // 2. Verify DFlash2 Layer 4 full_attention active-context pricing grows with max_context.
+        let dflash_dir = std::env::temp_dir().join(format!(
+            "genie-planner-ml5-dflash2-l4-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dflash_dir);
+        std::fs::create_dir_all(&dflash_dir).unwrap();
+        let h = 128usize;
+        let inter = 256usize;
+        let q_heads = 4usize;
+        let kv_heads = 2usize;
+        let head_dim = 128usize;
+        let conv_k = 4usize;
+        let conv_g = 16usize;
+        let conv_proj_out = 2 * conv_k * (h / conv_g);
+        let sel_rank = 64usize;
+        let vocab = 64usize;
+        let dflash_cfg = json!({
+            "architectures": ["DFlash2DraftModel"],
+            "model_type": "qwen3",
+            "torch_dtype": "bfloat16",
+            "dtype": "bfloat16",
+            "hidden_size": h,
+            "intermediate_size": inter,
+            "num_hidden_layers": 2,
+            "num_target_layers": 4,
+            "vocab_size": vocab,
+            "draft_vocab_size": vocab,
+            "num_attention_heads": q_heads,
+            "num_key_value_heads": kv_heads,
+            "head_dim": head_dim,
+            "sliding_window": 4096,
+            "layer_types": ["sliding_attention", "full_attention"],
+            "no_rope_layers": [1],
+            "is_causal": true,
+            "has_embed_tokens": false,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 500000.0,
+            "dflash_config": {
+                "block_size": 16,
+                "target_layer_ids": [0, 3],
+                "num_target_layers": 4,
+                "mask_token_id": 63,
+                "tap_mode": "block_readout",
+                "attention_mode": "gqa",
+                "conv_kernel_size": conv_k,
+                "conv_group_size": conv_g,
+                "selector_rank": sel_rank,
+                "selector_top_k": 8,
+                "output_multiplier": 1.0,
+                "attention_sink_bias": false
+            }
+        });
+        std::fs::write(dflash_dir.join("config.json"), dflash_cfg.to_string()).unwrap();
+        let mut st_tensors: Vec<(String, &str, Vec<usize>, Vec<u8>)> = Vec::new();
+        let mut push_zero = |name: String, shape: Vec<usize>| {
+            let n: usize = shape.iter().product();
+            st_tensors.push((name, "BF16", shape, vec![0u8; n * 2]));
+        };
+        push_zero("fc.weight".into(), vec![h, 2 * h]);
+        push_zero("hidden_norm.weight".into(), vec![h]);
+        push_zero("norm.weight".into(), vec![h]);
+        push_zero(
+            "candidate_selector.hidden_projection.weight".into(),
+            vec![sel_rank, h],
+        );
+        push_zero(
+            "candidate_selector.predecessor_codebook".into(),
+            vec![vocab, sel_rank],
+        );
+        push_zero(
+            "candidate_selector.successor_codebook".into(),
+            vec![vocab, sel_rank],
+        );
+        for l in 0..2 {
+            let p = format!("layers.{l}");
+            push_zero(format!("{p}.input_layernorm.weight"), vec![h]);
+            push_zero(format!("{p}.post_attention_layernorm.weight"), vec![h]);
+            for cname in ["attention_conv", "mlp_conv"] {
+                push_zero(format!("{p}.{cname}.base_kernel"), vec![2, conv_k, h]);
+                push_zero(
+                    format!("{p}.{cname}.kernel_projection.weight"),
+                    vec![conv_proj_out, h],
+                );
+            }
+            push_zero(
+                format!("{p}.self_attn.q_proj.weight"),
+                vec![q_heads * head_dim, h],
+            );
+            push_zero(
+                format!("{p}.self_attn.k_proj.weight"),
+                vec![kv_heads * head_dim, h],
+            );
+            push_zero(
+                format!("{p}.self_attn.v_proj.weight"),
+                vec![kv_heads * head_dim, h],
+            );
+            push_zero(
+                format!("{p}.self_attn.o_proj.weight"),
+                vec![h, q_heads * head_dim],
+            );
+            push_zero(format!("{p}.self_attn.q_norm.weight"), vec![head_dim]);
+            push_zero(format!("{p}.self_attn.k_norm.weight"), vec![head_dim]);
+            push_zero(format!("{p}.mlp.gate_proj.weight"), vec![inter, h]);
+            push_zero(format!("{p}.mlp.up_proj.weight"), vec![inter, h]);
+            push_zero(format!("{p}.mlp.down_proj.weight"), vec![h, inter]);
+        }
+        let mut hdr = serde_json::Map::new();
+        let mut off = 0usize;
+        let mut payload = Vec::new();
+        for (name, dt, shape, bytes) in &st_tensors {
+            let start = off;
+            off += bytes.len();
+            hdr.insert(
+                name.clone(),
+                json!({ "dtype": dt, "shape": shape, "data_offsets": [start, off] }),
+            );
+            payload.extend_from_slice(bytes);
+        }
+        let mut hb = serde_json::to_vec(&Value::Object(hdr)).unwrap();
+        while !(8 + hb.len()).is_multiple_of(16) {
+            hb.push(b' ');
+        }
+        let mut file_out = Vec::with_capacity(8 + hb.len() + payload.len());
+        file_out.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+        file_out.extend_from_slice(&hb);
+        file_out.extend_from_slice(&payload);
+        std::fs::write(dflash_dir.join("model.safetensors"), file_out).unwrap();
+
+        let bytes_4k = estimate_local_drafter_bytes(&dflash_dir, 4096);
+        let bytes_32k = estimate_local_drafter_bytes(&dflash_dir, 32_768);
+        assert!(
+            bytes_32k > bytes_4k,
+            "full_attention layer KV must grow active drafter pricing at 32K ({bytes_32k}) > 4K ({bytes_4k})"
+        );
+        // Exact delta: 1 full_attention layer * 2 (K+V) * (32768 - 4096) rows * kv_dim(256) * 2 B.
+        let expected_delta = 2u64 * (32_768 - 4096) * (kv_heads * head_dim) as u64 * 2;
+        assert_eq!(bytes_32k - bytes_4k, expected_delta);
+
+        // Verify local bundled `speculator/` DFlash2:
+        // 1. `total_download_bytes` uses pure disk `.safetensors` bytes (NOT runtime KV+scratch RAM).
+        // 2. `plan_runtime` re-prices bundled DFlash2 Layer-4 KV against explicit `--context`.
+        let local_ml5_dir =
+            std::env::temp_dir().join(format!("genie-planner-ml5-bundled-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&local_ml5_dir);
+        let bundled_spec = local_ml5_dir.join("speculator");
+        std::fs::create_dir_all(&bundled_spec).unwrap();
+        std::fs::write(local_ml5_dir.join("config.json"), cfg_val.to_string()).unwrap();
+        // Minimal valid safetensors file for the target trunk + copy DFlash2 into `speculator/`.
+        let empty_hdr = b"{}      ";
+        let mut empty_st = Vec::with_capacity(8 + empty_hdr.len());
+        empty_st.extend_from_slice(&(empty_hdr.len() as u64).to_le_bytes());
+        empty_st.extend_from_slice(empty_hdr);
+        std::fs::write(local_ml5_dir.join("model.safetensors"), &empty_st).unwrap();
+        std::fs::copy(
+            dflash_dir.join("config.json"),
+            bundled_spec.join("config.json"),
+        )
+        .unwrap();
+        std::fs::copy(
+            dflash_dir.join("model.safetensors"),
+            bundled_spec.join("model.safetensors"),
+        )
+        .unwrap();
+
+        let local_profile =
+            ModelProfile::from_local_dir(&local_ml5_dir).expect("inspect local ml5");
+        let expected_disk = (empty_st.len() as u64)
+            + std::fs::metadata(bundled_spec.join("model.safetensors"))
+                .unwrap()
+                .len();
+        assert_eq!(
+            local_profile.total_download_bytes, expected_disk,
+            "total_download_bytes must equal disk safetensors bytes, not runtime KV+scratch"
+        );
+        let host_128 = HostProfile {
+            chip_name: "Apple M5 Max".to_string(),
+            gpu_family_label: "apple10".to_string(),
+            total_uma_bytes: 128 * GIB,
+            working_set_bytes: 96 * GIB,
+            supports_tensor_ops: true,
+        };
+        let make_c = |ctx: usize| PlannerConstraints {
+            context: Some(ctx),
+            kv_format: Some(KvFormat::Bf16),
+            activation_format: None,
+            cached_state_format: None,
+            concurrency: Some(1),
+            prefix_cache_enabled: false,
+            speculative_disabled: false,
+            external_drafter_bytes: 0,
+            lookup_window_tokens: 0,
+            expert_residency: ExpertResidencyPolicy::ForceResident,
+            mode: PlannerMode::Generate,
+            hotset_profile: None,
+            hotset_knee_bandwidths: None,
+            live_genie_ceiling_bytes: None,
+        };
+        let plan_4k = plan_runtime(&host_128, &local_profile, &make_c(4096));
+        let plan_32k = plan_runtime(&host_128, &local_profile, &make_c(32_768));
+        assert_eq!(
+            plan_32k.drafter_weight_bytes - plan_4k.drafter_weight_bytes,
+            expected_delta,
+            "plan_runtime must re-price bundled DFlash2 Layer-4 KV against requested --context"
+        );
+
+        let _ = std::fs::remove_dir_all(&local_ml5_dir);
+        let _ = std::fs::remove_dir_all(&dflash_dir);
+    }
+
+    #[test]
+    fn mistral_large5_q3_g64_planner_prices_routed_experts_at_q3_bytes() {
+        let mut layer_types = Vec::with_capacity(40);
+        let mut ffn_types = Vec::with_capacity(40);
+        for l in 0..40usize {
+            let is_full = matches!(l, 3 | 7 | 12 | 17 | 22 | 27 | 32 | 36);
+            layer_types.push(if is_full {
+                "full_attention"
+            } else {
+                "linear_attention"
+            });
+            ffn_types.push(if matches!(l, 0 | 1 | 38 | 39) {
+                "dense"
+            } else if matches!(l, 2 | 6 | 11 | 16 | 21 | 26 | 31 | 35) {
+                "none"
+            } else {
+                "moe"
+            });
+        }
+        assert_eq!(ffn_types.iter().filter(|&&t| t == "moe").count(), 28);
+
+        let cfg_val = json!({
+            "architectures": ["MistralLarge5ForConditionalGeneration"],
+            "model_type": "mistral_large5",
+            "quantization": {
+                "bits": 3,
+                "group_size": 64,
+                "mode": "affine",
+                "language_model.model.layers.0.mlp.w1": { "bits": 8, "group_size": 64, "mode": "affine" },
+                "language_model.mtp.layers.0.mlp.switch_mlp.w1": { "bits": 4, "group_size": 32, "mode": "mxfp4" },
+                "language_model.mtp.layers.0.mlp.switch_mlp.w2": { "bits": 4, "group_size": 32, "mode": "mxfp4" }
+            },
+            "text_config": {
+                "model_type": "mistral_large5",
+                "vocab_size": 262_144,
+                "hidden_size": 3072,
+                "num_hidden_layers": 40,
+                "layer_types": layer_types,
+                "ffn_layer_types": ffn_types,
+                "num_residual_streams": 3,
+                "linear_num_key_heads": 24,
+                "linear_num_value_heads": 24,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 64,
+                "linear_num_householder": 3,
+                "linear_conv_kernel_dim": 4,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 1,
+                "head_dim": 256,
+                "v_head_dim": 256,
+                "index_topk": 2048,
+                "index_n_heads": 4,
+                "index_head_dim": 128,
+                "n_routed_experts": 512,
+                "num_experts_per_tok": 10,
+                "n_shared_experts": 1,
+                "moe_latent_size": 768,
+                "moe_intermediate_size": 4096,
+                "intermediate_size": 12288,
+                "max_position_embeddings": 1_048_576,
+                "tie_word_embeddings": false,
+                "mtp_config": {
+                    "num_nextn_predict_layers": 1,
+                    "depth": 3,
+                    "shortcut_moe": true,
+                    "index_topk": 2048
+                }
+            },
+            "vision_config": {
+                "model_type": "pixtral",
+                "hidden_size": 2048,
+                "intermediate_size": 6144,
+                "num_hidden_layers": 30,
+                "num_attention_heads": 16,
+                "head_dim": 128,
+                "patch_size": 14,
+                "image_size": 1540,
+                "spatial_merge_size": 2,
+                "rope_theta": 10000.0
+            }
+        });
+        let cfg_str = cfg_val.to_string();
+        let parsed =
+            mistral_large5::MistralLarge5Config::from_json_str(&cfg_str, Path::new("config.json"))
+                .expect("parse oQ3e-mtp config");
+        let tc = &parsed.text_config;
+
+        let remote_meta = RemoteModelMetadata {
+            spec: hub::parse_hf_repo_spec("mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ3e-mtp")
+                .unwrap(),
+            config_json: cfg_str,
+            index_json: None,
+            files: vec![RemoteRepoFile {
+                path: "model.safetensors".to_string(),
+                size_bytes: 49 * GIB,
+            }],
+            safetensors_headers: HashMap::new(),
+        };
+        let profile = ModelProfile::from_remote_metadata(&remote_meta)
+            .expect("build oQ3e-mtp remote profile");
+
+        assert_eq!(profile.quant_label, "Q3G64-dynamic");
+        assert_eq!(profile.moe_layer_specs.len(), 28);
+        assert_eq!(
+            profile.moe_layer_specs[0].bytes_per_expert,
+            tc.q3_g64_bytes_per_expert()
+        );
+        assert_eq!(profile.moe_layer_specs[0].bytes_per_expert, 2_752_512);
+        assert_ne!(
+            profile.moe_layer_specs[0].bytes_per_expert,
+            tc.mxfp4_bytes_per_expert()
+        );
+        assert_eq!(
+            profile.routed_expert_weight_bytes,
+            Some(39_460_012_032) // 28 * 512 * 2_752_512 = 36.75 GiB
+        );
+        assert_eq!(
+            profile.bundled_speculator_bytes,
+            (tc.n_routed_experts as u64) * (tc.mxfp4_bytes_per_expert() as u64)
+        );
+    }
+
+    #[test]
+    fn mistral_large5_dual_speculator_selects_mtp_on_streamed_and_dflash2_on_full_resident() {
+        let mut layer_types = Vec::with_capacity(40);
+        let mut ffn_types = Vec::with_capacity(40);
+        for i in 0..40 {
+            if i % 5 == 4 {
+                layer_types.push("full_attention");
+            } else {
+                layer_types.push("linear_attention");
+            }
+            if !(4..32).contains(&i) {
+                ffn_types.push("dense");
+            } else {
+                ffn_types.push("moe");
+            }
+        }
+        let cfg = json!({
+            "architectures": ["MistralLarge5ForConditionalGeneration"],
+            "model_type": "mistral_large5",
+            "quantization": { "group_size": 64, "bits": 4, "mode": "affine" },
+            "text_config": {
+                "model_type": "mistral_large5",
+                "vocab_size": 262_144,
+                "hidden_size": 3072,
+                "num_hidden_layers": 40,
+                "layer_types": layer_types,
+                "ffn_layer_types": ffn_types,
+                "num_residual_streams": 3,
+                "linear_num_key_heads": 24,
+                "linear_num_value_heads": 24,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 64,
+                "linear_num_householder": 3,
+                "linear_conv_kernel_dim": 4,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 1,
+                "head_dim": 256,
+                "v_head_dim": 256,
+                "index_topk": 2048,
+                "index_n_heads": 4,
+                "index_head_dim": 128,
+                "n_routed_experts": 512,
+                "num_experts_per_tok": 10,
+                "n_shared_experts": 1,
+                "moe_latent_size": 768,
+                "moe_intermediate_size": 4096,
+                "intermediate_size": 12288,
+                "max_position_embeddings": 1_048_576,
+                "tie_word_embeddings": false,
+                "mtp_config": {
+                    "num_nextn_predict_layers": 1,
+                    "depth": 3,
+                    "shortcut_moe": true,
+                    "index_topk": 2048
+                }
+            },
+            "vision_config": {
+                "model_type": "pixtral",
+                "hidden_size": 2048,
+                "intermediate_size": 6144,
+                "num_hidden_layers": 30,
+                "num_attention_heads": 16,
+                "head_dim": 128,
+                "patch_size": 14,
+                "image_size": 1540,
+                "spatial_merge_size": 2,
+                "rope_theta": 10000.0
+            }
+        });
+        let dflash2_bytes = 2700 * MIB;
+        let remote_meta = RemoteModelMetadata {
+            spec: hub::parse_hf_repo_spec("gpustack/NemoChonk-Nano-95B-MLX-4bit-dynamic").unwrap(),
+            config_json: cfg.to_string(),
+            index_json: None,
+            files: vec![
+                RemoteRepoFile {
+                    path: "model.safetensors".to_string(),
+                    size_bytes: 53 * GIB,
+                },
+                RemoteRepoFile {
+                    path: "speculator/config.json".to_string(),
+                    size_bytes: 1024,
+                },
+                RemoteRepoFile {
+                    path: "speculator/model.safetensors".to_string(),
+                    size_bytes: dflash2_bytes,
+                },
+            ],
+            safetensors_headers: HashMap::new(),
+        };
+        let profile =
+            ModelProfile::from_remote_metadata(&remote_meta).expect("dual mistral_large5 profile");
+
+        assert_eq!(profile.bundled_speculator_bytes, dflash2_bytes);
+        assert_eq!(
+            profile.bundled_speculator_label.as_deref(),
+            Some("speculator/")
+        );
+        assert!(profile.native_mtp_fallback_bytes > 0);
+        assert_eq!(
+            profile.native_mtp_fallback_label.as_deref(),
+            Some("native mtp (depth=3)")
+        );
+        assert_eq!(profile.total_download_bytes, 53 * GIB + dflash2_bytes);
+
+        // 1. 64 GiB streamed host: auto-falls back to built-in native MTP.
+        let host_64 = mock_host(64, true);
+        let plan_64 = plan_runtime(&host_64, &profile, &PlannerConstraints::default());
+        assert_eq!(
+            plan_64.active_speculator_label.as_deref(),
+            Some("native mtp (depth=3)")
+        );
+        assert_eq!(
+            plan_64.drafter_weight_bytes,
+            profile.native_mtp_fallback_bytes
+        );
+        let report_64 = format_plan_report(&plan_64, "--model-hf test/ml5-dual");
+        assert!(report_64.contains("native mtp (depth=3)"), "{report_64}");
+
+        // 2. 192 GiB FullResident host: auto-selects bundled speculator/ (DFlash2).
+        let host_192 = mock_host(192, true);
+        let plan_192 = plan_runtime(&host_192, &profile, &PlannerConstraints::default());
+        assert_eq!(
+            plan_192.active_speculator_label.as_deref(),
+            Some("speculator/")
+        );
+        assert_eq!(plan_192.drafter_weight_bytes, dflash2_bytes);
+        let report_192 = format_plan_report(&plan_192, "--model-hf test/ml5-dual");
+        assert!(report_192.contains("speculator/"), "{report_192}");
+
+        // 3. Volatile live vm_stat ceiling MUST NOT flip speculator selection on a 192 GiB host.
+        let plan_192_noisy = plan_runtime(
+            &host_192,
+            &profile,
+            &PlannerConstraints {
+                live_genie_ceiling_bytes: Some(30 * GIB),
+                ..PlannerConstraints::default()
+            },
+        );
+        assert_eq!(
+            plan_192_noisy.active_speculator_label.as_deref(),
+            Some("speculator/")
+        );
+        assert_eq!(plan_192_noisy.drafter_weight_bytes, dflash2_bytes);
+
+        // 4. Explicit ExpertResidencyPolicy::CappedBytes forces streaming -> native MTP even on 192 GiB.
+        let plan_192_capped = plan_runtime(
+            &host_192,
+            &profile,
+            &PlannerConstraints {
+                expert_residency: ExpertResidencyPolicy::CappedBytes((24 * GIB) as usize),
+                ..PlannerConstraints::default()
+            },
+        );
+        assert_eq!(
+            plan_192_capped.active_speculator_label.as_deref(),
+            Some("native mtp (depth=3)")
+        );
+        assert_eq!(
+            plan_192_capped.drafter_weight_bytes,
+            profile.native_mtp_fallback_bytes
+        );
+
+        // 5. Explicit --speculative override always uses external DFlash2 even on 64 GiB.
+        let plan_64_explicit = plan_runtime(
+            &host_64,
+            &profile,
+            &PlannerConstraints {
+                external_drafter_bytes: 2 * GIB,
+                ..PlannerConstraints::default()
+            },
+        );
+        assert_eq!(
+            plan_64_explicit.active_speculator_label.as_deref(),
+            Some("speculator")
+        );
+        assert_eq!(plan_64_explicit.drafter_weight_bytes, 2 * GIB);
     }
 }

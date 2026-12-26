@@ -716,6 +716,9 @@ fn validate_moe_tensor_weights(
             check_buf_bytes(weight, bytes, label)?;
             Ok(())
         }
+        MoeExpertWeights::Mxfp4 { .. } => Err(GpuError::Encode(format!(
+            "{label} MXFP4 single-matrix tensor MoE GEMM requires encode_moe_mxfp4_single_bucketed_tensor"
+        ))),
         MoeExpertWeights::F32 { .. } => Err(GpuError::Encode(format!(
             "{label} Metal 4 tensor MoE GEMM supports Q4/Q5/Q6/Q8/BF16, not F32"
         ))),
@@ -956,7 +959,17 @@ pub fn encode_moe_bucketed_gemm_tensor(
                 )?;
             }
         }
-        MoeExpertWeights::F32 { .. } => unreachable!(),
+        MoeExpertWeights::F32 { .. } => {
+            return Err(GpuError::Encode(
+                "tensor MoE GEMM does not support F32 weights".into(),
+            ));
+        }
+        MoeExpertWeights::Mxfp4 { .. } => {
+            return Err(GpuError::Encode(
+                "MXFP4 single-matrix tensor MoE GEMM requires encode_moe_mxfp4_single_bucketed_tensor"
+                    .into(),
+            ));
+        }
     }
 
     // 4. Bucketed Metal 4 weighted `w2` indirect dispatches (`m128` + `offsets 36, 48, 60`):
@@ -1045,7 +1058,17 @@ pub fn encode_moe_bucketed_gemm_tensor(
                 )?;
             }
         }
-        MoeExpertWeights::F32 { .. } => unreachable!(),
+        MoeExpertWeights::F32 { .. } => {
+            return Err(GpuError::Encode(
+                "tensor MoE GEMM does not support F32 weights".into(),
+            ));
+        }
+        MoeExpertWeights::Mxfp4 { .. } => {
+            return Err(GpuError::Encode(
+                "MXFP4 single-matrix tensor MoE GEMM requires encode_moe_mxfp4_single_bucketed_tensor"
+                    .into(),
+            ));
+        }
     }
 
     // 5. Zero-atomic deterministic top-k combine:

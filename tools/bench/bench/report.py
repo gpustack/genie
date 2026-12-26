@@ -636,6 +636,26 @@ def _render_asr_perf_table(results: list[dict]) -> list[str]:
     return lines
 
 
+def _has_eval_ppl_metrics(results: list[dict]) -> bool:
+    return any("eval_ppl" in (row.get("metrics") or {}) for row in results)
+
+
+def _render_eval_ppl_table(results: list[dict]) -> list[str]:
+    lines = [
+        "| Engine | Mode | Perplexity | Tokens | Mean NLL |",
+        "| --- | --- | ---: | ---: | ---: |",
+    ]
+    for row in results:
+        m = row.get("metrics") or {}
+        if "eval_ppl" not in m:
+            continue
+        lines.append(
+            f"| {_row_label(row)} | {_row_mode(row)} | {m['eval_ppl']:.4f} "
+            f"| {m.get('eval_ppl_tokens', '—')} | {_fmt_float4(m.get('eval_ppl_mean_nll'))} |"
+        )
+    return lines
+
+
 def _has_generative_metrics(results: list[dict]) -> bool:
     return any(
         any(
@@ -1704,6 +1724,14 @@ def render_markdown(
                 "",
             ])
             lines.extend(_render_eval_paired_table(paired))
+
+    if _has_eval_ppl_metrics(results):
+        lines.extend([
+            "",
+            "## Perplexity Evaluation (`genie eval-ppl`)",
+            "",
+        ])
+        lines.extend(_render_eval_ppl_table(results))
 
     if _has_typed_decisions_metrics(results):
         lines.extend(["", "## Typed Decisions Evaluation", ""])

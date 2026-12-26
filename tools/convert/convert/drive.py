@@ -70,8 +70,15 @@ from .manifest import (
     resolve_precision_plan,
     validate_against_keys,
 )
-from .models import resolve_model_adapter, text_config_of
+from .models import Mxfp4PassthroughSpec, resolve_model_adapter, text_config_of
 from .models.minicpm5 import StackedExpertSpec
+from .models.mistral_large5 import (
+    MXFP4_BITS,
+    MXFP4_GROUP_SIZE,
+    MXFP4_MODE,
+    apply_fp8_qscale_rounding_bf16,
+    permute_interleaved_to_neox_rows,
+)
 from .models.qwen3_5 import RUNTIME_FILES
 from .models.qwen4 import (
     VirtualTensorSpec,
@@ -108,6 +115,7 @@ from .source_formats import (
     ENCODED_SOURCE_FORMATS,
     SourceTensorSpec,
     canonical_weight_key,
+    decode_f16_to_bf16,
     decode_f32_to_bf16,
     decode_source_rows_to_bf16,
     decode_source_rows_to_f32,
@@ -133,7 +141,9 @@ from .upload import (
 )
 
 SOURCE_INDEX_NAME = "model.safetensors.index.json"
+CONSOLIDATED_INDEX_NAME = "consolidated.safetensors.index.json"
 SINGLE_SHARD_NAME = "model.safetensors"
+CONSOLIDATED_SHARD_NAME = "consolidated.safetensors"
 INDEX_NAME = "index.json"
 PROFILE_NAME = "profile.json"
 CONVERTER_NAME = "genie-convert"
@@ -356,6 +366,7 @@ def plan_shard(
     bf16_promoted_keys: set[str] | frozenset[str] | None = None,
     stacked_experts: dict[str, StackedExpertSpec] | None = None,
     virtual_tensors: dict[str, VirtualTensorSpec] | None = None,
+    mxfp4_passthrough: dict[str, Mxfp4PassthroughSpec] | None = None,
 ) -> tuple[tuple[ShardPlanEntry, ...], tuple[EmittedTensor, ...]]:
     """Derive the ordered emit plan and the emitted-tensor records."""
     quantized = set(classification.quantized)
@@ -369,12 +380,13 @@ def plan_shard(
     owned = set(shard_keys)
     stacked_keys = set(stacked_experts) if stacked_experts is not None else set()
     virtual_keys = set(virtual_tensors) if virtual_tensors is not None else set()
-    missing = sorted(owned - header_keys - stacked_keys - virtual_keys)
+    mxfp4_keys = set(mxfp4_passthrough) if mxfp4_passthrough is not None else set()
+    missing = sorted(owned - header_keys - stacked_keys - virtual_keys - mxfp4_keys)
     if missing:
         raise DriveError(
             f"key '{missing[0]}' is owned by this shard but absent from its header"
         )
-    if stacked_experts is None and virtual_tensors is None:
+    if stacked_experts is None and virtual_tensors is None and mxfp4_passthrough is None:
         extra = sorted(header_keys - owned)
         if extra:
             raise DriveError(
@@ -384,6 +396,31 @@ def plan_shard(
     plan: list[ShardPlanEntry] = []
     emitted: list[EmittedTensor] = []
     for key in sorted(shard_keys):
+        if mxfp4_passthrough is not None and key in mxfp4_passthrough:
+            if key in excluded:
+                continue
+            mp = mxfp4_passthrough[key]
+            w_spec = TensorSpec(
+                name=mp.weight_key,
+                dtype="U32",
+                shape=mp.shape_u32,
+                nbytes=mp.weight_nbytes,
+            )
+            s_spec = TensorSpec(
+                name=mp.scales_key,
+                dtype="U8",
+                shape=mp.scales_shape,
+                nbytes=mp.scales_nbytes,
+            )
+            plan.append(ShardPlanEntry(w_spec, key, "mxfp4_weight", bits=MXFP4_BITS))
+            emitted.append(
+                EmittedTensor(name=w_spec.name, nbytes=w_spec.nbytes, source_key=key)
+            )
+            plan.append(ShardPlanEntry(s_spec, key, "mxfp4_scales"))
+            emitted.append(
+                EmittedTensor(name=s_spec.name, nbytes=s_spec.nbytes, source_key=key)
+            )
+            continue
         if virtual_tensors is not None and key in virtual_tensors:
             vt = virtual_tensors[key]
             entry_dtype = vt.dtype
@@ -1186,6 +1223,99 @@ def _write_stacked_verbatim_module(
     return written
 
 
+def _apply_virtual_qscale_if_present(
+    vspec: VirtualTensorSpec,
+    global_row: int,
+    rows: int,
+    block: bytes,
+    in_features: int,
+) -> bytes:
+    """Apply per-segment `qscale_weight` FP8 rounding to `block` where present."""
+    if vspec.dtype != "BF16":
+        return block
+    if vspec.qscale_segments:
+        qsegs = vspec.qscale_segments
+    elif vspec.qscale_segment is not None:
+        qsegs = (vspec.qscale_segment,)
+    else:
+        return block
+    if not any(q is not None for q in qsegs):
+        return block
+
+    row_bytes = in_features * BF16_ITEM_BYTES
+    out = bytearray(block)
+    block_offset = 0
+    remaining = rows
+    cursor = global_row
+    seg_base = 0
+    for seg, qseg in zip(vspec.segments, qsegs):
+        seg_end = seg_base + seg.row_count
+        if cursor < seg_end and remaining > 0:
+            local_start = max(0, cursor - seg_base)
+            take = min(remaining, seg.row_count - local_start)
+            if qseg is not None:
+                qscale_bytes = read_payload_range(
+                    qseg.shard_path,
+                    qseg.header,
+                    qseg.entry,
+                    qseg.byte_offset + local_start * qseg.row_bytes,
+                    take * qseg.row_bytes,
+                )
+                slice_start = block_offset * row_bytes
+                slice_end = (block_offset + take) * row_bytes
+                out[slice_start:slice_end] = apply_fp8_qscale_rounding_bf16(
+                    out[slice_start:slice_end], qscale_bytes, (take, in_features)
+                )
+            block_offset += take
+            cursor += take
+            remaining -= take
+        seg_base = seg_end
+    return bytes(out)
+
+
+def _write_mxfp4_passthrough_module(
+    spec: Mxfp4PassthroughSpec,
+    layout: ShardLayout,
+    weight_entry,
+    scales_entry,
+    out,
+    *,
+    copy_bytes: int,
+) -> int:
+    """Stream native OCP MXFP4 nibbles and UE8M0 scales losslessly without dequantization."""
+    w_offset = layout.absolute_start(weight_entry)
+    s_offset = layout.absolute_start(scales_entry)
+
+    w_written = 0
+    for seg in spec.weight_segments:
+        for chunk in iter_payload_chunks(
+            seg.shard_path, seg.header, seg.entry, chunk_bytes=copy_bytes
+        ):
+            w_written += _place(out, w_offset + w_written, chunk)
+    if w_written != weight_entry.nbytes:
+        raise DriveError(
+            f"'{spec.weight_key}' wrote {w_written} MXFP4 nibble bytes against "
+            f"planned size {weight_entry.nbytes}"
+        )
+
+    s_written = 0
+    for seg in spec.scale_segments:
+        for chunk in iter_payload_chunks(
+            seg.shard_path, seg.header, seg.entry, chunk_bytes=copy_bytes
+        ):
+            if 0xFF in chunk:
+                raise DriveError(
+                    f"'{spec.scales_key}' contains forbidden MXFP4 UE8M0 NaN byte 0xFF"
+                )
+            s_written += _place(out, s_offset + s_written, chunk)
+    if s_written != scales_entry.nbytes:
+        raise DriveError(
+            f"'{spec.scales_key}' wrote {s_written} MXFP4 scale bytes against "
+            f"planned size {scales_entry.nbytes}"
+        )
+    return w_written + s_written
+
+
 def _write_virtual_quantized_module(
     vspec: VirtualTensorSpec,
     layout: ShardLayout,
@@ -1217,6 +1347,9 @@ def _write_virtual_quantized_module(
 
     fed = 0
     for global_row, rows, block in iter_virtual_row_blocks(vspec, step_rows=step):
+        block = _apply_virtual_qscale_if_present(
+            vspec, global_row, rows, block, in_features
+        )
         if vspec.dtype == "F32":
             packed, scales, biases = quantize_block_f32(
                 block,
@@ -1306,8 +1439,11 @@ def _write_virtual_verbatim_module(
                 )
             )
         payload = fold_one_payload(raw, vspec.dtype) if vspec.fold_norm_plus_one else bytes(raw)
-        if promote_bf16 and vspec.dtype == "F32":
-            payload = decode_f32_to_bf16(payload, backend=decode_backend)
+        if promote_bf16 and vspec.dtype in ("F32", "F16"):
+            if vspec.dtype == "F16":
+                payload = decode_f16_to_bf16(payload, backend=decode_backend)
+            else:
+                payload = decode_f32_to_bf16(payload, backend=decode_backend)
         if awq_scales is not None:
             if not (vspec.dtype == "BF16" or (promote_bf16 and vspec.dtype == "F32")):
                 raise DriveError(
@@ -1329,8 +1465,48 @@ def _write_virtual_verbatim_module(
             )
         return written
 
+    if vspec.permute_rope_heads is not None:
+        if len(vspec.shape) != 2:
+            raise DriveError(
+                f"'{vspec.name}': RoPE row permutation requires a 2D tensor, "
+                f"got shape {list(vspec.shape)}"
+            )
+        raw = bytearray()
+        for seg in vspec.segments:
+            raw.extend(
+                read_payload_range(
+                    seg.shard_path,
+                    seg.header,
+                    seg.entry,
+                    seg.byte_offset,
+                    seg.row_count * seg.row_bytes,
+                )
+            )
+        item_bytes = 4 if vspec.dtype == "F32" else 2
+        payload = permute_interleaved_to_neox_rows(
+            raw,
+            (vspec.shape[0], vspec.shape[1]),
+            num_heads=vspec.permute_rope_heads,
+            item_bytes=item_bytes,
+        )
+        if promote_bf16 and vspec.dtype in ("F32", "F16"):
+            if vspec.dtype == "F16":
+                payload = decode_f16_to_bf16(payload, backend=decode_backend)
+            else:
+                payload = decode_f32_to_bf16(payload, backend=decode_backend)
+        written = _place(out, offset, payload)
+        if written != expected_nbytes:
+            raise DriveError(
+                f"'{vspec.name}' wrote {written} RoPE-permuted bytes against planned size {expected_nbytes}"
+            )
+        return written
+
+    has_qscale = vspec.qscale_segment is not None or any(
+        q is not None for q in vspec.qscale_segments
+    )
     if (
-        len(vspec.segments) == 1
+        not has_qscale
+        and len(vspec.segments) == 1
         and vspec.segments[0].byte_offset == 0
         and vspec.nbytes == vspec.segments[0].entry.nbytes
         and not (promote_bf16 and vspec.dtype != "BF16")
@@ -1349,7 +1525,11 @@ def _write_virtual_verbatim_module(
     in_features = vspec.shape[-1] if len(vspec.shape) >= 2 else 1
     step = _block_rows(max(1, in_features), block_bytes)
     written = 0
-    for _, _, block in iter_virtual_row_blocks(vspec, step_rows=step):
+    for global_row, rows, block in iter_virtual_row_blocks(vspec, step_rows=step):
+        if has_qscale:
+            block = _apply_virtual_qscale_if_present(
+                vspec, global_row, rows, block, in_features
+            )
         if promote_bf16 and vspec.dtype == "F32":
             block = decode_f32_to_bf16(block, backend=decode_backend)
         elif promote_bf16 and vspec.dtype == "F16":
@@ -1385,6 +1565,7 @@ def convert_shard(
     quantize_backend: str = "auto",
     stacked_experts: dict[str, StackedExpertSpec] | None = None,
     virtual_tensors: dict[str, VirtualTensorSpec] | None = None,
+    mxfp4_passthrough: dict[str, Mxfp4PassthroughSpec] | None = None,
 ) -> tuple[int, int, int, tuple[str, ...]]:
     """Write one output shard, streaming one bounded block at a time."""
     layout = plan_layout(tuple(item.spec for item in plan))
@@ -1411,6 +1592,39 @@ def convert_shard(
                 padded += item.nbytes
             else:
                 plan_entry = by_name[item.name]
+                if (
+                    mxfp4_passthrough is not None
+                    and plan_entry.source_key in mxfp4_passthrough
+                ):
+                    mp = mxfp4_passthrough[plan_entry.source_key]
+                    if plan_entry.role == "mxfp4_weight":
+                        pair = by_source[plan_entry.source_key]
+                        scales_plan = pair.get("mxfp4_scales")
+                        if scales_plan is None:
+                            raise DriveError(
+                                f"'{plan_entry.source_key}' was planned without its MXFP4 scales"
+                            )
+                        written += _write_mxfp4_passthrough_module(
+                            mp,
+                            layout,
+                            region[item.name],
+                            region[scales_plan.spec.name],
+                            out,
+                            copy_bytes=copy_bytes,
+                        )
+                        quantized_done.add(plan_entry.source_key)
+                    elif plan_entry.role == "mxfp4_scales":
+                        if plan_entry.source_key not in quantized_done:
+                            raise DriveError(
+                                f"'{item.name}' appears before its MXFP4 weight for "
+                                f"'{plan_entry.source_key}'"
+                            )
+                    else:
+                        raise DriveError(f"unknown MXFP4 plan role '{plan_entry.role}'")
+                    if progress is not None:
+                        progress(position + 1, len(layout.entries), written)
+                    continue
+
                 if (
                     virtual_tensors is not None
                     and plan_entry.source_key in virtual_tensors
@@ -1807,44 +2021,49 @@ def _discover_num_hidden_layers(config: dict) -> int:
 
 
 def _load_source_weight_map(source: Path) -> tuple[dict[str, str], dict[str, SourceHeader]]:
-    """Read `model.safetensors.index.json` or single-file `model.safetensors`.
+    """Read `model.safetensors.index.json`, `consolidated.safetensors.index.json`, or a single shard.
 
-    When `model.safetensors.index.json` is absent and `model.safetensors` is
-    present, sibling auxiliary files such as `fp8_scales.safetensors` are
-    intentionally ignored.
+    When an index is absent and a single shard (`model.safetensors` or
+    `consolidated.safetensors`) is present, sibling auxiliary files such as
+    `fp8_scales.safetensors` are intentionally ignored.
     """
-    index_path = source / SOURCE_INDEX_NAME
-    if index_path.is_file():
-        try:
-            source_index = json.loads(index_path.read_text(encoding="utf-8"))
-        except OSError as exc:
-            raise DriveError(f"cannot read {SOURCE_INDEX_NAME}: {exc}") from None
-        except json.JSONDecodeError as exc:
-            raise DriveError(f"{SOURCE_INDEX_NAME} is not valid JSON: {exc}") from None
-        weight_map = source_index.get("weight_map")
-        if not isinstance(weight_map, dict) or not weight_map:
-            raise DriveError(f"{SOURCE_INDEX_NAME} has no weight_map")
+    for index_name in (SOURCE_INDEX_NAME, CONSOLIDATED_INDEX_NAME):
+        index_path = source / index_name
+        if index_path.is_file():
+            try:
+                source_index = json.loads(index_path.read_text(encoding="utf-8"))
+            except OSError as exc:
+                raise DriveError(f"cannot read {index_name}: {exc}") from None
+            except json.JSONDecodeError as exc:
+                raise DriveError(f"{index_name} is not valid JSON: {exc}") from None
+            weight_map = source_index.get("weight_map")
+            if not isinstance(weight_map, dict) or not weight_map:
+                raise DriveError(f"{index_name} has no weight_map")
 
-        by_shard: dict[str, list[str]] = {}
-        for key, shard in weight_map.items():
-            by_shard.setdefault(shard, []).append(key)
-        headers: dict[str, SourceHeader] = {}
-        for shard_name in sorted(by_shard):
-            path = source / shard_name
-            if not path.is_file():
-                raise DriveError(f"source shard {shard_name} is missing")
-            headers[shard_name] = read_header(path)
-        return weight_map, headers
+            by_shard: dict[str, list[str]] = {}
+            for key, shard in weight_map.items():
+                by_shard.setdefault(shard, []).append(key)
+            headers: dict[str, SourceHeader] = {}
+            for shard_name in sorted(by_shard):
+                path = source / shard_name
+                if not path.is_file():
+                    raise DriveError(f"source shard {shard_name} is missing")
+                headers[shard_name] = read_header(path)
+            return weight_map, headers
 
-    single = source / SINGLE_SHARD_NAME
-    if single.is_file():
-        header = read_header(single)
-        if not header.entries:
-            raise DriveError(f"{SINGLE_SHARD_NAME} holds no tensors")
-        weight_map = {entry.name: SINGLE_SHARD_NAME for entry in header.entries}
-        return weight_map, {SINGLE_SHARD_NAME: header}
+    for single_name in (SINGLE_SHARD_NAME, CONSOLIDATED_SHARD_NAME):
+        single = source / single_name
+        if single.is_file():
+            header = read_header(single)
+            if not header.entries:
+                raise DriveError(f"{single_name} holds no tensors")
+            weight_map = {entry.name: single_name for entry in header.entries}
+            return weight_map, {single_name: header}
 
-    raise DriveError(f"cannot read {SOURCE_INDEX_NAME}: file not found in {source}")
+    raise DriveError(
+        f"no checkpoint index or shard ({SOURCE_INDEX_NAME}, {CONSOLIDATED_INDEX_NAME}, "
+        f"{SINGLE_SHARD_NAME}, {CONSOLIDATED_SHARD_NAME}) found in {source}"
+    )
 
 
 def convert_model(
@@ -2014,10 +2233,11 @@ def convert_model(
     stacked_specs = discovered.stacked_experts
     unstacked_raw_keys = discovered.unstacked_raw_keys
     virtual_specs = discovered.virtual_tensors
+    mxfp4_specs = discovered.mxfp4_passthrough
 
     raw_keys = tuple(weight_map)
-    if virtual_specs:
-        keys = tuple(sorted(virtual_specs))
+    if virtual_specs or mxfp4_specs:
+        keys = tuple(sorted(set(virtual_specs) | set(mxfp4_specs)))
     elif stacked_specs:
         keys = tuple(k for k in raw_keys if k not in unstacked_raw_keys) + tuple(
             sorted(stacked_specs)
@@ -2032,30 +2252,56 @@ def convert_model(
     )
     companion_keys = (
         frozenset()
-        if virtual_specs
+        if (virtual_specs or mxfp4_specs)
         else discover_companion_keys(weight_map, headers, config)
     )
     non_companion_keys = tuple(k for k in keys if k not in companion_keys)
-    mtp_keys = tuple(k for k in non_companion_keys if k.startswith(EXCLUDED_PREFIX))
-    declared_mtp_layers = int(text_cfg.get("mtp_num_hidden_layers") or 0)
+    mtp_keys = tuple(
+        k
+        for k in non_companion_keys
+        if k.startswith(EXCLUDED_PREFIX) or k.startswith("language_model.mtp.")
+    )
+    declared_mtp_layers = int(
+        text_cfg.get("mtp_num_hidden_layers")
+        or text_cfg.get("num_nextn_predict_layers")
+        or 0
+    )
     if not mtp_keys:
+        if keep_mtp is True:
+            raise DriveError(
+                "--keep-mtp was requested, but the source checkpoint contains no mtp.* tensors"
+            )
         effective_keep_mtp = False
         mtp_reason = "absent"
     elif keep_mtp is False:
         effective_keep_mtp = False
         mtp_reason = "disabled (--no-mtp)"
-    elif speculator is not None or bundle_drafter is not None:
+    elif keep_mtp is not True and (speculator is not None or bundle_drafter is not None):
         effective_keep_mtp = False
         mtp_reason = "dropped (drafter bundled)"
     elif not adapter.supports_mtp:
+        if keep_mtp is True:
+            raise DriveError(
+                f"--keep-mtp is not supported for {adapter.model_type} checkpoints: "
+                f"{adapter.mtp_unsupported_reason}"
+            )
         effective_keep_mtp = False
         mtp_reason = adapter.mtp_unsupported_reason
     elif hadamard:
+        if keep_mtp is True:
+            raise DriveError(
+                "--keep-mtp cannot be combined with --hadamard because rotating "
+                "the residual basis invalidates native mtp.* weights"
+            )
         effective_keep_mtp = False
         mtp_reason = "dropped (--hadamard rotates residual basis)"
     elif keep_mtp is True:
         effective_keep_mtp = True
-        mtp_reason = "explicit"
+        mtp_reason = (
+            "explicit (--keep-mtp alongside drafter)"
+            if (speculator is not None or bundle_drafter is not None)
+            else "explicit (--keep-mtp)"
+        )
     elif declared_mtp_layers > 0:
         effective_keep_mtp = True
         mtp_reason = "auto (no drafter bundled)"
@@ -2063,13 +2309,14 @@ def convert_model(
         effective_keep_mtp = False
         mtp_reason = "dropped (mtp_num_hidden_layers not declared)"
 
-    if effective_keep_mtp:
+    if effective_keep_mtp and adapter.name == "qwen3_5":
         effective_manifest = manifest_with_mtp(effective_manifest)
 
     canonical_for_validate = tuple(
         canonical_weight_key(k)
         if k not in stacked_specs
         and k not in virtual_specs
+        and k not in mxfp4_specs
         and k.endswith((".blocks", "_blocks"))
         and headers[weight_map[k]].entry(k).dtype == "U8"
         else k
@@ -2086,10 +2333,13 @@ def convert_model(
         if key in companion_keys:
             excl_list.append(key)
             continue
+        if not effective_keep_mtp and key.startswith("language_model.mtp."):
+            excl_list.append(key)
+            continue
         try:
             bucket = classify_key(key, effective_manifest, keep_mtp=effective_keep_mtp)
         except UnknownKeyError:
-            if key in stacked_specs or key in virtual_specs:
+            if key in stacked_specs or key in virtual_specs or key in mxfp4_specs:
                 raise
             entry = headers[weight_map[key]].entry(key)
             canon = canonical_weight_key(key)
@@ -2126,19 +2376,31 @@ def convert_model(
     classification = precision_plan.classification
     excluded = set(classification.excluded)
 
+    # Record lossless native MXFP4 overrides (`mode="mxfp4", bits=4, group_size=32`).
+    effective_overrides = dict(precision_plan.overrides)
+    active_mxfp4_modules: set[str] = set()
+    for key in classification.quantized:
+        if key in mxfp4_specs:
+            effective_overrides[module_base_name(key)] = {
+                "mode": MXFP4_MODE,
+                "bits": MXFP4_BITS,
+                "group_size": MXFP4_GROUP_SIZE,
+            }
+            active_mxfp4_modules.add(key)
+
     non_stacked_quant = tuple(
         k
         for k in classification.quantized
-        if k not in stacked_specs and k not in virtual_specs
+        if k not in stacked_specs and k not in virtual_specs and k not in mxfp4_specs
     )
     non_stacked_pres = tuple(
         k
         for k in classification.preserved
-        if k not in stacked_specs and k not in virtual_specs
+        if k not in stacked_specs and k not in virtual_specs and k not in mxfp4_specs
     )
     source_specs = (
         {}
-        if virtual_specs
+        if (virtual_specs or mxfp4_specs)
         else resolve_source_formats(
             source,
             weight_map,
@@ -2193,7 +2455,7 @@ def convert_model(
 
     by_shard: dict[str, list[str]] = {}
     source_bytes: dict[str, int] = {}
-    if virtual_specs:
+    if virtual_specs or mxfp4_specs:
         for shard_name, header in headers.items():
             for entry in header.entries:
                 if entry.name not in weight_map:
@@ -2204,6 +2466,9 @@ def convert_model(
         for vkey, vspec in sorted(virtual_specs.items()):
             by_shard.setdefault(vspec.host_shard, []).append(vkey)
             source_bytes[vkey] = vspec.nbytes
+        for mkey, mp in sorted(mxfp4_specs.items()):
+            by_shard.setdefault(mp.host_shard, []).append(mkey)
+            source_bytes[mkey] = mp.weight_nbytes + mp.scales_nbytes
     else:
         for key, shard in weight_map.items():
             if key in unstacked_raw_keys:
@@ -2278,7 +2543,7 @@ def convert_model(
     shard_suffix = precision_suffix(
         precision_plan.base_bits,
         precision_plan.group_size,
-        mixed=precision_plan.is_mixed,
+        mixed=bool(effective_overrides),
     )
 
     results: list[ShardResult] = []
@@ -2295,6 +2560,7 @@ def convert_model(
             bf16_promoted_keys=bf16_promoted_keys,
             stacked_experts=stacked_specs or None,
             virtual_tensors=virtual_specs or None,
+            mxfp4_passthrough=mxfp4_specs or None,
         )
         destination = out / output_name(shard_name, suffix=shard_suffix)
         if progress is not None:
@@ -2319,6 +2585,7 @@ def convert_model(
             quantize_backend=quantize_backend,
             stacked_experts=stacked_specs or None,
             virtual_tensors=virtual_specs or None,
+            mxfp4_passthrough=mxfp4_specs or None,
         )
         results.append(
             ShardResult(
@@ -2345,6 +2612,7 @@ def convert_model(
         emitted_bytes,
         classification=classification,
         promoted_preserved=promoted_preserved or None,
+        mxfp4_modules=active_mxfp4_modules or None,
     )
     if not account.closes:
         raise DriveError(
@@ -2390,7 +2658,7 @@ def convert_model(
         converter=ConverterIdentity(name=CONVERTER_NAME, version=CONVERTER_VERSION),
         bits=precision_plan.base_bits,
         group_size=precision_plan.group_size,
-        overrides=precision_plan.overrides,
+        overrides=effective_overrides,
         drafter=drafter_meta,
         preserve_sensitive=preserve_sensitive,
     )
@@ -2411,7 +2679,7 @@ def convert_model(
         optional=optional_files,
     )
     copied = adapter.postprocess_runtime_files(source, out, copied)
-    config_overrides = adapter.expand_config_overrides(precision_plan.overrides)
+    config_overrides = adapter.expand_config_overrides(effective_overrides)
     write_mlx_config_quantization(
         out / "config.json",
         mode=manifest.mode,

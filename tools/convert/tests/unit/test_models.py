@@ -8,6 +8,7 @@ from convert.convert.models import (
     COHERE_ASR_V2,
     INKLING2,
     MINICPM5,
+    MISTRAL_LARGE5,
     MODEL_ADAPTERS,
     MUSE_GLIMMER,
     QWEN3_5,
@@ -19,10 +20,19 @@ from convert.convert.models import (
 
 
 class ModelAdapterRegistryTest(unittest.TestCase):
-    def test_registry_contains_all_seven_architectures_symmetrically(self):
+    def test_registry_contains_all_eight_architectures_symmetrically(self):
         self.assertEqual(
             MODEL_ADAPTERS,
-            (QWEN3_5, INKLING2, MINICPM5, QWEN4, CLOVER, COHERE_ASR_V2, MUSE_GLIMMER),
+            (
+                QWEN3_5,
+                INKLING2,
+                MINICPM5,
+                QWEN4,
+                CLOVER,
+                COHERE_ASR_V2,
+                MUSE_GLIMMER,
+                MISTRAL_LARGE5,
+            ),
         )
         self.assertEqual(
             [adapter.name for adapter in MODEL_ADAPTERS],
@@ -34,6 +44,7 @@ class ModelAdapterRegistryTest(unittest.TestCase):
                 "clover",
                 "cohere_asr_v2",
                 "muse_glimmer",
+                "mistral_large5",
             ],
         )
         for adapter in MODEL_ADAPTERS:
@@ -117,6 +128,21 @@ class ModelAdapterRegistryTest(unittest.TestCase):
                 MUSE_GLIMMER,
             ),
             ({"model_type": "muse_glimmer"}, MUSE_GLIMMER),
+            (
+                {
+                    "architectures": ["MistralLarge5ForConditionalGeneration"],
+                    "model_type": "mistral_large5",
+                },
+                MISTRAL_LARGE5,
+            ),
+            (
+                {
+                    "architectures": ["MistralLarge5ForCausalLM"],
+                    "model_type": "mistral_large5",
+                },
+                MISTRAL_LARGE5,
+            ),
+            ({"model_type": "mistral_large5"}, MISTRAL_LARGE5),
         )
         for config, expected in cases:
             with self.subTest(config=config):
@@ -148,6 +174,7 @@ class ModelAdapterRegistryTest(unittest.TestCase):
         self.assertIs(resolve_model_adapter_by_type("clover_moe"), CLOVER)
         self.assertIs(resolve_model_adapter_by_type("cohere_asr_v2"), COHERE_ASR_V2)
         self.assertIs(resolve_model_adapter_by_type("muse_glimmer"), MUSE_GLIMMER)
+        self.assertIs(resolve_model_adapter_by_type("mistral_large5"), MISTRAL_LARGE5)
         self.assertIsNone(resolve_model_adapter_by_type("muse_glimmer_text"))
         self.assertIsNone(resolve_model_adapter_by_type("unknown"))
         self.assertIsNone(resolve_model_adapter_by_type(None))
