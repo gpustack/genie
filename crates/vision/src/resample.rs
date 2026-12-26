@@ -143,7 +143,10 @@ pub fn rescale_and_normalize_rgb(
             channels: RGB_CHANNELS,
         });
     }
-    if let Some(channel) = std.iter().position(|value| *value == 0.0) {
+    if let Some(channel) = std
+        .iter()
+        .position(|value| !value.is_finite() || *value <= 0.0)
+    {
         return Err(ResampleError::ZeroStd { channel });
     }
     let mut lut = [[0.0f32; 256]; RGB_CHANNELS];
@@ -196,7 +199,10 @@ pub fn normalize_in_place(
             found: std.len(),
         });
     }
-    if let Some(channel) = std.iter().position(|value| *value == 0.0) {
+    if let Some(channel) = std
+        .iter()
+        .position(|value| !value.is_finite() || *value <= 0.0)
+    {
         return Err(ResampleError::ZeroStd { channel });
     }
     if channels == RGB_CHANNELS {

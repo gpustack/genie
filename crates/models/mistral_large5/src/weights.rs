@@ -601,7 +601,13 @@ impl MistralLarge5Weights {
                 {
                     first_unaligned_tensor = Some((meta.name.clone(), meta.file_offset));
                 }
-                tensors.insert(meta.name.clone(), meta);
+                let tensor_name = meta.name.clone();
+                if tensors.insert(tensor_name.clone(), meta).is_some() {
+                    return Err(MistralLarge5WeightsError::InvalidSafetensors(format!(
+                        "duplicate tensor '{tensor_name}' in shard '{}'",
+                        info.file_name
+                    )));
+                }
             }
             if !info.is_aligned_16 {
                 unaligned_shard_count += 1;
@@ -2560,11 +2566,39 @@ impl PersistentWeightTransport {
             if already_valid {
                 continue;
             }
-            let s1_off = slot * w1_s_stride;
-            let s1_raw = &s1_all[s1_off..s1_off + w1_s_stride];
+            let s1_off = slot.checked_mul(w1_s_stride).ok_or_else(|| {
+                MistralLarge5WeightsError::InvalidSafetensors(format!(
+                    "w1 scale offset overflow for slot {slot} (stride {w1_s_stride})"
+                ))
+            })?;
+            let s1_end = s1_off.checked_add(w1_s_stride).ok_or_else(|| {
+                MistralLarge5WeightsError::InvalidSafetensors(format!(
+                    "w1 scale end overflow for slot {slot} (stride {w1_s_stride})"
+                ))
+            })?;
+            let s1_raw = s1_all.get(s1_off..s1_end).ok_or_else(|| {
+                MistralLarge5WeightsError::InvalidSafetensors(format!(
+                    "w1 scale buffer too small for slot {slot} (need {s1_end}, len {})",
+                    s1_all.len()
+                ))
+            })?;
             validate_mxfp4_scales(s1_name, eid, s1_raw)?;
-            let s2_off = slot * w2_s_stride;
-            let s2_raw = &s2_all[s2_off..s2_off + w2_s_stride];
+            let s2_off = slot.checked_mul(w2_s_stride).ok_or_else(|| {
+                MistralLarge5WeightsError::InvalidSafetensors(format!(
+                    "w2 scale offset overflow for slot {slot} (stride {w2_s_stride})"
+                ))
+            })?;
+            let s2_end = s2_off.checked_add(w2_s_stride).ok_or_else(|| {
+                MistralLarge5WeightsError::InvalidSafetensors(format!(
+                    "w2 scale end overflow for slot {slot} (stride {w2_s_stride})"
+                ))
+            })?;
+            let s2_raw = s2_all.get(s2_off..s2_end).ok_or_else(|| {
+                MistralLarge5WeightsError::InvalidSafetensors(format!(
+                    "w2 scale buffer too small for slot {slot} (need {s2_end}, len {})",
+                    s2_all.len()
+                ))
+            })?;
             validate_mxfp4_scales(s2_name, eid, s2_raw)?;
             if let Some(ref mut bits) = bitset {
                 if eid < 512 {

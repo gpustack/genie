@@ -249,7 +249,9 @@ impl VisionProcessorConfig {
     }
 
     /// Overrides the optional longest-edge downscale-only cap (`None` uses
-    /// pixel-budget image resizing).
+    /// pixel-budget image resizing). Callers raising `max_image_size` above
+    /// a preset's default should also update `max_image_pixels` /
+    /// `max_merged_tokens` so downstream area and token bounds remain consistent.
     pub const fn with_max_image_size(mut self, max_image_size: Option<u32>) -> Self {
         self.max_image_size = max_image_size;
         self

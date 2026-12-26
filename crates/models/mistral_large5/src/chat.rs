@@ -292,11 +292,19 @@ impl MistralLarge5ChatTemplate {
         if tok_cfg_path.is_file() {
             let raw = fs::read_to_string(&tok_cfg_path)
                 .map_err(|e| ChatError::Io(format!("{}: {e}", tok_cfg_path.display())))?;
-            if let Ok(doc) = serde_json::from_str::<JsonValue>(&raw) {
-                if let Some(tmpl) = doc.get("chat_template").and_then(JsonValue::as_str) {
-                    if !tmpl.trim().is_empty() {
-                        return Self::from_source(tmpl.to_string());
+            match serde_json::from_str::<JsonValue>(&raw) {
+                Ok(doc) => {
+                    if let Some(tmpl) = doc.get("chat_template").and_then(JsonValue::as_str) {
+                        if !tmpl.trim().is_empty() {
+                            return Self::from_source(tmpl.to_string());
+                        }
                     }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "genie: warning: mistral_large5: invalid JSON in {}: {err}; falling back to built-in chat template",
+                        tok_cfg_path.display()
+                    );
                 }
             }
         }

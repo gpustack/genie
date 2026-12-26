@@ -14362,14 +14362,14 @@ impl CpuLinear {
     fn project_vec(&self, x: &[f32]) -> Vec<f32> {
         assert_eq!(x.len(), self.in_features);
         let mut out = vec![0.0f32; self.out_features];
-        for o in 0..self.out_features {
+        for (o, dst) in out.iter_mut().enumerate().take(self.out_features) {
             let row = &self.data[o * self.in_features..(o + 1) * self.in_features];
             let acc: f64 = x
                 .iter()
                 .zip(row.iter())
                 .map(|(&a, &b)| f64::from(a) * f64::from(b))
                 .sum();
-            out[o] = acc as f32;
+            *dst = acc as f32;
         }
         out
     }

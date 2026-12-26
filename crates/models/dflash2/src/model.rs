@@ -3277,7 +3277,9 @@ impl fmt::Debug for DrafterGpuStateCapture {
 
 impl DrafterGpuStateCapture {
     /// Allocate a contiguous `StorageModeShared` staging buffer covering all
-    /// key and value ring slots for `geometry`.
+    /// key and value ring slots for sliding-only `geometry` (`sliding_window` rows
+    /// per layer). For drafters with `full_attention` layers (`committed >
+    /// sliding_window`), use [`Self::new_with_max_context`] instead.
     pub fn new(device: &Device, geometry: &DrafterGeometry) -> Result<Self, DrafterError> {
         Self::new_with_max_context(device, geometry, geometry.sliding_window)
     }
@@ -4796,7 +4798,10 @@ impl Drafter {
         Ok(scratch)
     }
 
-    /// Allocate the drafter's committed context.
+    /// Allocate the drafter's committed context with no explicit `max_context`
+    /// ceiling. For drafters with `full_attention` layers, prefer
+    /// [`Self::new_context_with_max_context`] with `Some(max_context)` so KV
+    /// growth stays bounded to the active serving context budget.
     pub fn new_context(&self, device: &Device) -> Result<DrafterContext, DrafterError> {
         self.new_context_with_max_context(device, None)
     }
@@ -5879,7 +5884,6 @@ impl Drafter {
         let attention = &geometry.attention;
         let kv_offset = attention.query_dim;
         let qkv_stride = attention.qkv_width();
-        let _ = shape;
         for (index, layer) in weights.layers.iter().enumerate() {
             let (k_off, v_off, stride) =
                 if let (Some(ref mxu_act), Some(kv)) = (&shared_mxu_act, layer.kv_fused.as_ref()) {

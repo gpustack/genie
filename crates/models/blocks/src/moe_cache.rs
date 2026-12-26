@@ -494,7 +494,7 @@ pub fn static_full_resident_moe_fits(
     routed_expert_bytes: u64,
     extra_payload_bytes: u64,
 ) -> bool {
-    if total_uma_bytes == 0 && recommended_max_working_set_bytes == 0 {
+    if total_uma_bytes == 0 || recommended_max_working_set_bytes == 0 {
         return false;
     }
     if let ExpertResidencyPolicy::CappedBytes(cap) = policy {

@@ -1012,6 +1012,16 @@ fn parse_text_config(
     }
     let moe_latent_size = req_pos_usize(text, "moe_latent_size", p)?;
     let moe_intermediate_size = req_pos_usize(text, "moe_intermediate_size", p)?;
+    if !moe_latent_size.is_multiple_of(MXFP4_GROUP_SIZE)
+        || !moe_intermediate_size.is_multiple_of(QUANT_GROUP_64)
+    {
+        return Err(MistralLarge5ConfigError::Invalid {
+            field: "text_config.moe_latent_size".to_string(),
+            reason: format!(
+                "moe_latent_size ({moe_latent_size}) must be a multiple of {MXFP4_GROUP_SIZE} and moe_intermediate_size ({moe_intermediate_size}) a multiple of {QUANT_GROUP_64}"
+            ),
+        });
+    }
     let intermediate_size = req_pos_usize(text, "intermediate_size", p)?;
     let routed_scaling_factor = opt_pos_f32(
         text,
