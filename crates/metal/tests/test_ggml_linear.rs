@@ -1564,3 +1564,100 @@ fn ggml_linear_tensor_no_w_tiled_scratch_and_over_4gib_u64_offset() {
         }
     }
 }
+
+#[test]
+#[ignore = "GPU Roofline microbenchmark; run with cargo test --release -p metal --test test_ggml_linear bench_ggml_dense_metal4_vs_metal3 -- --ignored --nocapture"]
+fn bench_ggml_dense_metal4_vs_metal3() {
+    use std::time::Instant;
+
+    let dev = open_ggml_device();
+    assert!(
+        dev.supports_ggml_linear_tensor(),
+        "benchmark requires Apple10+ Metal 4 nn_ggml_linear_tensor"
+    );
+
+    const WARMUP: usize = 6;
+    const ITERS: usize = 21;
+    let k = 5120usize;
+    let ns = [2304usize, 5120, 32768];
+    let ms = [8usize, 16, 32, 64, 128, 320, 512, 1024];
+    let w_tiled_scratch = dev.buffer(160 * 1024 * 1024).unwrap();
+
+    println!(
+        "{:<6} {:>6} {:>6} {:>6} | {:>10} {:>8} | {:>10} {:>8} | {:>8}",
+        "fmt", "M", "N", "K", "M3_us", "M3_TF", "M4_us", "M4_TF", "speedup"
+    );
+
+    for &format in &GgmlWeightFormat::ALL {
+        for &n in &ns {
+            let raw_w = match format {
+                GgmlWeightFormat::Q8_0 => build_q8_0_bytes(n, k, 0, 0xBEEF + n as u64),
+                GgmlWeightFormat::Q5K => build_q5_k_bytes(n, k, 0, 0xCAFE + n as u64),
+            };
+            let w_buf = dev.buffer_from_bytes(&raw_w).unwrap();
+            let weight = GgmlWeight::new(format, &w_buf, 0);
+
+            for &m in &ms {
+                let x_f32 = build_x_f32(m, k, 0x1234 + m as u64);
+                let x_buf = buffer_from_f32_slice(&dev, &x_f32);
+                let x_half = dev.buffer(m * k * size_of::<u16>()).unwrap();
+                let out_buf = dev.buffer(m * n * size_of::<f32>()).unwrap();
+                let shape = GgmlLinearShape::new(format, m, n, k).unwrap();
+
+                let enc = dev.encode().unwrap();
+                encode_ggml_f32_to_f16(&enc, m, k, &x_buf, &x_half).unwrap();
+                enc.finish().unwrap();
+
+                let time_median_us = |is_m4: bool, tile_m: GgmlTensorTileM| -> f64 {
+                    let mut samples = Vec::with_capacity(ITERS);
+                    for it in 0..(WARMUP + ITERS) {
+                        let t0 = Instant::now();
+                        let enc = dev.encode().unwrap();
+                        if is_m4 {
+                            encode_ggml_linear_tensor_f16(
+                                &enc, shape, &x_half, weight, &out_buf, 0, n, tile_m,
+                            )
+                            .unwrap();
+                        } else {
+                            encode_ggml_linear_f16_metal3(
+                                &enc,
+                                shape,
+                                &x_half,
+                                weight,
+                                &out_buf,
+                                Some(&w_tiled_scratch),
+                            )
+                            .unwrap();
+                        }
+                        enc.finish().unwrap();
+                        if it >= WARMUP {
+                            samples.push(t0.elapsed().as_secs_f64() * 1e6);
+                        }
+                    }
+                    samples.sort_by(|a, b| a.total_cmp(b));
+                    samples[samples.len() / 2]
+                };
+
+                let tile = GgmlTensorTileM::for_rows(m);
+                let m3_us = time_median_us(false, tile);
+                let m4_us = time_median_us(true, tile);
+                let flops = 2.0 * (m as f64) * (n as f64) * (k as f64);
+                let m3_tf = flops / (m3_us * 1e6);
+                let m4_tf = flops / (m4_us * 1e6);
+                let speedup = m3_us / m4_us;
+                println!(
+                    "{:<6} {:>6} {:>6} {:>6} | {:>10.1} {:>8.2} | {:>10.1} {:>8.2} | {:>7.2}x",
+                    format.as_str(),
+                    m,
+                    n,
+                    k,
+                    m3_us,
+                    m3_tf,
+                    m4_us,
+                    m4_tf,
+                    speedup
+                );
+            }
+        }
+    }
+}

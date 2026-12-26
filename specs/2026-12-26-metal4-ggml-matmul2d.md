@@ -1,6 +1,6 @@
 # Spec: Apple10 Metal 4 matmul2d Kernels for GGML Dense and Sub-2-Bit MoE
 
-Status: Building
+Status: Shipped
 Type: Feature
 
 ## Summary
@@ -170,7 +170,7 @@ Task DAG (sequential across shared `metallib.rs`/`nn.rs`/`attribution.rs` regist
       Acceptance: Extend `ggml_dense_linear` and `ggml_moe_iq_and_router` to verify Apple10 Metal 4 `matmul2d` kernels alongside Metal 3.1, asserting `maxTotalThreadsPerThreadgroup >= 256`, `static_threadgroup_memory_length <= 4,608 B`, `0x7E00` NaN-tail isolation, `% 4 == 2` strides, `> 4 GiB` offsets, `FullResident` + `RawSplit` wave parity, and negative-control rejection of perturbed outputs.
       Verify: `make verify && make verify negative-control`
 
-- [ ] **T4 · Apple M5 Max Roofline microbenchmarks, dispatch finalization, and living KB back-propagation**
+- [x] **T4 · Apple M5 Max Roofline microbenchmarks, dispatch finalization, and living KB back-propagation**
       Blocked by: T3
       Owns: `.agents/skills/genie-metal-kernels-overview/references/apple10/metal4_ggml_matmul2d.md`, `.agents/skills/genie-metal-kernels-overview/references/apple10/index.md`, `.agents/skills/genie-metal-kernels-overview/SKILL.md`, `specs/2026-12-26-metal4-ggml-matmul2d.md`
       Gate: review
@@ -203,4 +203,8 @@ Task DAG (sequential across shared `metallib.rs`/`nn.rs`/`attribution.rs` regist
 
 ## Open Questions
 
-- None. Exact tile crossover (`Skinny` `M = 5..8` vs `SmallBlock` `M = 9..32` and `BM = 16` vs `BM = 32` for grouped MoE) will be settled empirically by same-process Apple M5 Max microbenchmarks during implementation, following the first-principles performance rule.
+- None. Exact tile crossover was settled empirically on Apple M5 Max (`40c`, `64 GiB` UMA, `apple10/metal4`, `--release`, `6` warmup + `21` timed runs, median):
+  - **PSO occupancy & SRAM**: All 16 new Apple10 PSOs (`6` dense `Q8_0`/`Q5_K` + `10` grouped MoE `IQ1_S`..`IQ2_S`) compile at `maxTotalThreadsPerThreadgroup = 1024` and `static_threadgroup_memory_length = 4,096 B`.
+  - **Dense `Q8_0` & `Q5_K` (`K = 5120`, `N ∈ {2304, 5120, 32768}`)**: `M = 8` (`RowRegime::Skinny`) regresses (`0.51×–0.86×` `Q8_0`, `0.76×–0.91×` `Q5_K` at `N <= 5120`) and stays routed to Metal 3.1 `_r8`. All `M >= 16` shapes win decisively (`1.53×–3.44×` `Q8_0` peaking at `48.13 TFLOPS`, `1.53×–3.35×` `Q5_K` peaking at `46.80 TFLOPS`) while eliminating the `<= 160 MiB` two-pass `w_tiled_scratch` round-trip.
+  - **Grouped MoE (`IQ1_S`..`IQ2_S`, `BM = 32` `gate_up` + `BM = 64` `down`, `H = 5120, I = 2304`)**: Single-expert dense tiles (`valid_rows ∈ {16, 32, 64}`) win across all 15 cells (`1.09×–2.45×`), and full `E = 384 top-6` sparse-MoE prefill (`T ∈ {64, 256, 512, 1024}`) achieves `1.27×–2.06×` speedup (`IQ1_S` `T = 1024`: `53.23 -> 25.79 ms`, `2.06×`; `IQ1_M` `T = 1024`: `55.70 -> 27.93 ms`, `1.99×`; `IQ2_S` `T = 1024`: `63.57 -> 36.17 ms`, `1.76×`) with zero extra UMA via `ws.expert_y` reuse.
+  - Full verified tables and gotchas are recorded in [`.agents/skills/genie-metal-kernels-overview/references/apple10/metal4_ggml_matmul2d.md`](../.agents/skills/genie-metal-kernels-overview/references/apple10/metal4_ggml_matmul2d.md).
