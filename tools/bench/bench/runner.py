@@ -339,7 +339,7 @@ def plan_arms(
 
         if cap == "toggleable":
             kapitsa_uses_mtp = engine == "kapitsa" and model.kapitsa_uses_mtp
-            genie_uses_mtp = engine == "genie" and config.genie_spec_method == "mtp"
+            genie_uses_mtp = engine == "genie" and config.genie_spec_method == "mtp" and dpath is None
             inferrax_uses_mtp = engine == "inferrax" and model.inferrax_uses_mtp and dpath is None
             if engine == "omlx" and config.omlx_spec_method == "mtp":
                 spec_label = "mtp"
@@ -1484,7 +1484,9 @@ def describe_arm_alignment(
             "kv_format": kv,
             "state_format": "fp32 live" if has_gdn_state else "n/a",
             "activation_format": "auto",
-            "verify_rows": "mtp" if (model_spec and model_spec.inferrax_uses_mtp) else "dflash2",
+            "verify_rows": "mtp"
+            if (model_spec and model_spec.inferrax_uses_mtp and not any(a == "--draft" for a in cmd))
+            else "dflash2",
             "ane": "off (Metal GPU)",
             "prefix_cache": pc_desc,
             "concurrency": conc,

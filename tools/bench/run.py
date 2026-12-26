@@ -826,6 +826,9 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
             if agentx_seed is None:
                 agentx_seed = int(prof["agentx_seed"])  # type: ignore[arg-type]
 
+    if "ppl" in suites and not args.eval_ppl_corpus and not args.dry_run:
+        parser.error("--suites ppl requires --eval-ppl-corpus <path>")
+
     return BenchConfig(
         paths=paths,
         models=models,

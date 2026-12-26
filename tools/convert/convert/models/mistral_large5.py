@@ -1250,11 +1250,14 @@ def discover_mistral_large5_sources(
     def _map_concat(
         raw_keys: Sequence[str], canon_key: str, *, transpose_conv1d: bool = False
     ) -> bool:
+        snapshot = set(used_raw)
         parts: list[tuple[str, SourceHeader, HeaderEntry]] = []
         qparts: list[RowSliceSegment | None] = []
         for rk in raw_keys:
             found = _get(rk)
             if found is None:
+                used_raw.clear()
+                used_raw.update(snapshot)
                 return False
             parts.append(found)
             qparts.append(_qseg_for(rk))

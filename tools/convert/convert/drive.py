@@ -115,6 +115,7 @@ from .source_formats import (
     ENCODED_SOURCE_FORMATS,
     SourceTensorSpec,
     canonical_weight_key,
+    decode_f16_to_bf16,
     decode_f32_to_bf16,
     decode_source_rows_to_bf16,
     decode_source_rows_to_f32,
@@ -1438,8 +1439,11 @@ def _write_virtual_verbatim_module(
                 )
             )
         payload = fold_one_payload(raw, vspec.dtype) if vspec.fold_norm_plus_one else bytes(raw)
-        if promote_bf16 and vspec.dtype == "F32":
-            payload = decode_f32_to_bf16(payload, backend=decode_backend)
+        if promote_bf16 and vspec.dtype in ("F32", "F16"):
+            if vspec.dtype == "F16":
+                payload = decode_f16_to_bf16(payload, backend=decode_backend)
+            else:
+                payload = decode_f32_to_bf16(payload, backend=decode_backend)
         if awq_scales is not None:
             if not (vspec.dtype == "BF16" or (promote_bf16 and vspec.dtype == "F32")):
                 raise DriveError(
@@ -1485,8 +1489,11 @@ def _write_virtual_verbatim_module(
             num_heads=vspec.permute_rope_heads,
             item_bytes=item_bytes,
         )
-        if promote_bf16 and vspec.dtype == "F32":
-            payload = decode_f32_to_bf16(payload, backend=decode_backend)
+        if promote_bf16 and vspec.dtype in ("F32", "F16"):
+            if vspec.dtype == "F16":
+                payload = decode_f16_to_bf16(payload, backend=decode_backend)
+            else:
+                payload = decode_f32_to_bf16(payload, backend=decode_backend)
         written = _place(out, offset, payload)
         if written != expected_nbytes:
             raise DriveError(
@@ -2053,7 +2060,10 @@ def _load_source_weight_map(source: Path) -> tuple[dict[str, str], dict[str, Sou
             weight_map = {entry.name: single_name for entry in header.entries}
             return weight_map, {single_name: header}
 
-    raise DriveError(f"cannot read {SOURCE_INDEX_NAME}: file not found in {source}")
+    raise DriveError(
+        f"no checkpoint index or shard ({SOURCE_INDEX_NAME}, {CONSOLIDATED_INDEX_NAME}, "
+        f"{SINGLE_SHARD_NAME}, {CONSOLIDATED_SHARD_NAME}) found in {source}"
+    )
 
 
 def convert_model(
