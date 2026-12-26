@@ -2725,8 +2725,8 @@ mod tests {
             }
         }
         assert_eq!(
-            total_count, 59,
-            "expected all 59 Wave-1 kernels across the 6 kernel slices"
+            total_count, 61,
+            "expected all 61 GGML/hybrid-KV/DSA/mHC kernels across the 6 kernel slices"
         );
 
         for &kernel in crate::metallib::GGML_DEQUANT_KERNELS
