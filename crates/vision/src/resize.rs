@@ -170,17 +170,18 @@ fn image_size_longest_edge(
     };
 
     let aligned_cap = (max_image_size / factor) * factor;
-    let cap = if aligned_cap >= factor {
-        aligned_cap
-    } else {
-        max_image_size
-    };
+    if aligned_cap < factor {
+        return Err(LimitError::InvalidConfig {
+            field: "max_image_size",
+            reason: "must be at least patch_size * merge_size",
+        });
+    }
     let snap = |dim: u32, quantity: &'static str| -> Result<u32, LimitError> {
         let snapped = dim
             .div_ceil(factor)
             .checked_mul(factor)
             .ok_or(LimitError::ArithmeticOverflow { quantity })?;
-        Ok(snapped.min(cap))
+        Ok(snapped.min(aligned_cap))
     };
     let h_bar = snap(scaled_height, "planned image height")?;
     let w_bar = snap(scaled_width, "planned image width")?;
@@ -1119,10 +1120,18 @@ mod tests {
             }
         );
 
-        // Guards still fire on zero and extreme aspect ratios.
+        // Guards still fire on zero, sub-factor max_image_size, and extreme aspect ratios.
         assert_eq!(
             image_size_with_config(&cfg, 0, 100),
             Err(LimitError::ZeroDimension)
+        );
+        let sub_factor_cfg = crate::config::VisionProcessorConfig::pixtral(20, 14, 2);
+        assert_eq!(
+            image_size_with_config(&sub_factor_cfg, 19, 19),
+            Err(LimitError::InvalidConfig {
+                field: "max_image_size",
+                reason: "must be at least patch_size * merge_size",
+            })
         );
         assert!(matches!(
             image_size_with_config(&cfg, 6_401, 32),

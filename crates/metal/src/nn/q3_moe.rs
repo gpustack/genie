@@ -201,6 +201,19 @@ fn bf16_bytes_to_f64(lo: u8, hi: u8) -> f64 {
     f64::from(f32::from_bits(u32::from(bits) << 16))
 }
 
+/// Validate and lower single-matrix Q3 MoE activation kind (`ClampedSquaredRelu` or `Silu`).
+fn q3_single_activation_raw(activation: MoeActivationKind) -> Result<(u32, f32), GpuError> {
+    match activation {
+        MoeActivationKind::ClampedSquaredRelu { .. } | MoeActivationKind::Silu => {
+            let (act_kind, clamp_scale, _) = activation.as_raw()?;
+            Ok((act_kind, clamp_scale))
+        }
+        other => Err(GpuError::Encode(format!(
+            "Q3 single-matrix MoE kernels do not support activation {other:?}"
+        ))),
+    }
+}
+
 /// Exact FP64 reference for single-matrix MoE elementwise activation.
 #[inline]
 pub fn eval_single_act_f64(x: f64, activation: MoeActivationKind) -> f64 {
@@ -562,7 +575,7 @@ pub fn encode_moe_q3_g64_single_indirect_gemv_wave(
         true,
         "q3 moe gemv wave",
     )?;
-    let (act_kind, clamp_scale, _) = activation.as_raw()?;
+    let (act_kind, clamp_scale) = q3_single_activation_raw(activation)?;
     if wave_assign == 0 {
         return Ok(());
     }
@@ -860,7 +873,7 @@ pub fn encode_moe_q3_g64_single_indirect_gemv_planned_combine_buffers(
     check_buf_align16(inter_buf, "q3 planned combine inter_buf")?;
     let out_elems = num_tokens * hidden_size;
     check_buf_bytes(out, out_elems * size_of::<f32>(), "q3 planned combine out")?;
-    let (act_kind, clamp_scale, _) = activation.as_raw()?;
+    let (act_kind, clamp_scale) = q3_single_activation_raw(activation)?;
 
     let params = Q3MoeExecParams {
         num_tokens: num_tokens as u32,
@@ -1038,7 +1051,7 @@ pub fn encode_moe_q3_g64_single_bucketed_mma_wave(
         true,
         "q3 moe gemm wave",
     )?;
-    let (act_kind, clamp_scale, _) = activation.as_raw()?;
+    let (act_kind, clamp_scale) = q3_single_activation_raw(activation)?;
     if wave_assign == 0 {
         return Ok(());
     }
@@ -1289,7 +1302,7 @@ pub fn encode_moe_q3_g64_single_bucketed_tensor_wave(
         &scratch.inter_padded_half,
         "q3 tensor moe inter_padded_half",
     )?;
-    let (act_kind, clamp_scale, _) = activation.as_raw()?;
+    let (act_kind, clamp_scale) = q3_single_activation_raw(activation)?;
     if wave_assign == 0 {
         return Ok(());
     }

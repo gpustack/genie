@@ -740,7 +740,7 @@ impl MistralLarge5VisionEncoder {
             prepared.patch_cols,
             vh,
             merge,
-        );
+        )?;
 
         let merged_in_buf = device.buffer_from_bytes(&f32_slice_to_bytes(&merged_concat))?;
         let merged_h_buf = device.buffer(merged_tokens * vh * 4)?;
@@ -811,6 +811,21 @@ fn load_patch_conv_weight(
     let is_hf_chw =
         meta.shape == [v_hidden, 3, patch_size, patch_size] || meta.shape == [v_hidden, patch_in];
     if is_hf_chw && meta.dtype == crate::weights::Dtype::Bf16 {
+        let expected_bytes = v_hidden
+            .checked_mul(patch_in)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| {
+                MistralLarge5VisionError::InvalidWeights(
+                    "patch_conv.weight byte length overflow".to_string(),
+                )
+            })?;
+        if raw.len() != expected_bytes {
+            return Err(MistralLarge5VisionError::InvalidWeights(format!(
+                "patch_conv.weight '{}' expected {expected_bytes} BF16 bytes, got {}",
+                meta.name,
+                raw.len()
+            )));
+        }
         let buf = device.buffer_from_bytes(&raw)?;
         return Ok(GpuLinearWeight::Bf16 {
             weight: buf,
@@ -1022,7 +1037,7 @@ pub fn vision_forward_cpu(
     let merged_tokens = prepared.merged_rows * prepared.merged_cols;
     let merged_in = w.vcfg.merged_hidden_size();
     let merged_concat =
-        spatial_merge_channel_major(&x_norm, prepared.patch_rows, prepared.patch_cols, vh, merge);
+        spatial_merge_channel_major(&x_norm, prepared.patch_rows, prepared.patch_cols, vh, merge)?;
     let merged_h = cpu_linear_f32(
         &merged_concat,
         &w.patch_merger,
@@ -1047,11 +1062,26 @@ pub fn spatial_merge_channel_major(
     patch_cols: usize,
     hidden: usize,
     merge: usize,
-) -> Vec<f32> {
-    assert!(
-        merge > 0 && patch_rows.is_multiple_of(merge) && patch_cols.is_multiple_of(merge),
-        "spatial_merge_channel_major requires merge > 0 and patch grid ({patch_rows}x{patch_cols}) divisible by merge ({merge})"
-    );
+) -> Result<Vec<f32>, MistralLarge5VisionError> {
+    if merge == 0 || !patch_rows.is_multiple_of(merge) || !patch_cols.is_multiple_of(merge) {
+        return Err(MistralLarge5VisionError::InvalidWeights(format!(
+            "spatial_merge_channel_major requires merge > 0 and patch grid ({patch_rows}x{patch_cols}) divisible by merge ({merge})"
+        )));
+    }
+    let expected_len = patch_rows
+        .checked_mul(patch_cols)
+        .and_then(|n| n.checked_mul(hidden))
+        .ok_or_else(|| {
+            MistralLarge5VisionError::InvalidWeights(
+                "spatial_merge_channel_major input length overflow".to_string(),
+            )
+        })?;
+    if patches.len() != expected_len {
+        return Err(MistralLarge5VisionError::InvalidWeights(format!(
+            "spatial_merge_channel_major expected {expected_len} floats, got {}",
+            patches.len()
+        )));
+    }
     let merged_rows = patch_rows / merge;
     let merged_cols = patch_cols / merge;
     let merged_tokens = merged_rows * merged_cols;
@@ -1074,7 +1104,7 @@ pub fn spatial_merge_channel_major(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1096,7 +1126,12 @@ mod tests {
                 }
             }
         }
-        let merged = spatial_merge_channel_major(&patches, patch_rows, patch_cols, hidden, merge);
+        let merged = spatial_merge_channel_major(&patches, patch_rows, patch_cols, hidden, merge)
+            .expect("valid patch merge");
+        assert!(
+            spatial_merge_channel_major(&patches, patch_rows, patch_cols, hidden, 0).is_err(),
+            "zero merge size must return typed error"
+        );
         assert_eq!(merged.len(), 4 * 12);
         for mr in 0..2 {
             for mc in 0..2 {

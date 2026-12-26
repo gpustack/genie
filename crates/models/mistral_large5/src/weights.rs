@@ -1995,47 +1995,66 @@ impl PersistentWeightTransport {
         let s1_name = bank.w1.scales_name.as_deref().unwrap_or("w1.scales");
         let s2_name = bank.w2.scales_name.as_deref().unwrap_or("w2.scales");
 
-        if let MoeSlotWriteTarget::Mxfp4 { packed, scales, .. } = pool.w1_slot_target(0)? {
-            if packed.len() < w1_total || scales.len() < s1_total {
+        let (w1_packed_clone, w1_scales_clone) =
+            if let MoeSlotWriteTarget::Mxfp4 { packed, scales, .. } = pool.w1_slot_target(0)? {
+                if packed.len() < w1_total || scales.len() < s1_total {
+                    return Ok(false);
+                }
+                (packed.clone(), scales.clone())
+            } else {
                 return Ok(false);
-            }
-            let packed_clone = packed.clone();
-            let scales_clone = scales.clone();
-            self.upload_span_into(
-                weights,
-                &bank.w1.weight_name,
-                w1_s,
-                w1_off,
-                w1_total,
-                &packed_clone,
-                0,
-            )?;
-            self.upload_span_into(weights, s1_name, s1_s, s1_off, s1_total, &scales_clone, 0)?;
-            validate_mxfp4_scales(s1_name, 0, &scales_clone.as_bytes()[..s1_total])?;
-        } else {
-            return Ok(false);
-        }
+            };
+        let (w2_packed_clone, w2_scales_clone) =
+            if let MoeSlotWriteTarget::Mxfp4 { packed, scales, .. } = pool.w2_slot_target(0)? {
+                if packed.len() < w2_total || scales.len() < s2_total {
+                    return Ok(false);
+                }
+                (packed.clone(), scales.clone())
+            } else {
+                return Ok(false);
+            };
 
-        if let MoeSlotWriteTarget::Mxfp4 { packed, scales, .. } = pool.w2_slot_target(0)? {
-            if packed.len() < w2_total || scales.len() < s2_total {
-                return Ok(false);
-            }
-            let packed_clone = packed.clone();
-            let scales_clone = scales.clone();
-            self.upload_span_into(
-                weights,
-                &bank.w2.weight_name,
-                w2_s,
-                w2_off,
-                w2_total,
-                &packed_clone,
-                0,
-            )?;
-            self.upload_span_into(weights, s2_name, s2_s, s2_off, s2_total, &scales_clone, 0)?;
-            validate_mxfp4_scales(s2_name, 0, &scales_clone.as_bytes()[..s2_total])?;
-        } else {
-            return Ok(false);
-        }
+        // Upload and validate both scale planes first so poisoned scales fail
+        // before touching the large packed weight buffers.
+        self.upload_span_into(
+            weights,
+            s1_name,
+            s1_s,
+            s1_off,
+            s1_total,
+            &w1_scales_clone,
+            0,
+        )?;
+        validate_mxfp4_scales(s1_name, 0, &w1_scales_clone.as_bytes()[..s1_total])?;
+        self.upload_span_into(
+            weights,
+            s2_name,
+            s2_s,
+            s2_off,
+            s2_total,
+            &w2_scales_clone,
+            0,
+        )?;
+        validate_mxfp4_scales(s2_name, 0, &w2_scales_clone.as_bytes()[..s2_total])?;
+
+        self.upload_span_into(
+            weights,
+            &bank.w1.weight_name,
+            w1_s,
+            w1_off,
+            w1_total,
+            &w1_packed_clone,
+            0,
+        )?;
+        self.upload_span_into(
+            weights,
+            &bank.w2.weight_name,
+            w2_s,
+            w2_off,
+            w2_total,
+            &w2_packed_clone,
+            0,
+        )?;
 
         weights.cold_expert_bytes_read.fetch_add(
             (w1_total + s1_total + w2_total + s2_total) as u64,
@@ -2492,11 +2511,9 @@ impl PersistentWeightTransport {
             .iter()
             .map(|&(eid, slot)| (eid as usize, slot as usize))
             .collect();
-        debug_assert!(
-            validated_scales.is_none() || bank.num_experts <= 512,
-            "validated_scales bitset only tracks up to 512 experts (got {})",
-            bank.num_experts
-        );
+        // Note: `validated_scales` is a fixed 512-bit cache; banks with > 512
+        // experts remain valid and simply re-validate experts with `eid >= 512`
+        // on each wave.
         for &(eid, slot) in &sorted {
             if eid >= bank.num_experts {
                 return Err(MistralLarge5WeightsError::InvalidSafetensors(format!(

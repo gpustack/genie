@@ -507,7 +507,8 @@ pub fn new_call_id() -> String {
 /// `feed` returns everything the accumulated stream provably contains;
 /// parsers hold back a suffix that could still hide a split marker, and
 /// `finish` flushes that tail. The boolean in `finish` reports a truncated,
-/// unclosed call block.
+/// unclosed block (an incomplete tool-call block or a partial closing marker
+/// dropped at EOF).
 pub trait NativeToolParser: Send {
     fn feed(&mut self, delta: &str) -> Result<Vec<Outcome>, ToolParseError>;
     fn finish(self: Box<Self>) -> (Vec<Outcome>, bool);
@@ -637,7 +638,8 @@ impl Assembler {
 
     /// Flush the tail and decide the finish reason.
     ///
-    /// A call truncated by the generation budget (`FinishReason::Length`) wins
+    /// A block truncated by the generation budget (`FinishReason::Length`) —
+    /// whether an unclosed tool call or a dropped partial closing marker — wins
     /// over everything: it must never masquerade as a complete call, so the
     /// response reports `length`. When the engine stopped naturally at EOS
     /// (`FinishReason::Stop`) with an unclosed tool-call marker, never fabricate
