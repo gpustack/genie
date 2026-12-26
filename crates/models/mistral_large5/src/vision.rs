@@ -1064,7 +1064,7 @@ pub fn spatial_merge_channel_major(
     merge: usize,
 ) -> Result<Vec<f32>, MistralLarge5VisionError> {
     if merge == 0 || !patch_rows.is_multiple_of(merge) || !patch_cols.is_multiple_of(merge) {
-        return Err(MistralLarge5VisionError::InvalidWeights(format!(
+        return Err(MistralLarge5VisionError::InvalidInput(format!(
             "spatial_merge_channel_major requires merge > 0 and patch grid ({patch_rows}x{patch_cols}) divisible by merge ({merge})"
         )));
     }
@@ -1072,12 +1072,12 @@ pub fn spatial_merge_channel_major(
         .checked_mul(patch_cols)
         .and_then(|n| n.checked_mul(hidden))
         .ok_or_else(|| {
-            MistralLarge5VisionError::InvalidWeights(
+            MistralLarge5VisionError::InvalidInput(
                 "spatial_merge_channel_major input length overflow".to_string(),
             )
         })?;
     if patches.len() != expected_len {
-        return Err(MistralLarge5VisionError::InvalidWeights(format!(
+        return Err(MistralLarge5VisionError::InvalidInput(format!(
             "spatial_merge_channel_major expected {expected_len} floats, got {}",
             patches.len()
         )));
@@ -1129,8 +1129,31 @@ mod tests {
         let merged = spatial_merge_channel_major(&patches, patch_rows, patch_cols, hidden, merge)
             .expect("valid patch merge");
         assert!(
-            spatial_merge_channel_major(&patches, patch_rows, patch_cols, hidden, 0).is_err(),
-            "zero merge size must return typed error"
+            matches!(
+                spatial_merge_channel_major(&patches, patch_rows, patch_cols, hidden, 0),
+                Err(MistralLarge5VisionError::InvalidInput(_))
+            ),
+            "zero merge size must return typed InvalidInput error"
+        );
+        assert!(
+            matches!(
+                spatial_merge_channel_major(&patches, patch_rows, patch_cols + 1, hidden, merge),
+                Err(MistralLarge5VisionError::InvalidInput(_))
+            ),
+            "non-divisible patch grid must return typed InvalidInput error"
+        );
+        assert!(
+            matches!(
+                spatial_merge_channel_major(
+                    &patches[..patches.len() - hidden],
+                    patch_rows,
+                    patch_cols,
+                    hidden,
+                    merge,
+                ),
+                Err(MistralLarge5VisionError::InvalidInput(_))
+            ),
+            "input length mismatch must return typed InvalidInput error"
         );
         assert_eq!(merged.len(), 4 * 12);
         for mr in 0..2 {

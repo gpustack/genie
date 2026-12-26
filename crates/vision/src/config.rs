@@ -283,13 +283,19 @@ impl VisionProcessorConfig {
 
     /// Validates all geometry, sampling, pixel, and normalization invariants.
     pub fn validate(&self) -> Result<(), LimitError> {
-        let _ = self.patch_geometry()?;
+        let geometry = self.patch_geometry()?;
         let _ = self.video_factor()?;
         if let Some(max_image_size) = self.max_image_size {
             if max_image_size == 0 {
                 return Err(LimitError::InvalidConfig {
                     field: "max_image_size",
                     reason: "must be greater than zero",
+                });
+            }
+            if max_image_size < geometry.factor() {
+                return Err(LimitError::InvalidConfig {
+                    field: "max_image_size",
+                    reason: "must be at least patch_size * merge_size",
                 });
             }
         }
