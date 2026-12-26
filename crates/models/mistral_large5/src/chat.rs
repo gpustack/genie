@@ -8,6 +8,7 @@
 use std::fmt;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use minijinja::{
     Environment, Error as JinjaError, ErrorKind as JinjaErrorKind, Value as JinjaValue,
@@ -249,10 +250,16 @@ impl ChatMessage {
 }
 
 /// Rendering options for [`MistralLarge5ChatTemplate::render`].
+///
+/// Note that [`Default`] sets `add_generation_prompt: true` (the inference-serving
+/// default for opening the assistant turn); callers formatting history without a
+/// generation prompt should set `add_generation_prompt: false` explicitly.
 #[derive(Debug, Clone)]
 pub struct RenderOptions<'a> {
     pub tools: &'a [JsonValue],
     pub reasoning_effort: ReasoningEffort,
+    /// Whether to append the assistant generation prompt (and `[THINK]` under
+    /// high/max effort). Defaults to `true` in [`Default`].
     pub add_generation_prompt: bool,
     pub bos_token: &'a str,
     pub eos_token: &'a str,
@@ -270,10 +277,12 @@ impl Default for RenderOptions<'_> {
     }
 }
 
-/// Loaded Mistral 5 Jinja2 chat template.
+/// Loaded Mistral 5 Jinja2 chat template with a pre-compiled minijinja
+/// environment reused across renders.
 #[derive(Debug, Clone)]
 pub struct MistralLarge5ChatTemplate {
     source: String,
+    env: Arc<Environment<'static>>,
 }
 
 impl MistralLarge5ChatTemplate {
@@ -312,8 +321,8 @@ impl MistralLarge5ChatTemplate {
     }
 
     pub fn from_source(source: String) -> Result<Self, ChatError> {
-        let _env = build_jinja_env(&source)?;
-        Ok(Self { source })
+        let env = Arc::new(build_jinja_env(&source)?);
+        Ok(Self { source, env })
     }
 
     pub fn source(&self) -> &str {
@@ -326,8 +335,8 @@ impl MistralLarge5ChatTemplate {
         messages: &[ChatMessage],
         options: &RenderOptions<'_>,
     ) -> Result<String, ChatError> {
-        let env = build_jinja_env(&self.source)?;
-        let tmpl = env
+        let tmpl = self
+            .env
             .get_template("chat")
             .map_err(|e| ChatError::Template(e.to_string()))?;
 

@@ -863,7 +863,7 @@ impl DflashConfig {
         let top_tap_mode = raw
             .tap_mode
             .as_deref()
-            .map(|v| parse_tap_mode(v, "dflash_config.tap_mode"))
+            .map(|v| parse_tap_mode(v, "tap_mode"))
             .transpose()?;
         let nested_tap_mode = dflash
             .tap_mode

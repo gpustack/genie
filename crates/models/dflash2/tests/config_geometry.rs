@@ -1013,7 +1013,7 @@ fn mixed_config_fields_fail_closed_on_invalid_values() {
         matches!(
             read(&path),
             Err(ConfigError::Unsupported {
-                field: "dflash_config.tap_mode",
+                field: "tap_mode",
                 ..
             })
         ),
@@ -1191,7 +1191,7 @@ fn dual_location_mixed_config_keys_reject_conflicts_and_shadowed_invalids() {
         matches!(
             read(&path),
             Err(ConfigError::Unsupported {
-                field: "dflash_config.tap_mode",
+                field: "tap_mode",
                 ..
             })
         ),

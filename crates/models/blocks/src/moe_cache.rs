@@ -960,7 +960,7 @@ pub fn plan_moe_residency_context_first(
                 const MIB: usize = 1024 * 1024;
                 eprintln!(
                     "genie: warning: clamping expert cache pool from {} MiB to {} MiB to fit live wireable UMA headroom (live ceiling {} MiB, fixed non-expert {} MiB)",
-                    cap / MIB,
+                    cap.min(static_headroom) / MIB,
                     budget / MIB,
                     max_wireable / MIB,
                     inputs.fixed_non_expert_bytes / MIB,

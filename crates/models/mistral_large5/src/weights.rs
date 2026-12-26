@@ -934,7 +934,14 @@ impl MistralLarge5Weights {
                 });
             }
 
-            // OCP MXFP4 (no biases, U8 scales [out, in/32], weight U32 [out, in/8] or U8 [out, in/2])
+            // OCP MXFP4 (no biases, U8 scales [out, in/32], weight U32 [out, in/8] or U8 [out, in/2]).
+            // If `.scales` is non-U8 (e.g. BF16/F16/F32), this is an affine-quantized stem missing `.biases`.
+            if s_meta.dtype != Dtype::U8 {
+                return Err(MistralLarge5WeightsError::MissingTensor(format!(
+                    "missing '{biases_key}' for affine-quantized '{stem}' (scales dtype {:?})",
+                    s_meta.dtype
+                )));
+            }
             if !in_features.is_multiple_of(MXFP4_GROUP_SIZE) {
                 return Err(MistralLarge5WeightsError::UnsupportedQuantization(format!(
                     "MXFP4 tensor '{weight_key}' requires in_features ({in_features}) divisible by {MXFP4_GROUP_SIZE}"
@@ -1452,7 +1459,7 @@ impl MistralLarge5Weights {
 
     /// Estimate non-expert trunk weight bytes (excluding routed experts, vision, and MTP)
     /// from headers alone (`0 B` payload reads), for `genie plan` and UMA budgeting.
-    pub fn estimate_non_expert_trunk_bytes(&self, cfg: &MistralLarge5Config) -> usize {
+    pub fn estimate_non_expert_trunk_bytes(&self) -> usize {
         let mut total = 0usize;
         for (name, meta) in &self.tensors {
             if name.contains(".switch_mlp.")
@@ -1467,7 +1474,6 @@ impl MistralLarge5Weights {
             }
             total = total.saturating_add(meta.byte_len);
         }
-        let _ = cfg;
         total
     }
 
@@ -1986,25 +1992,15 @@ impl PersistentWeightTransport {
             }
         }
 
-        let s1_bytes = weights.read_file_span(s1_s, s1_off, s1_total)?;
-        validate_mxfp4_scales(
-            bank.w1.scales_name.as_deref().unwrap_or("w1.scales"),
-            0,
-            &s1_bytes,
-        )?;
-        let s2_bytes = weights.read_file_span(s2_s, s2_off, s2_total)?;
-        validate_mxfp4_scales(
-            bank.w2.scales_name.as_deref().unwrap_or("w2.scales"),
-            0,
-            &s2_bytes,
-        )?;
+        let s1_name = bank.w1.scales_name.as_deref().unwrap_or("w1.scales");
+        let s2_name = bank.w2.scales_name.as_deref().unwrap_or("w2.scales");
 
         if let MoeSlotWriteTarget::Mxfp4 { packed, scales, .. } = pool.w1_slot_target(0)? {
             if packed.len() < w1_total || scales.len() < s1_total {
                 return Ok(false);
             }
             let packed_clone = packed.clone();
-            let mut scales_clone = scales.clone();
+            let scales_clone = scales.clone();
             self.upload_span_into(
                 weights,
                 &bank.w1.weight_name,
@@ -2014,7 +2010,8 @@ impl PersistentWeightTransport {
                 &packed_clone,
                 0,
             )?;
-            scales_clone.write_range(0, &s1_bytes)?;
+            self.upload_span_into(weights, s1_name, s1_s, s1_off, s1_total, &scales_clone, 0)?;
+            validate_mxfp4_scales(s1_name, 0, &scales_clone.as_bytes()[..s1_total])?;
         } else {
             return Ok(false);
         }
@@ -2024,7 +2021,7 @@ impl PersistentWeightTransport {
                 return Ok(false);
             }
             let packed_clone = packed.clone();
-            let mut scales_clone = scales.clone();
+            let scales_clone = scales.clone();
             self.upload_span_into(
                 weights,
                 &bank.w2.weight_name,
@@ -2034,7 +2031,8 @@ impl PersistentWeightTransport {
                 &packed_clone,
                 0,
             )?;
-            scales_clone.write_range(0, &s2_bytes)?;
+            self.upload_span_into(weights, s2_name, s2_s, s2_off, s2_total, &scales_clone, 0)?;
+            validate_mxfp4_scales(s2_name, 0, &scales_clone.as_bytes()[..s2_total])?;
         } else {
             return Ok(false);
         }
@@ -2361,11 +2359,17 @@ impl PersistentWeightTransport {
             .iter()
             .map(|&(eid, slot)| (eid as usize, slot as usize))
             .collect();
-        for &(eid, _) in &sorted {
+        for &(eid, slot) in &sorted {
             if eid >= bank.num_experts {
                 return Err(MistralLarge5WeightsError::InvalidSafetensors(format!(
                     "expert_id {eid} >= num_experts {}",
                     bank.num_experts
+                )));
+            }
+            if slot >= pool.slot_count() {
+                return Err(MistralLarge5WeightsError::InvalidSafetensors(format!(
+                    "slot {slot} >= slot_count {}",
+                    pool.slot_count()
                 )));
             }
         }
@@ -2488,11 +2492,22 @@ impl PersistentWeightTransport {
             .iter()
             .map(|&(eid, slot)| (eid as usize, slot as usize))
             .collect();
-        for &(eid, _) in &sorted {
+        debug_assert!(
+            validated_scales.is_none() || bank.num_experts <= 512,
+            "validated_scales bitset only tracks up to 512 experts (got {})",
+            bank.num_experts
+        );
+        for &(eid, slot) in &sorted {
             if eid >= bank.num_experts {
                 return Err(MistralLarge5WeightsError::InvalidSafetensors(format!(
                     "expert_id {eid} >= num_experts {}",
                     bank.num_experts
+                )));
+            }
+            if slot >= pool.slot_count() {
+                return Err(MistralLarge5WeightsError::InvalidSafetensors(format!(
+                    "slot {slot} >= slot_count {}",
+                    pool.slot_count()
                 )));
             }
         }
@@ -2917,7 +2932,7 @@ impl<'a> MappedMistralLarge5Weights<'a> {
             }
             let buf = self.device.buffer_from_bytes(&bf16_bytes)?;
             self.uploaded_bytes += buf.len();
-            self.transport.as_mut().pread_loaded_tensors += 1;
+            // Host dtype conversion; do not classify as a pread transport load.
             Ok(buf)
         }
     }

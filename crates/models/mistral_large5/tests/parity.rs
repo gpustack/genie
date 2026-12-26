@@ -162,7 +162,13 @@ fn quantize_affine_g64(
                 let shifted = q << bit_shift;
                 for k in 0..3 {
                     let b_byte = ((shifted >> (k * 8)) & 0xFF) as u8;
-                    if b_byte != 0 && byte_idx + k < row_dst.len() {
+                    if b_byte != 0 {
+                        assert!(
+                            byte_idx + k < row_dst.len(),
+                            "quantized bit packing overflows row buffer (byte {}/{})",
+                            byte_idx + k,
+                            row_dst.len()
+                        );
                         row_dst[byte_idx + k] |= b_byte;
                     }
                 }
@@ -2007,7 +2013,8 @@ fn mtp_indexer_format_collection_and_transposed_conv1d_rejection() {
                         mistral_large5::weights::Dtype::F16 => "F16",
                         mistral_large5::weights::Dtype::U32 => "U32",
                         mistral_large5::weights::Dtype::U8 => "U8",
-                        _ => "BF16",
+                        mistral_large5::weights::Dtype::I32 => "I32",
+                        mistral_large5::weights::Dtype::I64 => "I64",
                     },
                     shape: meta.shape.clone(),
                     bytes: raw,

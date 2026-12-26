@@ -298,11 +298,11 @@ pub fn apply_pixtral_2d_rope_cpu(
         inv_w.push(f64::from(theta).powf(-2.0 * j_w / head_dim as f64));
     }
 
+    let mut cos_t = vec![0.0f32; half];
+    let mut sin_t = vec![0.0f32; half];
     for (r, &[py, px]) in positions.iter().enumerate() {
         let row_f = f64::from(py);
         let col_f = f64::from(px);
-        let mut cos_t = vec![0.0f32; half];
-        let mut sin_t = vec![0.0f32; half];
         for p in 0..quarter {
             let ah = row_f * inv_h[p];
             cos_t[p] = ah.cos() as f32;
@@ -807,11 +807,19 @@ fn load_patch_conv_weight(
     patch_size: usize,
 ) -> Result<GpuLinearWeight, MistralLarge5VisionError> {
     let raw = weights.read_tensor_bytes(&meta.name)?;
-    let vals = decode_bytes_to_f32(meta.dtype, &raw)?;
     let patch_in = 3 * patch_size * patch_size;
-    let chw_f32 = if meta.shape == [v_hidden, 3, patch_size, patch_size]
-        || meta.shape == [v_hidden, patch_in]
-    {
+    let is_hf_chw =
+        meta.shape == [v_hidden, 3, patch_size, patch_size] || meta.shape == [v_hidden, patch_in];
+    if is_hf_chw && meta.dtype == crate::weights::Dtype::Bf16 {
+        let buf = device.buffer_from_bytes(&raw)?;
+        return Ok(GpuLinearWeight::Bf16 {
+            weight: buf,
+            out_features: v_hidden,
+            in_features: patch_in,
+        });
+    }
+    let vals = decode_bytes_to_f32(meta.dtype, &raw)?;
+    let chw_f32 = if is_hf_chw {
         vals
     } else if meta.shape == [v_hidden, patch_size, patch_size, 3] {
         // Transpose MLX `[O, P, P, 3]` -> `[O, 3, P, P]`
@@ -843,13 +851,7 @@ fn load_patch_conv_weight(
 }
 
 fn read_f32_buf(buf: &Buffer, count: usize) -> Result<Vec<f32>, MistralLarge5VisionError> {
-    let bytes = buf.read_range(0, count * 4)?;
-    Ok(bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&c| f32::from_le_bytes(c))
-        .collect())
+    Ok(buf.read_range_f32(0, count)?)
 }
 
 // ---------------------------------------------------------------------------
@@ -1046,6 +1048,10 @@ pub fn spatial_merge_channel_major(
     hidden: usize,
     merge: usize,
 ) -> Vec<f32> {
+    assert!(
+        merge > 0 && patch_rows.is_multiple_of(merge) && patch_cols.is_multiple_of(merge),
+        "spatial_merge_channel_major requires merge > 0 and patch grid ({patch_rows}x{patch_cols}) divisible by merge ({merge})"
+    );
     let merged_rows = patch_rows / merge;
     let merged_cols = patch_cols / merge;
     let merged_tokens = merged_rows * merged_cols;
@@ -1109,6 +1115,29 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn pixtral_2d_rope_matches_hf_rotate_half_golden() {
+        // Independent HF Pixtral golden for head_dim = 4, theta = 10_000.0:
+        // freqs[0] = 10000^(-0/4) = 1.0 (row), freqs[1] = 10000^(-2/4) = 0.01 (col).
+        // For position (py=2, px=3), cos_t = [cos(2.0), cos(0.03)], sin_t = [sin(2.0), sin(0.03)].
+        // rotate_half([x0, x1, x2, x3]) = [-x2, -x3, x0, x1].
+        let mut x = vec![1.0f32, 2.0, 3.0, 4.0];
+        apply_pixtral_2d_rope_cpu(&mut x, &[[2, 3]], 1, 4, 10_000.0).expect("2d rope");
+        let ch = 2.0_f64.cos() as f32;
+        let sh = 2.0_f64.sin() as f32;
+        let cw = 0.03_f64.cos() as f32;
+        let sw = 0.03_f64.sin() as f32;
+        let expected = [
+            1.0 * ch - 3.0 * sh,
+            2.0 * cw - 4.0 * sw,
+            3.0 * ch + 1.0 * sh,
+            4.0 * cw + 2.0 * sw,
+        ];
+        for (i, (&got, &want)) in x.iter().zip(expected.iter()).enumerate() {
+            assert!((got - want).abs() < 1e-6, "dim {i}: got {got} want {want}");
         }
     }
 }

@@ -595,15 +595,21 @@ impl MistralLarge5Config {
             _ => None,
         };
 
-        let image_token_index = opt_u32(root, "image_token_index")
-            .or_else(|| opt_u32(text_obj, "image_token_index"))
-            .unwrap_or(DEFAULT_IMAGE_TOKEN_ID);
-        let image_break_token_id = opt_u32(root, "image_break_token_id")
-            .or_else(|| opt_u32(text_obj, "image_break_token_id"))
-            .unwrap_or(DEFAULT_IMAGE_BREAK_TOKEN_ID);
-        let image_end_token_id = opt_u32(root, "image_end_token_id")
-            .or_else(|| opt_u32(text_obj, "image_end_token_id"))
-            .unwrap_or(DEFAULT_IMAGE_END_TOKEN_ID);
+        let image_token_index = match opt_u32(root, "image_token_index", "")? {
+            Some(v) => v,
+            None => opt_u32(text_obj, "image_token_index", "text_config.")?
+                .unwrap_or(DEFAULT_IMAGE_TOKEN_ID),
+        };
+        let image_break_token_id = match opt_u32(root, "image_break_token_id", "")? {
+            Some(v) => v,
+            None => opt_u32(text_obj, "image_break_token_id", "text_config.")?
+                .unwrap_or(DEFAULT_IMAGE_BREAK_TOKEN_ID),
+        };
+        let image_end_token_id = match opt_u32(root, "image_end_token_id", "")? {
+            Some(v) => v,
+            None => opt_u32(text_obj, "image_end_token_id", "text_config.")?
+                .unwrap_or(DEFAULT_IMAGE_END_TOKEN_ID),
+        };
 
         let generation_config = MistralLarge5GenerationConfig {
             bos_token_id: text_config.bos_token_id,
@@ -652,22 +658,37 @@ impl MistralLarge5Config {
         }
     }
 
-    /// Estimate per-expert bytes for trunk routed MoE banks from `quantization` config.
+    /// Estimate conservative worst-case per-expert bytes for trunk routed MoE
+    /// banks from `quantization` config.
+    ///
+    /// When multiple per-module overrides match trunk experts (e.g. mixed
+    /// precision across layers), takes the maximum per-expert footprint so
+    /// capacity planning and UMA admission remain conservative. When no expert
+    /// override is present and top-level `quantization` is `(affine, 4)`, uses
+    /// `mxfp4_bytes_per_expert()` because dynamic 4-bit MLX checkpoints
+    /// advertise top-level affine 4-bit defaults while storing routed experts
+    /// in native OCP MXFP4.
     pub fn estimated_trunk_bytes_per_expert(&self) -> usize {
         let tc = &self.text_config;
         let Some(quant) = &self.quantization else {
             return tc.mxfp4_bytes_per_expert();
         };
-        if let Some(ov) = quant.overrides.iter().find_map(|(k, v)| {
-            let is_mtp = k.starts_with("mtp.") || k.contains(".mtp.");
-            let is_expert = k.contains(".switch_mlp.") || k.contains(".experts.");
-            (!is_mtp && is_expert).then_some(v)
-        }) {
-            return match ov.mode.as_str() {
-                MXFP4_QUANT_MODE => tc.mxfp4_bytes_per_expert(),
-                QUANT_MODE_AFFINE => tc.affine_g64_bf16_bytes_per_expert(ov.bits),
-                _ => tc.mxfp4_bytes_per_expert(),
-            };
+        let override_bytes = |ov: &MistralLarge5ModuleQuantization| match ov.mode.as_str() {
+            MXFP4_QUANT_MODE => tc.mxfp4_bytes_per_expert(),
+            QUANT_MODE_AFFINE => tc.affine_g64_bf16_bytes_per_expert(ov.bits),
+            _ => tc.mxfp4_bytes_per_expert(),
+        };
+        if let Some(max_bytes) = quant
+            .overrides
+            .iter()
+            .filter_map(|(k, v)| {
+                let is_mtp = k.starts_with("mtp.") || k.contains(".mtp.");
+                let is_expert = k.contains(".switch_mlp.") || k.contains(".experts.");
+                (!is_mtp && is_expert).then(|| override_bytes(v))
+            })
+            .max()
+        {
+            return max_bytes;
         }
         match (quant.default_mode.as_str(), quant.default_bits) {
             (MXFP4_QUANT_MODE, _) => tc.mxfp4_bytes_per_expert(),
@@ -679,20 +700,27 @@ impl MistralLarge5Config {
         }
     }
 
-    /// Estimate per-expert bytes for native MTP routed MoE banks from `quantization` config.
+    /// Estimate conservative worst-case per-expert bytes for native MTP routed
+    /// MoE banks from `quantization` config.
     pub fn estimated_mtp_bytes_per_expert(&self) -> usize {
         let tc = &self.text_config;
         if let Some(quant) = &self.quantization {
-            if let Some(ov) = quant.overrides.iter().find_map(|(k, v)| {
-                let is_mtp = k.starts_with("mtp.") || k.contains(".mtp.");
-                let is_expert = k.contains(".switch_mlp.") || k.contains(".experts.");
-                (is_mtp && is_expert).then_some(v)
-            }) {
-                return match ov.mode.as_str() {
-                    MXFP4_QUANT_MODE => tc.mxfp4_bytes_per_expert(),
-                    QUANT_MODE_AFFINE => tc.affine_g64_bf16_bytes_per_expert(ov.bits),
-                    _ => tc.mxfp4_bytes_per_expert(),
-                };
+            let override_bytes = |ov: &MistralLarge5ModuleQuantization| match ov.mode.as_str() {
+                MXFP4_QUANT_MODE => tc.mxfp4_bytes_per_expert(),
+                QUANT_MODE_AFFINE => tc.affine_g64_bf16_bytes_per_expert(ov.bits),
+                _ => tc.mxfp4_bytes_per_expert(),
+            };
+            if let Some(max_bytes) = quant
+                .overrides
+                .iter()
+                .filter_map(|(k, v)| {
+                    let is_mtp = k.starts_with("mtp.") || k.contains(".mtp.");
+                    let is_expert = k.contains(".switch_mlp.") || k.contains(".experts.");
+                    (is_mtp && is_expert).then(|| override_bytes(v))
+                })
+                .max()
+            {
+                return max_bytes;
             }
         }
         self.estimated_trunk_bytes_per_expert()
@@ -833,10 +861,24 @@ fn opt_bool(
     }
 }
 
-fn opt_u32(obj: &serde_json::Map<String, JsonValue>, field: &str) -> Option<u32> {
-    obj.get(field)
-        .and_then(JsonValue::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
+fn opt_u32(
+    obj: &serde_json::Map<String, JsonValue>,
+    field: &str,
+    prefix: &str,
+) -> Result<Option<u32>, MistralLarge5ConfigError> {
+    match obj.get(field) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .and_then(|u| u32::try_from(u).ok())
+                .ok_or_else(|| MistralLarge5ConfigError::Invalid {
+                    field: format!("{prefix}{field}"),
+                    reason: format!("expected u32 integer, got {v}"),
+                })?;
+            Ok(Some(n))
+        }
+    }
 }
 
 fn parse_text_config(
@@ -1098,15 +1140,18 @@ fn parse_text_config(
         });
     }
 
-    let bos_token_id = opt_u32(text, "bos_token_id")
-        .or_else(|| opt_u32(root, "bos_token_id"))
-        .unwrap_or(DEFAULT_BOS_TOKEN_ID);
-    let eos_token_id = opt_u32(text, "eos_token_id")
-        .or_else(|| opt_u32(root, "eos_token_id"))
-        .unwrap_or(DEFAULT_EOS_TOKEN_ID);
-    let pad_token_id = opt_u32(text, "pad_token_id")
-        .or_else(|| opt_u32(root, "pad_token_id"))
-        .unwrap_or(DEFAULT_PAD_TOKEN_ID);
+    let bos_token_id = match opt_u32(text, "bos_token_id", p)? {
+        Some(v) => v,
+        None => opt_u32(root, "bos_token_id", "")?.unwrap_or(DEFAULT_BOS_TOKEN_ID),
+    };
+    let eos_token_id = match opt_u32(text, "eos_token_id", p)? {
+        Some(v) => v,
+        None => opt_u32(root, "eos_token_id", "")?.unwrap_or(DEFAULT_EOS_TOKEN_ID),
+    };
+    let pad_token_id = match opt_u32(text, "pad_token_id", p)? {
+        Some(v) => v,
+        None => opt_u32(root, "pad_token_id", "")?.unwrap_or(DEFAULT_PAD_TOKEN_ID),
+    };
 
     let mtp_config = parse_mtp_config(text, root, index_topk)?;
 
@@ -1640,6 +1685,34 @@ mod tests {
         assert_eq!(
             cfg.estimated_mtp_bytes_per_expert(),
             tc.mxfp4_bytes_per_expert()
+        );
+    }
+
+    #[test]
+    fn mixed_expert_overrides_use_conservative_max_and_opt_u32_fails_closed() {
+        let mut doc: JsonValue = serde_json::from_str(&sample_config_json()).unwrap();
+        doc["quantization"] = serde_json::json!({
+            "bits": 4,
+            "group_size": 64,
+            "mode": "affine",
+            "language_model.model.layers.0.mlp.switch_mlp.w1": { "bits": 4, "group_size": 32, "mode": "mxfp4" },
+            "language_model.model.layers.1.mlp.switch_mlp.w1": { "bits": 8, "group_size": 64, "mode": "affine" }
+        });
+        let raw = serde_json::to_string(&doc).unwrap();
+        let cfg = MistralLarge5Config::from_json_str(&raw, Path::new("mixed_experts.json"))
+            .expect("valid mixed expert config");
+        assert_eq!(
+            cfg.estimated_trunk_bytes_per_expert(),
+            cfg.text_config.affine_g64_bf16_bytes_per_expert(8),
+            "mixed expert overrides must report conservative worst-case max"
+        );
+
+        let mut bad_tok: JsonValue = serde_json::from_str(&sample_config_json()).unwrap();
+        bad_tok["text_config"]["bos_token_id"] = serde_json::json!(-5);
+        let raw_bad = serde_json::to_string(&bad_tok).unwrap();
+        assert!(
+            MistralLarge5Config::from_json_str(&raw_bad, Path::new("bad_bos.json")).is_err(),
+            "malformed negative bos_token_id must fail closed"
         );
     }
 }
