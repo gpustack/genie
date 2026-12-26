@@ -114,7 +114,7 @@ As a service operator, I want multimodal requests to coexist with text-only requ
   - Run `MTL_DEBUG_LAYER=1` on new Metal tests and `make lint`, `make test`, `make verify` before shipping.
   - Keep `crates/metal` free of model brand names (`deepseek*` / `dsv4*`).
 - **Ask first:**
-  - Before downloading real `mmproj` weights onto M2 Ultra (`seal@192.168.50.4`).
+  - Before downloading real `mmproj` weights onto a remote Apple M2 Ultra test host.
   - Before adding any new workspace Cargo dependency or modifying wire-frozen API schemas.
 - **Never:**
   - Blindly select an `mmproj*.gguf` by file size without verifying GGUF header compatibility (`clip.projector_type == "deepseek41v"` and `projection_dim == hidden_size`).
@@ -133,7 +133,7 @@ As a service operator, I want multimodal requests to coexist with text-only requ
 ### Commands
 
 - **Local build & test environment**: macOS Apple Silicon (Apple M5 Max) in this repository checkout. Use it for compilation, lint, unit tests, synthetic Metal GPU tests (`MTL_DEBUG_LAYER=1`), `make verify`, and `make test harness`.
-- **Remote hardware validation environment**: Apple M2 Ultra via SSH (`seal@192.168.50.4`). Use it for live `mmproj-{BF16,Q8_0}.gguf` parity against `llama.cpp`, 64 GiB simulated UMA (`GENIE_EXPERT_CACHE_BYTES=30GiB`), and `mmmu-pro` evaluation after explicit user approval to download real `mmproj` weights.
+- **Remote hardware validation environment**: Remote Apple M2 Ultra test host over SSH. Use it for live `mmproj-{BF16,Q8_0}.gguf` parity against `llama.cpp`, 64 GiB simulated UMA (`GENIE_EXPERT_CACHE_BYTES=30GiB`), and `mmmu-pro` evaluation after explicit user approval to download real `mmproj` weights.
 
 ```sh
 # Workspace formatting, lint, and commit checks (local)
@@ -235,12 +235,12 @@ Task DAG (T1, T2, and T3 have disjoint ownership and run in parallel):
       Acceptance: Populate `mmproj_file` on `deepseek-v4.1-flash-iq1m` and `deepseek-v4.1-flash-iq2xxs` in `MODEL_CATALOG`, wire `mmproj` download and HF cache symlinking in `models.py`, pass `--mmproj` when launching `genie` and `llama.cpp` servers in `runner.py`, and pass dry-run unit tests for `mmmu-pro` and `vision` suites.
       Verify: `make test harness`
 
-- [ ] **T8 · Live M2 Ultra (`seal@192.168.50.4`) real-weight parity & `mmmu-pro` validation**
+- [ ] **T8 · Live M2 Ultra real-weight parity & `mmmu-pro` validation**
       Blocked by: T6, T7
       Owns: `specs/2026-12-26-deepseek-v4-1-flash-gguf-vision.md`
       Gate: review
-      Acceptance: After explicit user approval to download real `mmproj` files on M2 Ultra, verify multimodal logit and greedy token parity against `llama.cpp` (`llama-mtmd-cli` / `llama-server`) for both `BF16` and `Q8_0` `mmproj`, verify `Q8_0` `mmproj` + `GENIE_EXPERT_CACHE_BYTES=30GiB` peak `phys_footprint` without raising `iogpu.wired_limit_mb`, complete a live `mmmu-pro` evaluation slice, and record verified results in this spec.
-      Verify: `ssh seal@192.168.50.4` live parity check + `tools/bench` `mmmu-pro` run + `make lint && make verify && make verify negative-control`
+      Acceptance: After explicit user approval to download real `mmproj` files on the remote M2 Ultra host, verify multimodal logit and greedy token parity against `llama.cpp` (`llama-mtmd-cli` / `llama-server`) for both `BF16` and `Q8_0` `mmproj`, verify `Q8_0` `mmproj` + `GENIE_EXPERT_CACHE_BYTES=30GiB` peak `phys_footprint` without raising `iogpu.wired_limit_mb`, complete a live `mmmu-pro` evaluation slice, and record verified results in this spec.
+      Verify: Remote M2 Ultra live parity check over SSH + `tools/bench` `mmmu-pro` run + `make lint && make verify && make verify negative-control`
 
 ### Test Plan
 
@@ -264,7 +264,7 @@ Task DAG (T1, T2, and T3 have disjoint ownership and run in parallel):
 
 #### e2e tests
 - Local macOS gate: `make lint && make lint commits origin/main && make test harness && make verify && make verify negative-control` (0 regressions across all 40+ shipped Metal verification suites).
-- Remote M2 Ultra (`seal@192.168.50.4`) gate: End-to-end multimodal inference on real `DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M` + `Engram-IQ4_NL` + `mmproj-{BF16,Q8_0}.gguf` comparing Genie vs `llama.cpp` (`llama-mtmd-cli` / `llama-server`), 64 GiB simulated UMA (`GENIE_EXPERT_CACHE_BYTES=30GiB`) peak `phys_footprint` check with `Q8_0` `mmproj`, and live `mmmu-pro` evaluation via `tools/bench`.
+- Remote M2 Ultra gate: End-to-end multimodal inference on real `DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M` + `Engram-IQ4_NL` + `mmproj-{BF16,Q8_0}.gguf` comparing Genie vs `llama.cpp` (`llama-mtmd-cli` / `llama-server`), 64 GiB simulated UMA (`GENIE_EXPERT_CACHE_BYTES=30GiB`) peak `phys_footprint` check with `Q8_0` `mmproj`, and live `mmmu-pro` evaluation via `tools/bench`.
 
 ## Alternatives
 

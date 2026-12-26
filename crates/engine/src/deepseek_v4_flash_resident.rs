@@ -2395,8 +2395,27 @@ fn escape_json_placeholder(val: &mut JsonValue, escape: &str) {
             }
         }
         JsonValue::Object(map) => {
-            for v in map.values_mut() {
-                escape_json_placeholder(v, escape);
+            let has_placeholder_key = map.keys().any(|k| k.contains(IMAGE_PLACEHOLDER));
+            if has_placeholder_key {
+                let entries: Vec<(String, JsonValue)> = std::mem::take(map)
+                    .into_iter()
+                    .map(|(k, mut v)| {
+                        let new_k = if k.contains(IMAGE_PLACEHOLDER) {
+                            k.replace(IMAGE_PLACEHOLDER, escape)
+                        } else {
+                            k
+                        };
+                        escape_json_placeholder(&mut v, escape);
+                        (new_k, v)
+                    })
+                    .collect();
+                for (k, v) in entries {
+                    map.insert(k, v);
+                }
+            } else {
+                for v in map.values_mut() {
+                    escape_json_placeholder(v, escape);
+                }
             }
         }
         _ => {}
@@ -7406,10 +7425,24 @@ mod tests {
             image_segments, 1,
             "literal placeholder in user prose must not create an extra image segment"
         );
-        let (_text, outcome) = run_resident_req(&mut resident, literal_req)
+        let out = run_resident_req(&mut resident, literal_req)
             .expect("multimodal prompt with literal placeholder in prose must succeed");
+        let (_text, outcome) = out;
         assert!(outcome.generated_tokens > 0);
         assert_eq!(resident.vision_encode_count, 1);
+
+        // 4. JSON object keys and nested values containing literal IMAGE_PLACEHOLDER
+        // are both escaped cleanly so tool schemas/arguments never trigger mismatch.
+        let mut schema = serde_json::json!({
+            format!("key_{IMAGE_PLACEHOLDER}"): {
+                "nested": format!("val_{IMAGE_PLACEHOLDER}")
+            }
+        });
+        assert!(json_contains_placeholder(&schema));
+        escape_json_placeholder(&mut schema, "__ESC__");
+        assert!(!json_contains_placeholder(&schema));
+        assert!(schema.get("key___ESC__").is_some());
+        assert_eq!(schema["key___ESC__"]["nested"], "val___ESC__");
     }
 
     #[cfg(feature = "device-tests")]

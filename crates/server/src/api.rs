@@ -3298,6 +3298,7 @@ mod tests {
 
     struct ScriptedDeepSeekEngine {
         next_events: Mutex<VecDeque<Vec<crate::engine::StreamEvent>>>,
+        next_errors: Mutex<VecDeque<EngineError>>,
         last_params: Mutex<Option<GenerateParams>>,
     }
 
@@ -3305,8 +3306,13 @@ mod tests {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 next_events: Mutex::new(VecDeque::new()),
+                next_errors: Mutex::new(VecDeque::new()),
                 last_params: Mutex::new(None),
             })
+        }
+
+        fn push_error(&self, err: EngineError) {
+            self.next_errors.lock().unwrap().push_back(err);
         }
 
         fn push_stream(&self, deltas: Vec<&str>, reason: crate::engine::FinishReason) {
@@ -3329,10 +3335,14 @@ mod tests {
 
     struct ScriptedJob {
         events: VecDeque<crate::engine::StreamEvent>,
+        error: Option<EngineError>,
     }
 
     impl crate::engine::Job for ScriptedJob {
         fn next_event(&mut self) -> Result<Option<crate::engine::StreamEvent>, EngineError> {
+            if let Some(err) = self.error.take() {
+                return Err(err);
+            }
             Ok(self.events.pop_front())
         }
     }
@@ -3344,6 +3354,12 @@ mod tests {
             _cancel: CancelToken,
         ) -> Result<Box<dyn crate::engine::Job + Send>, Overloaded> {
             *self.last_params.lock().unwrap() = Some(params);
+            if let Some(err) = self.next_errors.lock().unwrap().pop_front() {
+                return Ok(Box::new(ScriptedJob {
+                    events: VecDeque::new(),
+                    error: Some(err),
+                }));
+            }
             let events = self
                 .next_events
                 .lock()
@@ -3351,7 +3367,10 @@ mod tests {
                 .pop_front()
                 .unwrap_or_default()
                 .into();
-            Ok(Box::new(ScriptedJob { events }))
+            Ok(Box::new(ScriptedJob {
+                events,
+                error: None,
+            }))
         }
 
         fn sampling_defaults(&self) -> crate::engine::SamplingDefaults {
@@ -3741,6 +3760,97 @@ mod tests {
             )
             .await;
             assert_eq!(s_ant, StatusCode::BAD_REQUEST, "anthropic bad={bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn http_deepseek_v4_multimodal_routing_and_vision_disabled_400_across_all_three_apis() {
+        let engine = ScriptedDeepSeekEngine::new();
+        let shared = Arc::new(Shared::new(
+            engine.clone(),
+            "ds-v4".to_string(),
+            Limits::default(),
+        ));
+        let app = router(shared);
+        // Valid 1x1 RGB PNG encoded as base64.
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let data_url = format!("data:image/png;base64,{png_b64}");
+
+        let chat_payload = serde_json::json!({
+            "model": "ds-v4",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image_url", "image_url": {"url": data_url}}
+                ]
+            }]
+        });
+        let responses_payload = serde_json::json!({
+            "model": "ds-v4",
+            "input": [{
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "describe"},
+                    {"type": "input_image", "image_url": data_url}
+                ]
+            }]
+        });
+        let anthropic_payload = serde_json::json!({
+            "model": "ds-v4",
+            "max_tokens": 32,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image", "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": png_b64
+                    }}
+                ]
+            }]
+        });
+
+        // 1. Vision-enabled: all three APIs forward inline image parts cleanly under DeepSeekV4 parser.
+        for (path, payload, label) in [
+            ("/v1/chat/completions", &chat_payload, "chat"),
+            ("/v1/responses", &responses_payload, "responses"),
+            ("/v1/messages", &anthropic_payload, "anthropic"),
+        ] {
+            engine.push_stream(
+                vec!["Looking at image.</think>A single pixel."],
+                crate::engine::FinishReason::Stop,
+            );
+            let (status, raw) = post_json(&app, path, payload.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{label} raw={raw}");
+            let params = engine.take_last_params().expect("captured params");
+            let visual_count = params
+                .messages
+                .iter()
+                .flat_map(|m| m.content.parts().iter())
+                .filter(|p| matches!(p, crate::engine::ContentPart::Visual(_)))
+                .count();
+            assert_eq!(visual_count, 1, "{label} must forward 1 visual part");
+        }
+
+        // 2. Vision-disabled: engine InvalidRequest maps to HTTP 400 across all three APIs.
+        let disabled_msg = "DeepSeek-V4.1-Flash vision is unavailable: no compatible deepseek41v mmproj loaded (or --no-vision is set)";
+        for (path, payload, label) in [
+            ("/v1/chat/completions", &chat_payload, "chat"),
+            ("/v1/responses", &responses_payload, "responses"),
+            ("/v1/messages", &anthropic_payload, "anthropic"),
+        ] {
+            engine.push_error(EngineError {
+                kind: crate::engine::EngineErrorKind::InvalidRequest,
+                message: disabled_msg.to_string(),
+            });
+            let (status, raw) = post_json(&app, path, payload.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{label} raw={raw}");
+            assert!(
+                raw.contains("vision is unavailable"),
+                "{label} error must surface vision refusal: {raw}"
+            );
         }
     }
 }

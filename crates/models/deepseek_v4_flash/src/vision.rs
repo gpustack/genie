@@ -605,8 +605,8 @@ impl DeepSeekV4VisionEncoder {
             let packed_patches = pack_patches_chw_f32(image, self.config.patch_size)?;
             let positions_bytes = build_patch_positions_le_bytes(patch_rows, patch_cols)?;
 
-            let patches_buf = device.buffer_from_bytes(&f32_slice_to_le_bytes(&packed_patches))?;
-            let positions_buf = device.buffer_from_bytes(&positions_bytes)?;
+            let patches_buf = untracked_f32_buffer(device, &packed_patches)?;
+            let positions_buf = untracked_bytes_buffer(device, &positions_bytes)?;
 
             let nd_bytes = checked_f32_bytes(n_patches, d, "vit [n_patches, d]")?;
             let nff_bytes = checked_f32_bytes(n_patches, ff, "vit [n_patches, ff]")?;
@@ -620,9 +620,9 @@ impl DeepSeekV4VisionEncoder {
             })?;
             let work_bytes = qkv_work_bytes.max(ffn_work_bytes);
 
-            let x_buf = device.buffer(nd_bytes)?;
-            let h_buf = device.buffer(nd_bytes)?;
-            let work_buf = device.buffer(work_bytes)?;
+            let x_buf = device.buffer_untracked(nd_bytes)?;
+            let h_buf = device.buffer_untracked(nd_bytes)?;
+            let work_buf = device.buffer_untracked(work_bytes)?;
 
             let q_buf = work_buf.byte_slice(0, nd_bytes)?;
             let k_buf = work_buf.byte_slice(nd_aligned, nd_bytes)?;
@@ -633,7 +633,7 @@ impl DeepSeekV4VisionEncoder {
             let x_half_buf = if self.has_q8_0_vit && n_patches >= 5 {
                 let max_in = d.max(ff);
                 let bytes = checked_f16_bytes(n_patches, max_in, "vit q8_0 x_half")?;
-                Some(device.buffer(bytes)?)
+                Some(device.buffer_untracked(bytes)?)
             } else {
                 None
             };
@@ -889,15 +889,15 @@ impl DeepSeekV4VisionEncoder {
                 grid.merged_cols,
             )?;
 
-            let unfolded_buf = device.buffer_from_bytes(&f32_slice_to_le_bytes(&unfolded))?;
+            let unfolded_buf = untracked_f32_buffer(device, &unfolded)?;
             let proj_bytes = checked_f32_bytes(n_grid, proj, "aligner [n_grid, proj]")?;
-            let mid_buf = device.buffer(proj_bytes)?;
-            let out_buf = device.buffer(proj_bytes)?;
+            let mid_buf = device.buffer_untracked(proj_bytes)?;
+            let out_buf = device.buffer_untracked(proj_bytes)?;
 
             let x_half_buf = if self.has_q8_0_aligner && n_grid >= 5 {
                 let max_in = aligner_in.max(proj);
                 let bytes = checked_f16_bytes(n_grid, max_in, "aligner q8_0 x_half")?;
-                Some(device.buffer(bytes)?)
+                Some(device.buffer_untracked(bytes)?)
             } else {
                 None
             };
@@ -1455,7 +1455,27 @@ fn allocate_tiled_scratch(
     if budget < min_tile_bytes {
         return Ok(None);
     }
-    Ok(Some(device.buffer(budget)?))
+    Ok(Some(device.buffer_untracked(budget)?))
+}
+
+fn untracked_bytes_buffer(device: &Device, bytes: &[u8]) -> Result<Buffer, DeepSeekV4VisionError> {
+    let mut buf = device.buffer_untracked(bytes.len())?;
+    if !bytes.is_empty() {
+        buf.write_bytes(bytes)?;
+    }
+    Ok(buf)
+}
+
+fn untracked_f32_buffer(device: &Device, values: &[f32]) -> Result<Buffer, DeepSeekV4VisionError> {
+    let bytes = values
+        .len()
+        .checked_mul(size_of::<f32>())
+        .ok_or_else(|| DeepSeekV4VisionError::InvalidInput("f32 buffer byte overflow".into()))?;
+    let mut buf = device.buffer_untracked(bytes)?;
+    if !values.is_empty() {
+        buf.write_f32(values)?;
+    }
+    Ok(buf)
 }
 
 fn checked_f32_bytes(
@@ -1483,12 +1503,4 @@ fn align_up_16(bytes: usize) -> Result<usize, DeepSeekV4VisionError> {
         .checked_add(15)
         .map(|v| v & !15usize)
         .ok_or_else(|| DeepSeekV4VisionError::InvalidInput("16-byte alignment overflow".to_owned()))
-}
-
-fn f32_slice_to_le_bytes(values: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(std::mem::size_of_val(values));
-    for &v in values {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out
 }
