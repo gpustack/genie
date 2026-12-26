@@ -189,7 +189,7 @@ pub enum MmprojDiscovery {
 
 Task DAG (T1, T2, and T3 have disjoint ownership and run in parallel):
 
-- [ ] **T1 · `mmproj` GGUF header metadata & header-verified auto-discovery**
+- [x] **T1 · `mmproj` GGUF header metadata & header-verified auto-discovery**
       Blocked by: None
       Owns: `crates/models/blocks/src/gguf.rs`
       Gate: review

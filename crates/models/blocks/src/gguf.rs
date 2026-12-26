@@ -26,6 +26,24 @@ pub const GGUF_MAX_DIMS: usize = 4;
 pub const PLE_TENSOR_NAME: &str = "per_layer_token_embd.weight";
 
 const GENERAL_ALIGNMENT_KEY: &str = "general.alignment";
+const GENERAL_ARCHITECTURE_KEY: &str = "general.architecture";
+const GENERAL_TYPE_KEY: &str = "general.type";
+const GENERAL_TYPE_MMPROJ: &str = "mmproj";
+const CLIP_PROJECTOR_TYPE_KEY: &str = "clip.projector_type";
+const CLIP_HAS_VISION_ENCODER_KEY: &str = "clip.has_vision_encoder";
+const CLIP_VISION_EMBEDDING_LENGTH_KEY: &str = "clip.vision.embedding_length";
+const CLIP_VISION_BLOCK_COUNT_KEY: &str = "clip.vision.block_count";
+const CLIP_VISION_HEAD_COUNT_KEY: &str = "clip.vision.attention.head_count";
+const CLIP_VISION_FEED_FORWARD_LENGTH_KEY: &str = "clip.vision.feed_forward_length";
+const CLIP_VISION_PATCH_SIZE_KEY: &str = "clip.vision.patch_size";
+const CLIP_VISION_IMAGE_SIZE_KEY: &str = "clip.vision.image_size";
+const CLIP_VISION_IMAGE_MIN_PIXELS_KEY: &str = "clip.vision.image_min_pixels";
+const CLIP_VISION_IMAGE_MEAN_KEY: &str = "clip.vision.image_mean";
+const CLIP_VISION_IMAGE_STD_KEY: &str = "clip.vision.image_std";
+const CLIP_VISION_LAYER_NORM_EPSILON_KEY: &str = "clip.vision.attention.layer_norm_epsilon";
+const CLIP_VISION_PROJECTOR_SCALE_FACTOR_KEY: &str = "clip.vision.projector.scale_factor";
+const CLIP_VISION_PROJECTION_DIM_KEY: &str = "clip.vision.projection_dim";
+const CLIP_USE_SILU_KEY: &str = "clip.use_silu";
 const SPLIT_NO_KEY: &str = "split.no";
 const SPLIT_COUNT_KEY: &str = "split.count";
 const SPLIT_TENSORS_COUNT_KEY: &str = "split.tensors.count";
@@ -143,6 +161,12 @@ pub enum GgufError {
     },
     /// Tensor uses a valid `ggml_type` that has no supported execution kernel for its role.
     UnsupportedKernelType { tensor: String, ggml_type: GgmlType },
+    /// A required metadata key was absent from the GGUF header.
+    MissingMetadataKey(String),
+    /// A metadata key had an invalid value for its contract.
+    InvalidMetadataValue { key: String, reason: String },
+    /// An `mmproj` GGUF file contained no 2D `.weight` matrix tensors.
+    MissingMmprojMatrixTensors { path: PathBuf },
 }
 
 impl fmt::Display for GgufError {
@@ -285,6 +309,17 @@ impl fmt::Display for GgufError {
             Self::UnsupportedKernelType { tensor, ggml_type } => write!(
                 f,
                 "GGUF tensor '{tensor}' uses unsupported ggml_type {ggml_type}"
+            ),
+            Self::MissingMetadataKey(key) => {
+                write!(f, "missing required GGUF metadata key '{key}'")
+            }
+            Self::InvalidMetadataValue { key, reason } => {
+                write!(f, "invalid GGUF metadata value for '{key}': {reason}")
+            }
+            Self::MissingMmprojMatrixTensors { path } => write!(
+                f,
+                "mmproj GGUF '{}' contains no 2D .weight matrix tensors",
+                path.display()
             ),
         }
     }
@@ -1316,6 +1351,11 @@ impl GgufFile {
     pub fn is_ple_only(&self) -> bool {
         self.tensors.len() == 1 && self.tensors[0].name == PLE_TENSOR_NAME
     }
+
+    /// Whether this file declares `general.type = "mmproj"`.
+    pub fn is_mmproj(&self) -> bool {
+        self.metadata_str(GENERAL_TYPE_KEY) == Some(GENERAL_TYPE_MMPROJ)
+    }
 }
 
 /// Entry in a unified multi-shard tensor table.
@@ -1612,7 +1652,7 @@ pub fn discover_gguf_shards(path: impl AsRef<Path>) -> Result<DiscoveredGgufShar
         let mut backbone_entrypoints = Vec::new();
         for candidate in &gguf_files {
             let parsed = GgufFile::open(candidate)?;
-            if parsed.is_ple_only() {
+            if parsed.is_ple_only() || parsed.is_mmproj() {
                 continue;
             }
             if parsed.split_no()?.unwrap_or(0) > 0 {
@@ -2092,5 +2132,1301 @@ impl<R: Read> BoundedReader<R> {
                 GgufMetadataArray::Array(v)
             }
         })
+    }
+}
+
+/// Supported 2D matrix weight precision for `mmproj` GGUF vision projectors.
+///
+/// Ordered from lowest to highest preference (`Q8_0 < Bf16`) so auto-discovery
+/// selects `Bf16` over `Q8_0` when both are compatible.
+#[allow(non_camel_case_types)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MmprojPrecision {
+    Q8_0,
+    Bf16,
+}
+
+impl MmprojPrecision {
+    /// Canonical lowercase precision name (`"q8_0"` or `"bf16"`).
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Q8_0 => "q8_0",
+            Self::Bf16 => "bf16",
+        }
+    }
+
+    /// Corresponding [`GgmlType`] for this precision.
+    pub const fn ggml_type(self) -> GgmlType {
+        match self {
+            Self::Q8_0 => GgmlType::Q8_0,
+            Self::Bf16 => GgmlType::Bf16,
+        }
+    }
+}
+
+impl fmt::Display for MmprojPrecision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Vision projector metadata parsed from an `mmproj` GGUF v3 header and tensor
+/// descriptor table without reading tensor payload bytes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MmprojHeaderMetadata {
+    /// `general.architecture` (for example `"clip"`).
+    pub general_architecture: String,
+    /// `general.type` (always `"mmproj"`).
+    pub general_type: String,
+    /// `clip.projector_type` (for example `"deepseek41v"`).
+    pub projector_type: String,
+    /// `clip.has_vision_encoder` (always `true`).
+    pub has_vision_encoder: bool,
+    /// `clip.vision.embedding_length` (for example `1024`).
+    pub embedding_length: usize,
+    /// `clip.vision.block_count` (for example `32`).
+    pub block_count: usize,
+    /// `clip.vision.attention.head_count` (for example `16`).
+    pub head_count: usize,
+    /// `clip.vision.feed_forward_length` (for example `2816`).
+    pub feed_forward_length: usize,
+    /// `clip.vision.patch_size` (for example `14`).
+    pub patch_size: usize,
+    /// `clip.vision.image_size` (for example `672`).
+    pub image_size: usize,
+    /// `clip.vision.image_min_pixels` (for example `295936`, falling back to
+    /// `image_size * image_size` when absent).
+    pub image_min_pixels: usize,
+    /// `clip.vision.image_mean` RGB normalization means.
+    pub image_mean: [f32; 3],
+    /// `clip.vision.image_std` RGB normalization standard deviations (finite, `> 0`).
+    pub image_std: [f32; 3],
+    /// `clip.vision.attention.layer_norm_epsilon` (finite, `> 0`).
+    pub layer_norm_epsilon: f32,
+    /// `clip.vision.projector.scale_factor` (for example `3`).
+    pub projector_scale_factor: usize,
+    /// `clip.vision.projection_dim` (for example `5120`).
+    pub projection_dim: usize,
+    /// `clip.use_silu` (defaults to `false` when absent).
+    pub use_silu: bool,
+    /// Inferred precision across 2D `.weight` matrix tensors.
+    pub precision: MmprojPrecision,
+    /// File length in bytes.
+    pub file_size_bytes: u64,
+    /// Total tensor count declared in the GGUF header.
+    pub tensor_count: usize,
+}
+
+/// Result of header-verified `mmproj` candidate discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MmprojDiscovery {
+    /// Vision disabled explicitly or no compatible `mmproj` found.
+    Disabled,
+    /// Compatible `mmproj` GGUF file selected after header inspection.
+    Selected {
+        /// Path to the selected `mmproj` GGUF file.
+        path: PathBuf,
+        /// Inferred 2D matrix precision of the selected file.
+        precision: MmprojPrecision,
+        /// Number of compatible candidates considered before tie-breaking.
+        auto_selected_from: usize,
+    },
+}
+
+/// Parse and validate `mmproj` vision projector metadata from a GGUF v3 header
+/// without reading tensor payload bytes.
+pub fn inspect_mmproj_gguf(path: impl AsRef<Path>) -> Result<MmprojHeaderMetadata, GgufError> {
+    let path = path.as_ref();
+    if !path.is_file() {
+        return Err(GgufError::Io {
+            path: Some(path.to_path_buf()),
+            message: "mmproj path does not exist or is not a regular file".to_string(),
+        });
+    }
+
+    let file = GgufFile::open(path)?;
+
+    let general_architecture = req_mmproj_str(&file, GENERAL_ARCHITECTURE_KEY)?.to_string();
+    let general_type = req_mmproj_str(&file, GENERAL_TYPE_KEY)?.to_string();
+    if general_type != GENERAL_TYPE_MMPROJ {
+        return Err(GgufError::InvalidMetadataValue {
+            key: GENERAL_TYPE_KEY.to_string(),
+            reason: format!("expected '{GENERAL_TYPE_MMPROJ}', got '{general_type}'"),
+        });
+    }
+
+    let projector_type = req_mmproj_str(&file, CLIP_PROJECTOR_TYPE_KEY)?.to_string();
+    let has_vision_encoder = req_mmproj_bool(&file, CLIP_HAS_VISION_ENCODER_KEY)?;
+    if !has_vision_encoder {
+        return Err(GgufError::InvalidMetadataValue {
+            key: CLIP_HAS_VISION_ENCODER_KEY.to_string(),
+            reason: "mmproj must enable a vision encoder".to_string(),
+        });
+    }
+
+    let embedding_length = req_mmproj_positive_usize(&file, CLIP_VISION_EMBEDDING_LENGTH_KEY)?;
+    let block_count = req_mmproj_positive_usize(&file, CLIP_VISION_BLOCK_COUNT_KEY)?;
+    let head_count = req_mmproj_positive_usize(&file, CLIP_VISION_HEAD_COUNT_KEY)?;
+    if !embedding_length.is_multiple_of(head_count) {
+        return Err(GgufError::InvalidMetadataValue {
+            key: CLIP_VISION_HEAD_COUNT_KEY.to_string(),
+            reason: format!(
+                "embedding_length ({embedding_length}) is not divisible by head_count ({head_count})"
+            ),
+        });
+    }
+    let feed_forward_length =
+        req_mmproj_positive_usize(&file, CLIP_VISION_FEED_FORWARD_LENGTH_KEY)?;
+    let patch_size = req_mmproj_positive_usize(&file, CLIP_VISION_PATCH_SIZE_KEY)?;
+    let image_size = req_mmproj_positive_usize(&file, CLIP_VISION_IMAGE_SIZE_KEY)?;
+    let image_min_pixels =
+        match opt_mmproj_non_negative_usize(&file, CLIP_VISION_IMAGE_MIN_PIXELS_KEY)? {
+            Some(v) => v,
+            None => image_size
+                .checked_mul(image_size)
+                .ok_or(GgufError::SizeOverflow {
+                    context: "mmproj image_min_pixels fallback",
+                })?,
+        };
+    let image_mean = req_mmproj_rgb_f32(&file, CLIP_VISION_IMAGE_MEAN_KEY, false)?;
+    let image_std = req_mmproj_rgb_f32(&file, CLIP_VISION_IMAGE_STD_KEY, true)?;
+    let layer_norm_epsilon = req_mmproj_positive_f32(&file, CLIP_VISION_LAYER_NORM_EPSILON_KEY)?;
+    let projector_scale_factor =
+        req_mmproj_positive_usize(&file, CLIP_VISION_PROJECTOR_SCALE_FACTOR_KEY)?;
+    let projection_dim = req_mmproj_positive_usize(&file, CLIP_VISION_PROJECTION_DIM_KEY)?;
+    let use_silu = opt_mmproj_bool(&file, CLIP_USE_SILU_KEY, false)?;
+
+    let mut matrix_count = 0usize;
+    let mut has_q8_0 = false;
+    for tensor in &file.tensors {
+        if tensor.dims.len() == 2 && tensor.name.ends_with(".weight") {
+            matrix_count += 1;
+            match tensor.ggml_type {
+                GgmlType::Bf16 => {}
+                GgmlType::Q8_0 => {
+                    has_q8_0 = true;
+                }
+                other => {
+                    return Err(GgufError::UnsupportedKernelType {
+                        tensor: tensor.name.clone(),
+                        ggml_type: other,
+                    });
+                }
+            }
+        }
+    }
+    if matrix_count == 0 {
+        return Err(GgufError::MissingMmprojMatrixTensors {
+            path: path.to_path_buf(),
+        });
+    }
+    let precision = if has_q8_0 {
+        MmprojPrecision::Q8_0
+    } else {
+        MmprojPrecision::Bf16
+    };
+
+    Ok(MmprojHeaderMetadata {
+        general_architecture,
+        general_type,
+        projector_type,
+        has_vision_encoder,
+        embedding_length,
+        block_count,
+        head_count,
+        feed_forward_length,
+        patch_size,
+        image_size,
+        image_min_pixels,
+        image_mean,
+        image_std,
+        layer_norm_epsilon,
+        projector_scale_factor,
+        projection_dim,
+        use_silu,
+        precision,
+        file_size_bytes: file.file_len,
+        tensor_count: file.tensor_count(),
+    })
+}
+
+/// Discover the best header-verified compatible `mmproj*.gguf` file adjacent to
+/// `backbone_path` (its directory and immediate parent directory).
+pub fn discover_compatible_mmproj(
+    backbone_path: impl AsRef<Path>,
+    expected_projector_type: &str,
+    expected_projection_dim: usize,
+) -> Result<MmprojDiscovery, GgufError> {
+    let backbone_path = backbone_path.as_ref();
+    let base_dir = if backbone_path.is_dir() {
+        backbone_path.to_path_buf()
+    } else {
+        match backbone_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        }
+    };
+
+    let mut search_dirs = Vec::with_capacity(2);
+    let mut seen_dirs = HashSet::with_capacity(2);
+    let mut push_dir = |dir: PathBuf| {
+        let key = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if seen_dirs.insert(key) {
+            search_dirs.push(dir);
+        }
+    };
+    push_dir(base_dir.clone());
+    if let Some(parent) = base_dir.parent() {
+        if !parent.as_os_str().is_empty() {
+            push_dir(parent.to_path_buf());
+        }
+    }
+
+    let mut seen_candidates = HashSet::new();
+    let mut compatible: Vec<(PathBuf, MmprojHeaderMetadata)> = Vec::new();
+
+    for (dir_idx, dir) in search_dirs.iter().enumerate() {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(err) if dir_idx == 0 => {
+                return Err(GgufError::Io {
+                    path: Some(dir.clone()),
+                    message: err.to_string(),
+                });
+            }
+            Err(_) => continue,
+        };
+
+        let mut dir_candidates = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let entry_path = entry.path();
+            let Some(file_name) = entry_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = file_name.to_ascii_lowercase();
+            if !lower.starts_with("mmproj") || !lower.ends_with(".gguf") {
+                continue;
+            }
+            // Follow symlinks (for Hugging Face Hub `snapshots/<rev>/` layouts)
+            // while rejecting directories and dangling links.
+            if !entry_path.is_file() {
+                continue;
+            }
+            dir_candidates.push(entry_path);
+        }
+        dir_candidates.sort();
+
+        for candidate in dir_candidates {
+            let dedup_key = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+            if !seen_candidates.insert(dedup_key) {
+                continue;
+            }
+            let Ok(meta) = inspect_mmproj_gguf(&candidate) else {
+                continue;
+            };
+            if meta.projector_type != expected_projector_type {
+                continue;
+            }
+            if meta.projection_dim != expected_projection_dim {
+                continue;
+            }
+            compatible.push((candidate, meta));
+        }
+    }
+
+    if compatible.is_empty() {
+        return Ok(MmprojDiscovery::Disabled);
+    }
+
+    compatible.sort_by(|(path_a, meta_a), (path_b, meta_b)| {
+        meta_b
+            .precision
+            .cmp(&meta_a.precision)
+            .then_with(|| meta_b.file_size_bytes.cmp(&meta_a.file_size_bytes))
+            .then_with(|| path_a.cmp(path_b))
+    });
+
+    let auto_selected_from = compatible.len();
+    let Some((path, meta)) = compatible.into_iter().next() else {
+        return Ok(MmprojDiscovery::Disabled);
+    };
+
+    Ok(MmprojDiscovery::Selected {
+        path,
+        precision: meta.precision,
+        auto_selected_from,
+    })
+}
+
+fn req_mmproj_str<'a>(file: &'a GgufFile, key: &str) -> Result<&'a str, GgufError> {
+    let val = file
+        .metadata(key)
+        .ok_or_else(|| GgufError::MissingMetadataKey(key.to_string()))?;
+    let s = val.as_str().ok_or_else(|| GgufError::InvalidMetadataType {
+        key: key.to_string(),
+        expected: GgufValueType::String,
+        actual: val.value_type(),
+    })?;
+    if s.is_empty() {
+        return Err(GgufError::InvalidMetadataValue {
+            key: key.to_string(),
+            reason: "must not be empty".to_string(),
+        });
+    }
+    Ok(s)
+}
+
+fn req_mmproj_bool(file: &GgufFile, key: &str) -> Result<bool, GgufError> {
+    let val = file
+        .metadata(key)
+        .ok_or_else(|| GgufError::MissingMetadataKey(key.to_string()))?;
+    val.as_bool().ok_or_else(|| GgufError::InvalidMetadataType {
+        key: key.to_string(),
+        expected: GgufValueType::Bool,
+        actual: val.value_type(),
+    })
+}
+
+fn opt_mmproj_bool(file: &GgufFile, key: &str, default: bool) -> Result<bool, GgufError> {
+    let Some(val) = file.metadata(key) else {
+        return Ok(default);
+    };
+    val.as_bool().ok_or_else(|| GgufError::InvalidMetadataType {
+        key: key.to_string(),
+        expected: GgufValueType::Bool,
+        actual: val.value_type(),
+    })
+}
+
+fn parse_mmproj_usize(
+    val: &GgufMetadataValue,
+    key: &str,
+    require_positive: bool,
+) -> Result<usize, GgufError> {
+    if !matches!(
+        val,
+        GgufMetadataValue::U8(_)
+            | GgufMetadataValue::I8(_)
+            | GgufMetadataValue::U16(_)
+            | GgufMetadataValue::I16(_)
+            | GgufMetadataValue::U32(_)
+            | GgufMetadataValue::I32(_)
+            | GgufMetadataValue::U64(_)
+            | GgufMetadataValue::I64(_)
+    ) {
+        return Err(GgufError::InvalidMetadataType {
+            key: key.to_string(),
+            expected: GgufValueType::U32,
+            actual: val.value_type(),
+        });
+    }
+    let Some(raw) = val.as_u64_lossless() else {
+        return Err(GgufError::InvalidMetadataValue {
+            key: key.to_string(),
+            reason: if require_positive {
+                "must be a positive integer".to_string()
+            } else {
+                "must be a non-negative integer".to_string()
+            },
+        });
+    };
+    if require_positive && raw == 0 {
+        return Err(GgufError::InvalidMetadataValue {
+            key: key.to_string(),
+            reason: "must be a positive integer".to_string(),
+        });
+    }
+    usize::try_from(raw).map_err(|_| GgufError::SizeOverflow {
+        context: "mmproj metadata integer",
+    })
+}
+
+fn req_mmproj_positive_usize(file: &GgufFile, key: &str) -> Result<usize, GgufError> {
+    let val = file
+        .metadata(key)
+        .ok_or_else(|| GgufError::MissingMetadataKey(key.to_string()))?;
+    parse_mmproj_usize(val, key, true)
+}
+
+fn opt_mmproj_non_negative_usize(file: &GgufFile, key: &str) -> Result<Option<usize>, GgufError> {
+    let Some(val) = file.metadata(key) else {
+        return Ok(None);
+    };
+    parse_mmproj_usize(val, key, false).map(Some)
+}
+
+fn req_mmproj_positive_f32(file: &GgufFile, key: &str) -> Result<f32, GgufError> {
+    let val = file
+        .metadata(key)
+        .ok_or_else(|| GgufError::MissingMetadataKey(key.to_string()))?;
+    let v = val.as_f32().ok_or_else(|| GgufError::InvalidMetadataType {
+        key: key.to_string(),
+        expected: GgufValueType::F32,
+        actual: val.value_type(),
+    })?;
+    if !v.is_finite() || v <= 0.0 {
+        return Err(GgufError::InvalidMetadataValue {
+            key: key.to_string(),
+            reason: "must be finite and positive".to_string(),
+        });
+    }
+    Ok(v)
+}
+
+fn req_mmproj_rgb_f32(
+    file: &GgufFile,
+    key: &str,
+    require_positive: bool,
+) -> Result<[f32; 3], GgufError> {
+    let val = file
+        .metadata(key)
+        .ok_or_else(|| GgufError::MissingMetadataKey(key.to_string()))?;
+    let arr = val
+        .as_array()
+        .ok_or_else(|| GgufError::InvalidMetadataType {
+            key: key.to_string(),
+            expected: GgufValueType::Array,
+            actual: val.value_type(),
+        })?;
+    let GgufMetadataArray::F32(vs) = arr else {
+        return Err(GgufError::InvalidMetadataType {
+            key: key.to_string(),
+            expected: GgufValueType::F32,
+            actual: arr.element_type(),
+        });
+    };
+    if vs.len() != 3 {
+        return Err(GgufError::InvalidMetadataValue {
+            key: key.to_string(),
+            reason: format!("expected 3 RGB channels, got {}", vs.len()),
+        });
+    }
+    for &channel in vs {
+        if !channel.is_finite() {
+            return Err(GgufError::InvalidMetadataValue {
+                key: key.to_string(),
+                reason: "must contain only finite values".to_string(),
+            });
+        }
+        if require_positive && channel <= 0.0 {
+            return Err(GgufError::InvalidMetadataValue {
+                key: key.to_string(),
+                reason: "must contain only strictly positive finite values".to_string(),
+            });
+        }
+    }
+    Ok([vs[0], vs[1], vs[2]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TestTempDir {
+        path: PathBuf,
+    }
+
+    impl TestTempDir {
+        fn new(prefix: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock after epoch")
+                .as_nanos();
+            let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let path = std::env::temp_dir()
+                .join(format!("genie-gguf-mmproj-{prefix}-{pid}-{nanos}-{seq}"));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    struct SynthTensor {
+        name: String,
+        dims: Vec<u64>,
+        ty: GgmlType,
+    }
+
+    struct SynthGgufBuilder {
+        kvs: Vec<(String, GgufMetadataValue)>,
+        tensors: Vec<SynthTensor>,
+    }
+
+    impl SynthGgufBuilder {
+        fn new() -> Self {
+            Self {
+                kvs: Vec::new(),
+                tensors: Vec::new(),
+            }
+        }
+
+        fn kv(mut self, key: impl Into<String>, val: GgufMetadataValue) -> Self {
+            let key = key.into();
+            if let Some(existing) = self.kvs.iter_mut().find(|(k, _)| k == &key) {
+                existing.1 = val;
+            } else {
+                self.kvs.push((key, val));
+            }
+            self
+        }
+
+        fn remove_kv(mut self, key: &str) -> Self {
+            self.kvs.retain(|(k, _)| k != key);
+            self
+        }
+
+        fn tensor(mut self, name: impl Into<String>, dims: Vec<u64>, ty: GgmlType) -> Self {
+            self.tensors.push(SynthTensor {
+                name: name.into(),
+                dims,
+                ty,
+            });
+            self
+        }
+
+        fn build(self) -> Vec<u8> {
+            let align = DEFAULT_GGUF_ALIGNMENT;
+            let mut out = Vec::new();
+            out.extend_from_slice(&GGUF_MAGIC);
+            out.extend_from_slice(&GGUF_VERSION_3.to_le_bytes());
+            out.extend_from_slice(&(self.tensors.len() as u64).to_le_bytes());
+            out.extend_from_slice(&(self.kvs.len() as u64).to_le_bytes());
+
+            for (key, value) in &self.kvs {
+                write_test_str(&mut out, key);
+                write_test_value(&mut out, value);
+            }
+
+            let mut next_offset = 0u64;
+            let mut layout = Vec::with_capacity(self.tensors.len());
+            for t in &self.tensors {
+                let byte_len = t.ty.tensor_bytes(&t.dims).expect("valid tensor byte len");
+                layout.push((next_offset, byte_len));
+                next_offset = align_up_checked(next_offset + byte_len, align).expect("align");
+            }
+
+            for (t, &(offset, _)) in self.tensors.iter().zip(layout.iter()) {
+                write_test_str(&mut out, &t.name);
+                out.extend_from_slice(&(t.dims.len() as u32).to_le_bytes());
+                for &d in &t.dims {
+                    out.extend_from_slice(&d.to_le_bytes());
+                }
+                out.extend_from_slice(&t.ty.as_u32().to_le_bytes());
+                out.extend_from_slice(&offset.to_le_bytes());
+            }
+
+            if !self.tensors.is_empty() {
+                let data_start = align_up_checked(out.len() as u64, align).expect("align") as usize;
+                let total_len = data_start + (next_offset as usize);
+                out.resize(total_len, 0);
+            }
+            out
+        }
+    }
+
+    fn write_test_str(out: &mut Vec<u8>, s: &str) {
+        out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    fn write_test_value(out: &mut Vec<u8>, value: &GgufMetadataValue) {
+        out.extend_from_slice(&value.value_type().as_u32().to_le_bytes());
+        match value {
+            GgufMetadataValue::U8(v) => out.push(*v),
+            GgufMetadataValue::I8(v) => out.push(*v as u8),
+            GgufMetadataValue::U16(v) => out.extend_from_slice(&v.to_le_bytes()),
+            GgufMetadataValue::I16(v) => out.extend_from_slice(&v.to_le_bytes()),
+            GgufMetadataValue::U32(v) => out.extend_from_slice(&v.to_le_bytes()),
+            GgufMetadataValue::I32(v) => out.extend_from_slice(&v.to_le_bytes()),
+            GgufMetadataValue::F32(v) => out.extend_from_slice(&v.to_le_bytes()),
+            GgufMetadataValue::Bool(v) => out.push(u8::from(*v)),
+            GgufMetadataValue::String(s) => write_test_str(out, s),
+            GgufMetadataValue::U64(v) => out.extend_from_slice(&v.to_le_bytes()),
+            GgufMetadataValue::I64(v) => out.extend_from_slice(&v.to_le_bytes()),
+            GgufMetadataValue::F64(v) => out.extend_from_slice(&v.to_le_bytes()),
+            GgufMetadataValue::Array(arr) => {
+                out.extend_from_slice(&arr.element_type().as_u32().to_le_bytes());
+                out.extend_from_slice(&(arr.len() as u64).to_le_bytes());
+                match arr {
+                    GgufMetadataArray::F32(vs) => {
+                        for v in vs {
+                            out.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    GgufMetadataArray::U32(vs) => {
+                        for v in vs {
+                            out.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    GgufMetadataArray::I32(vs) => {
+                        for v in vs {
+                            out.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    _ => panic!("unsupported array type in synthetic test builder"),
+                }
+            }
+        }
+    }
+
+    fn base_deepseek41v_mmproj_builder(matrix_ty: GgmlType, extra_rows: u64) -> SynthGgufBuilder {
+        SynthGgufBuilder::new()
+            .kv(
+                GENERAL_ARCHITECTURE_KEY,
+                GgufMetadataValue::String("clip".to_string()),
+            )
+            .kv(
+                GENERAL_TYPE_KEY,
+                GgufMetadataValue::String(GENERAL_TYPE_MMPROJ.to_string()),
+            )
+            .kv(
+                CLIP_PROJECTOR_TYPE_KEY,
+                GgufMetadataValue::String("deepseek41v".to_string()),
+            )
+            .kv(CLIP_HAS_VISION_ENCODER_KEY, GgufMetadataValue::Bool(true))
+            .kv(
+                CLIP_VISION_EMBEDDING_LENGTH_KEY,
+                GgufMetadataValue::U32(1024),
+            )
+            .kv(CLIP_VISION_BLOCK_COUNT_KEY, GgufMetadataValue::U32(32))
+            .kv(CLIP_VISION_HEAD_COUNT_KEY, GgufMetadataValue::U32(16))
+            .kv(
+                CLIP_VISION_FEED_FORWARD_LENGTH_KEY,
+                GgufMetadataValue::U32(2816),
+            )
+            .kv(CLIP_VISION_PATCH_SIZE_KEY, GgufMetadataValue::U32(14))
+            .kv(CLIP_VISION_IMAGE_SIZE_KEY, GgufMetadataValue::U32(672))
+            .kv(
+                CLIP_VISION_IMAGE_MIN_PIXELS_KEY,
+                GgufMetadataValue::U32(295_936),
+            )
+            .kv(
+                CLIP_VISION_IMAGE_MEAN_KEY,
+                GgufMetadataValue::Array(GgufMetadataArray::F32(vec![0.5, 0.5, 0.5])),
+            )
+            .kv(
+                CLIP_VISION_IMAGE_STD_KEY,
+                GgufMetadataValue::Array(GgufMetadataArray::F32(vec![0.5, 0.5, 0.5])),
+            )
+            .kv(
+                CLIP_VISION_LAYER_NORM_EPSILON_KEY,
+                GgufMetadataValue::F32(1e-6),
+            )
+            .kv(
+                CLIP_VISION_PROJECTOR_SCALE_FACTOR_KEY,
+                GgufMetadataValue::U32(3),
+            )
+            .kv(CLIP_VISION_PROJECTION_DIM_KEY, GgufMetadataValue::U32(5120))
+            .kv(CLIP_USE_SILU_KEY, GgufMetadataValue::Bool(true))
+            .tensor("v.patch_embd.weight", vec![14, 14, 3, 4], GgmlType::F32)
+            .tensor("v.patch_embd.bias", vec![4], GgmlType::F32)
+            .tensor("v.blk.0.ln1.weight", vec![32], GgmlType::F32)
+            .tensor(
+                "v.blk.0.attn_qkv.weight",
+                vec![32, 32 + extra_rows],
+                matrix_ty,
+            )
+            .tensor(
+                "v.blk.0.attn_qkv.bias",
+                vec![32 + extra_rows],
+                GgmlType::F32,
+            )
+            .tensor("v.blk.0.attn_out.weight", vec![32, 32], matrix_ty)
+            .tensor("mm.1.weight", vec![32, 32], matrix_ty)
+            .tensor("mm.2.weight", vec![32, 32], matrix_ty)
+            .tensor("v.post_ln.weight", vec![32], GgmlType::F32)
+            .tensor("v.token_embd.img_start", vec![32], GgmlType::F32)
+            .tensor("v.token_embd.img_end", vec![32], GgmlType::F32)
+            .tensor("v.image_newline", vec![32], GgmlType::F32)
+    }
+
+    fn write_bytes(path: &Path, bytes: &[u8]) {
+        fs::write(path, bytes).expect("write synthetic gguf");
+    }
+
+    #[test]
+    fn inspect_mmproj_gguf_parses_valid_bf16_and_q8_0_headers() {
+        let dir = TestTempDir::new("valid-headers");
+
+        let bf16_path = dir.path().join("mmproj-DeepSeek-V4.1-Flash-BF16.gguf");
+        let bf16_bytes = base_deepseek41v_mmproj_builder(GgmlType::Bf16, 0).build();
+        write_bytes(&bf16_path, &bf16_bytes);
+
+        let bf16_meta = inspect_mmproj_gguf(&bf16_path).expect("inspect bf16 mmproj");
+        assert_eq!(bf16_meta.general_architecture, "clip");
+        assert_eq!(bf16_meta.general_type, "mmproj");
+        assert_eq!(bf16_meta.projector_type, "deepseek41v");
+        assert!(bf16_meta.has_vision_encoder);
+        assert_eq!(bf16_meta.embedding_length, 1024);
+        assert_eq!(bf16_meta.block_count, 32);
+        assert_eq!(bf16_meta.head_count, 16);
+        assert_eq!(bf16_meta.feed_forward_length, 2816);
+        assert_eq!(bf16_meta.patch_size, 14);
+        assert_eq!(bf16_meta.image_size, 672);
+        assert_eq!(bf16_meta.image_min_pixels, 295_936);
+        assert_eq!(bf16_meta.image_mean, [0.5, 0.5, 0.5]);
+        assert_eq!(bf16_meta.image_std, [0.5, 0.5, 0.5]);
+        assert_eq!(bf16_meta.layer_norm_epsilon, 1e-6);
+        assert_eq!(bf16_meta.projector_scale_factor, 3);
+        assert_eq!(bf16_meta.projection_dim, 5120);
+        assert!(bf16_meta.use_silu);
+        assert_eq!(bf16_meta.precision, MmprojPrecision::Bf16);
+        assert_eq!(bf16_meta.file_size_bytes, bf16_bytes.len() as u64);
+        assert_eq!(bf16_meta.tensor_count, 12);
+        assert!(MmprojPrecision::Bf16 > MmprojPrecision::Q8_0);
+        assert_eq!(MmprojPrecision::Bf16.to_string(), "bf16");
+        assert_eq!(MmprojPrecision::Q8_0.to_string(), "q8_0");
+        assert_eq!(MmprojPrecision::Bf16.ggml_type(), GgmlType::Bf16);
+        assert_eq!(MmprojPrecision::Q8_0.ggml_type(), GgmlType::Q8_0);
+
+        // Pure Q8_0 2D matrices.
+        let q8_path = dir.path().join("mmproj-DeepSeek-V4.1-Flash-Q8_0.gguf");
+        let q8_bytes = base_deepseek41v_mmproj_builder(GgmlType::Q8_0, 0).build();
+        write_bytes(&q8_path, &q8_bytes);
+        let q8_meta = inspect_mmproj_gguf(&q8_path).expect("inspect pure q8_0 mmproj");
+        assert_eq!(q8_meta.precision, MmprojPrecision::Q8_0);
+        assert_eq!(q8_meta.file_size_bytes, q8_bytes.len() as u64);
+
+        // Mixed Q8_0 + BF16 2D matrices (llama-quantize style where small layers remain BF16).
+        let mixed_path = dir
+            .path()
+            .join("mmproj-DeepSeek-V4.1-Flash-Q8_0-mixed.gguf");
+        let mixed_bytes = base_deepseek41v_mmproj_builder(GgmlType::Q8_0, 0)
+            .tensor("mm.3.weight", vec![32, 32], GgmlType::Bf16)
+            .build();
+        write_bytes(&mixed_path, &mixed_bytes);
+        let mixed_meta = inspect_mmproj_gguf(&mixed_path).expect("inspect mixed q8_0+bf16 mmproj");
+        assert_eq!(mixed_meta.precision, MmprojPrecision::Q8_0);
+        assert_eq!(mixed_meta.tensor_count, 13);
+
+        // Optional defaults: clip.use_silu absent -> false, clip.vision.image_min_pixels absent -> image_size^2.
+        let defaults_path = dir.path().join("mmproj-defaults.gguf");
+        let defaults_bytes = base_deepseek41v_mmproj_builder(GgmlType::Bf16, 0)
+            .remove_kv(CLIP_USE_SILU_KEY)
+            .remove_kv(CLIP_VISION_IMAGE_MIN_PIXELS_KEY)
+            .build();
+        write_bytes(&defaults_path, &defaults_bytes);
+        let defaults_meta = inspect_mmproj_gguf(&defaults_path).expect("inspect defaults mmproj");
+        assert!(!defaults_meta.use_silu);
+        assert_eq!(defaults_meta.image_min_pixels, 672 * 672);
+    }
+
+    #[test]
+    fn inspect_mmproj_gguf_rejects_unsupported_dtypes_and_invalid_headers() {
+        let dir = TestTempDir::new("invalid-headers");
+
+        // Unsupported 2D matrix dtypes: F32, F16, Q4_K.
+        for (label, bad_ty) in [
+            ("f32", GgmlType::F32),
+            ("f16", GgmlType::F16),
+            ("q4_k", GgmlType::Q4_K),
+        ] {
+            let p = dir.path().join(format!("mmproj-{label}.gguf"));
+            let bytes = base_deepseek41v_mmproj_builder(GgmlType::Bf16, 0)
+                .tensor("v.blk.1.ffn_gate.weight", vec![256, 32], bad_ty)
+                .build();
+            write_bytes(&p, &bytes);
+            assert_eq!(
+                inspect_mmproj_gguf(&p),
+                Err(GgufError::UnsupportedKernelType {
+                    tensor: "v.blk.1.ffn_gate.weight".to_string(),
+                    ggml_type: bad_ty,
+                })
+            );
+        }
+
+        // No 2D matrix .weight tensors at all (only 4D patch_embd and 1D norms/biases).
+        let no_mat_path = dir.path().join("mmproj-no-matrices.gguf");
+        let no_mat_bytes = SynthGgufBuilder::new()
+            .kv(
+                GENERAL_ARCHITECTURE_KEY,
+                GgufMetadataValue::String("clip".to_string()),
+            )
+            .kv(
+                GENERAL_TYPE_KEY,
+                GgufMetadataValue::String(GENERAL_TYPE_MMPROJ.to_string()),
+            )
+            .kv(
+                CLIP_PROJECTOR_TYPE_KEY,
+                GgufMetadataValue::String("deepseek41v".to_string()),
+            )
+            .kv(CLIP_HAS_VISION_ENCODER_KEY, GgufMetadataValue::Bool(true))
+            .kv(
+                CLIP_VISION_EMBEDDING_LENGTH_KEY,
+                GgufMetadataValue::U32(1024),
+            )
+            .kv(CLIP_VISION_BLOCK_COUNT_KEY, GgufMetadataValue::U32(32))
+            .kv(CLIP_VISION_HEAD_COUNT_KEY, GgufMetadataValue::U32(16))
+            .kv(
+                CLIP_VISION_FEED_FORWARD_LENGTH_KEY,
+                GgufMetadataValue::U32(2816),
+            )
+            .kv(CLIP_VISION_PATCH_SIZE_KEY, GgufMetadataValue::U32(14))
+            .kv(CLIP_VISION_IMAGE_SIZE_KEY, GgufMetadataValue::U32(672))
+            .kv(
+                CLIP_VISION_IMAGE_MEAN_KEY,
+                GgufMetadataValue::Array(GgufMetadataArray::F32(vec![0.5, 0.5, 0.5])),
+            )
+            .kv(
+                CLIP_VISION_IMAGE_STD_KEY,
+                GgufMetadataValue::Array(GgufMetadataArray::F32(vec![0.5, 0.5, 0.5])),
+            )
+            .kv(
+                CLIP_VISION_LAYER_NORM_EPSILON_KEY,
+                GgufMetadataValue::F32(1e-6),
+            )
+            .kv(
+                CLIP_VISION_PROJECTOR_SCALE_FACTOR_KEY,
+                GgufMetadataValue::U32(3),
+            )
+            .kv(CLIP_VISION_PROJECTION_DIM_KEY, GgufMetadataValue::U32(5120))
+            .tensor("v.patch_embd.weight", vec![14, 14, 3, 4], GgmlType::F32)
+            .tensor("v.post_ln.weight", vec![32], GgmlType::F32)
+            .build();
+        write_bytes(&no_mat_path, &no_mat_bytes);
+        assert_eq!(
+            inspect_mmproj_gguf(&no_mat_path),
+            Err(GgufError::MissingMmprojMatrixTensors { path: no_mat_path })
+        );
+
+        // Missing general.type.
+        let missing_type_path = dir.path().join("mmproj-missing-type.gguf");
+        let missing_type_bytes = base_deepseek41v_mmproj_builder(GgmlType::Bf16, 0)
+            .remove_kv(GENERAL_TYPE_KEY)
+            .build();
+        write_bytes(&missing_type_path, &missing_type_bytes);
+        assert_eq!(
+            inspect_mmproj_gguf(&missing_type_path),
+            Err(GgufError::MissingMetadataKey(GENERAL_TYPE_KEY.to_string()))
+        );
+
+        // Wrong general.type ("model").
+        let wrong_type_path = dir.path().join("mmproj-wrong-type.gguf");
+        let wrong_type_bytes = base_deepseek41v_mmproj_builder(GgmlType::Bf16, 0)
+            .kv(
+                GENERAL_TYPE_KEY,
+                GgufMetadataValue::String("model".to_string()),
+            )
+            .build();
+        write_bytes(&wrong_type_path, &wrong_type_bytes);
+        assert!(matches!(
+            inspect_mmproj_gguf(&wrong_type_path),
+            Err(GgufError::InvalidMetadataValue { ref key, .. }) if key == GENERAL_TYPE_KEY
+        ));
+
+        // clip.has_vision_encoder == false.
+        let no_vision_path = dir.path().join("mmproj-no-vision.gguf");
+        let no_vision_bytes = base_deepseek41v_mmproj_builder(GgmlType::Bf16, 0)
+            .kv(CLIP_HAS_VISION_ENCODER_KEY, GgufMetadataValue::Bool(false))
+            .build();
+        write_bytes(&no_vision_path, &no_vision_bytes);
+        assert!(matches!(
+            inspect_mmproj_gguf(&no_vision_path),
+            Err(GgufError::InvalidMetadataValue { ref key, .. }) if key == CLIP_HAS_VISION_ENCODER_KEY
+        ));
+
+        // Invalid image_std (zero and NaN).
+        for (label, std_vals) in [
+            ("zero", vec![0.5, 0.0, 0.5]),
+            ("nan", vec![0.5, f32::NAN, 0.5]),
+            ("neg", vec![-0.5, 0.5, 0.5]),
+            ("short", vec![0.5, 0.5]),
+        ] {
+            let p = dir.path().join(format!("mmproj-std-{label}.gguf"));
+            let bytes = base_deepseek41v_mmproj_builder(GgmlType::Bf16, 0)
+                .kv(
+                    CLIP_VISION_IMAGE_STD_KEY,
+                    GgufMetadataValue::Array(GgufMetadataArray::F32(std_vals)),
+                )
+                .build();
+            write_bytes(&p, &bytes);
+            assert!(
+                matches!(
+                    inspect_mmproj_gguf(&p),
+                    Err(GgufError::InvalidMetadataValue { ref key, .. }) if key == CLIP_VISION_IMAGE_STD_KEY
+                ),
+                "expected invalid image_std error for {label}"
+            );
+        }
+
+        // Invalid embedding_length % head_count != 0.
+        let bad_heads_path = dir.path().join("mmproj-bad-heads.gguf");
+        let bad_heads_bytes = base_deepseek41v_mmproj_builder(GgmlType::Bf16, 0)
+            .kv(CLIP_VISION_HEAD_COUNT_KEY, GgufMetadataValue::U32(15))
+            .build();
+        write_bytes(&bad_heads_path, &bad_heads_bytes);
+        assert!(matches!(
+            inspect_mmproj_gguf(&bad_heads_path),
+            Err(GgufError::InvalidMetadataValue { ref key, .. }) if key == CLIP_VISION_HEAD_COUNT_KEY
+        ));
+
+        // Invalid image_mean (NaN) and wrong array element type (I32 array).
+        let bad_mean_path = dir.path().join("mmproj-bad-mean.gguf");
+        let bad_mean_bytes = base_deepseek41v_mmproj_builder(GgmlType::Bf16, 0)
+            .kv(
+                CLIP_VISION_IMAGE_MEAN_KEY,
+                GgufMetadataValue::Array(GgufMetadataArray::F32(vec![0.5, f32::NAN, 0.5])),
+            )
+            .build();
+        write_bytes(&bad_mean_path, &bad_mean_bytes);
+        assert!(matches!(
+            inspect_mmproj_gguf(&bad_mean_path),
+            Err(GgufError::InvalidMetadataValue { ref key, .. }) if key == CLIP_VISION_IMAGE_MEAN_KEY
+        ));
+
+        let bad_mean_ty_path = dir.path().join("mmproj-bad-mean-ty.gguf");
+        let bad_mean_ty_bytes = base_deepseek41v_mmproj_builder(GgmlType::Bf16, 0)
+            .kv(
+                CLIP_VISION_IMAGE_MEAN_KEY,
+                GgufMetadataValue::Array(GgufMetadataArray::I32(vec![1, 2, 3])),
+            )
+            .build();
+        write_bytes(&bad_mean_ty_path, &bad_mean_ty_bytes);
+        assert_eq!(
+            inspect_mmproj_gguf(&bad_mean_ty_path),
+            Err(GgufError::InvalidMetadataType {
+                key: CLIP_VISION_IMAGE_MEAN_KEY.to_string(),
+                expected: GgufValueType::F32,
+                actual: GgufValueType::I32,
+            })
+        );
+
+        // Invalid layer_norm_epsilon (<= 0.0), negative integer, and wrong integer type.
+        let bad_eps_path = dir.path().join("mmproj-bad-eps.gguf");
+        let bad_eps_bytes = base_deepseek41v_mmproj_builder(GgmlType::Bf16, 0)
+            .kv(
+                CLIP_VISION_LAYER_NORM_EPSILON_KEY,
+                GgufMetadataValue::F32(0.0),
+            )
+            .build();
+        write_bytes(&bad_eps_path, &bad_eps_bytes);
+        assert!(matches!(
+            inspect_mmproj_gguf(&bad_eps_path),
+            Err(GgufError::InvalidMetadataValue { ref key, .. })
+                if key == CLIP_VISION_LAYER_NORM_EPSILON_KEY
+        ));
+
+        let neg_patch_path = dir.path().join("mmproj-neg-patch.gguf");
+        let neg_patch_bytes = base_deepseek41v_mmproj_builder(GgmlType::Bf16, 0)
+            .kv(CLIP_VISION_PATCH_SIZE_KEY, GgufMetadataValue::I32(-14))
+            .build();
+        write_bytes(&neg_patch_path, &neg_patch_bytes);
+        assert!(matches!(
+            inspect_mmproj_gguf(&neg_patch_path),
+            Err(GgufError::InvalidMetadataValue { ref key, .. }) if key == CLIP_VISION_PATCH_SIZE_KEY
+        ));
+
+        let str_patch_path = dir.path().join("mmproj-str-patch.gguf");
+        let str_patch_bytes = base_deepseek41v_mmproj_builder(GgmlType::Bf16, 0)
+            .kv(
+                CLIP_VISION_PATCH_SIZE_KEY,
+                GgufMetadataValue::String("14".to_string()),
+            )
+            .build();
+        write_bytes(&str_patch_path, &str_patch_bytes);
+        assert_eq!(
+            inspect_mmproj_gguf(&str_patch_path),
+            Err(GgufError::InvalidMetadataType {
+                key: CLIP_VISION_PATCH_SIZE_KEY.to_string(),
+                expected: GgufValueType::U32,
+                actual: GgufValueType::String,
+            })
+        );
+
+        // Corrupt / truncated headers.
+        let corrupt_path = dir.path().join("mmproj-corrupt.gguf");
+        write_bytes(&corrupt_path, b"NOTG\x03\x00\x00\x00");
+        assert!(matches!(
+            inspect_mmproj_gguf(&corrupt_path),
+            Err(GgufError::InvalidMagic(_))
+        ));
+
+        let truncated_path = dir.path().join("mmproj-truncated.gguf");
+        let full_bytes = base_deepseek41v_mmproj_builder(GgmlType::Bf16, 0).build();
+        write_bytes(&truncated_path, &full_bytes[..32]);
+        assert!(matches!(
+            inspect_mmproj_gguf(&truncated_path),
+            Err(GgufError::Truncated { .. })
+        ));
+
+        // Directory and missing paths rejected with Io error.
+        assert!(matches!(
+            inspect_mmproj_gguf(dir.path()),
+            Err(GgufError::Io { .. })
+        ));
+        assert!(matches!(
+            inspect_mmproj_gguf(dir.path().join("does-not-exist.gguf")),
+            Err(GgufError::Io { .. })
+        ));
+    }
+
+    #[test]
+    fn discover_compatible_mmproj_empty_dir_returns_disabled() {
+        let dir = TestTempDir::new("discover-empty");
+        let backbone = dir.path().join("model.gguf");
+        write_bytes(&backbone, b"placeholder");
+
+        let res = discover_compatible_mmproj(&backbone, "deepseek41v", 5120)
+            .expect("discover in empty dir");
+        assert_eq!(res, MmprojDiscovery::Disabled);
+    }
+
+    #[test]
+    fn discover_compatible_mmproj_prefers_bf16_over_q8_0_and_breaks_ties_by_size_and_path() {
+        let dir = TestTempDir::new("discover-priority");
+        let backbone = dir.path().join("backbone.gguf");
+        write_bytes(&backbone, b"placeholder");
+
+        // Single compatible BF16.
+        let bf16_path = dir.path().join("mmproj-bf16.gguf");
+        write_bytes(
+            &bf16_path,
+            &base_deepseek41v_mmproj_builder(GgmlType::Bf16, 0).build(),
+        );
+        let single =
+            discover_compatible_mmproj(&backbone, "deepseek41v", 5120).expect("discover single");
+        assert_eq!(
+            single,
+            MmprojDiscovery::Selected {
+                path: bf16_path.clone(),
+                precision: MmprojPrecision::Bf16,
+                auto_selected_from: 1,
+            }
+        );
+
+        // Add a larger Q8_0 file: BF16 must still win because precision takes priority over size.
+        let q8_big_path = dir.path().join("mmproj-q8-big.gguf");
+        write_bytes(
+            &q8_big_path,
+            &base_deepseek41v_mmproj_builder(GgmlType::Q8_0, 512).build(),
+        );
+        let both =
+            discover_compatible_mmproj(&backbone, "deepseek41v", 5120).expect("discover bf16+q8");
+        assert_eq!(
+            both,
+            MmprojDiscovery::Selected {
+                path: bf16_path.clone(),
+                precision: MmprojPrecision::Bf16,
+                auto_selected_from: 2,
+            }
+        );
+
+        // Remove BF16 and add a smaller Q8_0 file: larger Q8_0 must win.
+        fs::remove_file(&bf16_path).expect("remove bf16");
+        let q8_small_path = dir.path().join("mmproj-q8-small.gguf");
+        write_bytes(
+            &q8_small_path,
+            &base_deepseek41v_mmproj_builder(GgmlType::Q8_0, 0).build(),
+        );
+        let two_q8 =
+            discover_compatible_mmproj(&backbone, "deepseek41v", 5120).expect("discover two q8");
+        assert_eq!(
+            two_q8,
+            MmprojDiscovery::Selected {
+                path: q8_big_path.clone(),
+                precision: MmprojPrecision::Q8_0,
+                auto_selected_from: 2,
+            }
+        );
+
+        // Equal precision and equal size -> deterministic lexicographical path order.
+        fs::remove_file(&q8_big_path).expect("remove big q8");
+        let q8_equal_a = dir.path().join("mmproj-a-q8.gguf");
+        write_bytes(
+            &q8_equal_a,
+            &base_deepseek41v_mmproj_builder(GgmlType::Q8_0, 0).build(),
+        );
+        let equal_tie =
+            discover_compatible_mmproj(&backbone, "deepseek41v", 5120).expect("discover equal tie");
+        assert_eq!(
+            equal_tie,
+            MmprojDiscovery::Selected {
+                path: q8_equal_a,
+                precision: MmprojPrecision::Q8_0,
+                auto_selected_from: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn discover_compatible_mmproj_ignores_larger_incompatible_and_corrupt_candidates() {
+        let dir = TestTempDir::new("discover-filter");
+        let backbone = dir.path().join("backbone.gguf");
+        write_bytes(&backbone, b"placeholder");
+
+        // Larger incompatible projector_type ("qwen2vl").
+        write_bytes(
+            &dir.path().join("mmproj-qwen2vl-bf16.gguf"),
+            &base_deepseek41v_mmproj_builder(GgmlType::Bf16, 1024)
+                .kv(
+                    CLIP_PROJECTOR_TYPE_KEY,
+                    GgufMetadataValue::String("qwen2vl".to_string()),
+                )
+                .build(),
+        );
+        // Larger wrong projection_dim (4096 != 5120).
+        write_bytes(
+            &dir.path().join("mmproj-wrong-dim-bf16.gguf"),
+            &base_deepseek41v_mmproj_builder(GgmlType::Bf16, 1024)
+                .kv(CLIP_VISION_PROJECTION_DIM_KEY, GgufMetadataValue::U32(4096))
+                .build(),
+        );
+        // Larger unsupported F32 matrix dtype.
+        write_bytes(
+            &dir.path().join("mmproj-f32.gguf"),
+            &base_deepseek41v_mmproj_builder(GgmlType::F32, 1024).build(),
+        );
+        // Corrupt file starting with mmproj.
+        write_bytes(&dir.path().join("mmproj-corrupt.gguf"), b"corrupt-bytes");
+        // Directory named mmproj-*.gguf.
+        fs::create_dir_all(dir.path().join("mmproj-subdir.gguf")).expect("create decoy dir");
+
+        // Smaller compatible Q8_0 deepseek41v.
+        let valid_q8 = dir.path().join("mmproj-deepseek41v-q8_0.gguf");
+        write_bytes(
+            &valid_q8,
+            &base_deepseek41v_mmproj_builder(GgmlType::Q8_0, 0).build(),
+        );
+
+        let res = discover_compatible_mmproj(&backbone, "deepseek41v", 5120)
+            .expect("discover filters incompatible candidates");
+        assert_eq!(
+            res,
+            MmprojDiscovery::Selected {
+                path: valid_q8,
+                precision: MmprojPrecision::Q8_0,
+                auto_selected_from: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn discover_compatible_mmproj_finds_candidate_in_parent_directory() {
+        let root = TestTempDir::new("discover-parent");
+        let quant_subdir = root.path().join("IQ1_M");
+        fs::create_dir_all(&quant_subdir).expect("create quant subdir");
+        let backbone = quant_subdir.join("DeepSeek-V4.1-Flash-IQ1_M-00001-of-00002.gguf");
+        write_bytes(&backbone, b"placeholder");
+
+        let parent_mmproj = root.path().join("MMPROJ-DeepSeek-V4.1-Flash-BF16.GGUF");
+        write_bytes(
+            &parent_mmproj,
+            &base_deepseek41v_mmproj_builder(GgmlType::Bf16, 0).build(),
+        );
+
+        // From backbone file path inside subdir.
+        let from_file = discover_compatible_mmproj(&backbone, "deepseek41v", 5120)
+            .expect("discover from backbone file in subdir");
+        assert_eq!(
+            from_file,
+            MmprojDiscovery::Selected {
+                path: parent_mmproj.clone(),
+                precision: MmprojPrecision::Bf16,
+                auto_selected_from: 1,
+            }
+        );
+
+        // From subdir directory path directly.
+        let from_dir = discover_compatible_mmproj(&quant_subdir, "deepseek41v", 5120)
+            .expect("discover from backbone dir");
+        assert_eq!(
+            from_dir,
+            MmprojDiscovery::Selected {
+                path: parent_mmproj,
+                precision: MmprojPrecision::Bf16,
+                auto_selected_from: 1,
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_compatible_mmproj_follows_hf_snapshot_symlinks_and_deduplicates() {
+        use std::os::unix::fs::symlink;
+
+        let root = TestTempDir::new("discover-symlink");
+        let blobs_dir = root.path().join("blobs");
+        let snap_dir = root.path().join("snapshots").join("rev1");
+        fs::create_dir_all(&blobs_dir).expect("create blobs dir");
+        fs::create_dir_all(&snap_dir).expect("create snapshots dir");
+
+        let blob_path = blobs_dir.join("sha256-abcdef");
+        write_bytes(
+            &blob_path,
+            &base_deepseek41v_mmproj_builder(GgmlType::Bf16, 0).build(),
+        );
+
+        let symlink_path = snap_dir.join("mmproj-DeepSeek-V4.1-Flash-BF16.gguf");
+        symlink(&blob_path, &symlink_path).expect("create mmproj symlink");
+
+        // Also add a dangling mmproj symlink that must be ignored.
+        let dangling = snap_dir.join("mmproj-dangling.gguf");
+        symlink(blobs_dir.join("missing-blob"), &dangling).expect("create dangling symlink");
+
+        // Also add a second symlink in parent pointing to the exact same blob to verify deduplication.
+        let parent_dup = root.path().join("snapshots").join("mmproj-dup.gguf");
+        symlink(&blob_path, &parent_dup).expect("create duplicate parent symlink");
+
+        let backbone_blob = blobs_dir.join("sha256-backbone");
+        write_bytes(&backbone_blob, b"placeholder");
+        let backbone = snap_dir.join("DeepSeek-V4.1-Flash-IQ1_M.gguf");
+        symlink(&backbone_blob, &backbone).expect("create backbone symlink");
+
+        let res = discover_compatible_mmproj(&backbone, "deepseek41v", 5120)
+            .expect("discover symlinked mmproj");
+        assert_eq!(
+            res,
+            MmprojDiscovery::Selected {
+                path: symlink_path,
+                precision: MmprojPrecision::Bf16,
+                auto_selected_from: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn discover_gguf_shards_skips_mmproj_files_in_directory() {
+        let dir = TestTempDir::new("discover-shards-mmproj");
+        let backbone_path = dir.path().join("model.gguf");
+        let backbone_bytes = SynthGgufBuilder::new()
+            .kv(
+                GENERAL_ARCHITECTURE_KEY,
+                GgufMetadataValue::String("deepseek41".to_string()),
+            )
+            .kv(
+                GENERAL_TYPE_KEY,
+                GgufMetadataValue::String("model".to_string()),
+            )
+            .tensor("token_embd.weight", vec![32, 32], GgmlType::Bf16)
+            .build();
+        write_bytes(&backbone_path, &backbone_bytes);
+
+        let mmproj_path = dir.path().join("mmproj-DeepSeek-V4.1-Flash-BF16.gguf");
+        write_bytes(
+            &mmproj_path,
+            &base_deepseek41v_mmproj_builder(GgmlType::Bf16, 0).build(),
+        );
+
+        let discovered =
+            discover_gguf_shards(dir.path()).expect("discover backbone alongside mmproj");
+        assert_eq!(discovered.backbone_shards, vec![backbone_path]);
+        assert_eq!(discovered.ple_shard, None);
     }
 }
