@@ -274,6 +274,15 @@ enum IoSubmissionInner {
 }
 
 /// Handle to an in-flight or completed I/O batch submission.
+///
+/// # Ordering contract
+///
+/// Fence-free [`PreadTransport`] submissions dispatch worker threads that write
+/// directly into shared hazard-untracked destination [`Buffer`]s and return
+/// asynchronously. No GPU fence or compute-encoder barrier is inserted between
+/// those host writes and any GPU command buffer reading the same ranges; callers
+/// must call [`Self::wait_until_completed`] (or drop the handle) before
+/// enqueueing GPU work that reads the destination buffers.
 pub struct IoSubmission {
     inner: IoSubmissionInner,
 }
@@ -371,6 +380,12 @@ pub trait ExpertIoTransport: Send + Sync {
 
     /// Validate and submit a batch of shard reads with optional wait and signal
     /// fences.
+    ///
+    /// Returns immediately with an [`IoSubmission`] when the backend executes
+    /// asynchronously (both [`MetalIoTransport`] and fence-free
+    /// [`PreadTransport`] batches). Callers must await the returned handle (or
+    /// fence via `signal`) before enqueueing GPU work that reads the destination
+    /// buffer ranges.
     fn submit_batch(
         &self,
         ops: &[IoBatchOp<'_>],
@@ -592,9 +607,14 @@ impl MetalIoTransport {
         })
     }
 
-    /// Apply fail-open `F_NOCACHE` / `F_GLOBAL_NOCACHE` hints on all opened
-    /// shard files when switching to streamed MoE execution so `MTLIO` cold
-    /// expert reads bypass the macOS VFS Unified Buffer Cache (UBC).
+    /// Apply fail-open vnode-wide `F_GLOBAL_NOCACHE` hints on all opened shard
+    /// files when switching to streamed MoE execution so `MTLIO` cold expert
+    /// reads bypass the macOS VFS Unified Buffer Cache (UBC).
+    ///
+    /// Because `MTLIOFileHandle` encapsulates its kernel descriptors, only the
+    /// vnode-wide `F_GLOBAL_NOCACHE` flag persists after the transient probe
+    /// descriptor closes (unlike [`PreadTransport`], which holds long-lived fds
+    /// configured with per-fd `F_NOCACHE` and `F_RDAHEAD=0`).
     ///
     /// Uses a process-wide per-path reference count so overlapping transports
     /// over the same shards never clear `F_GLOBAL_NOCACHE` while another

@@ -1944,6 +1944,13 @@ impl Device {
 
     /// Return grow-only cached Split-KV scratch `(partial_out, partial_stats)`
     /// sized to at least `(partial_out_bytes, partial_stats_bytes)` (16B-aligned).
+    ///
+    /// Both scratch buffers are allocated with default Metal hazard tracking
+    /// (`MTLResourceOptions::STORAGE_MODE_SHARED`), so Metal automatically
+    /// serializes accesses across separate command buffers committed to this
+    /// device's `MTLCommandQueue` (including [`Encoder::flush_checkpoint`]).
+    /// Callers encoding inside [`Encoder::with_concurrent`] must supply
+    /// distinct explicit `split_scratch` buffers instead of sharing this cache.
     pub(crate) fn paged_gqa_split_scratch(
         &self,
         partial_out_bytes: usize,
@@ -3839,6 +3846,15 @@ impl Encoder<'_> {
     /// The device this encoder records work for.
     pub fn device(&self) -> &Device {
         self.device
+    }
+
+    /// Whether this encoder is currently inside an active [`Self::with_concurrent`] scope.
+    #[inline]
+    pub(crate) fn is_concurrent(&self) -> bool {
+        self.open
+            .borrow()
+            .as_ref()
+            .is_some_and(|buffer| buffer.concurrent.get())
     }
 
     /// Issue a device-buffer memory barrier (`MTLBarrierScope::Buffers`) when

@@ -63,11 +63,28 @@ pub enum MoeSlotPrecision {
 }
 
 impl MoeSlotPrecision {
-    /// Compute [`MoeSlotPrecision::Affine`] strides from `(bits, hidden_size, intermediate_size)`.
+    /// Compute [`MoeSlotPrecision::Affine`] strides for interleaved gate+up
+    /// (`2 * intermediate_size`) from `(bits, hidden_size, intermediate_size)`.
     pub fn from_affine_geometry(
         bits: u32,
         hidden_size: usize,
         intermediate_size: usize,
+    ) -> Result<Self, GpuError> {
+        Self::from_affine_geometry_with_layout(
+            bits,
+            hidden_size,
+            intermediate_size,
+            MoeW13Layout::Interleaved,
+        )
+    }
+
+    /// Compute [`MoeSlotPrecision::Affine`] strides from
+    /// `(bits, hidden_size, intermediate_size, w13_layout)`.
+    pub fn from_affine_geometry_with_layout(
+        bits: u32,
+        hidden_size: usize,
+        intermediate_size: usize,
+        w13_layout: MoeW13Layout,
     ) -> Result<Self, GpuError> {
         if hidden_size == 0
             || intermediate_size == 0
@@ -91,7 +108,12 @@ impl MoeSlotPrecision {
             }
         };
         let overflow = || GpuError::Encode("affine MoE slot stride overflow".into());
-        let w13_rows = intermediate_size.checked_mul(2).ok_or_else(overflow)?;
+        let w13_rows = match w13_layout {
+            MoeW13Layout::Single => intermediate_size,
+            MoeW13Layout::Interleaved | MoeW13Layout::Split => {
+                intermediate_size.checked_mul(2).ok_or_else(overflow)?
+            }
+        };
         let w13_groups = hidden_size / 64;
         let w2_groups = intermediate_size / 64;
         let w13_packed_stride = w13_rows
@@ -156,15 +178,9 @@ impl MoeSlotPrecision {
         let w2_groups = intermediate_size / 32;
         let w13_scale_stride = w13_rows.checked_mul(w13_groups).ok_or_else(overflow)?;
         let w2_scale_stride = hidden_size.checked_mul(w2_groups).ok_or_else(overflow)?;
-        let w13_check_scale = match w13_layout {
-            MoeW13Layout::Split => intermediate_size
-                .checked_mul(w13_groups)
-                .ok_or_else(overflow)?,
-            MoeW13Layout::Single | MoeW13Layout::Interleaved => w13_scale_stride,
-        };
-        if !w13_check_scale.is_multiple_of(16) || !w2_scale_stride.is_multiple_of(16) {
+        if !w13_scale_stride.is_multiple_of(16) || !w2_scale_stride.is_multiple_of(16) {
             return Err(GpuError::Encode(format!(
-                "MXFP4 MoE slot scale stride must satisfy out_features * (in_features / 32) % 16 == 0 for 16-byte slot alignment (w13={w13_check_scale}, w2={w2_scale_stride})"
+                "MXFP4 MoE slot scale stride must satisfy out_features * (in_features / 32) % 16 == 0 for 16-byte slot alignment (w13={w13_scale_stride}, w2={w2_scale_stride})"
             )));
         }
         let w13_packed_stride = w13_scale_stride.checked_mul(16).ok_or_else(overflow)?;

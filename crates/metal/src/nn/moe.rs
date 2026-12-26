@@ -2152,7 +2152,12 @@ pub fn encode_moe_route_remap_plan_e512(
     encoder.bind_at(11, w1_indirect_args, w1_indirect_offset_bytes);
     encoder.bind_at(12, w2_indirect_args, w2_indirect_offset_bytes);
     encoder.set_bytes(13, effective_params.as_bytes());
-    encoder.dispatch_threadgroups(MOE_ROUTE_REMAP_PLAN_E512_F32_KERNEL, 1, 1, 512)
+    encoder.dispatch_threadgroups(MOE_ROUTE_REMAP_PLAN_E512_F32_KERNEL, 1, 1, 512)?;
+    // Barrier so downstream indirect GEMV dispatches (`w1_indirect_args` /
+    // `w2_indirect_args` and grouped routing tables) never observe stale writes
+    // inside `Encoder::with_concurrent` (no-op in serial mode).
+    encoder.memory_barrier_buffers();
+    Ok(())
 }
 
 /// Convenience wrapper for [`encode_moe_route_remap_plan_e512`] targeting [`MoeGroupedWorkspace`]

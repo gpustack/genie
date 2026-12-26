@@ -2269,7 +2269,11 @@ metal_params! {
 
 const _: () = assert!(size_of::<PagedGqaSparseCombineParams>() == 4 * size_of::<u32>());
 
-/// Maximum Split-KV partitions supported by `attn_paged_gqa_sparse_split_combine_*`.
+/// Maximum Split-KV partitions emitted by [`paged_gqa_sparse_split_plan`].
+///
+/// The combine kernel (`attn_paged_gqa_sparse_split_combine_*`) supports up to
+/// `64` splits (`sh_w[64]`), while the host planner caps at `32` to keep
+/// partial scratch and combine overhead bounded.
 pub const MAX_PAGED_GQA_SPARSE_SPLITS: usize = 32;
 
 /// Compute geometry-derived `(num_splits, split_keys)` targeting `120` TGs/wave
@@ -2368,7 +2372,11 @@ pub struct PagedGqaSparseTensorLaunch {
 /// caller-supplied Split-KV scratch `(partial_out, partial_stats)`.
 ///
 /// When `num_splits > 1` and `split_scratch` is `None`, reuses the grow-only cached
-/// scratch pair on [`super::Device`] (zero allocations after warmup).
+/// scratch pair on [`super::Device`] (zero allocations after warmup). Because the
+/// cached scratch uses Metal default hazard tracking (`STORAGE_MODE_SHARED`),
+/// separate command buffers on the same queue (including [`Encoder::flush_checkpoint`])
+/// are automatically serialized by Metal. Inside [`Encoder::with_concurrent`], callers
+/// must supply explicit `split_scratch` buffers (`split_scratch: None` is rejected).
 #[allow(clippy::too_many_arguments)]
 pub fn encode_paged_gqa_sparse_tensor_with_scratch(
     encoder: &Encoder<'_>,
@@ -2499,7 +2507,12 @@ pub fn encode_paged_gqa_sparse_tensor_with_scratch(
             launch.tokens * size_of::<PagedGqaSparseRowDesc>(),
             "paged_gqa_sparse row_descs",
         )?;
-        check_buf_bytes(page_table, size_of::<u32>(), "paged_gqa_sparse page_table")?;
+        let min_pages = launch.max_seq_len.max(1).div_ceil(layout.page_size);
+        check_buf_bytes(
+            page_table,
+            min_pages * size_of::<u32>(),
+            "paged_gqa_sparse page_table",
+        )?;
     } else {
         let num_pages = (launch.p0 + launch.tokens).div_ceil(layout.page_size);
         check_buf_bytes(
@@ -2610,6 +2623,11 @@ pub fn encode_paged_gqa_sparse_tensor_with_scratch(
         check_buf_bytes(ps, ps_bytes, "paged_gqa_sparse partial_stats")?;
         (po, ps)
     } else {
+        if encoder.is_concurrent() {
+            return Err(GpuError::Encode(
+                "paged_gqa_sparse_tensor inside Encoder::with_concurrent requires explicit split_scratch buffers".into(),
+            ));
+        }
         cached_scratch = encoder
             .device()
             .paged_gqa_split_scratch(po_bytes, ps_bytes)?;

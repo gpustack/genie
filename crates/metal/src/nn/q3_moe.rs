@@ -219,7 +219,7 @@ pub fn eval_single_act_f64(x: f64, activation: MoeActivationKind) -> f64 {
                 x / (1.0 + (-x).exp())
             }
         }
-        _ => x,
+        other => panic!("eval_single_act_f64: unsupported single-matrix activation {other:?}"),
     }
 }
 
