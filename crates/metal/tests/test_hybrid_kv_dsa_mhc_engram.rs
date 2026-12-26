@@ -5,8 +5,6 @@
 //! indexing, lagged Sinkhorn-20 4-stream mHC, and direct 24-head `IQ4_NL`
 //! Engram gating.
 
-use std::cmp::Ordering;
-
 use metal::metallib::{
     DSA_INDEXER_KERNEL_STEM, HYBRID_KV_MLA_KERNELS, IHC_ENGRAM_KERNEL_STEM,
     MHC_DIRECT_ENGRAM_KERNELS, MLA_KERNEL_STEM, TWOLEVEL_DSA_KERNELS,
@@ -234,6 +232,48 @@ fn cpu_yarn_rope_pair_f64(
     }
     let c = theta.cos() * mscale;
     let s = if inverse { -theta.sin() } else { theta.sin() } * mscale;
+    (x0 * c - x1 * s, x0 * s + x1 * c)
+}
+
+fn cpu_yarn_rope_pair_f32_theta_f64_trig(
+    x0: f64,
+    x1: f64,
+    pos: i32,
+    pair_idx: usize,
+    rotary_dim: usize,
+    yarn: YarnRopeConfig,
+    inverse: bool,
+) -> (f64, f64) {
+    let freq_base = yarn.freq_base;
+    let freq_scale = yarn.freq_scale;
+    let ext_factor = yarn.ext_factor;
+    let attn_factor = yarn.attn_factor;
+    let theta_extrap =
+        (pos as f32) * freq_base.powf(-((2 * pair_idx) as f32) / (rotary_dim as f32));
+    let theta_interp = freq_scale * theta_extrap;
+    let mut theta = theta_interp;
+    let mut mscale = f64::from(attn_factor);
+    if ext_factor != 0.0 {
+        let corr = |n_rot: f32| -> f32 {
+            (rotary_dim as f32)
+                * ((yarn.orig_ctx as f32) / (n_rot * 2.0 * std::f32::consts::PI)).ln()
+                / (2.0 * freq_base.ln())
+        };
+        let low = 0.0f32.max(corr(yarn.beta_fast).floor());
+        let high = ((rotary_dim - 1) as f32).min(corr(yarn.beta_slow).ceil());
+        let y = ((pair_idx as f32) - low) / 0.001f32.max(high - low);
+        let ramp = 1.0 - y.clamp(0.0, 1.0);
+        let ramp_mix = ramp * ext_factor;
+        theta = theta_interp * (1.0 - ramp_mix) + theta_extrap * ramp_mix;
+        mscale *= f64::from(1.0 + 0.1 * (1.0 / freq_scale).ln());
+    }
+    let theta_f64 = f64::from(theta);
+    let c = theta_f64.cos() * mscale;
+    let s = if inverse {
+        -theta_f64.sin()
+    } else {
+        theta_f64.sin()
+    } * mscale;
     (x0 * c - x1 * s, x0 * s + x1 * c)
 }
 
@@ -668,6 +708,34 @@ fn trailing_yarn_rope_forward_inverse_roundtrip_and_fp64_parity() {
     assert!(
         err_yarn_far < 5.0e-4,
         "L2 YaRN RoPE FP64 parity (pos=4098) failed: max_abs={err_yarn_far}"
+    );
+    // Isolate trig/rotation accuracy at pos=4098 from FP32 theta quantization with a tight bound.
+    let mut ref_yarn_far_f32_theta = src_f64[5 * per_tok..].to_vec();
+    let rope_offset = head_dim - rotary_dim;
+    for h in 0..num_heads {
+        let base = h * head_dim;
+        for i in 0..(rotary_dim / 2) {
+            let d0 = base + rope_offset + 2 * i;
+            let (o0, o1) = cpu_yarn_rope_pair_f32_theta_f64_trig(
+                src_f64[5 * per_tok + d0],
+                src_f64[5 * per_tok + d0 + 1],
+                explicit_pos[5],
+                i,
+                rotary_dim,
+                yarn_cfg,
+                false,
+            );
+            ref_yarn_far_f32_theta[d0] = o0;
+            ref_yarn_far_f32_theta[d0 + 1] = o1;
+        }
+    }
+    let err_yarn_far_arith =
+        max_abs_diff_f64(&got_yarn_fwd[5 * per_tok..], &ref_yarn_far_f32_theta);
+    // Isolates Metal FP32 trig/rotation error at pos=4098 (~5.1e-5 range-reduction floor)
+    // from FP32-vs-FP64 `theta` quantization (~2e-4), catching rotation bugs 5x tighter.
+    assert!(
+        err_yarn_far_arith < 1.0e-4,
+        "L2 YaRN RoPE FP32-theta/FP64-trig parity (pos=4098) failed: max_abs={err_yarn_far_arith}"
     );
     let err_rt_yarn = max_abs_diff_f64(&got_yarn_rt, &src_f64);
     assert!(
@@ -1564,7 +1632,6 @@ fn twolevel_gpu_dsa_cand_pin_consumer_topk_and_signed_zero_ties_match_fp64() {
         let pin_blk = (n_vis - 1) / block_size;
 
         // Verify L20 score parity
-        let mut ref_sc = vec![f32::NEG_INFINITY; n_comp];
         for j in 0..n_vis {
             let mut total = 0.0f64;
             for h in 0..num_heads {
@@ -1576,7 +1643,6 @@ fn twolevel_gpu_dsa_cand_pin_consumer_topk_and_signed_zero_ties_match_fp64() {
                 }
                 total += dot.max(0.0) * f64::from(iw_l20[t * num_heads + h]);
             }
-            ref_sc[j] = total as f32;
             let got = got_scores_l20[t * n_comp + j];
             assert!(
                 (f64::from(got) - total).abs() < 1.0e-4,
@@ -2187,14 +2253,14 @@ fn iq4_nl_24head_unpack_and_direct_engram_gate_match_fp64_with_edge_cases() {
         "engram_direct_gate_apply_f32 FP64 parity failed: max_abs={err_eng}"
     );
 
-    // Explicitly verify tok 2 stream 0 (-0.0f -> +1.0f) > stream 1 (-1e-9 -> -1.0f)
+    // Explicitly verify tok 2 stream 0 (-0.0f -> +1.0f, clamped at gate floor) matches
+    // stream 2 (+1e-9 -> +1.0f, also clamped at gate floor) and exceeds stream 1 (-1e-9 -> -1.0f).
     let val_neg_zero = got_fused[2 * 4 * h_dim];
     let val_neg_tiny = got_fused[(2 * 4 + 1) * h_dim];
     let val_pos_tiny = got_fused[(2 * 4 + 2) * h_dim];
-    assert!(
-        val_neg_zero.total_cmp(&val_pos_tiny) == Ordering::Equal
-            || (val_neg_zero - val_pos_tiny).abs() < 1.0e-5,
-        "dot=-0.0f must take sgn=+1.0f matching +1e-9: neg_zero={val_neg_zero}, pos_tiny={val_pos_tiny}"
+    assert_eq!(
+        val_neg_zero, val_pos_tiny,
+        "dot=-0.0f must take sgn=+1.0f bit-identically matching +1e-9 under gate floor"
     );
     assert!(
         val_neg_zero - val_neg_tiny > 4.0e-3,

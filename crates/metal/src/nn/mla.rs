@@ -2213,10 +2213,15 @@ pub fn encode_mla_vup_gate_with_backend(
 /// Compute the YaRN `attn_factor` that cancels `1 + 0.1 * ln(1 / freq_scale)` so
 /// effective `cos`/`sin` amplitude remains `1.0` (matching `dsv4_rope_attn_factor`).
 pub fn yarn_cancel_mscale_attn_factor(freq_scale: f32, ext_factor: f32) -> f32 {
-    if ext_factor == 0.0 {
+    if ext_factor == 0.0 || !freq_scale.is_finite() || freq_scale <= 0.0 {
         1.0
     } else {
-        1.0 / (1.0 + 0.1 * (1.0 / freq_scale).ln())
+        let denom = 1.0 + 0.1 * (1.0 / freq_scale).ln();
+        if !denom.is_finite() || denom <= 1.0e-6 {
+            1.0
+        } else {
+            1.0 / denom
+        }
     }
 }
 
