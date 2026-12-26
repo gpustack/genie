@@ -1,6 +1,6 @@
 # Spec: DeepSeek-V4.1-Flash-1214 GSQ-RCO GGUF Bring-Up
 
-Status: Built
+Status: Shipped
 Type: Feature
 
 ## Summary
@@ -25,7 +25,7 @@ Add native GGUF v3 multi-shard loading, GGUF-native BPE tokenization, role-scope
 - Implementing `DSpark` (`dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf`) speculative decoding or `MXFP4` 128-expert kernels in v1 (tracked for follow-up `v1.1`).
 - Implementing `mmproj` vision encoder (`mmproj-DeepSeek-V4.1-Flash-1214-{BF16,Q8_0}.gguf`) or multimodal image inputs in v1 (tracked for follow-up `v2a`).
 - Implementing `Q1_0` kernels (used only by the `IQ1_S` build) or mainstream community `Q4_K`/`Q6_K`/`F16`/`IQ4_XS` kernels in v1 (additive later).
-- Implementing Apple10 Metal 4 `mpp::tensor_ops` GGML kernels or NVMe `MoeSlotPool` expert streaming for `< 128 GiB` UMA hosts in v1 (tracked for follow-up `v2b`).
+- Implementing Apple10 Metal 4 `mpp::tensor_ops` GGML kernels in v1 (tracked for follow-up `v2b`; NVMe `MoeSlotPool` expert streaming for `< 128 GiB` UMA hosts is wired and verified in v1).
 - Mutating existing tuned SafeTensors/MLX kernels or dispatch cutoffs in `crates/metal`.
 
 ## Proposal
@@ -349,4 +349,9 @@ Every new crate and module includes deterministic CPU/GPU unit coverage (all run
     - **`gpqa-diamond`**: **`100.00% (4/4)`** (`c = 2`, mean `1,910` completion tokens / `1,707` reasoning tokens).
     - **`livecodebench` v6**: **`66.67% (2/3)`** (`c = 2`, mean `7,111` completion tokens; includes passing `abc389_f` after `11,509` continuous tokens).
     - **Anti-collapse summary**: `0` repetition collapses, `0` thinking truncations, `0` CJK drift, and `0` empty answers across all `10` graded items (`9/10` passed overall), confirming `Engram-IQ4_NL.gguf` causes zero quality collapse on long reasoning chains.
-- **Optional follow-up**: Full-dataset (`30/198/175` item) accuracy sweeps and secondary `IQ2_XXS` wired-memory comparison remain optional future runs; `DSpark` (`MXFP4` speculator, `v1.1`), `mmproj` vision (`v2a`), and Apple10 Metal 4 `matmul2d` GGML kernels (`v2b`) are tracked as planned follow-up phases.
+  - **NVMe `MoeSlotPool` expert streaming (`RawSplit`, 64 GiB UMA simulation via `GENIE_EXPERT_CACHE_BYTES=30GiB` with untouched macOS default wired limits)**:
+    - Exact 40-layer `IQ1_M` weight split: `5.74 GiB` non-expert dense trunk + `106.98 GiB` routed experts (`384E`) + `103.00 GiB` NVMe Engram.
+    - `100.0%` exact greedy token parity vs `FullResident` across `4/4` prompts (including `M > 16` Grouped HMMA waves and `M = 1` Indirect GEMV waves).
+    - Demand-paged startup ready in `1.98 s` (`6.46 GiB` initial `phys_footprint`), capping strictly at **`38.00 GiB` `phys_footprint` (`36.56 GiB` RSS)** under `572/746`-token saturated pool eviction + `3 × 256`-token reasoning (`reasoning_effort = 50`, `--no-prefix-cache`), fitting cleanly within a `64 GiB` host's default `48 GiB` wired ceiling.
+    - Pure-NVMe `GENIE_IO_TRANSPORT=pread` (`F_NOCACHE`, zero UBC page-cache assist) sustained **`15.48–15.91 tok/s` decode** (`73%` of `FullResident` on `28%` slots) and **`88.7–115.1 tok/s` cold prefill** (faster than `MetalIoTransport` `14.68–14.69 tok/s` / `79.0–94.1 tok/s`).
+  - **Optional follow-up**: Full-dataset (`30/198/175` item) accuracy sweeps and secondary `IQ2_XXS` wired-memory comparison remain optional future runs; `DSpark` (`MXFP4` speculator, `v1.1`), `mmproj` vision (`v2a`), and Apple10 Metal 4 `matmul2d` GGML kernels (`v2b`) are tracked as planned follow-up phases.

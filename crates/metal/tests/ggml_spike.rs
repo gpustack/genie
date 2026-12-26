@@ -32,7 +32,7 @@ use std::time::Instant;
 const APPLE8_TG_SRAM_BYTES: usize = 32 * 1024;
 /// Upper bound enforced across Genie Metal constant-buffer parameter structs.
 const MAX_PARAMS_BYTES: usize = 128;
-/// Byte width of one `deepseek41` `per_layer_token_embd.weight` row (`256` `IQ4_NL` cols = `8 * 18 B`).
+/// Byte width of one `per_layer_token_embd.weight` row (`256` `IQ4_NL` cols = `8 * 18 B`).
 const ENGRAM_ROW_BYTES: usize = 144;
 /// Maximum allowed process physical-footprint delta during the `256 MiB` `F_NOCACHE` `pread` sweep.
 const MAX_FOOTPRINT_DELTA_BYTES: u64 = 64 * 1024 * 1024;
@@ -638,7 +638,7 @@ fn synthesize_quant_weights(
     (buf, expert_offsets)
 }
 
-/// Exact FP64 CPU reference for `deepseek41` 4-stream Sinkhorn-20 (`misc.metal:699-758`).
+/// Exact FP64 CPU reference for 4-stream Sinkhorn-20 mHC normalization.
 /// Matrix indexing is `[idst + 4 * isrc]` (`idst` fastest, matching `tiisg & 3` / `tiisg >> 2`).
 fn cpu_sinkhorn20_f64(logits_4x4: &[f32; 16], n_iter: usize, eps: f64) -> [f64; 16] {
     let mut v = [0.0f64; 16];
