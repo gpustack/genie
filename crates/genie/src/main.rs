@@ -3867,7 +3867,18 @@ fn parse_with_env(
     };
     let is_local_mistral5 =
         matches!(&model, ModelSource::LocalDir(dir) if is_mistral_large5_model(dir));
-    speculative.validate_before_download(local_clover_dir.is_none() && !is_local_mistral5)?;
+    // `mistral_large5` supports native MTP / LookupOnly knobs (`max_proposals`,
+    // `lookup_window`, `disable_lookup`, `confidence`) without an external drafter,
+    // but still rejects drafter-only `--speculative-automatic` / `--speculative-min-proposals`
+    // up front before any download.
+    let require_explicit_for_knobs = if local_clover_dir.is_some() {
+        false
+    } else if is_local_mistral5 {
+        speculative.automatic || speculative.min_proposals.is_some()
+    } else {
+        true
+    };
+    speculative.validate_before_download(require_explicit_for_knobs)?;
     validate_clover_options(local_clover_dir, &speculative, &env)?;
     let extra_gguf_shards = resolve_extra_gguf_shards(cli_gguf_shards, &env)?;
     let cached_state_format_explicit = cached_state_format.is_some();

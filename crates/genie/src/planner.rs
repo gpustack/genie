@@ -1734,6 +1734,9 @@ pub fn plan_runtime(
                 model.bundled_speculator_bytes
             };
             if let Some(ref fallback_label) = model.native_mtp_fallback_label {
+                // Conservative static-UMA probe matching `mistral_large5_resident.rs`
+                // (`Bf16` KV unless explicitly constrained, `concurrency >= 1`) so
+                // `genie plan` and `genie serve` select the exact same speculator.
                 let probe_kv = constraints.kv_format.unwrap_or(KvFormat::Bf16);
                 let probe_cached =
                     constraints
@@ -2070,7 +2073,7 @@ pub fn plan_runtime(
     };
 
     let weights_total = effective_weight_bytes.saturating_add(drafter_weight_bytes);
-    let kv_bytes_per_token = model.kv_bytes_per_token(kv_format);
+    let kv_bytes_per_token = effective_kv_bytes_per_token(model, kv_format, spec_mode);
     let prefix_cache_budget_bytes = compute_prefix_cache_budget(
         host,
         model,
@@ -2081,6 +2084,7 @@ pub fn plan_runtime(
         concurrency,
         context,
         constraints.speculative_disabled,
+        spec_mode,
         constraints.mode,
         effective_lookup_window,
     );
@@ -3471,6 +3475,7 @@ fn compute_prefix_cache_budget(
     concurrency: usize,
     context: usize,
     speculative_disabled: bool,
+    spec_mode: SpeculativeBudgetMode,
     mode: PlannerMode,
     lookup_window_tokens: usize,
 ) -> u64 {
@@ -3494,7 +3499,7 @@ fn compute_prefix_cache_budget(
     let base = (remaining / divisor).clamp(GIB, 16 * GIB);
     let one_prefix_kv = (context.div_ceil(DEFAULT_PAGE_SIZE) as u64)
         .saturating_mul(DEFAULT_PAGE_SIZE as u64)
-        .saturating_mul(model.kv_bytes_per_token(kv_format));
+        .saturating_mul(effective_kv_bytes_per_token(model, kv_format, spec_mode));
     let one_prefix_state = cached_gdn_snapshot_bytes(model, cached_state_format);
     base.max(one_prefix_kv.saturating_add(one_prefix_state))
 }
@@ -8872,6 +8877,10 @@ pub(crate) mod tests {
             1,
             262_144,
             false,
+            SpeculativeBudgetMode {
+                disabled: false,
+                native_mtp_active: false,
+            },
             PlannerMode::Serve,
             131_072,
         );

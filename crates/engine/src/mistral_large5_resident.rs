@@ -6425,6 +6425,24 @@ impl MistralLarge5Resident {
                         self.mtp_depth_ctrl.forget_lane(lane.lane_id);
                         lane.fail_and_forget(err, intake);
                     }
+                    // Fail only `bad_id`; advance every healthy sibling lane in `chunk`
+                    // via baseline 1-token decode so its already-consumed `pending_token`
+                    // is never dropped.
+                    for r in chunk.iter().filter(|r| r.lane_id != bad_id) {
+                        if let Some(pos) = lanes.iter().position(|l| l.lane_id == r.lane_id) {
+                            let mut lane = lanes.remove(pos);
+                            match self.step_decode_baseline(&mut lane, r.anchor) {
+                                Ok(Some((reason, stop))) => {
+                                    self.finish_decoding_lane(lane, reason, stop, intake);
+                                }
+                                Ok(None) => lanes.insert(pos, lane),
+                                Err(e) => {
+                                    self.mtp_depth_ctrl.forget_lane(lane.lane_id);
+                                    lane.fail_and_forget(e, intake);
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
             }
