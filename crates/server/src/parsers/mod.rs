@@ -546,10 +546,10 @@ pub fn parser_for_format(
 
 /// Select the streaming native output parser for one request.
 ///
-/// For `QwenXml`, `Qwen4`, and `DeepSeekV4`, native tool-block parsing is
-/// enabled only when `parse_tools` is true so literal tool tags in prose
-/// never fail requests without offered tools. Other model formats keep their
-/// native delimiter parsers unchanged.
+/// For `QwenXml`, `Qwen4`, `DeepSeekV4`, and `MistralLarge5`, native tool-block
+/// parsing is enabled only when `parse_tools` is true so literal tool tags in
+/// prose never fail requests without offered tools. Other model formats keep
+/// their native delimiter parsers unchanged.
 pub fn parser_for_request(
     format: OutputFormat,
     starts_in_thinking: bool,
@@ -572,9 +572,10 @@ pub fn parser_for_request(
             deepseek_v4::DeepSeekV4ToolParser::new(starts_in_thinking)
                 .with_tool_parsing(parse_tools),
         ),
-        OutputFormat::MistralLarge5 => {
-            Box::new(mistral_tools::MistralToolsParser::new(starts_in_thinking))
-        }
+        OutputFormat::MistralLarge5 => Box::new(
+            mistral_tools::MistralToolsParser::new(starts_in_thinking)
+                .with_tool_parsing(parse_tools),
+        ),
     }
 }
 

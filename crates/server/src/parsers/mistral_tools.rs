@@ -74,6 +74,7 @@ pub struct MistralToolsParser {
     state: State,
     after_think: bool,
     after_call: bool,
+    parse_tools: bool,
 }
 
 impl MistralToolsParser {
@@ -89,7 +90,16 @@ impl MistralToolsParser {
             },
             after_think: false,
             after_call: false,
+            parse_tools: true,
         }
+    }
+
+    /// Enable or disable `[TOOL_CALLS]` extraction. When `false`, literal
+    /// `[TOOL_CALLS]` markers pass through as plain content while
+    /// `[THINK]...[/THINK]` reasoning still parses.
+    pub fn with_tool_parsing(mut self, enabled: bool) -> Self {
+        self.parse_tools = enabled;
+        self
     }
 
     fn prose(&mut self, text: &str) -> Option<String> {
@@ -154,14 +164,24 @@ impl MistralToolsParser {
                         }
                         self.after_think = false;
                     }
-                    let next = match (self.raw.find(THINK_OPEN), self.raw.find(TOOL_CALLS_OPEN)) {
+                    let tool_pos = if self.parse_tools {
+                        self.raw.find(TOOL_CALLS_OPEN)
+                    } else {
+                        None
+                    };
+                    let next = match (self.raw.find(THINK_OPEN), tool_pos) {
                         (Some(a), Some(b)) => Some(a.min(b)),
                         (Some(a), None) => Some(a),
                         (None, Some(b)) => Some(b),
                         (None, None) => None,
                     };
                     let Some(pos) = next else {
-                        let hold = trailing_prefix_hold(&self.raw, &[THINK_OPEN, TOOL_CALLS_OPEN]);
+                        let markers: &[&str] = if self.parse_tools {
+                            &[THINK_OPEN, TOOL_CALLS_OPEN]
+                        } else {
+                            &[THINK_OPEN]
+                        };
+                        let hold = trailing_prefix_hold(&self.raw, markers);
                         let cut = self.raw.len() - hold;
                         if cut > 0 {
                             let chunk = self.raw[..cut].to_string();
@@ -182,7 +202,7 @@ impl MistralToolsParser {
                     if self.raw.starts_with(THINK_OPEN) {
                         self.raw.drain(..THINK_OPEN.len());
                         self.state = State::Thinking;
-                    } else if self.raw.starts_with(TOOL_CALLS_OPEN) {
+                    } else if self.parse_tools && self.raw.starts_with(TOOL_CALLS_OPEN) {
                         self.raw.drain(..TOOL_CALLS_OPEN.len());
                         self.state = State::ToolName;
                     }
@@ -305,6 +325,7 @@ impl NativeToolParser for MistralToolsParser {
             State::Thinking => {
                 let hold = trailing_prefix_hold(&self.raw, &[THINK_CLOSE]);
                 let cut = if hold >= 2 {
+                    truncated = true;
                     self.raw.len() - hold
                 } else {
                     self.raw.len()
@@ -314,7 +335,12 @@ impl NativeToolParser for MistralToolsParser {
                 }
             }
             State::Content => {
-                let hold = trailing_prefix_hold(&self.raw, &[TOOL_CALLS_OPEN, THINK_OPEN]);
+                let markers: &[&str] = if self.parse_tools {
+                    &[TOOL_CALLS_OPEN, THINK_OPEN]
+                } else {
+                    &[THINK_OPEN]
+                };
+                let hold = trailing_prefix_hold(&self.raw, markers);
                 if hold > 0 {
                     truncated = true;
                     let cut = self.raw.len() - hold;
@@ -629,5 +655,56 @@ mod tests {
             })
             .collect();
         assert_eq!(combined, "Answer ");
+    }
+
+    #[test]
+    fn parse_tools_false_passes_literal_tool_calls_through_as_content() {
+        let mut parser = Box::new(MistralToolsParser::new(true).with_tool_parsing(false));
+        let input = "Thinking.[/THINK]Use [TOOL_CALLS]fn1[ARGS]{\"a\":1} literally.";
+        let mut out = Vec::new();
+        for ch in input.chars() {
+            let mut buf = [0u8; 4];
+            out.extend(parser.feed(ch.encode_utf8(&mut buf)).unwrap());
+        }
+        let (tail, truncated) = parser.finish();
+        out.extend(tail);
+        assert!(!truncated);
+        assert!(
+            !out.iter().any(|o| matches!(o, Outcome::Call(_))),
+            "must not emit tool calls when parse_tools is false"
+        );
+        let reasoning: String = out
+            .iter()
+            .filter_map(|o| match o {
+                Outcome::Reasoning(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        let content: String = out
+            .iter()
+            .filter_map(|o| match o {
+                Outcome::Content(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasoning, "Thinking.");
+        assert_eq!(content, "Use [TOOL_CALLS]fn1[ARGS]{\"a\":1} literally.");
+    }
+
+    #[test]
+    fn finish_marks_truncated_on_partial_think_close_in_thinking() {
+        let mut parser = Box::new(MistralToolsParser::new(true));
+        let fed = parser.feed("Reasoning [/THI").unwrap();
+        let (tail, truncated) = parser.finish();
+        assert!(truncated, "trailing partial [/THINK] must mark truncated");
+        let combined: String = fed
+            .into_iter()
+            .chain(tail)
+            .filter_map(|o| match o {
+                Outcome::Reasoning(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(combined, "Reasoning ");
     }
 }
