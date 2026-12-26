@@ -314,8 +314,17 @@ impl NativeToolParser for MistralToolsParser {
                 }
             }
             State::Content => {
-                if trailing_prefix_hold(&self.raw, &[TOOL_CALLS_OPEN, THINK_OPEN]) > 0 {
+                let hold = trailing_prefix_hold(&self.raw, &[TOOL_CALLS_OPEN, THINK_OPEN]);
+                if hold > 0 {
                     truncated = true;
+                    let cut = self.raw.len() - hold;
+                    if cut > 0 {
+                        let chunk = self.raw[..cut].to_string();
+                        self.raw.drain(..cut);
+                        if let Some(prose) = self.prose(&chunk) {
+                            out.push(Outcome::Content(prose));
+                        }
+                    }
                 } else if !self.raw.is_empty() {
                     let trailing = std::mem::take(&mut self.raw);
                     if let Some(prose) = self.prose(&trailing) {
@@ -603,5 +612,22 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn finish_emits_prose_before_trailing_partial_marker_in_content() {
+        let mut parser = Box::new(MistralToolsParser::new(false));
+        let fed = parser.feed("Answer [TOOL").unwrap();
+        let (finished, truncated) = parser.finish();
+        assert!(truncated, "trailing partial marker must mark truncated");
+        let combined: String = fed
+            .into_iter()
+            .chain(finished)
+            .filter_map(|o| match o {
+                Outcome::Content(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(combined, "Answer ");
     }
 }
