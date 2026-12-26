@@ -252,8 +252,9 @@ Task DAG (T1, T2, and T3 have disjoint ownership and run in parallel):
 - **64 GiB simulated UMA (`Q8_0` `mmproj` `494.0 MiB` + `GENIE_EXPERT_CACHE_BYTES=30GiB`, stock `iogpu.wired_limit_mb = 0`)**:
   - Measured via `proc_pid_rusage`: resident worker `phys_footprint = 37.57 GiB`, peak `lifetime_max_phys_footprint = 37.58 GiB` (`RSS = 36.61 GiB`), staying within macOS's stock 60% anonymous VM ceiling on 64 GiB systems with `0.01 GiB` transient ViT scratch delta.
 - **Live `mmmu-pro` evaluation slice (`tools/bench`, 10 items, `seed = 42`, `eval-reasoning-effort = low`, `max_tokens = 2048`, `concurrency = 2`, `BF16` `mmproj`)**:
-  - Genie (`baseline`): `66.67%` (`6/9` graded, `20.1` agg tok/s, median latency `76.1s`, `0` repetition collapse, `0` CJK drift, `0` empty answers; `1` item `validation_Biology_21` exceeded the pre-existing global `1 MiB` `crates/server` HTTP body limit with HTTP `413`).
-  - `llama.cpp` (`baseline`): `50.00%` (`5/10` overall, `44.44%` / `4/9` on the shared 9-item intersection, median latency `90.5s`); Genie achieved `+22.22 pp` paired accuracy and `1.14x` latency speedup on the shared slice.
+  - Initial run: Genie scored `66.67%` (`6/9` graded, `20.1` agg tok/s, median latency `76.1s`, `0` repetition collapse, `0` CJK drift, `0` empty answers), while `validation_Biology_21` (`1.14 MiB` JSON body with `892,604`-byte inline PNG) hit the pre-existing `1 MiB` `crates/server` HTTP body cap (`HTTP 413`).
+  - After adding the route-scoped `32 MiB` inline-image body cap (`DEFAULT_IMAGE_MAX_BODY_BYTES`, keeping pure-text requests at `1 MiB`), re-testing `validation_Biology_21` live on M2 Ultra returned `HTTP 200` in `64.56s` (`654` prompt tokens, `186` completion tokens, exact answer `'F' == gt 'F'`), while an identical-size `1.14 MiB` plain-text request still returned `HTTP 413`, bringing Genie to `70.00%` (`7/10`) overall.
+  - `llama.cpp` (`baseline`): `50.00%` (`5/10` overall, `44.44%` / `4/9` on the initial 9-item intersection, median latency `90.5s`); Genie achieved `+20.00 pp` overall (`+22.22 pp` paired) accuracy and `1.14x` latency speedup on the shared slice.
 
 ### Test Plan
 
