@@ -10850,6 +10850,7 @@ pub fn encode_q2_q8_draft_argmax_r1(
         1,
         256,
     )?;
+    encoder.memory_barrier_buffers();
 
     let rescore_groups = draft_head.num_candidates.div_ceil(8);
     let s2_params = Q8IndexedEvalParams {
@@ -10872,6 +10873,7 @@ pub fn encode_q2_q8_draft_argmax_r1(
         1,
         256,
     )?;
+    encoder.memory_barrier_buffers();
 
     let final_params = Q8IndexedArgmaxFinalParams {
         num_groups: rescore_groups as u32,
@@ -10962,6 +10964,7 @@ pub fn encode_q2_q8_draft_argmax_r8(
     encoder.bind(3, &draft_head.cand_ids);
     encoder.set_bytes(4, s1_params.as_bytes());
     encoder.dispatch_threadgroups(s1_kernel, draft_head.num_tiles, 1, 256)?;
+    encoder.memory_barrier_buffers();
 
     let rescore_groups = draft_head.num_candidates.div_ceil(8);
     let s2_params = Q8IndexedEvalParams {
@@ -10984,6 +10987,7 @@ pub fn encode_q2_q8_draft_argmax_r8(
         rows,
         256,
     )?;
+    encoder.memory_barrier_buffers();
 
     let final_params = Q8IndexedArgmaxFinalParams {
         num_groups: rescore_groups as u32,
@@ -11071,6 +11075,7 @@ pub fn encode_q2_q8_draft_scores_r8(
     encoder.bind(3, cand_ids_out);
     encoder.set_bytes(4, s1_params.as_bytes());
     encoder.dispatch_threadgroups(s1_kernel, draft_head.num_tiles, 1, 256)?;
+    encoder.memory_barrier_buffers();
 
     let rescore_groups = draft_head.num_candidates.div_ceil(8);
     let s2_params = Q8IndexedEvalParams {

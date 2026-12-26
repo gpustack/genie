@@ -131,6 +131,11 @@ impl MoeSlotPrecision {
         intermediate_size: usize,
         w13_layout: MoeW13Layout,
     ) -> Result<Self, GpuError> {
+        if w13_layout == MoeW13Layout::Split {
+            return Err(GpuError::Encode(
+                "MXFP4 MoE slot pools do not support MoeW13Layout::Split".into(),
+            ));
+        }
         if hidden_size == 0
             || intermediate_size == 0
             || !hidden_size.is_multiple_of(32)
@@ -496,14 +501,6 @@ enum MoePoolStorage {
         w2_packed: Buffer,
         w2_scales: Buffer,
     },
-    SplitMxfp4 {
-        w13_gate_packed: Buffer,
-        w13_gate_scales: Buffer,
-        w13_up_packed: Buffer,
-        w13_up_scales: Buffer,
-        w2_packed: Buffer,
-        w2_scales: Buffer,
-    },
     SingleAffine {
         bits: u32,
         w1_packed: Buffer,
@@ -838,46 +835,10 @@ impl MoeLayerSlotPool {
                         .ok_or_else(overflow)?,
                 )?,
             },
-            (
-                MoeSlotPrecision::Mxfp4 {
-                    w13_packed_stride,
-                    w13_scale_stride,
-                    w2_packed_stride,
-                    w2_scale_stride,
-                },
-                MoeW13Layout::Split,
-            ) => {
-                if !w13_packed_stride.is_multiple_of(32) || !w13_scale_stride.is_multiple_of(32) {
-                    return Err(GpuError::Encode(
-                        "split MXFP4 MoE pool requires 16-byte-aligned per-half w13 strides".into(),
-                    ));
-                }
-                let half_packed = w13_packed_stride / 2;
-                let half_scales = w13_scale_stride / 2;
-                MoePoolStorage::SplitMxfp4 {
-                    w13_gate_packed: alloc(
-                        slot_count.checked_mul(half_packed).ok_or_else(overflow)?,
-                    )?,
-                    w13_gate_scales: alloc(
-                        slot_count.checked_mul(half_scales).ok_or_else(overflow)?,
-                    )?,
-                    w13_up_packed: alloc(
-                        slot_count.checked_mul(half_packed).ok_or_else(overflow)?,
-                    )?,
-                    w13_up_scales: alloc(
-                        slot_count.checked_mul(half_scales).ok_or_else(overflow)?,
-                    )?,
-                    w2_packed: alloc(
-                        slot_count
-                            .checked_mul(w2_packed_stride)
-                            .ok_or_else(overflow)?,
-                    )?,
-                    w2_scales: alloc(
-                        slot_count
-                            .checked_mul(w2_scale_stride)
-                            .ok_or_else(overflow)?,
-                    )?,
-                }
+            (MoeSlotPrecision::Mxfp4 { .. }, MoeW13Layout::Split) => {
+                return Err(GpuError::Encode(
+                    "MXFP4 MoE slot pools do not support MoeW13Layout::Split".into(),
+                ));
             }
             (
                 MoeSlotPrecision::Bf16 {
@@ -1096,25 +1057,6 @@ impl MoeLayerSlotPool {
                     device.include_residency_buffer(buf);
                 }
             }
-            MoePoolStorage::SplitMxfp4 {
-                w13_gate_packed,
-                w13_gate_scales,
-                w13_up_packed,
-                w13_up_scales,
-                w2_packed,
-                w2_scales,
-            } => {
-                for buf in [
-                    w13_gate_packed,
-                    w13_gate_scales,
-                    w13_up_packed,
-                    w13_up_scales,
-                    w2_packed,
-                    w2_scales,
-                ] {
-                    device.include_residency_buffer(buf);
-                }
-            }
             MoePoolStorage::SingleBf16 {
                 w1_weight,
                 w2_weight,
@@ -1202,7 +1144,6 @@ impl MoeLayerSlotPool {
             MoePoolStorage::SplitAffine { .. }
             | MoePoolStorage::SplitBf16 { .. }
             | MoePoolStorage::SplitF32 { .. }
-            | MoePoolStorage::SplitMxfp4 { .. }
             | MoePoolStorage::SingleAffine { .. }
             | MoePoolStorage::SingleMxfp4 { .. }
             | MoePoolStorage::SingleBf16 { .. }
@@ -1291,7 +1232,6 @@ impl MoeLayerSlotPool {
             | MoePoolStorage::Bf16 { .. }
             | MoePoolStorage::F32 { .. }
             | MoePoolStorage::Mxfp4 { .. }
-            | MoePoolStorage::SplitMxfp4 { .. }
             | MoePoolStorage::SingleAffine { .. }
             | MoePoolStorage::SingleMxfp4 { .. }
             | MoePoolStorage::SingleBf16 { .. }
@@ -1348,11 +1288,6 @@ impl MoeLayerSlotPool {
                 ..
             }
             | MoePoolStorage::Mxfp4 {
-                w2_packed,
-                w2_scales,
-                ..
-            }
-            | MoePoolStorage::SplitMxfp4 {
                 w2_packed,
                 w2_scales,
                 ..
@@ -1639,7 +1574,6 @@ impl MoeLayerSlotPool {
                 MoePoolStorage::SplitAffine { .. }
                 | MoePoolStorage::SplitBf16 { .. }
                 | MoePoolStorage::SplitF32 { .. }
-                | MoePoolStorage::SplitMxfp4 { .. }
                 | MoePoolStorage::SingleAffine { .. }
                 | MoePoolStorage::SingleMxfp4 { .. }
                 | MoePoolStorage::SingleBf16 { .. }
@@ -1893,11 +1827,6 @@ impl MoeLayerSlotPool {
                     w2_packed,
                     w2_scales,
                     ..
-                }
-                | MoePoolStorage::SplitMxfp4 {
-                    w2_packed,
-                    w2_scales,
-                    ..
                 },
                 MoeSlotOffsets::Mxfp4 {
                     packed_offset,
@@ -2013,8 +1942,7 @@ impl MoeLayerSlotPool {
             | MoePoolStorage::SplitAffine { .. }
             | MoePoolStorage::SingleAffine { .. }
             | MoePoolStorage::SingleMxfp4 { .. }
-            | MoePoolStorage::Mxfp4 { .. }
-            | MoePoolStorage::SplitMxfp4 { .. } => None,
+            | MoePoolStorage::Mxfp4 { .. } => None,
         }
     }
 
@@ -2402,11 +2330,6 @@ impl MoeLayerSlotPool {
                     ..
                 }
                 | MoePoolStorage::Mxfp4 {
-                    w2_packed,
-                    w2_scales,
-                    ..
-                }
-                | MoePoolStorage::SplitMxfp4 {
                     w2_packed,
                     w2_scales,
                     ..
@@ -2831,7 +2754,6 @@ impl MoeSplitStagingBuffer {
                 MoePoolStorage::SplitAffine { .. }
                 | MoePoolStorage::SplitBf16 { .. }
                 | MoePoolStorage::SplitF32 { .. }
-                | MoePoolStorage::SplitMxfp4 { .. }
                 | MoePoolStorage::SingleAffine { .. }
                 | MoePoolStorage::SingleMxfp4 { .. }
                 | MoePoolStorage::SingleBf16 { .. }

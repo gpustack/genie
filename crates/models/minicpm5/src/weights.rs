@@ -1145,7 +1145,8 @@ impl MiniCpm5Weights {
                 5 => WeightFormat::F32,
                 6 => WeightFormat::Fp8E4M3,
                 7 => WeightFormat::Fwht32Q4G64,
-                _ => WeightFormat::Mxfp4,
+                8 => WeightFormat::Mxfp4,
+                other => unreachable!("unexpected internal WeightFormat tag {other}"),
             })
             .collect()
     }

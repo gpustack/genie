@@ -40,9 +40,10 @@ extern "C" {
 }
 
 /// Physical upper bound on anonymous `newBufferWithBytesNoCopy` user-range
-/// mappings (`16,384` OS pages = `256 MiB` at `16 KiB` pages), strictly half
-/// of the `32,768`-page (`512 MiB`) `IOGeneralMemoryDescriptor` / `IOGPU`
-/// single-segment descriptor cliff. Allocations above this cap use native
+/// mappings (`16,384` OS pages = `256 MiB` at `16 KiB` pages on Apple Silicon,
+/// or `64 MiB` at `4 KiB` pages), strictly half of the `32,768`-page
+/// `IOGeneralMemoryDescriptor` / `IOGPU` single-segment descriptor cliff.
+/// Allocations above this cap use native
 /// `MTLDevice::newBuffer(STORAGE_MODE_SHARED | HAZARD_TRACKING_MODE_UNTRACKED)`.
 pub const MAX_DEMAND_PAGED_NOCOPY_PAGES: usize = 16_384;
 

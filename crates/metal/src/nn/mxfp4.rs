@@ -594,6 +594,19 @@ fn validate_mxfp4_moe_wave_buffers(
     Ok(())
 }
 
+/// Validate and lower a single-matrix activation supported by `mxfp4_eval_single_act`.
+fn mxfp4_single_activation_raw(activation: MoeActivationKind) -> Result<(u32, f32), GpuError> {
+    match activation {
+        MoeActivationKind::ClampedSquaredRelu { .. } => {
+            let (act_kind, clamp_scale, _) = activation.as_raw()?;
+            Ok((act_kind, clamp_scale))
+        }
+        other => Err(GpuError::Encode(format!(
+            "MXFP4 single-matrix MoE kernels do not support activation {other:?}"
+        ))),
+    }
+}
+
 fn encode_moe_combine_f32(
     encoder: &Encoder<'_>,
     ws: &MoeGroupedWorkspace,
@@ -677,7 +690,7 @@ pub fn encode_moe_mxfp4_single_indirect_gemv_wave(
         true,
         "mxfp4 moe gemv wave",
     )?;
-    let (act_kind, clamp_scale, _) = activation.as_raw()?;
+    let (act_kind, clamp_scale) = mxfp4_single_activation_raw(activation)?;
     if wave_assign == 0 {
         return Ok(());
     }
@@ -935,7 +948,7 @@ pub fn encode_moe_mxfp4_single_indirect_gemv_planned_combine_buffers(
         out_elems * size_of::<f32>(),
         "mxfp4 planned combine out",
     )?;
-    let (act_kind, clamp_scale, _) = activation.as_raw()?;
+    let (act_kind, clamp_scale) = mxfp4_single_activation_raw(activation)?;
 
     let params = Mxfp4MoeExecParams {
         num_tokens: num_tokens as u32,
@@ -1137,7 +1150,7 @@ pub fn encode_moe_mxfp4_single_bucketed_mma_wave(
         true,
         "mxfp4 moe gemm wave",
     )?;
-    let (act_kind, clamp_scale, _) = activation.as_raw()?;
+    let (act_kind, clamp_scale) = mxfp4_single_activation_raw(activation)?;
     if wave_assign == 0 {
         return Ok(());
     }
@@ -1375,7 +1388,7 @@ pub fn encode_moe_mxfp4_single_bucketed_tensor_wave(
         &scratch.inter_padded_half,
         "mxfp4 tensor moe inter_padded_half",
     )?;
-    let (act_kind, clamp_scale, _) = activation.as_raw()?;
+    let (act_kind, clamp_scale) = mxfp4_single_activation_raw(activation)?;
     if wave_assign == 0 {
         return Ok(());
     }

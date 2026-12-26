@@ -3207,7 +3207,8 @@ fn encode_moe_indirect_gemv_impl(
         }
         MoeW13Weights::Single(_) | MoeW13Weights::Interleaved(MoeExpertWeights::Mxfp4 { .. }) => {
             return Err(GpuError::Encode(
-                "Single/MXFP4 MoE GEMV requires encode_moe_mxfp4_single_indirect_gemv".into(),
+                "Single/MXFP4 MoE GEMV requires the single-matrix MXFP4 or Q3G64 MoE encoders"
+                    .into(),
             ));
         }
     }
@@ -6641,7 +6642,8 @@ pub fn encode_moe_indirect_gemv_w13_wave(
         }
         MoeW13Weights::Single(_) | MoeW13Weights::Interleaved(MoeExpertWeights::Mxfp4 { .. }) => {
             return Err(GpuError::Encode(
-                "Single/MXFP4 MoE GEMV requires encode_moe_mxfp4_single_indirect_gemv".into(),
+                "Single/MXFP4 MoE GEMV requires the single-matrix MXFP4 or Q3G64 MoE encoders"
+                    .into(),
             ));
         }
     }

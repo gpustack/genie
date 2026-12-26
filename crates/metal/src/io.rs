@@ -595,24 +595,60 @@ impl MetalIoTransport {
     /// Apply fail-open `F_NOCACHE` / `F_GLOBAL_NOCACHE` hints on all opened
     /// shard files when switching to streamed MoE execution so `MTLIO` cold
     /// expert reads bypass the macOS VFS Unified Buffer Cache (UBC).
+    ///
+    /// Uses a process-wide per-path reference count so overlapping transports
+    /// over the same shards never clear `F_GLOBAL_NOCACHE` while another
+    /// transport is still streaming. Clearing on drop is fail-open if the
+    /// underlying path was renamed or removed.
     pub fn set_nocache_hint(&self) {
         if self.nocache_applied.swap(true, Ordering::AcqRel) {
             return;
         }
+        let mut counts = global_nocache_refcounts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for path in &self.shard_paths {
-            if let Ok(file) = File::open(path) {
-                apply_nocache_hint_fd(&file, true);
+            let entry = counts.entry(path.clone()).or_insert(0);
+            if *entry == 0 {
+                if let Ok(file) = File::open(path) {
+                    apply_nocache_hint_fd(&file, true);
+                }
             }
+            *entry = entry.saturating_add(1);
         }
     }
+}
+
+fn global_nocache_refcounts() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>
+{
+    static REFCOUNTS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>,
+    > = std::sync::OnceLock::new();
+    REFCOUNTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 impl Drop for MetalIoTransport {
     fn drop(&mut self) {
         if self.nocache_applied.load(Ordering::Acquire) {
+            let mut counts = global_nocache_refcounts()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             for path in &self.shard_paths {
-                if let Ok(file) = File::open(path) {
-                    clear_global_nocache_hint_fd(&file);
+                let should_clear = match counts.get_mut(path) {
+                    Some(c) if *c > 1 => {
+                        *c -= 1;
+                        false
+                    }
+                    Some(_) => {
+                        counts.remove(path);
+                        true
+                    }
+                    None => false,
+                };
+                if should_clear {
+                    if let Ok(file) = File::open(path) {
+                        clear_global_nocache_hint_fd(&file);
+                    }
                 }
             }
         }

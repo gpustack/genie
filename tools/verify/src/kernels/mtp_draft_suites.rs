@@ -37,6 +37,7 @@ use metal::nn::{
     Q8_GROUP, SKINNY_F32_TO_F16_ROWSUMS_KERNEL,
 };
 
+use super::gated_hc_suites::f32_to_f16_bits;
 use super::{check_parity, f32_bytes, gpu_err, prng_f32, u32_bytes, SuiteOutcome};
 
 fn f32_to_bf16_bits(v: f32) -> u16 {
@@ -67,22 +68,6 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
     } else {
         f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
     }
-}
-
-fn f32_to_f16_bits(v: f32) -> u16 {
-    let bits = v.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32 - 127;
-    let mant = bits & 0x007f_ffff;
-    if exp > 15 {
-        return sign | 0x7bff;
-    }
-    if exp < -14 {
-        return sign;
-    }
-    let h_exp = ((exp + 15) as u16) << 10;
-    let h_mant = (mant >> 13) as u16;
-    sign | h_exp | h_mant
 }
 
 fn u16_bytes(vals: &[u16]) -> Vec<u8> {
@@ -285,7 +270,7 @@ pub fn verify_mtp_draft_remap_q2_q6_skinny(
                 }
             }
             let mut got = out_b.read_f32().map_err(|e| gpu_err(&label, e))?;
-            let (a, r) = check_parity(&label, &want, &mut got, 2e-2, 2e-2, false)?;
+            let (a, r) = check_parity(&label, &want, &mut got, 2e-2, 2e-2, inject_perturbation)?;
             worst_abs = worst_abs.max(a);
             worst_rel = worst_rel.max(r);
             cases += 1;
@@ -421,12 +406,26 @@ pub fn verify_mtp_draft_remap_q2_q6_skinny(
             false,
         )?;
         let f16_raw = out_f16.read_bytes();
+        let mut got16_active: Vec<f32> = f16_raw[..tokens * hidden * 2]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| f16_bits_to_f32(u16::from_le_bytes(*c)))
+            .collect();
+        let (a16, r16) = check_parity(
+            "wide_residual_read_rmsnorm_to_f16 (f16)",
+            &want32,
+            &mut got16_active,
+            2e-3,
+            2e-3,
+            false,
+        )?;
         let got16_tail = &f16_raw[tokens * hidden * 2..];
         if got16_tail.iter().any(|&b| b != 0) {
             return Err("wide_residual_read_rmsnorm_to_f16 padded tail is non-zero".into());
         }
-        worst_abs = worst_abs.max(a);
-        worst_rel = worst_rel.max(r);
+        worst_abs = worst_abs.max(a).max(a16);
+        worst_rel = worst_rel.max(r).max(r16);
         cases += 1;
 
         // Also smoke-verify abort_flag predication on gdp, kv_pool, and dsa_tok_k_norm_store.

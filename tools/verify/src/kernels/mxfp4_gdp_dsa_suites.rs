@@ -211,7 +211,7 @@ pub fn verify_mxfp4_linear_moe(inject_perturbation: bool) -> Result<SuiteOutcome
     let (mut w_packed, mut w_scales) = make_mxfp4_weights(N, K, 0x4D58_4650, 124, 5);
     // Inject signed zero nibble (0x8) and extreme finite UE8M0 scales:
     // row 0 group 0 -> e = 0 (2^-127); row 1 group 1 -> e = 127 (1.0);
-    // row 2 group 2 -> e = 138 (2^11); row 3 group 3 -> e = 254 (2^127) with tiny x below.
+    // row 2 group 2 -> e = 138 (2^11).
     w_packed[0] = 0x80; // low=0 (+0.0), high=8 (-0.0)
     w_scales[0] = 0; // 2^-127
     w_scales[(K / 32) + 1] = 127; // 1.0
