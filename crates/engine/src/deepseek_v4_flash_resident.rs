@@ -29,15 +29,20 @@ use deepseek_v4_flash::{
     encode_chat_prompt, ChatMessage, ChatRole, ChatToolCall, ChatToolFunction,
     DeepSeekV4FlashConfig, DeepSeekV4FlashModel, DeepSeekV4FlashState, DeepSeekV4FlashWeights,
     DeepSeekV4LogitMode, DeepSeekV4ModelError, DeepSeekV4OpenOptions, DeepSeekV4PrefixSnapshot,
-    EncodePromptOptions, EngramPrefetchTicket, ReasoningEffort, ToolDefinition, ARCHITECTURE,
-    ASSISTANT_TOKEN, DEFAULT_ENGRAM_CACHE_BYTES, DEFAULT_ENGRAM_PREAD_THREADS,
-    DEFAULT_SWA_CHUNK_HEADROOM, EOS_TOKEN, THINK_END_TOKEN, THINK_START_TOKEN,
+    EncodePromptOptions, EngramPrefetchTicket, ExpertResidencyMode, ExpertResidencyPolicy,
+    ReasoningEffort, ToolDefinition, ARCHITECTURE, ASSISTANT_TOKEN, DEFAULT_ENGRAM_CACHE_BYTES,
+    DEFAULT_ENGRAM_PREAD_THREADS, DEFAULT_SWA_CHUNK_HEADROOM, EOS_TOKEN, THINK_END_TOKEN,
+    THINK_START_TOKEN,
 };
 use serde_json::Value as JsonValue;
 
 use crate::config::{EngineConfig, EngineOpenOptions};
 use crate::engine::{ContinuousIntake, Job, PrefixAffinity, Resident, GROUP_LIMIT};
 use crate::error::{invalid, EngineError, GenerationError};
+use crate::expert_hotset::{
+    init_hotset_tracker_and_prewarm, load_startup_hotset_profile, maybe_save_hotset,
+    ExpertHotsetTracker,
+};
 use crate::info::EngineInfo;
 use crate::memory_guard::{HotCacheStats, MemoryGuard, MemoryPressureLevel, MemoryPressureSource};
 use crate::prefix_cache::{
@@ -2206,6 +2211,7 @@ pub(crate) struct DeepSeekV4FlashResident {
     free_states: Vec<DeepSeekV4FlashState>,
     free_samplers: Vec<DeepSeekV4Sampler>,
     prefix_cache: Option<Mutex<DeepSeekV4PrefixCache>>,
+    hotset_tracker: Option<ExpertHotsetTracker>,
     planned_uma_bytes: u64,
     engram_budget_bytes: usize,
     memory_guard: MemoryGuard,
@@ -2264,18 +2270,45 @@ pub(crate) fn load_deepseek_v4_flash_resident(
     let backbone_weight_bytes = DeepSeekV4FlashConfig::backbone_weight_bytes(&shards);
     let engram_nvme_bytes = DeepSeekV4FlashConfig::engram_nvme_bytes(&shards);
     let session_bytes = ds_cfg.session_state_bytes(effective_context, swa_chunk_headroom);
+    let active_sessions_bytes =
+        usize::try_from(session_bytes.saturating_mul(max_lanes as u64)).unwrap_or(usize::MAX);
 
     // Open device once with all DeepSeek-V4.1-Flash Metal kernels so we can read
-    // exact `recommended_max_working_set_bytes` before sizing the Engram LRU.
+    // exact `recommended_max_working_set_bytes` before sizing the Engram LRU & MoeSlotPool.
     let kernels = deepseek_v4_flash::required_deepseek_v4_flash_kernels();
     let device = Arc::new(
         metal::nn::Device::open(&kernels).map_err(|err| EngineError::Device(err.to_string()))?,
     );
     let working_set_bytes = device.recommended_max_working_set_bytes();
 
-    let budgets = compute_unified_uma_budgets(
+    let weights_key = derive_deepseek_v4_weights_key(path, &config.extra_gguf_shards);
+    let cold_dir_path = cold.as_ref().map(|c| c.root.as_path()).or_else(|| {
+        config
+            .prefix_cache
+            .as_ref()
+            .and_then(|p| p.cold_dir.as_deref())
+    });
+    let startup_hotset = load_startup_hotset_profile(
+        options.expert_residency,
+        cold_dir_path,
+        &[],
+        &weights_key,
+        ds_cfg.num_layers,
+        ds_cfg.moe.num_experts,
+        ds_cfg.moe.num_experts_used,
+    );
+
+    let initial_weight_estimate = match options.expert_residency {
+        ExpertResidencyPolicy::CappedBytes(cap) => {
+            DeepSeekV4FlashConfig::non_expert_backbone_bytes(&shards)
+                .saturating_add(cap as u64)
+                .min(backbone_weight_bytes)
+        }
+        _ => backbone_weight_bytes.min(working_set_bytes.saturating_mul(3) / 4),
+    };
+    let pre_open_budgets = compute_unified_uma_budgets(
         working_set_bytes,
-        backbone_weight_bytes,
+        initial_weight_estimate,
         session_bytes,
         max_lanes,
         engram_nvme_bytes,
@@ -2284,10 +2317,13 @@ pub(crate) fn load_deepseek_v4_flash_resident(
 
     let open_opts = DeepSeekV4OpenOptions {
         extra_gguf_shards: config.extra_gguf_shards.clone(),
-        engram_cache_bytes: budgets.engram_cache_bytes,
+        engram_cache_bytes: pre_open_budgets.engram_cache_bytes,
         engram_pread_threads: DEFAULT_ENGRAM_PREAD_THREADS,
         tap_layers: Vec::new(),
         max_batch_tokens: swa_chunk_headroom.max(max_lanes),
+        expert_residency: options.expert_residency,
+        fixed_non_expert_reserve_bytes: active_sessions_bytes,
+        hotset_profile: startup_hotset.clone(),
         ..DeepSeekV4OpenOptions::default()
     };
 
@@ -2298,6 +2334,20 @@ pub(crate) fn load_deepseek_v4_flash_resident(
                 other => EngineError::Model(other.to_string()),
             },
         )?;
+
+    // Recompute final budgets against actual GPU-resident weights (dense trunk +
+    // `MoeSlotPool` when streamed, or full zero-copy backbone when resident).
+    let budgets = compute_unified_uma_budgets(
+        working_set_bytes,
+        model.resident_weight_bytes(),
+        session_bytes,
+        max_lanes,
+        engram_nvme_bytes,
+        config.prefix_cache.as_ref(),
+    );
+    if budgets.engram_cache_bytes < pre_open_budgets.engram_cache_bytes {
+        let _ = model.shrink_engram_cache_to_bytes(budgets.engram_cache_bytes);
+    }
 
     if config.gpu_keepalive {
         model
@@ -2335,7 +2385,6 @@ pub(crate) fn load_deepseek_v4_flash_resident(
         ThinkingBoundary::from_deepseek_v4_flash(open_think_id, close_think_id, close_inject);
 
     let model_key = format!("{ARCHITECTURE}/{}", ds_cfg.num_layers);
-    let weights_key = derive_deepseek_v4_weights_key(path, &config.extra_gguf_shards);
     let layout_key = deepseek_v4_layout_tag(&ds_cfg);
 
     let prefix_cache = match &config.prefix_cache {
@@ -2414,11 +2463,54 @@ pub(crate) fn load_deepseek_v4_flash_resident(
     };
 
     let planned_uma_bytes = model
-        .weights()
-        .backbone_weight_bytes
+        .resident_weight_bytes()
         .saturating_add(session_bytes.saturating_mul(max_lanes as u64))
         .saturating_add(budgets.engram_cache_bytes as u64)
         .saturating_add(budgets.hot_prefix_bytes as u64);
+
+    let hotset_root = prefix_cache
+        .as_ref()
+        .and_then(|mtx| {
+            mtx.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .cold_root()
+                .map(Path::to_path_buf)
+        })
+        .or_else(|| cold_dir_path.map(Path::to_path_buf));
+    let hotset_tracker = init_hotset_tracker_and_prewarm(
+        ARCHITECTURE,
+        model.is_moe_streamed(),
+        options.expert_residency,
+        hotset_root.as_deref(),
+        &weights_key,
+        Some((
+            ds_cfg.num_layers,
+            ds_cfg.moe.num_experts,
+            ds_cfg.moe.num_experts_used,
+        )),
+        startup_hotset.as_ref(),
+        |profile| {
+            if startup_hotset.is_some() {
+                0
+            } else {
+                model.prewarm_hotset_profile(profile)
+            }
+        },
+    );
+
+    let experts_summary = match model.residency_plan().mode {
+        ExpertResidencyMode::FullResident => ExpertResidencySummary::Resident,
+        ExpertResidencyMode::Streamed {
+            resident_bytes,
+            total_expert_bytes,
+            slot_count,
+        } => ExpertResidencySummary::Streamed {
+            resident_bytes: resident_bytes as u64,
+            total_expert_bytes: total_expert_bytes as u64,
+            resident_slots: slot_count,
+            total_experts: model.residency_plan().total_experts,
+        },
+    };
 
     let prefix_cache_summary = match &config.prefix_cache {
         Some(pcfg) => PrefixCacheSummary::On {
@@ -2443,9 +2535,9 @@ pub(crate) fn load_deepseek_v4_flash_resident(
             activation_format: "f32".to_string(),
         },
         prefill_acceleration: PrefillAccelerationSummary::gpu_non_dense(),
-        experts: Some(ExpertResidencySummary::Resident),
+        experts: Some(experts_summary),
         ple: Some(format_gguf_engram_summary(
-            model.weights().backbone_weight_bytes,
+            model.resident_weight_bytes(),
             model.weights().engram_nvme_bytes,
             budgets.engram_cache_bytes,
         )),
@@ -2465,6 +2557,7 @@ pub(crate) fn load_deepseek_v4_flash_resident(
         free_states: vec![initial_state],
         free_samplers: vec![initial_sampler],
         prefix_cache,
+        hotset_tracker,
         planned_uma_bytes,
         engram_budget_bytes: budgets.engram_cache_bytes,
         memory_guard: MemoryGuard::new(pressure),
@@ -3223,6 +3316,20 @@ impl DeepSeekV4FlashResident {
                 let _ = self.model.evict_engram_cache_bytes(target_evict);
             }
         }
+    }
+}
+
+impl Drop for DeepSeekV4FlashResident {
+    fn drop(&mut self) {
+        let routed = self.model.streamed_routed_tokens();
+        let model = &self.model;
+        maybe_save_hotset(
+            &mut self.hotset_tracker,
+            ARCHITECTURE,
+            routed,
+            true,
+            |digest, _tokens| model.export_hotset_profile(digest),
+        );
     }
 }
 

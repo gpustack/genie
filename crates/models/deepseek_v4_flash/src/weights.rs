@@ -8,6 +8,7 @@
 //! is strictly excluded from GPU UMA mapping and handed to [`crate::engram`].
 
 use std::fmt;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use blocks::engram::f16_to_f32;
@@ -16,11 +17,12 @@ use blocks::gguf::{
 };
 use metal::nn::ggml_linear::{GgmlWeight, GgmlWeightFormat};
 use metal::nn::moe::{GgmlMoeFormat, GgmlMoeWeightSlice};
+use metal::nn::moe_pool::MoeSlotPrecision;
 use metal::nn::{Buffer, Device, GpuError};
 
 use crate::config::{DeepSeekV4ConfigError, DeepSeekV4FlashConfig};
 use crate::engram::ExternalEngramTensor;
-use crate::mmap::{MappedShard, MmapError};
+use crate::mmap::{open_nocache_readonly, pread_exact_at, MappedShard, MmapError};
 
 /// Errors returned while discovering, mapping, or binding `DeepSeek-V4.1-Flash` GGUF weights.
 #[derive(Debug)]
@@ -182,6 +184,13 @@ pub enum RoutedExpertWeight {
         expert_stride_bytes: u64,
         row_stride_bytes: usize,
     },
+    /// Streamed GGML IQ1/IQ2 expert tensor backed by `MoeSlotPool` + NVMe `AnyIoTransport`.
+    Streamed {
+        pool_layer_idx: usize,
+        format: GgmlMoeFormat,
+        slot_stride_bytes: u64,
+        row_stride_bytes: usize,
+    },
     /// Dense fallback (`Q8_0` / `Q5_K` / `F32` / `BF16`) for tiny synthetic test fixtures.
     DenseFallback {
         ggml_type: GgmlType,
@@ -194,7 +203,7 @@ pub enum RoutedExpertWeight {
 }
 
 impl RoutedExpertWeight {
-    /// Borrow a [`GgmlMoeWeightSlice`] when stored in `IQ1_S`/`IQ1_M`/`IQ2_XXS`/`IQ2_XS`/`IQ2_S`.
+    /// Borrow a [`GgmlMoeWeightSlice`] when stored resident in `IQ1_S`/`IQ1_M`/`IQ2_XXS`/`IQ2_XS`/`IQ2_S`.
     pub fn as_ggml_moe<'a>(&self, shards: &'a [Buffer]) -> Option<GgmlMoeWeightSlice<'a>> {
         match *self {
             Self::GgmlIq {
@@ -210,9 +219,76 @@ impl RoutedExpertWeight {
                 expert_stride_bytes,
                 row_stride_bytes,
             }),
-            Self::DenseFallback { .. } => None,
+            Self::Streamed { .. } | Self::DenseFallback { .. } => None,
         }
     }
+}
+
+/// On-disk byte location and format metadata for one routed MoE matrix (`gate`, `up`, or `down`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GgmlMoeTensorDiskSpan {
+    pub format: GgmlMoeFormat,
+    pub shard_index: usize,
+    pub base_file_offset: u64,
+    pub raw_expert_bytes: usize,
+    pub slot_stride_bytes: usize,
+    pub row_stride_bytes: usize,
+}
+
+impl GgmlMoeTensorDiskSpan {
+    /// Byte offset inside `shard_index` for expert `eid`.
+    pub fn expert_file_offset(&self, eid: usize) -> Result<u64, DeepSeekV4WeightsError> {
+        let delta = (eid as u64)
+            .checked_mul(self.raw_expert_bytes as u64)
+            .ok_or(DeepSeekV4WeightsError::Gguf(GgufError::SizeOverflow {
+                context: "streamed expert file offset",
+            }))?;
+        self.base_file_offset
+            .checked_add(delta)
+            .ok_or(DeepSeekV4WeightsError::Gguf(GgufError::SizeOverflow {
+                context: "streamed expert file offset",
+            }))
+    }
+}
+
+/// Per-layer on-disk routed MoE spans (`gate`, `up`, `down`) for NVMe `MoeSlotPool` streaming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeepSeekV4MoeLayerDiskIndex {
+    pub num_experts: usize,
+    pub gate: GgmlMoeTensorDiskSpan,
+    pub up: GgmlMoeTensorDiskSpan,
+    pub down: GgmlMoeTensorDiskSpan,
+}
+
+impl DeepSeekV4MoeLayerDiskIndex {
+    /// [`MoeSlotPrecision::RawSplit`] matching this layer's 16-byte-aligned split slot strides.
+    pub fn slot_precision(&self) -> MoeSlotPrecision {
+        MoeSlotPrecision::RawSplit {
+            gate_stride: self.gate.slot_stride_bytes,
+            up_stride: self.up.slot_stride_bytes,
+            down_stride: self.down.slot_stride_bytes,
+        }
+    }
+
+    /// Total GPU bytes occupied by one resident expert slot (`gate + up + down`).
+    pub const fn bytes_per_expert(&self) -> usize {
+        self.gate.slot_stride_bytes + self.up.slot_stride_bytes + self.down.slot_stride_bytes
+    }
+
+    /// Primary disk offset of `eid` used for elevator-sorting NVMe wave reads.
+    pub fn primary_disk_offset(&self, eid: usize) -> (usize, u64) {
+        (
+            self.gate.shard_index,
+            self.gate.base_file_offset + (eid as u64) * (self.gate.raw_expert_bytes as u64),
+        )
+    }
+}
+
+/// Backbone shard file paths and per-layer routed MoE disk indices for NVMe `MoeSlotPool`.
+#[derive(Debug, Clone)]
+pub struct DeepSeekV4MoeDiskIndex {
+    pub shard_paths: Vec<PathBuf>,
+    pub layers: Vec<DeepSeekV4MoeLayerDiskIndex>,
 }
 
 /// Bound KV compressor + indexer key producer weights (present only on `kv_source_layers`).
@@ -277,10 +353,13 @@ pub struct DeepSeekV4LayerWeights {
     pub ffn_down_shexp: Option<DenseLinearWeight>,
 }
 
-/// Complete zero-copy GPU-bound `DeepSeek-V4.1-Flash` backbone weights plus
-/// optional external NVMe `IQ4_NL` Engram tensor descriptor.
+/// Complete GPU-bound `DeepSeek-V4.1-Flash` backbone weights (either zero-copy
+/// `FullResident` whole-shard `MTLBuffer`s or compact dense-only `Streamed` buffers
+/// paired with [`DeepSeekV4MoeDiskIndex`]) plus optional external NVMe `IQ4_NL`
+/// Engram tensor descriptor.
 pub struct DeepSeekV4FlashWeights {
-    /// Whole-shard zero-copy Metal buffers (`backbone_shards` only; PLE shard is never mapped).
+    /// Whole-shard zero-copy Metal buffers in `FullResident` mode, or compact dense
+    /// `Q8_0`/`Q5_K` GPU buffers in `Streamed` mode (PLE shard is never mapped).
     pub shard_buffers: Vec<Buffer>,
     /// Root token embedding table (`token_embd.weight`).
     pub token_embd: DenseLinearWeight,
@@ -292,8 +371,11 @@ pub struct DeepSeekV4FlashWeights {
     pub layers: Vec<DeepSeekV4LayerWeights>,
     /// External NVMe `per_layer_token_embd.weight` descriptor (never mapped into GPU UMA).
     pub external_engram: Option<ExternalEngramTensor>,
-    /// Exact backbone bytes mapped on GPU (excluding `per_layer_token_embd.weight`).
+    /// Exact total backbone bytes in the checkpoint (excluding `per_layer_token_embd.weight`).
     pub backbone_weight_bytes: u64,
+    /// Exact GPU-resident bytes owned by this struct (equals `backbone_weight_bytes` in
+    /// `FullResident`, or non-expert dense trunk bytes only in `Streamed`).
+    pub resident_trunk_bytes: u64,
     /// Exact external NVMe Engram bytes (excluded from GPU UMA weight budget).
     pub engram_nvme_bytes: u64,
 }
@@ -319,7 +401,7 @@ impl DeepSeekV4FlashWeights {
     }
 
     /// Map backbone GGUF shards zero-copy onto `device` and bind every tensor
-    /// required by `config`.
+    /// required by `config` (`FullResident` mode).
     pub fn load(
         device: &Device,
         shards: &GgufShardSet,
@@ -343,13 +425,102 @@ impl DeepSeekV4FlashWeights {
             shard_buffers.push(buf);
         }
 
-        let ctx = BindCtx {
+        let mut ctx = BindCtx {
             device,
             shards,
-            mapped_shards: &mapped_shards,
-            shard_buffers: &shard_buffers,
+            mode: BindMode::ZeroCopy {
+                mapped_shards: &mapped_shards,
+                shard_buffers: &shard_buffers,
+            },
         };
 
+        let (weights, _) = Self::bind_all(&mut ctx, shards, config, false)?;
+        let backbone_weight_bytes = DeepSeekV4FlashConfig::backbone_weight_bytes(shards);
+        let engram_nvme_bytes = DeepSeekV4FlashConfig::engram_nvme_bytes(shards);
+        Ok(Self {
+            shard_buffers,
+            token_embd: weights.token_embd,
+            output_norm: weights.output_norm,
+            output: weights.output,
+            layers: weights.layers,
+            external_engram: weights.external_engram,
+            backbone_weight_bytes,
+            resident_trunk_bytes: backbone_weight_bytes,
+            engram_nvme_bytes,
+        })
+    }
+
+    /// Load ONLY dense non-expert backbone tensors into compact GPU buffers via
+    /// page-cache-bypassing `F_NOCACHE` `pread` and index 3D routed MoE tensors
+    /// on disk for NVMe `MoeSlotPool` streaming (`Streamed` mode).
+    ///
+    /// Never maps whole backbone shards into GPU UMA, keeping GPU residency
+    /// bounded to the dense trunk (`~7–8 GiB` on 40L Flash) plus the caller's
+    /// bounded `MoeSlotPool`.
+    pub fn load_streamed(
+        device: &Device,
+        shards: &GgufShardSet,
+        config: &DeepSeekV4FlashConfig,
+    ) -> Result<(Self, DeepSeekV4MoeDiskIndex), DeepSeekV4WeightsError> {
+        config.validate()?;
+
+        let backbone_count = shards.backbone_shards().len();
+        let mut shard_paths = Vec::with_capacity(backbone_count);
+        let mut shard_files = Vec::with_capacity(backbone_count);
+        for shard in shards.backbone_shards() {
+            let path = shard.path.as_ref().ok_or_else(|| {
+                DeepSeekV4WeightsError::InvalidExternalEngram(
+                    "GGUF backbone shard was not opened from a disk path".to_owned(),
+                )
+            })?;
+            let file = open_nocache_readonly(path).map_err(|err| MmapError::Io {
+                path: path.clone(),
+                reason: err.to_string(),
+            })?;
+            shard_paths.push(path.clone());
+            shard_files.push(file);
+        }
+
+        let mut dense_ggml_buffers = Vec::new();
+        let mut ctx = BindCtx {
+            device,
+            shards,
+            mode: BindMode::Streamed {
+                shard_files: &shard_files,
+                dense_ggml_buffers: &mut dense_ggml_buffers,
+            },
+        };
+
+        let (weights, moe_layers) = Self::bind_all(&mut ctx, shards, config, true)?;
+        let backbone_weight_bytes = DeepSeekV4FlashConfig::backbone_weight_bytes(shards);
+        let resident_trunk_bytes = DeepSeekV4FlashConfig::non_expert_backbone_bytes(shards);
+        let engram_nvme_bytes = DeepSeekV4FlashConfig::engram_nvme_bytes(shards);
+
+        Ok((
+            Self {
+                shard_buffers: dense_ggml_buffers,
+                token_embd: weights.token_embd,
+                output_norm: weights.output_norm,
+                output: weights.output,
+                layers: weights.layers,
+                external_engram: weights.external_engram,
+                backbone_weight_bytes,
+                resident_trunk_bytes,
+                engram_nvme_bytes,
+            },
+            DeepSeekV4MoeDiskIndex {
+                shard_paths,
+                layers: moe_layers,
+            },
+        ))
+    }
+
+    fn bind_all(
+        ctx: &mut BindCtx<'_>,
+        shards: &GgufShardSet,
+        config: &DeepSeekV4FlashConfig,
+        stream_routed_experts: bool,
+    ) -> Result<(BoundTrunkParts, Vec<DeepSeekV4MoeLayerDiskIndex>), DeepSeekV4WeightsError> {
         let h = config.hidden_size;
         let v = config.vocab_size;
         let n_head = config.num_q_heads;
@@ -409,6 +580,11 @@ impl DeepSeekV4FlashWeights {
         };
 
         let mut layers = Vec::with_capacity(config.num_layers);
+        let mut moe_disk_layers = if stream_routed_experts {
+            Vec::with_capacity(config.num_layers)
+        } else {
+            Vec::new()
+        };
         for i in 0..config.num_layers {
             let hc_attn_fn =
                 ctx.bind_dense_2d(&format!("blk.{i}.hc_attn_fn.weight"), hc_mix_dim, hc_dim)?;
@@ -527,12 +703,67 @@ impl DeepSeekV4FlashWeights {
                 None
             };
 
-            let ffn_gate_exps =
-                ctx.bind_routed_3d(&format!("blk.{i}.ffn_gate_exps.weight"), n_exp, exp_ff, h)?;
-            let ffn_up_exps =
-                ctx.bind_routed_3d(&format!("blk.{i}.ffn_up_exps.weight"), n_exp, exp_ff, h)?;
-            let ffn_down_exps =
-                ctx.bind_routed_3d(&format!("blk.{i}.ffn_down_exps.weight"), n_exp, h, exp_ff)?;
+            let (ffn_gate_exps, ffn_up_exps, ffn_down_exps) = if stream_routed_experts {
+                let gate_span = ctx.inspect_streamed_routed_3d(
+                    &format!("blk.{i}.ffn_gate_exps.weight"),
+                    n_exp,
+                    exp_ff,
+                    h,
+                )?;
+                let up_span = ctx.inspect_streamed_routed_3d(
+                    &format!("blk.{i}.ffn_up_exps.weight"),
+                    n_exp,
+                    exp_ff,
+                    h,
+                )?;
+                let down_span = ctx.inspect_streamed_routed_3d(
+                    &format!("blk.{i}.ffn_down_exps.weight"),
+                    n_exp,
+                    h,
+                    exp_ff,
+                )?;
+                if gate_span.format != up_span.format
+                    || gate_span.row_stride_bytes != up_span.row_stride_bytes
+                    || gate_span.slot_stride_bytes != up_span.slot_stride_bytes
+                {
+                    return Err(DeepSeekV4WeightsError::InvalidExternalEngram(format!(
+                        "layer {i} streamed gate/up MoE formats or strides disagree ({:?} vs {:?})",
+                        gate_span.format, up_span.format
+                    )));
+                }
+                moe_disk_layers.push(DeepSeekV4MoeLayerDiskIndex {
+                    num_experts: n_exp,
+                    gate: gate_span,
+                    up: up_span,
+                    down: down_span,
+                });
+                (
+                    RoutedExpertWeight::Streamed {
+                        pool_layer_idx: i,
+                        format: gate_span.format,
+                        slot_stride_bytes: gate_span.slot_stride_bytes as u64,
+                        row_stride_bytes: gate_span.row_stride_bytes,
+                    },
+                    RoutedExpertWeight::Streamed {
+                        pool_layer_idx: i,
+                        format: up_span.format,
+                        slot_stride_bytes: up_span.slot_stride_bytes as u64,
+                        row_stride_bytes: up_span.row_stride_bytes,
+                    },
+                    RoutedExpertWeight::Streamed {
+                        pool_layer_idx: i,
+                        format: down_span.format,
+                        slot_stride_bytes: down_span.slot_stride_bytes as u64,
+                        row_stride_bytes: down_span.row_stride_bytes,
+                    },
+                )
+            } else {
+                (
+                    ctx.bind_routed_3d(&format!("blk.{i}.ffn_gate_exps.weight"), n_exp, exp_ff, h)?,
+                    ctx.bind_routed_3d(&format!("blk.{i}.ffn_up_exps.weight"), n_exp, exp_ff, h)?,
+                    ctx.bind_routed_3d(&format!("blk.{i}.ffn_down_exps.weight"), n_exp, h, exp_ff)?,
+                )
+            };
 
             let (ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp) = if sh_ff > 0 {
                 (
@@ -576,30 +807,52 @@ impl DeepSeekV4FlashWeights {
             });
         }
 
-        let backbone_weight_bytes = DeepSeekV4FlashConfig::backbone_weight_bytes(shards);
-        let engram_nvme_bytes = DeepSeekV4FlashConfig::engram_nvme_bytes(shards);
-
-        Ok(Self {
-            shard_buffers,
-            token_embd,
-            output_norm,
-            output,
-            layers,
-            external_engram,
-            backbone_weight_bytes,
-            engram_nvme_bytes,
-        })
+        Ok((
+            BoundTrunkParts {
+                token_embd,
+                output_norm,
+                output,
+                layers,
+                external_engram,
+            },
+            moe_disk_layers,
+        ))
     }
+}
+
+struct BoundTrunkParts {
+    token_embd: DenseLinearWeight,
+    output_norm: Buffer,
+    output: DenseLinearWeight,
+    layers: Vec<DeepSeekV4LayerWeights>,
+    external_engram: Option<ExternalEngramTensor>,
+}
+
+enum BindMode<'a> {
+    ZeroCopy {
+        mapped_shards: &'a [MappedShard],
+        shard_buffers: &'a [Buffer],
+    },
+    Streamed {
+        shard_files: &'a [File],
+        dense_ggml_buffers: &'a mut Vec<Buffer>,
+    },
 }
 
 struct BindCtx<'a> {
     device: &'a Device,
     shards: &'a GgufShardSet,
-    mapped_shards: &'a [MappedShard],
-    shard_buffers: &'a [Buffer],
+    mode: BindMode<'a>,
 }
 
 impl<'a> BindCtx<'a> {
+    fn backbone_shard_count(&self) -> usize {
+        match &self.mode {
+            BindMode::ZeroCopy { shard_buffers, .. } => shard_buffers.len(),
+            BindMode::Streamed { shard_files, .. } => shard_files.len(),
+        }
+    }
+
     fn req_backbone_tensor(
         &self,
         name: &str,
@@ -608,7 +861,7 @@ impl<'a> BindCtx<'a> {
             .shards
             .tensor(name)
             .ok_or_else(|| DeepSeekV4WeightsError::MissingTensor(name.to_owned()))?;
-        if entry.is_auxiliary || entry.shard_index >= self.shard_buffers.len() {
+        if entry.is_auxiliary || entry.shard_index >= self.backbone_shard_count() {
             return Err(DeepSeekV4WeightsError::InvalidExternalEngram(format!(
                 "backbone tensor '{name}' resides in auxiliary shard {}",
                 entry.shard_index
@@ -617,27 +870,66 @@ impl<'a> BindCtx<'a> {
         Ok(entry)
     }
 
-    fn tensor_raw_bytes(&self, entry: &GgufShardTensor) -> &'a [u8] {
-        let start = entry.info.data_offset as usize;
-        let end = start + entry.info.byte_len as usize;
-        &self.mapped_shards[entry.shard_index].as_slice()[start..end]
+    fn read_tensor_bytes(
+        &self,
+        entry: &GgufShardTensor,
+    ) -> Result<Vec<u8>, DeepSeekV4WeightsError> {
+        let len = usize::try_from(entry.info.byte_len).map_err(|_| {
+            DeepSeekV4WeightsError::Gguf(GgufError::SizeOverflow {
+                context: "tensor byte len",
+            })
+        })?;
+        match &self.mode {
+            BindMode::ZeroCopy { mapped_shards, .. } => {
+                let start = usize::try_from(entry.info.data_offset).map_err(|_| {
+                    DeepSeekV4WeightsError::Gguf(GgufError::SizeOverflow {
+                        context: "tensor buffer offset",
+                    })
+                })?;
+                Ok(mapped_shards[entry.shard_index].as_slice()[start..start + len].to_vec())
+            }
+            BindMode::Streamed { shard_files, .. } => {
+                let mut buf = vec![0u8; len];
+                pread_exact_at(
+                    &shard_files[entry.shard_index],
+                    entry.info.data_offset,
+                    &mut buf,
+                )
+                .map_err(|err| MmapError::Io {
+                    path: self.shards.shards()[entry.shard_index]
+                        .path
+                        .clone()
+                        .unwrap_or_default(),
+                    reason: err.to_string(),
+                })?;
+                Ok(buf)
+            }
+        }
     }
 
-    fn slice_shard_buffer(
+    fn slice_or_upload_buffer(
         &self,
         entry: &GgufShardTensor,
     ) -> Result<Buffer, DeepSeekV4WeightsError> {
-        let offset = usize::try_from(entry.info.data_offset).map_err(|_| {
-            DeepSeekV4WeightsError::Gguf(GgufError::SizeOverflow {
-                context: "tensor buffer offset",
-            })
-        })?;
-        let len = usize::try_from(entry.info.byte_len).map_err(|_| {
-            DeepSeekV4WeightsError::Gguf(GgufError::SizeOverflow {
-                context: "tensor buffer len",
-            })
-        })?;
-        Ok(self.shard_buffers[entry.shard_index].byte_slice(offset, len)?)
+        match &self.mode {
+            BindMode::ZeroCopy { shard_buffers, .. } => {
+                let offset = usize::try_from(entry.info.data_offset).map_err(|_| {
+                    DeepSeekV4WeightsError::Gguf(GgufError::SizeOverflow {
+                        context: "tensor buffer offset",
+                    })
+                })?;
+                let len = usize::try_from(entry.info.byte_len).map_err(|_| {
+                    DeepSeekV4WeightsError::Gguf(GgufError::SizeOverflow {
+                        context: "tensor buffer len",
+                    })
+                })?;
+                Ok(shard_buffers[entry.shard_index].byte_slice(offset, len)?)
+            }
+            BindMode::Streamed { .. } => {
+                let raw = self.read_tensor_bytes(entry)?;
+                Ok(self.device.buffer_from_bytes(&raw)?)
+            }
+        }
     }
 
     fn bind_f32_1d(
@@ -680,9 +972,9 @@ impl<'a> BindCtx<'a> {
         count: usize,
     ) -> Result<Buffer, DeepSeekV4WeightsError> {
         match entry.info.ggml_type {
-            GgmlType::F32 => self.slice_shard_buffer(entry),
+            GgmlType::F32 => self.slice_or_upload_buffer(entry),
             GgmlType::F16 | GgmlType::Bf16 => {
-                let raw = self.tensor_raw_bytes(entry);
+                let raw = self.read_tensor_bytes(entry)?;
                 let mut f32_bytes = Vec::with_capacity(count * 4);
                 for &chunk in raw.as_chunks::<2>().0 {
                     let bits = u16::from_le_bytes(chunk);
@@ -718,11 +1010,11 @@ impl<'a> BindCtx<'a> {
                 actual: entry.info.dims.clone(),
             });
         }
-        let raw = self.tensor_raw_bytes(entry);
+        let raw = self.read_tensor_bytes(entry)?;
         let decoded = dequant_dense_matrix_to_f32(
             name,
             entry.info.ggml_type,
-            raw,
+            &raw,
             out_features,
             in_features,
         )?;
@@ -734,7 +1026,7 @@ impl<'a> BindCtx<'a> {
     }
 
     fn bind_dense_2d(
-        &self,
+        &mut self,
         name: &str,
         out_features: usize,
         in_features: usize,
@@ -751,7 +1043,7 @@ impl<'a> BindCtx<'a> {
     }
 
     fn bind_output_a(
-        &self,
+        &mut self,
         name: &str,
         group_in: usize,
         group_out: usize,
@@ -772,39 +1064,74 @@ impl<'a> BindCtx<'a> {
     }
 
     fn bind_dense_entry(
-        &self,
+        &mut self,
         name: &str,
         entry: &GgufShardTensor,
         out_features: usize,
         in_features: usize,
     ) -> Result<DenseLinearWeight, DeepSeekV4WeightsError> {
         match entry.info.ggml_type {
-            GgmlType::Q8_0 => Ok(DenseLinearWeight::Ggml {
-                format: GgmlWeightFormat::Q8_0,
-                shard_index: entry.shard_index,
-                byte_offset: entry.info.data_offset,
-                out_features,
-                in_features,
-            }),
-            GgmlType::Q5_K => Ok(DenseLinearWeight::Ggml {
-                format: GgmlWeightFormat::Q5K,
-                shard_index: entry.shard_index,
-                byte_offset: entry.info.data_offset,
-                out_features,
-                in_features,
-            }),
+            GgmlType::Q8_0 | GgmlType::Q5_K => {
+                let format = if entry.info.ggml_type == GgmlType::Q8_0 {
+                    GgmlWeightFormat::Q8_0
+                } else {
+                    GgmlWeightFormat::Q5K
+                };
+                match &mut self.mode {
+                    BindMode::ZeroCopy { .. } => Ok(DenseLinearWeight::Ggml {
+                        format,
+                        shard_index: entry.shard_index,
+                        byte_offset: entry.info.data_offset,
+                        out_features,
+                        in_features,
+                    }),
+                    BindMode::Streamed {
+                        shard_files,
+                        dense_ggml_buffers,
+                    } => {
+                        let len = usize::try_from(entry.info.byte_len).map_err(|_| {
+                            DeepSeekV4WeightsError::Gguf(GgufError::SizeOverflow {
+                                context: "dense ggml tensor byte len",
+                            })
+                        })?;
+                        let mut raw = vec![0u8; len];
+                        pread_exact_at(
+                            &shard_files[entry.shard_index],
+                            entry.info.data_offset,
+                            &mut raw,
+                        )
+                        .map_err(|err| MmapError::Io {
+                            path: self.shards.shards()[entry.shard_index]
+                                .path
+                                .clone()
+                                .unwrap_or_default(),
+                            reason: err.to_string(),
+                        })?;
+                        let buf = self.device.buffer_from_bytes(&raw)?;
+                        let idx = dense_ggml_buffers.len();
+                        dense_ggml_buffers.push(buf);
+                        Ok(DenseLinearWeight::Ggml {
+                            format,
+                            shard_index: idx,
+                            byte_offset: 0,
+                            out_features,
+                            in_features,
+                        })
+                    }
+                }
+            }
             GgmlType::F32 => Ok(DenseLinearWeight::F32 {
-                buffer: self.slice_shard_buffer(entry)?,
+                buffer: self.slice_or_upload_buffer(entry)?,
                 out_features,
                 in_features,
             }),
             GgmlType::Bf16 => Ok(DenseLinearWeight::Bf16 {
-                buffer: self.slice_shard_buffer(entry)?,
+                buffer: self.slice_or_upload_buffer(entry)?,
                 out_features,
                 in_features,
             }),
             GgmlType::F16 => Ok(DenseLinearWeight::F16 {
-                buffer: self.slice_shard_buffer(entry)?,
+                buffer: self.slice_or_upload_buffer(entry)?,
                 out_features,
                 in_features,
             }),
@@ -814,6 +1141,63 @@ impl<'a> BindCtx<'a> {
                 role: "dense linear projection",
             }),
         }
+    }
+
+    fn inspect_streamed_routed_3d(
+        &self,
+        name: &str,
+        num_experts: usize,
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<GgmlMoeTensorDiskSpan, DeepSeekV4WeightsError> {
+        let entry = self.req_backbone_tensor(name)?;
+        if entry.info.dims != [in_features as u64, out_features as u64, num_experts as u64] {
+            return Err(DeepSeekV4WeightsError::ShapeMismatch {
+                tensor: name.to_owned(),
+                expected: vec![in_features as u64, out_features as u64, num_experts as u64],
+                actual: entry.info.dims.clone(),
+            });
+        }
+        let format = match entry.info.ggml_type {
+            GgmlType::Iq1S => GgmlMoeFormat::Iq1S,
+            GgmlType::Iq1M => GgmlMoeFormat::Iq1M,
+            GgmlType::Iq2Xxs => GgmlMoeFormat::Iq2Xxs,
+            GgmlType::Iq2Xs => GgmlMoeFormat::Iq2Xs,
+            GgmlType::Iq2S => GgmlMoeFormat::Iq2S,
+            other => {
+                return Err(DeepSeekV4WeightsError::UnsupportedType {
+                    tensor: name.to_owned(),
+                    ggml_type: other,
+                    role: "streamed routed MoE expert tensor (expected IQ1/IQ2)",
+                });
+            }
+        };
+        let row_bytes = entry.info.row_bytes()?;
+        let raw_expert_bytes = row_bytes
+            .checked_mul(out_features as u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or(DeepSeekV4WeightsError::Gguf(GgufError::SizeOverflow {
+                context: "streamed routed expert stride",
+            }))?;
+        let slot_stride_bytes = raw_expert_bytes
+            .checked_add(15)
+            .map(|v| v & !15usize)
+            .ok_or(DeepSeekV4WeightsError::Gguf(GgufError::SizeOverflow {
+                context: "streamed routed expert aligned slot stride",
+            }))?;
+        let row_stride_bytes = usize::try_from(row_bytes).map_err(|_| {
+            DeepSeekV4WeightsError::Gguf(GgufError::SizeOverflow {
+                context: "streamed routed row stride",
+            })
+        })?;
+        Ok(GgmlMoeTensorDiskSpan {
+            format,
+            shard_index: entry.shard_index,
+            base_file_offset: entry.info.data_offset,
+            raw_expert_bytes,
+            slot_stride_bytes,
+            row_stride_bytes,
+        })
     }
 
     fn bind_routed_3d(

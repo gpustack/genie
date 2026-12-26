@@ -294,6 +294,7 @@ impl ModelArchitecture {
                 | Self::CloverMoe
                 | Self::Qwen4Moe
                 | Self::MiniCpm5Moe
+                | Self::DeepSeekV4Flash
         )
     }
 }
@@ -1001,6 +1002,17 @@ impl ModelProfile {
             deepseek_v4_flash::DeepSeekV4FlashConfig::backbone_weight_bytes(&shards);
         let engram_nvme_bytes =
             deepseek_v4_flash::DeepSeekV4FlashConfig::engram_nvme_bytes(&shards);
+        let moe_layer_specs = cfg.moe_layer_specs(&shards).unwrap_or_default();
+        let (non_expert_weight_bytes, routed_expert_weight_bytes) = if moe_layer_specs.is_empty() {
+            (None, None)
+        } else {
+            (
+                Some(deepseek_v4_flash::DeepSeekV4FlashConfig::non_expert_backbone_bytes(&shards)),
+                Some(
+                    deepseek_v4_flash::DeepSeekV4FlashConfig::routed_expert_backbone_bytes(&shards),
+                ),
+            )
+        };
         let headroom = deepseek_v4_flash::DEFAULT_SWA_CHUNK_HEADROOM;
         let swa_and_carry_bytes = cfg.session_state_bytes(0, headroom);
         let comp_bytes_1024 = cfg
@@ -1029,9 +1041,9 @@ impl ModelProfile {
             joint_head_weight_bytes: 0,
             disk_backed_weight_bytes: engram_nvme_bytes,
             disk_backed_label: Some("Engram (NVMe IQ4_NL)"),
-            non_expert_weight_bytes: None,
-            routed_expert_weight_bytes: None,
-            moe_layer_specs: Vec::new(),
+            non_expert_weight_bytes,
+            routed_expert_weight_bytes,
+            moe_layer_specs,
             moe_shared_staging_bytes: 0,
             bundled_speculator_bytes: 0,
             bundled_speculator_label: None,
@@ -8820,5 +8832,104 @@ pub(crate) mod tests {
         assert_eq!(selected.quant_label, "IQ2_XXS");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deepseek_v4_flash_plan_streams_moe_slot_pool_on_64gib_host() {
+        // Synthetic 40-layer DeepSeek-V4.1-Flash IQ1_M profile matching production geometry:
+        // ~7.5 GiB dense trunk + ~105.2 GiB routed experts (40L x 384E x ~7.2 MiB) + 103 GiB NVMe Engram.
+        let bytes_per_expert = 7_549_744usize;
+        let num_layers = 40usize;
+        let num_experts = 384usize;
+        let top_k = 6usize;
+        let layer_specs: Vec<LayerExpertSpec> = (0..num_layers)
+            .map(|_| LayerExpertSpec {
+                num_experts,
+                top_k,
+                bytes_per_expert,
+                visit_weight: 1,
+            })
+            .collect();
+        let non_expert_bytes = 7_500_000_000u64;
+        let routed_expert_bytes = (num_layers * num_experts * bytes_per_expert) as u64;
+        let profile = ModelProfile {
+            source_label: "DeepSeek-V4.1-Flash-1214-IQ1_M".to_string(),
+            is_remote: false,
+            kind: ModelKind::Generation,
+            architecture: ModelArchitecture::DeepSeekV4Flash,
+            quant_label: "IQ1_M".to_string(),
+            max_position_embeddings: 131_072,
+            full_attention_layers: 4,
+            kv_heads: 1,
+            head_dim: 512,
+            fixed_kv_bytes_per_token: Some(4_608),
+            gdn_layers: 1,
+            gdn_conv_bytes_per_layer: 0,
+            gdn_state_bytes_per_layer_bf16: 64 * 1024 * 1024,
+            gdn_state_bytes_per_layer_int8: 64 * 1024 * 1024,
+            self_spec_staging_bytes_per_lane: 0,
+            resident_weight_bytes: non_expert_bytes + routed_expert_bytes,
+            joint_head_weight_bytes: 0,
+            disk_backed_weight_bytes: 110_600_000_000,
+            disk_backed_label: Some("Engram (NVMe IQ4_NL)"),
+            non_expert_weight_bytes: Some(non_expert_bytes),
+            routed_expert_weight_bytes: Some(routed_expert_bytes),
+            moe_layer_specs: layer_specs,
+            moe_shared_staging_bytes: 0,
+            bundled_speculator_bytes: 0,
+            bundled_speculator_label: None,
+            total_download_bytes: non_expert_bytes + routed_expert_bytes + 110_600_000_000,
+            asr_per_chunk_workspace_bytes: 0,
+            asr_per_stream_decoder_bytes: 0,
+        };
+
+        // 1. On 64 GiB M5 Max, Auto plans Streamed `MoeSlotPool` fitting cleanly inside safe UMA!
+        let host_64 = mock_host(64, true);
+        let plan_64 = plan_runtime(&host_64, &profile, &PlannerConstraints::default());
+        assert!(
+            plan_64.warning.is_none(),
+            "64 GiB streamed plan must fit without UMA warning, got: {:?}",
+            plan_64.warning
+        );
+        assert!(
+            plan_64.effective_weight_bytes < host_64.safe_budget_bytes(),
+            "64 GiB effective weights ({}) must stay under safe UMA ({})",
+            plan_64.effective_weight_bytes,
+            host_64.safe_budget_bytes()
+        );
+        assert!(
+            plan_64.expert_streaming_expected && plan_64.expert_pool_budget_bytes.is_some(),
+            "64 GiB plan must enable MoeSlotPool streamed expert residency"
+        );
+
+        // 2. Under ForceResident (--no-expert-streaming) on 64 GiB, planner warns about UMA overflow.
+        let plan_64_forced = plan_runtime(
+            &host_64,
+            &profile,
+            &PlannerConstraints {
+                expert_residency: ExpertResidencyPolicy::ForceResident,
+                ..PlannerConstraints::default()
+            },
+        );
+        assert!(
+            plan_64_forced.warning.is_some(),
+            "64 GiB ForceResident must warn about exceeding UMA"
+        );
+
+        // 3. On 192 GiB M2 Ultra, ForceResident fits cleanly with zero warning!
+        let host_192 = mock_host(192, false);
+        let plan_192 = plan_runtime(
+            &host_192,
+            &profile,
+            &PlannerConstraints {
+                expert_residency: ExpertResidencyPolicy::ForceResident,
+                ..PlannerConstraints::default()
+            },
+        );
+        assert!(
+            plan_192.warning.is_none(),
+            "192 GiB M2 Ultra must fit DeepSeek-V4.1-Flash without warning: {:?}",
+            plan_192.warning
+        );
     }
 }

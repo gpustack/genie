@@ -14,6 +14,10 @@ pub(crate) mod mmap;
 pub mod model;
 pub mod weights;
 
+pub use blocks::moe_cache::{
+    ExpertHotsetProfile, ExpertResidencyMode, ExpertResidencyPolicy, LayerExpertSpec,
+    UmaResidencyPlan,
+};
 pub use cache::{
     CompressedSourceSnapshot, CompressedSourceState, DeepSeekV4CacheError, DeepSeekV4FlashState,
     DeepSeekV4PrefixSnapshot, DEFAULT_SWA_CHUNK_HEADROOM,
@@ -45,6 +49,7 @@ pub use model::{
     DEFAULT_EVAL_PPL_CHUNK_TOKENS, DEFAULT_MAX_BATCH_TOKENS, DEFAULT_PREFILL_CHUNK_TOKENS,
 };
 pub use weights::{
-    DeepSeekV4FlashWeights, DeepSeekV4LayerWeights, DeepSeekV4WeightsError, DenseLinearWeight,
-    EngramLayerWeights, IndexerSourceLayerWeights, KvSourceLayerWeights, RoutedExpertWeight,
+    DeepSeekV4FlashWeights, DeepSeekV4LayerWeights, DeepSeekV4MoeDiskIndex,
+    DeepSeekV4MoeLayerDiskIndex, DeepSeekV4WeightsError, DenseLinearWeight, EngramLayerWeights,
+    GgmlMoeTensorDiskSpan, IndexerSourceLayerWeights, KvSourceLayerWeights, RoutedExpertWeight,
 };

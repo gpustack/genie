@@ -1258,3 +1258,241 @@ fn synthetic_6l_eval_ppl_chunk_parity_validation_and_non_destructive_cache_evict
     assert_eq!(refilled.capacity, cap);
     assert!(refilled.len > 0);
 }
+
+#[test]
+fn synthetic_6l_streamed_moe_slot_pool_matches_full_resident_100_percent() {
+    let tmp = TempModelDir::new("streamed-moe");
+    let shard1 = build_synthetic_6l_fixture(&tmp.dir);
+
+    let full_model = DeepSeekV4FlashModel::open(
+        &shard1,
+        DeepSeekV4OpenOptions {
+            engram_cache_bytes: 512 * 1024,
+            engram_pread_threads: 4,
+            max_batch_tokens: 64,
+            expert_residency: deepseek_v4_flash::ExpertResidencyPolicy::ForceResident,
+            ..Default::default()
+        },
+    )
+    .expect("open FullResident synthetic 6L model");
+    assert!(!full_model.is_moe_streamed());
+
+    // Compute exact per-layer routed expert byte geometry to size tight (slots == top_k),
+    // half (50%), and identity full-capacity (slots == num_experts) streamed pools.
+    let shards =
+        deepseek_v4_flash::DeepSeekV4FlashWeights::open_shard_set(&shard1, &[]).expect("shards");
+    let specs = full_model
+        .config()
+        .moe_layer_specs(&shards)
+        .expect("moe_layer_specs");
+    assert_eq!(specs.len(), full_model.config().num_layers);
+    let min_cap_bytes: usize = specs.iter().map(|s| s.top_k * s.bytes_per_expert).sum();
+    let half_cap_bytes: usize = specs
+        .iter()
+        .map(|s| (s.num_experts / 2).max(s.top_k) * s.bytes_per_expert)
+        .sum();
+    let full_cap_bytes: usize = specs
+        .iter()
+        .map(|s| s.num_experts * s.bytes_per_expert)
+        .sum();
+
+    // Golden FullResident outputs across:
+    //  (a) M = 20 > 16 prefill (exercises Grouped HMMA wave path),
+    //  (b) 4 sequential M = 1 decode steps (exercises Indirect GEMV wave path),
+    //  (c) c = 2 continuous batching (`forward_batch`).
+    let prefill_toks: Vec<u32> = (0..20).map(|i| ((i * 7 + 3) % 60 + 2) as u32).collect();
+    let decode_toks: [u32; 4] = [11, 23, 37, 41];
+    let batch_lane0: [u32; 3] = [5, 19, 29];
+    let batch_lane1: [u32; 2] = [13, 31];
+
+    let mut ref_state = full_model.new_state(256).expect("ref state");
+    let ref_prefill = full_model
+        .prefill(
+            &mut ref_state,
+            &prefill_toks,
+            20,
+            DeepSeekV4LogitMode::AllTokens,
+        )
+        .expect("ref prefill M=20");
+    let mut ref_decodes = Vec::new();
+    for &t in &decode_toks {
+        ref_decodes.push(
+            full_model
+                .decode_step(&mut ref_state, t)
+                .expect("ref decode"),
+        );
+    }
+    let mut ref_b0 = full_model.new_state(256).expect("ref b0");
+    let mut ref_b1 = full_model.new_state(256).expect("ref b1");
+    let ref_batch = full_model
+        .forward_batch(
+            &mut [
+                (&mut ref_b0, &batch_lane0[..]),
+                (&mut ref_b1, &batch_lane1[..]),
+            ],
+            DeepSeekV4LogitMode::LastTokenPerLane,
+        )
+        .expect("ref c=2 batch");
+
+    let assert_logits_exact = |label: &str, actual: &[f32], expected: &[f32]| {
+        assert_eq!(actual.len(), expected.len(), "{label}: len mismatch");
+        let max_abs = actual
+            .iter()
+            .zip(expected.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_abs < 1e-4,
+            "{label}: max_abs={max_abs} >= 1e-4 (cos={})",
+            cosine_similarity(actual, expected)
+        );
+        let vocab = full_model.config().vocab_size;
+        let rows = actual.len() / vocab;
+        for r in 0..rows {
+            let a_row = &actual[r * vocab..(r + 1) * vocab];
+            let e_row = &expected[r * vocab..(r + 1) * vocab];
+            assert_eq!(
+                argmax(a_row),
+                argmax(e_row),
+                "{label}: row {r} greedy token mismatch"
+            );
+        }
+    };
+
+    // Exercise all 3 streamed regimes:
+    //  1. tight (`slots == top_k == 2`): forces continuous multi-wave NVMe reload + eviction!
+    //  2. half (`slots == 4`): mixed hits + multi-wave misses!
+    //  3. identity (`slots == num_experts == 8`): full-capacity in-place promotion!
+    for (label, cap_bytes, expect_smaller_uma, expect_identity) in [
+        ("tight_slots_eq_topk", min_cap_bytes, true, false),
+        ("half_slots", half_cap_bytes, true, false),
+        ("identity_full_cap", full_cap_bytes, false, true),
+    ] {
+        let streamed = DeepSeekV4FlashModel::open(
+            &shard1,
+            DeepSeekV4OpenOptions {
+                engram_cache_bytes: 512 * 1024,
+                engram_pread_threads: 4,
+                max_batch_tokens: 64,
+                expert_residency: deepseek_v4_flash::ExpertResidencyPolicy::CappedBytes(cap_bytes),
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{label}: open streamed model failed: {e}"));
+
+        assert!(streamed.is_moe_streamed(), "{label}: must be streamed");
+        assert_eq!(
+            streamed.residency_plan().is_identity_full_capacity(),
+            expect_identity,
+            "{label}: unexpected identity_full_capacity"
+        );
+        if expect_smaller_uma {
+            assert!(
+                streamed.resident_weight_bytes() < full_model.resident_weight_bytes(),
+                "{label}: streamed resident_weight_bytes ({}) must be < FullResident ({})",
+                streamed.resident_weight_bytes(),
+                full_model.resident_weight_bytes()
+            );
+        }
+
+        let mut st = streamed.new_state(256).expect("streamed state");
+        let got_prefill = streamed
+            .prefill(&mut st, &prefill_toks, 20, DeepSeekV4LogitMode::AllTokens)
+            .unwrap_or_else(|e| panic!("{label}: prefill M=20 failed: {e}"));
+        assert_logits_exact(
+            &format!("{label}/prefill_m20"),
+            &got_prefill.logits,
+            &ref_prefill.logits,
+        );
+
+        for (step, &t) in decode_toks.iter().enumerate() {
+            let got = streamed
+                .decode_step(&mut st, t)
+                .unwrap_or_else(|e| panic!("{label}: decode step {step} failed: {e}"));
+            assert_logits_exact(
+                &format!("{label}/decode_{step}"),
+                &got.logits,
+                &ref_decodes[step].logits,
+            );
+        }
+
+        let mut sb0 = streamed.new_state(256).expect("sb0");
+        let mut sb1 = streamed.new_state(256).expect("sb1");
+        let got_batch = streamed
+            .forward_batch(
+                &mut [(&mut sb0, &batch_lane0[..]), (&mut sb1, &batch_lane1[..])],
+                DeepSeekV4LogitMode::LastTokenPerLane,
+            )
+            .unwrap_or_else(|e| panic!("{label}: c=2 batch failed: {e}"));
+        assert_logits_exact(
+            &format!("{label}/batch_lane0"),
+            &got_batch[0].logits,
+            &ref_batch[0].logits,
+        );
+        assert_logits_exact(
+            &format!("{label}/batch_lane1"),
+            &got_batch[1].logits,
+            &ref_batch[1].logits,
+        );
+
+        if expect_identity {
+            // Identity-mode layers that saw all experts promote to zero-sync resident dispatch;
+            // re-running decode after promotion must still match FullResident 100%.
+            assert!(
+                streamed.promoted_streamed_layer_count() > 0,
+                "{label}: expected at least one layer to complete identity promotion"
+            );
+            let mut st_post = streamed.new_state(256).expect("post-promote state");
+            let post_out = streamed
+                .prefill(
+                    &mut st_post,
+                    &prefill_toks,
+                    20,
+                    DeepSeekV4LogitMode::AllTokens,
+                )
+                .expect("post-promote prefill");
+            assert_logits_exact(
+                &format!("{label}/post_promote_prefill"),
+                &post_out.logits,
+                &ref_prefill.logits,
+            );
+        }
+
+        // Export hotset profile and verify prewarm into a fresh streamed model works cleanly.
+        let hotset = streamed
+            .export_hotset_profile("synthetic-6l-digest")
+            .expect("export hotset profile");
+        assert_eq!(hotset.num_layers, full_model.config().num_layers);
+        assert_eq!(hotset.num_experts, full_model.config().moe.num_experts);
+        assert!(
+            streamed.streamed_routed_tokens() >= (prefill_toks.len() + decode_toks.len()) as u64
+        );
+
+        if label == "half_slots" {
+            let prewarmed = DeepSeekV4FlashModel::open(
+                &shard1,
+                DeepSeekV4OpenOptions {
+                    engram_cache_bytes: 512 * 1024,
+                    engram_pread_threads: 4,
+                    max_batch_tokens: 64,
+                    expert_residency: deepseek_v4_flash::ExpertResidencyPolicy::CappedBytes(
+                        cap_bytes,
+                    ),
+                    hotset_profile: Some(hotset),
+                    ..Default::default()
+                },
+            )
+            .expect("open prewarmed streamed model");
+            let mut st_pw = prewarmed.new_state(256).expect("prewarmed state");
+            let pw_out = prewarmed
+                .prefill(
+                    &mut st_pw,
+                    &prefill_toks,
+                    20,
+                    DeepSeekV4LogitMode::AllTokens,
+                )
+                .expect("prewarmed prefill");
+            assert_logits_exact("half_slots/prewarmed", &pw_out.logits, &ref_prefill.logits);
+        }
+    }
+}

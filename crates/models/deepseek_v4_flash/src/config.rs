@@ -6,6 +6,7 @@
 use std::fmt;
 
 use blocks::gguf::{GgufFile, GgufMetadataArray, GgufMetadataValue, GgufShardSet, PLE_TENSOR_NAME};
+use blocks::moe_cache::LayerExpertSpec;
 use metal::nn::mla::{yarn_cancel_mscale_attn_factor, YarnRopeConfig};
 
 /// Canonical GGUF `general.architecture` identifier for DeepSeek-V4.1-Flash.
@@ -794,6 +795,110 @@ impl DeepSeekV4FlashConfig {
         shards
             .tensor(PLE_TENSOR_NAME)
             .map_or(0, |t| t.info.byte_len)
+    }
+
+    /// Returns `true` when `name` is one of the 3D routed MoE expert tensors
+    /// (`blk.{i}.ffn_{gate,up,down}_exps.weight`) eligible for `MoeSlotPool` streaming.
+    pub fn is_routed_expert_tensor_name(name: &str) -> bool {
+        name.starts_with("blk.")
+            && (name.ends_with(".ffn_gate_exps.weight")
+                || name.ends_with(".ffn_up_exps.weight")
+                || name.ends_with(".ffn_down_exps.weight"))
+    }
+
+    /// Exact byte footprint of all non-expert backbone tensors (excluding both
+    /// external NVMe Engram and 3D routed MoE expert tensors).
+    pub fn non_expert_backbone_bytes(shards: &GgufShardSet) -> u64 {
+        let mut total = 0u64;
+        for name in shards.tensor_names() {
+            if name == PLE_TENSOR_NAME || Self::is_routed_expert_tensor_name(name) {
+                continue;
+            }
+            if let Some(t) = shards.tensor(name) {
+                total = total.saturating_add(t.info.byte_len);
+            }
+        }
+        total
+    }
+
+    /// Exact byte footprint of all 3D routed MoE expert tensors across backbone layers.
+    pub fn routed_expert_backbone_bytes(shards: &GgufShardSet) -> u64 {
+        let mut total = 0u64;
+        for name in shards.tensor_names() {
+            if Self::is_routed_expert_tensor_name(name) {
+                if let Some(t) = shards.tensor(name) {
+                    total = total.saturating_add(t.info.byte_len);
+                }
+            }
+        }
+        total
+    }
+
+    /// Build per-layer [`LayerExpertSpec`] descriptors (using 16-byte-aligned split
+    /// slot strides for `gate`, `up`, and `down`) for `blocks::moe_cache` residency
+    /// planning and `MoeSlotPool` allocation.
+    pub fn moe_layer_specs(
+        &self,
+        shards: &GgufShardSet,
+    ) -> Result<Vec<LayerExpertSpec>, DeepSeekV4ConfigError> {
+        let n_exp = self.moe.num_experts;
+        let top_k = self.moe.num_experts_used;
+        let h = self.hidden_size;
+        let exp_ff = self.moe.expert_intermediate_size;
+        if n_exp == 0 || top_k == 0 || exp_ff == 0 {
+            return Ok(Vec::new());
+        }
+        let mut specs = Vec::with_capacity(self.num_layers);
+        for i in 0..self.num_layers {
+            let slot_stride =
+                |suffix: &str, out_f: usize| -> Result<usize, DeepSeekV4ConfigError> {
+                    let name = format!("blk.{i}.{suffix}");
+                    let entry = shards.tensor(&name).ok_or_else(|| {
+                        DeepSeekV4ConfigError::InvalidGeometry(format!(
+                            "missing routed MoE tensor '{name}' for residency planning"
+                        ))
+                    })?;
+                    let row_bytes = entry.info.row_bytes().map_err(|err| {
+                        DeepSeekV4ConfigError::InvalidGeometry(format!(
+                            "invalid row_bytes for '{name}': {err}"
+                        ))
+                    })?;
+                    let raw_expert_bytes = row_bytes
+                        .checked_mul(out_f as u64)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .ok_or_else(|| {
+                            DeepSeekV4ConfigError::InvalidGeometry(format!(
+                                "expert byte stride overflow for '{name}'"
+                            ))
+                        })?;
+                    raw_expert_bytes
+                        .checked_add(15)
+                        .map(|v| v & !15usize)
+                        .ok_or_else(|| {
+                            DeepSeekV4ConfigError::InvalidGeometry(format!(
+                                "aligned expert slot stride overflow for '{name}'"
+                            ))
+                        })
+                };
+            let gate_stride = slot_stride("ffn_gate_exps.weight", exp_ff)?;
+            let up_stride = slot_stride("ffn_up_exps.weight", exp_ff)?;
+            let down_stride = slot_stride("ffn_down_exps.weight", h)?;
+            let bytes_per_expert = gate_stride
+                .checked_add(up_stride)
+                .and_then(|s| s.checked_add(down_stride))
+                .ok_or_else(|| {
+                    DeepSeekV4ConfigError::InvalidGeometry(format!(
+                        "layer {i} bytes_per_expert overflow"
+                    ))
+                })?;
+            specs.push(LayerExpertSpec {
+                num_experts: n_exp,
+                top_k,
+                bytes_per_expert,
+                visit_weight: 1,
+            });
+        }
+        Ok(specs)
     }
 }
 

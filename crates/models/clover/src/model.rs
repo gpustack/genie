@@ -8713,7 +8713,9 @@ fn build_layer_disk_index(
 ) -> Result<CloverLayerDiskIndex, CloverModelError> {
     let affine_bits = match spec.precision {
         MoeSlotPrecision::Affine { bits, .. } => Some(bits),
-        MoeSlotPrecision::Bf16 { .. } | MoeSlotPrecision::F32 { .. } => None,
+        MoeSlotPrecision::Bf16 { .. }
+        | MoeSlotPrecision::F32 { .. }
+        | MoeSlotPrecision::RawSplit { .. } => None,
     };
 
     let mut w13_gate_or_fused = Vec::with_capacity(spec.num_experts);

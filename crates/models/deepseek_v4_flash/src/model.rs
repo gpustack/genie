@@ -14,6 +14,11 @@ use std::sync::{Arc, Mutex};
 
 use blocks::engram::{EngramCacheStats, IQ4_NL_BLOCK_VALUES};
 use blocks::gguf_tokenizer::{GgufTokenizer, GgufTokenizerError};
+use blocks::moe_cache::{
+    plan_moe_residency, ExpertHotsetProfile, ExpertResidencyMode, ExpertResidencyPolicy,
+    MoeCacheError, MoeLayerCache, StepPhase, UmaResidencyInputs, UmaResidencyPlan,
+};
+use metal::io::{AnyIoTransport, ExpertIoTransport, IoBatchOp, IoError, ShardReadSpan};
 use metal::metallib::{GGML_DEQUANT_KERNELS, GGML_LINEAR_KERNELS, GGML_MOE_KERNELS};
 use metal::nn::dsa::{
     encode_dsa_twolevel_block_topk, encode_dsa_twolevel_fine_topk, encode_dsa_twolevel_score,
@@ -46,9 +51,10 @@ use metal::nn::mla::{
     KvCompressPool2Shape, TrailingYarnRopeShape,
 };
 use metal::nn::moe::{
-    encode_ggml_moe, encode_pre_clamped_swiglu, required_ggml_moe_kernels, GgmlMoeRouterLaunch,
-    MoeCombineEpilogue,
+    encode_ggml_moe, encode_ggml_moe_wave, encode_moe_combine_canonical, encode_pre_clamped_swiglu,
+    required_ggml_moe_kernels, GgmlMoeRouterLaunch, GgmlMoeWeightSlice, MoeCombineEpilogue,
 };
+use metal::nn::moe_pool::{MoeLayerSlotPool, MoeSlotPool, MoeSlotWriteTarget, MoeStreamWorkspace};
 use metal::nn::{
     encode_embed_gather_bf16, encode_rmsnorm, Buffer, Device, Encoder, GpuError,
     EMBED_GATHER_BF16_KERNEL, F16_MATMUL_MMA_TILED_KERNEL, MMA_F32_TO_F16_KERNEL, RMSNORM_KERNEL,
@@ -64,7 +70,8 @@ use crate::engram::{
     DEFAULT_ENGRAM_CACHE_BYTES, DEFAULT_ENGRAM_PREAD_THREADS,
 };
 use crate::weights::{
-    DeepSeekV4FlashWeights, DeepSeekV4WeightsError, DenseLinearWeight, RoutedExpertWeight,
+    DeepSeekV4FlashWeights, DeepSeekV4MoeDiskIndex, DeepSeekV4MoeLayerDiskIndex,
+    DeepSeekV4WeightsError, DenseLinearWeight, GgmlMoeTensorDiskSpan, RoutedExpertWeight,
 };
 
 /// Default chunk size used when [`DeepSeekV4FlashModel::prefill`] splits long prompts.
@@ -192,6 +199,15 @@ pub struct DeepSeekV4OpenOptions {
     pub max_batch_tokens: usize,
     /// Optional FP16 panel scratch cap in bytes for `M >= 320` `N`-paneled GGML linear.
     pub panel_scratch_bytes: usize,
+    /// Routed-MoE expert residency policy (`Auto`, `ForceResident`, or `CappedBytes`).
+    pub expert_residency: ExpertResidencyPolicy,
+    /// Optional override for physical UMA bytes used by residency planning (`None` queries macOS).
+    pub total_uma_bytes: Option<u64>,
+    /// Additional fixed non-expert memory reservation (active sessions, scratch, OS reserve)
+    /// subtracted from usable UMA before planning `MoeSlotPool` slot counts.
+    pub fixed_non_expert_reserve_bytes: usize,
+    /// Optional validated local `ExpertHotsetProfile` used to prewarm `MoeSlotPool` at open.
+    pub hotset_profile: Option<ExpertHotsetProfile>,
 }
 
 impl Default for DeepSeekV4OpenOptions {
@@ -203,6 +219,10 @@ impl Default for DeepSeekV4OpenOptions {
             tap_layers: Vec::new(),
             max_batch_tokens: DEFAULT_MAX_BATCH_TOKENS,
             panel_scratch_bytes: GGML_MAX_PANEL_BYTES,
+            expert_residency: ExpertResidencyPolicy::Auto,
+            total_uma_bytes: None,
+            fixed_non_expert_reserve_bytes: 0,
+            hotset_profile: None,
         }
     }
 }
@@ -237,6 +257,8 @@ pub enum DeepSeekV4ModelError {
     Tokenizer(GgufTokenizerError),
     Engram(EngramStoreError),
     Cache(DeepSeekV4CacheError),
+    MoeCache(MoeCacheError),
+    Io(IoError),
     Gpu(GpuError),
     InvalidInput(String),
 }
@@ -266,6 +288,16 @@ impl From<DeepSeekV4CacheError> for DeepSeekV4ModelError {
         Self::Cache(err)
     }
 }
+impl From<MoeCacheError> for DeepSeekV4ModelError {
+    fn from(err: MoeCacheError) -> Self {
+        Self::MoeCache(err)
+    }
+}
+impl From<IoError> for DeepSeekV4ModelError {
+    fn from(err: IoError) -> Self {
+        Self::Io(err)
+    }
+}
 impl From<GpuError> for DeepSeekV4ModelError {
     fn from(err: GpuError) -> Self {
         Self::Gpu(err)
@@ -280,6 +312,8 @@ impl fmt::Display for DeepSeekV4ModelError {
             Self::Tokenizer(e) => fmt::Display::fmt(e, f),
             Self::Engram(e) => fmt::Display::fmt(e, f),
             Self::Cache(e) => fmt::Display::fmt(e, f),
+            Self::MoeCache(e) => fmt::Display::fmt(e, f),
+            Self::Io(e) => fmt::Display::fmt(e, f),
             Self::Gpu(e) => fmt::Display::fmt(e, f),
             Self::InvalidInput(msg) => write!(f, "invalid deepseek_v4_flash input: {msg}"),
         }
@@ -618,13 +652,153 @@ impl ForwardScratch {
     }
 }
 
+/// NVMe-backed `MoeSlotPool` runtime state for streamed `IQ1`/`IQ2` routed MoE layers.
+struct DeepSeekV4MoeStreamState {
+    disk_index: DeepSeekV4MoeDiskIndex,
+    transport: AnyIoTransport,
+    is_pread: bool,
+    pool: MoeSlotPool,
+    caches: Vec<MoeLayerCache>,
+    promoted_resident: Vec<bool>,
+    stream_ws: MoeStreamWorkspace,
+    topk_scratch: Vec<u32>,
+}
+
+impl DeepSeekV4MoeStreamState {
+    fn try_promote_layer(&mut self, device: &Device, layer_idx: usize) {
+        if self.promoted_resident[layer_idx] {
+            return;
+        }
+        if self.caches[layer_idx].is_identity_mode() && self.caches[layer_idx].is_fully_resident() {
+            if let Some(lp) = self.pool.layer(layer_idx) {
+                lp.include_in_residency(device);
+            }
+            self.promoted_resident[layer_idx] = true;
+        }
+    }
+
+    fn release_all_pins_after_drain(&mut self) {
+        let done = self.pool.fence().completed_epoch();
+        for cache in &mut self.caches {
+            cache.advance_completed_epoch(done);
+            cache.release_all_pins();
+        }
+    }
+}
+
+fn push_ggml_expert_span_op<'a>(
+    ops: &mut Vec<IoBatchOp<'a>>,
+    span: GgmlMoeTensorDiskSpan,
+    eid: usize,
+    target: MoeSlotWriteTarget<'a>,
+) -> Result<(), DeepSeekV4ModelError> {
+    let MoeSlotWriteTarget::Dense {
+        weight,
+        weight_offset,
+        weight_bytes,
+    } = target
+    else {
+        return Err(DeepSeekV4ModelError::InvalidInput(
+            "streamed GGML MoE slot target must use MoeSlotWriteTarget::Dense".to_owned(),
+        ));
+    };
+    if span.raw_expert_bytes > weight_bytes {
+        return Err(DeepSeekV4ModelError::InvalidInput(format!(
+            "streamed GGML expert byte length ({}) exceeds slot stride ({weight_bytes})",
+            span.raw_expert_bytes
+        )));
+    }
+    let file_offset = span.expert_file_offset(eid)?;
+    ops.push(IoBatchOp {
+        span: ShardReadSpan {
+            shard_index: span.shard_index,
+            file_offset,
+            byte_len: span.raw_expert_bytes,
+            dst_offset: weight_offset,
+        },
+        dst: weight,
+    });
+    Ok(())
+}
+
+fn build_ggml_moe_batch_ops<'a>(
+    layer_meta: &DeepSeekV4MoeLayerDiskIndex,
+    layer_pool: &'a MoeLayerSlotPool,
+    loads: &[(u32, u32)],
+) -> Result<Vec<IoBatchOp<'a>>, DeepSeekV4ModelError> {
+    let mut ops = Vec::with_capacity(loads.len() * 3);
+    for &(eid, dst_slot) in loads {
+        let e = eid as usize;
+        let slot = dst_slot as usize;
+        push_ggml_expert_span_op(
+            &mut ops,
+            layer_meta.gate,
+            e,
+            layer_pool.w13_gate_slot_target(slot)?,
+        )?;
+        push_ggml_expert_span_op(
+            &mut ops,
+            layer_meta.up,
+            e,
+            layer_pool.w13_up_slot_target(slot)?,
+        )?;
+        push_ggml_expert_span_op(
+            &mut ops,
+            layer_meta.down,
+            e,
+            layer_pool.w2_slot_target(slot)?,
+        )?;
+    }
+    Ok(ops)
+}
+
+fn submit_and_wait_ggml_moe_loads(
+    st: &mut DeepSeekV4MoeStreamState,
+    layer_idx: usize,
+    loads: &[(u32, u32)],
+    wait_epoch: u64,
+) -> Result<(), DeepSeekV4ModelError> {
+    if loads.is_empty() {
+        return Ok(());
+    }
+    let mut sorted = loads.to_vec();
+    {
+        let layer_meta = &st.disk_index.layers[layer_idx];
+        sorted.sort_by_key(|&(eid, _)| layer_meta.primary_disk_offset(eid as usize));
+    }
+    let res: Result<(), DeepSeekV4ModelError> = (|| {
+        let wait = if !st.is_pread && wait_epoch > 0 {
+            st.pool.fence().io_wait_fence(wait_epoch)
+        } else {
+            None
+        };
+        let layer_pool = st
+            .pool
+            .layer(layer_idx)
+            .ok_or_else(|| DeepSeekV4ModelError::InvalidInput("missing MoE layer pool".into()))?;
+        let ops = build_ggml_moe_batch_ops(&st.disk_index.layers[layer_idx], layer_pool, &sorted)?;
+        let sub = st.transport.submit_batch(&ops, wait, None)?;
+        sub.wait_until_completed()?;
+        Ok(())
+    })();
+    if let Err(err) = res {
+        st.caches[layer_idx].rollback_unverified_pairs(loads);
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Complete `DeepSeek-V4.1-Flash` GPU runtime owning device, tokenizer,
-/// zero-copy backbone weights, optional NVMe `IQ4_NL` Engram store, and scratch.
+/// backbone weights (`FullResident` zero-copy or `Streamed` dense trunk +
+/// `MoeSlotPool`), optional NVMe `IQ4_NL` Engram store, and scratch.
 pub struct DeepSeekV4FlashModel {
     device: Arc<Device>,
     config: DeepSeekV4FlashConfig,
     tokenizer: GgufTokenizer,
     weights: DeepSeekV4FlashWeights,
+    residency_plan: UmaResidencyPlan,
+    resident_weight_bytes: u64,
+    moe_stream: Option<Mutex<DeepSeekV4MoeStreamState>>,
     engram_store: Option<Arc<NvmeIq4NlEngramStore>>,
     tap_layers: Mutex<Vec<usize>>,
     panel_scratch_bytes: usize,
@@ -655,7 +829,93 @@ impl DeepSeekV4FlashModel {
         )?;
         let config = DeepSeekV4FlashConfig::from_shard_set(&shards)?;
         let tokenizer = GgufTokenizer::from_shard_set(&shards)?;
-        let weights = DeepSeekV4FlashWeights::load(&device, &shards, &config)?;
+
+        let layer_specs = config.moe_layer_specs(&shards)?;
+        let non_expert_bytes =
+            usize::try_from(DeepSeekV4FlashConfig::non_expert_backbone_bytes(&shards))
+                .unwrap_or(usize::MAX);
+        let recommended_max_working_set_bytes = device.recommended_max_working_set_bytes();
+        let total_uma_bytes = options
+            .total_uma_bytes
+            .or_else(metal::os::total_memory_bytes)
+            .unwrap_or_else(|| recommended_max_working_set_bytes.saturating_mul(4) / 3);
+
+        let residency_plan = if layer_specs.is_empty() {
+            UmaResidencyPlan {
+                mode: ExpertResidencyMode::FullResident,
+                layer_slots: Vec::new(),
+                total_experts: 0,
+                expert_budget_bytes: 0,
+                shared_staging_bytes: 0,
+                total_pool_bytes: 0,
+            }
+        } else {
+            plan_moe_residency(&UmaResidencyInputs {
+                recommended_max_working_set_bytes,
+                total_uma_bytes,
+                fixed_non_expert_bytes: non_expert_bytes
+                    .saturating_add(options.fixed_non_expert_reserve_bytes),
+                shared_staging_bytes: 0,
+                layer_specs,
+                policy: options.expert_residency,
+            })?
+        };
+
+        let max_batch_tokens = options.max_batch_tokens.max(1);
+        let (weights, moe_stream) = if residency_plan.is_streamed() {
+            let (weights, disk_index) =
+                DeepSeekV4FlashWeights::load_streamed(&device, &shards, &config)?;
+            let mut pool_layers = Vec::with_capacity(disk_index.layers.len());
+            let mut caches = Vec::with_capacity(disk_index.layers.len());
+            for (i, layer_meta) in disk_index.layers.iter().enumerate() {
+                let slots = residency_plan.layer_slots[i];
+                pool_layers.push(MoeLayerSlotPool::allocate_split(
+                    &device,
+                    slots,
+                    layer_meta.slot_precision(),
+                )?);
+                caches.push(MoeLayerCache::new(layer_meta.num_experts, slots)?);
+            }
+            let transport = AnyIoTransport::open_auto(&device, &disk_index.shard_paths)?;
+            let is_pread = matches!(&transport, AnyIoTransport::Pread(_));
+            let pool = MoeSlotPool::new(&device, pool_layers, None)?;
+            let stream_ws = MoeStreamWorkspace::allocate(
+                &device,
+                max_batch_tokens,
+                config.moe.num_experts_used,
+                config.hidden_size,
+            )?;
+            let promoted_resident = vec![false; disk_index.layers.len()];
+            let topk_scratch = Vec::with_capacity(max_batch_tokens * config.moe.num_experts_used);
+            (
+                weights,
+                Some(Mutex::new(DeepSeekV4MoeStreamState {
+                    disk_index,
+                    transport,
+                    is_pread,
+                    pool,
+                    caches,
+                    promoted_resident,
+                    stream_ws,
+                    topk_scratch,
+                })),
+            )
+        } else {
+            (
+                DeepSeekV4FlashWeights::load(&device, &shards, &config)?,
+                None,
+            )
+        };
+
+        let resident_weight_bytes =
+            weights
+                .resident_trunk_bytes
+                .saturating_add(moe_stream.as_ref().map_or(0, |m| {
+                    m.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pool
+                        .resident_bytes() as u64
+                }));
 
         let engram_store = match (&config.engram, &weights.external_engram) {
             (Some(engram_cfg), Some(tensor)) => Some(Arc::new(NvmeIq4NlEngramStore::open(
@@ -678,21 +938,151 @@ impl DeepSeekV4FlashModel {
         let scratch = ForwardScratch::allocate(
             &device,
             &config,
-            options.max_batch_tokens.max(1),
+            max_batch_tokens,
             options.panel_scratch_bytes,
             &tap_layers,
         )?;
 
-        Ok(Self {
+        let model = Self {
             device,
             config,
             tokenizer,
             weights,
+            residency_plan,
+            resident_weight_bytes,
+            moe_stream,
             engram_store,
             tap_layers: Mutex::new(tap_layers),
             panel_scratch_bytes: options.panel_scratch_bytes,
             scratch: Mutex::new(scratch),
+        };
+
+        if let Some(profile) = &options.hotset_profile {
+            let _ = model.prewarm_hotset_profile(profile);
+        }
+
+        Ok(model)
+    }
+
+    /// Resolved MoE expert residency plan (`FullResident` or `Streamed`).
+    pub fn residency_plan(&self) -> &UmaResidencyPlan {
+        &self.residency_plan
+    }
+
+    /// Whether routed MoE experts stream from NVMe through [`MoeSlotPool`].
+    pub fn is_moe_streamed(&self) -> bool {
+        self.moe_stream.is_some()
+    }
+
+    /// Actual GPU-resident weight bytes (dense trunk + `MoeSlotPool` when streamed,
+    /// or full backbone when zero-copy resident; always excluding NVMe Engram).
+    pub const fn resident_weight_bytes(&self) -> u64 {
+        self.resident_weight_bytes
+    }
+
+    /// Number of streamed MoE layers that have completed full-capacity identity
+    /// promotion (zero-sync resident dispatch).
+    pub fn promoted_streamed_layer_count(&self) -> usize {
+        self.moe_stream.as_ref().map_or(0, |m| {
+            m.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .promoted_resident
+                .iter()
+                .filter(|&&p| p)
+                .count()
         })
+    }
+
+    /// Export an online [`ExpertHotsetProfile`] v2 snapshot from live streamed MoE caches.
+    pub fn export_hotset_profile(
+        &self,
+        weights_digest: impl Into<String>,
+    ) -> Option<ExpertHotsetProfile> {
+        let mtx = self.moe_stream.as_ref()?;
+        let st = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        let top_ks = vec![self.config.moe.num_experts_used; st.caches.len()];
+        Some(ExpertHotsetProfile::from_caches_with_top_k(
+            weights_digest,
+            &st.caches,
+            &top_ks,
+        ))
+    }
+
+    /// Cumulative routed tokens observed across streamed MoE caches (`0` when full-resident).
+    pub fn streamed_routed_tokens(&self) -> u64 {
+        let Some(mtx) = self.moe_stream.as_ref() else {
+            return 0;
+        };
+        let st = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        st.caches
+            .first()
+            .map_or(0, blocks::moe_cache::MoeLayerCache::routed_tokens)
+    }
+
+    /// Prewarm free `Probation` slots in the streamed [`MoeSlotPool`] from a
+    /// validated [`ExpertHotsetProfile`], returning the total experts loaded.
+    pub fn prewarm_hotset_profile(&self, profile: &ExpertHotsetProfile) -> usize {
+        let Some(mtx) = self.moe_stream.as_ref() else {
+            return 0;
+        };
+        let mut st = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        let done = st.pool.fence().completed_epoch();
+        for cache in &mut st.caches {
+            cache.advance_completed_epoch(done);
+        }
+
+        let mut total_prewarmed = 0usize;
+        for layer_hotset in &profile.layers {
+            let layer_idx = layer_hotset.layer;
+            if layer_idx >= st.caches.len() || layer_idx >= st.disk_index.layers.len() {
+                continue;
+            }
+            let num_experts = st.caches[layer_idx].num_experts();
+            let slot_count = st.caches[layer_idx].slot_count();
+            let free_slots = slot_count.saturating_sub(st.caches[layer_idx].resident_count());
+            if free_slots == 0 {
+                continue;
+            }
+
+            let mut candidates: Vec<u32> = Vec::with_capacity(free_slots);
+            for &eid in &layer_hotset.hot_experts {
+                if (eid as usize) >= num_experts
+                    || st.caches[layer_idx].slot_of(eid).is_some()
+                    || candidates.contains(&eid)
+                {
+                    continue;
+                }
+                candidates.push(eid);
+                if candidates.len() >= free_slots {
+                    break;
+                }
+            }
+            if candidates.is_empty() {
+                continue;
+            }
+
+            let mut claimed: Vec<(u32, u32)> = Vec::with_capacity(candidates.len());
+            for &eid in candidates.iter().rev() {
+                match st.caches[layer_idx].seed_probation(eid) {
+                    Ok(Some(slot)) => claimed.push((eid, slot)),
+                    Ok(None) => {
+                        if st.caches[layer_idx].resident_count() >= slot_count {
+                            break;
+                        }
+                    }
+                    Err(_) => continue,
+                }
+            }
+            if claimed.is_empty() {
+                continue;
+            }
+
+            if submit_and_wait_ggml_moe_loads(&mut st, layer_idx, &claimed, 0).is_ok() {
+                st.try_promote_layer(&self.device, layer_idx);
+                total_prewarmed += claimed.len();
+            }
+        }
+        total_prewarmed
     }
 
     /// Underlying Metal device.
@@ -1265,8 +1655,13 @@ impl DeepSeekV4FlashModel {
             2.0,
         )?;
 
-        // SINGLE GPU COMMAND BUFFER FOR THE ENTIRE 40-LAYER FORWARD PASS!
-        let enc = self.device.encode()?;
+        let mut moe_stream_guard = self
+            .moe_stream
+            .as_ref()
+            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+
+        // SINGLE GPU COMMAND BUFFER FOR FULL-RESIDENT; MULTI-WAVE FENCED FOR STREAMED.
+        let mut enc = self.device.encode()?;
 
         // Step 0: GPU embedding gather (for Q8_0 / Q5_K / BF16) + 4-stream expansion.
         if !cpu_gathered_embd {
@@ -2096,6 +2491,68 @@ impl DeepSeekV4FlashModel {
                         MoeCombineEpilogue::PlainOut(&scratch.moe_out),
                     )?;
                 }
+                (
+                    RoutedExpertWeight::Streamed {
+                        pool_layer_idx,
+                        format: g_fmt,
+                        slot_stride_bytes: g_stride,
+                        row_stride_bytes: g_row,
+                    },
+                    RoutedExpertWeight::Streamed {
+                        format: u_fmt,
+                        slot_stride_bytes: u_stride,
+                        row_stride_bytes: u_row,
+                        ..
+                    },
+                    RoutedExpertWeight::Streamed {
+                        format: d_fmt,
+                        slot_stride_bytes: d_stride,
+                        row_stride_bytes: d_row,
+                        ..
+                    },
+                ) => {
+                    let st = moe_stream_guard.as_deref_mut().ok_or_else(|| {
+                        DeepSeekV4ModelError::InvalidInput(
+                            "missing MoeSlotPool stream state for streamed layer".to_owned(),
+                        )
+                    })?;
+                    let pool_layer_idx = *pool_layer_idx;
+                    let step_phase = if total_tokens <= 16 {
+                        StepPhase::DecodeOrVerify
+                    } else if compute_logits {
+                        StepPhase::FinalPrefillChunk
+                    } else {
+                        StepPhase::IntermediatePrefillScan
+                    };
+                    if let Err(err) = self.encode_streamed_ggml_moe_layer(
+                        &mut enc,
+                        st,
+                        &scratch,
+                        pool_layer_idx,
+                        &layer.exp_probs_b,
+                        router_cfg,
+                        *g_fmt,
+                        *g_stride,
+                        *g_row,
+                        *u_fmt,
+                        *u_stride,
+                        *u_row,
+                        *d_fmt,
+                        *d_stride,
+                        *d_row,
+                        total_tokens,
+                        n_exp,
+                        exp_top_k,
+                        h,
+                        exp_ff,
+                        exp_clamp,
+                        step_phase,
+                    ) {
+                        let _ = enc.flush_and_wait();
+                        st.release_all_pins_after_drain();
+                        return Err(err);
+                    }
+                }
                 _ => {
                     // Dense fallback for tiny non-IQ test fixtures: route top-K on GPU,
                     // then run dense expert projections cleanly.
@@ -2264,7 +2721,15 @@ impl DeepSeekV4FlashModel {
         }
 
         // Single GPU submit & wait!
-        enc.finish()?;
+        if let Err(err) = enc.finish() {
+            if let Some(st) = moe_stream_guard.as_deref_mut() {
+                st.release_all_pins_after_drain();
+            }
+            return Err(err.into());
+        }
+        if let Some(st) = moe_stream_guard.as_deref_mut() {
+            st.release_all_pins_after_drain();
+        }
 
         // Advance every lane's sequence counters, compressed lengths, carry flags, and Engram history.
         for (state, toks) in lanes.iter_mut() {
@@ -2308,6 +2773,232 @@ impl DeepSeekV4FlashModel {
             });
         }
         Ok(outputs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_streamed_ggml_moe_layer(
+        &self,
+        enc: &mut Encoder<'_>,
+        st: &mut DeepSeekV4MoeStreamState,
+        scratch: &ForwardScratch,
+        pool_layer_idx: usize,
+        exp_probs_b: &Buffer,
+        router_cfg: MoeRouterConfig,
+        g_fmt: metal::nn::moe::GgmlMoeFormat,
+        g_stride: u64,
+        g_row: usize,
+        u_fmt: metal::nn::moe::GgmlMoeFormat,
+        u_stride: u64,
+        u_row: usize,
+        d_fmt: metal::nn::moe::GgmlMoeFormat,
+        d_stride: u64,
+        d_row: usize,
+        total_tokens: usize,
+        n_exp: usize,
+        exp_top_k: usize,
+        h: usize,
+        exp_ff: usize,
+        exp_clamp: f32,
+        step_phase: StepPhase,
+    ) -> Result<(), DeepSeekV4ModelError> {
+        let act = MoeActivationKind::PreClampedSwiGlu { limit: exp_clamp };
+
+        // Fast path: identity full-capacity layer already fully resident in `MoeSlotPool`.
+        if st.promoted_resident[pool_layer_idx] {
+            let layer_pool = st.pool.layer(pool_layer_idx).ok_or_else(|| {
+                DeepSeekV4ModelError::InvalidInput("missing MoE layer pool".into())
+            })?;
+            let (g_buf, u_buf, d_buf) = layer_pool.raw_split_buffers()?;
+            let g_slice = GgmlMoeWeightSlice {
+                buffer: g_buf,
+                format: g_fmt,
+                base_byte_offset: 0,
+                expert_stride_bytes: g_stride,
+                row_stride_bytes: g_row,
+            };
+            let u_slice = GgmlMoeWeightSlice {
+                buffer: u_buf,
+                format: u_fmt,
+                base_byte_offset: 0,
+                expert_stride_bytes: u_stride,
+                row_stride_bytes: u_row,
+            };
+            let d_slice = GgmlMoeWeightSlice {
+                buffer: d_buf,
+                format: d_fmt,
+                base_byte_offset: 0,
+                expert_stride_bytes: d_stride,
+                row_stride_bytes: d_row,
+            };
+            encode_ggml_moe(
+                enc,
+                Some(GgmlMoeRouterLaunch {
+                    logits: &scratch.router_logits,
+                    bias: Some(exp_probs_b),
+                    config: router_cfg,
+                }),
+                &scratch.normed_h,
+                g_slice,
+                u_slice,
+                d_slice,
+                &scratch.moe_ws,
+                total_tokens,
+                n_exp,
+                exp_top_k,
+                h,
+                exp_ff,
+                act,
+                MoeCombineEpilogue::PlainOut(&scratch.moe_out),
+            )?;
+            return Ok(());
+        }
+
+        if total_tokens > st.stream_ws.max_tokens() {
+            st.stream_ws = MoeStreamWorkspace::allocate(&self.device, total_tokens, exp_top_k, h)?;
+        }
+
+        // 1. Route top-K on GPU, drain so CPU reads `topk_ids`.
+        encode_moe_route_topk_configured(
+            enc,
+            &scratch.router_logits,
+            Some(exp_probs_b),
+            &scratch.moe_ws.topk_ids,
+            &scratch.moe_ws.topk_weights,
+            total_tokens,
+            n_exp,
+            exp_top_k,
+            router_cfg,
+        )?;
+        enc.flush_and_wait()?;
+
+        let total_assign = total_tokens * exp_top_k;
+        st.topk_scratch.clear();
+        st.topk_scratch.reserve(total_assign);
+        let raw_bytes = scratch
+            .moe_ws
+            .topk_ids
+            .read_range(0, total_assign * size_of::<u32>())?;
+        for &chunk in raw_bytes.as_chunks::<4>().0 {
+            st.topk_scratch.push(u32::from_le_bytes(chunk));
+        }
+
+        let done_epoch = st.pool.fence().completed_epoch();
+        st.caches[pool_layer_idx].advance_completed_epoch(done_epoch);
+
+        // 2. Plan execution waves & reserve monotonic GPU epochs for every wave.
+        let start_epoch = st.pool.fence_mut().next_epoch();
+        let waves = st.caches[pool_layer_idx].plan_step_waves_with_phase(
+            &st.topk_scratch,
+            total_tokens,
+            exp_top_k,
+            start_epoch,
+            step_phase,
+        )?;
+        for _ in 1..waves.len() {
+            let _ = st.pool.fence_mut().next_epoch();
+        }
+        let slot_count = st.caches[pool_layer_idx].slot_count();
+
+        // 3. Execute waves: NVMe load misses -> wave GGML MoE -> scatter -> signal epoch.
+        for (wave_idx, wave) in waves.iter().enumerate() {
+            let mut required_gpu_epoch = 0u64;
+            if wave.requires_fence_before_load {
+                required_gpu_epoch = required_gpu_epoch.max(wave.wait_epoch);
+            }
+            if wave_idx >= 2 {
+                required_gpu_epoch = required_gpu_epoch.max(waves[wave_idx - 2].wave_epoch);
+            }
+            if required_gpu_epoch > 0 && st.pool.fence().completed_epoch() < required_gpu_epoch {
+                if st.is_pread || wave_idx >= 2 {
+                    enc.flush_and_wait()?;
+                    let done = st.pool.fence().completed_epoch().max(required_gpu_epoch);
+                    st.caches[pool_layer_idx].advance_completed_epoch(done);
+                } else {
+                    enc.flush_command_buffer()?;
+                }
+            }
+
+            if !wave.loads.is_empty() {
+                let wait_ep = if !st.is_pread && wave.requires_fence_before_load {
+                    wave.wait_epoch
+                } else {
+                    0
+                };
+                submit_and_wait_ggml_moe_loads(st, pool_layer_idx, &wave.loads, wait_ep)?;
+            }
+
+            let (w_slots, w_assign) = wave.remap_topk_ids(&st.topk_scratch, n_exp);
+            st.stream_ws.write_wave_topk_ids(wave_idx, &w_slots)?;
+
+            let layer_pool = st.pool.layer(pool_layer_idx).ok_or_else(|| {
+                DeepSeekV4ModelError::InvalidInput("missing MoE layer pool".into())
+            })?;
+            let (g_buf, u_buf, d_buf) = layer_pool.raw_split_buffers()?;
+            let g_slice = GgmlMoeWeightSlice {
+                buffer: g_buf,
+                format: g_fmt,
+                base_byte_offset: 0,
+                expert_stride_bytes: g_stride,
+                row_stride_bytes: g_row,
+            };
+            let u_slice = GgmlMoeWeightSlice {
+                buffer: u_buf,
+                format: u_fmt,
+                base_byte_offset: 0,
+                expert_stride_bytes: u_stride,
+                row_stride_bytes: u_row,
+            };
+            let d_slice = GgmlMoeWeightSlice {
+                buffer: d_buf,
+                format: d_fmt,
+                base_byte_offset: 0,
+                expert_stride_bytes: d_stride,
+                row_stride_bytes: d_row,
+            };
+
+            encode_ggml_moe_wave(
+                enc,
+                st.stream_ws.wave_topk_buffer(wave_idx),
+                &scratch.normed_h,
+                g_slice,
+                u_slice,
+                d_slice,
+                &scratch.moe_ws,
+                total_tokens,
+                slot_count,
+                exp_top_k,
+                w_assign,
+                h,
+                exp_ff,
+                act,
+            )?;
+            if w_assign > 0 {
+                st.stream_ws.encode_scatter_wave_y(
+                    enc,
+                    st.stream_ws.wave_topk_buffer(wave_idx),
+                    &scratch.moe_ws.assign_to_grouped,
+                    &scratch.moe_ws.expert_y,
+                    total_assign,
+                    h,
+                    false,
+                )?;
+            }
+            st.pool.fence().signal_gpu_epoch(enc, wave.wave_epoch)?;
+        }
+
+        // 4. Canonical FP32 top-K combine matching `FullResident` accumulation order.
+        encode_moe_combine_canonical(
+            enc,
+            &st.stream_ws.wave_expert_y,
+            &st.stream_ws.identity_assign_to_grouped,
+            total_tokens,
+            h,
+            exp_top_k,
+            false,
+            MoeCombineEpilogue::PlainOut(&scratch.moe_out),
+        )?;
+        st.try_promote_layer(&self.device, pool_layer_idx);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
