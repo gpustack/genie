@@ -1,0 +1,8 @@
+# Supported GPU families for kernel nn_paged_gqa_sparse_tensor.
+#
+# Apple10+ Metal 4 `mpp::tensor_ops::matmul2d` paged GQA/MQA sparse+dense
+# causal attention kernels (`attn_paged_gqa_sparse_tensor_hd{128,256}_{bf16,int8}`
+# and `attn_paged_gqa_sparse_split_combine_hd{128,256}_f32`).
+apple10
+apple11
+metal4

@@ -89,6 +89,8 @@ pub const PAGED_KV_KERNELS: &[&str] = &[
     "rope_qgate_kv_paged_batch_fp32",
     "rope_qgate_kv_paged_batch_bf16",
     "rope_qgate_kv_paged_batch_int8",
+    "dsa_mqa_paged_hd256_bf16",
+    "dsa_mqa_paged_hd256_int8",
 ];
 
 /// Storage precision of the full-attention KV cache.
@@ -1186,6 +1188,52 @@ pub fn encode_rope_k_paged(
     rotary_angle: usize,
     theta_base: f32,
 ) -> Result<(), GpuError> {
+    encode_rope_k_paged_predicated(
+        encoder,
+        layout,
+        attn_layer,
+        k_input,
+        k_source_offset,
+        pool,
+        page_table,
+        tokens,
+        token_base,
+        rotary_dim,
+        rotary_angle,
+        theta_base,
+        None,
+    )
+}
+
+/// Encode abort-predicated scalar RoPE on keys and store directly into the paged KV pool
+/// (`abort_flag != 0` skips all writes).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_rope_k_paged_predicated(
+    encoder: &Encoder<'_>,
+    layout: KvPoolLayout,
+    attn_layer: usize,
+    k_input: &Buffer,
+    k_source_offset: usize,
+    pool: &Buffer,
+    page_table: &Buffer,
+    tokens: usize,
+    token_base: usize,
+    rotary_dim: usize,
+    rotary_angle: usize,
+    theta_base: f32,
+    abort_flag: Option<&Buffer>,
+) -> Result<(), GpuError> {
+    let abort_buf = if let Some(af) = abort_flag {
+        if af.len() < std::mem::size_of::<u32>() {
+            return Err(GpuError::Encode(format!(
+                "rope_k_paged abort_flag buffer too small ({} < 4 bytes)",
+                af.len()
+            )));
+        }
+        af
+    } else {
+        encoder.device().zero_u32_buffer()
+    };
     let params = PagedKvWriteParams {
         slot_bytes: layout.slot_bytes as u64,
         data_offset: layout.k_offset(attn_layer),
@@ -1203,6 +1251,7 @@ pub fn encode_rope_k_paged(
     encoder.bind(1, pool);
     encoder.bind(2, page_table);
     encoder.set_bytes(3, params.as_bytes());
+    encoder.bind(4, abort_buf);
     encoder.dispatch_threadgroups(
         layout.format.rope_k_kernel(),
         tokens,
@@ -1308,9 +1357,53 @@ pub fn encode_cache_write_v_paged_strided(
     tokens: usize,
     token_base: usize,
 ) -> Result<(), GpuError> {
+    encode_cache_write_v_paged_strided_predicated(
+        encoder,
+        layout,
+        attn_layer,
+        v_input,
+        v_source_offset,
+        src_row_stride,
+        src_col_offset,
+        pool,
+        page_table,
+        tokens,
+        token_base,
+        None,
+    )
+}
+
+/// Encode abort-predicated strided value write directly into the paged KV pool
+/// (`abort_flag != 0` skips all writes).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_cache_write_v_paged_strided_predicated(
+    encoder: &Encoder<'_>,
+    layout: KvPoolLayout,
+    attn_layer: usize,
+    v_input: &Buffer,
+    v_source_offset: usize,
+    src_row_stride: usize,
+    src_col_offset: usize,
+    pool: &Buffer,
+    page_table: &Buffer,
+    tokens: usize,
+    token_base: usize,
+    abort_flag: Option<&Buffer>,
+) -> Result<(), GpuError> {
     if tokens == 0 || layout.kv_heads == 0 {
         return Ok(());
     }
+    let abort_buf = if let Some(af) = abort_flag {
+        if af.len() < std::mem::size_of::<u32>() {
+            return Err(GpuError::Encode(format!(
+                "cache_write_v_paged_strided abort_flag buffer too small ({} < 4 bytes)",
+                af.len()
+            )));
+        }
+        af
+    } else {
+        encoder.device().zero_u32_buffer()
+    };
     let min_stride = layout
         .kv_heads
         .checked_mul(layout.head_dim)
@@ -1382,6 +1475,7 @@ pub fn encode_cache_write_v_paged_strided(
     encoder.bind(1, pool);
     encoder.bind(2, page_table);
     encoder.set_bytes(3, params.as_bytes());
+    encoder.bind(4, abort_buf);
     encoder.dispatch_threadgroups(
         layout.format.write_v_strided_kernel(),
         tokens,
@@ -2510,5 +2604,75 @@ mod tests {
             );
             drop(arena_after);
         }
+    }
+
+    #[test]
+    fn kv_pool_predicated_writes_skip_when_abort_nonzero() {
+        let Ok(device) = crate::nn::Device::open(PAGED_KV_KERNELS) else {
+            return;
+        };
+        let layout = KvPoolLayout::new(KvFormat::Bf16, 2, 64, 16, 1).unwrap();
+        let pool_sentinel = vec![0xA5u8; layout.slot_bytes * 2];
+        let pool = device.buffer_from_bytes(&pool_sentinel).unwrap();
+        let page_table = device
+            .buffer_from_bytes(
+                &[0u32, 1]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let k_in = device
+            .buffer_from_bytes(
+                &vec![1.0f32; layout.kv_heads * layout.head_dim]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let v_in = device
+            .buffer_from_bytes(
+                &vec![2.0f32; layout.kv_heads * layout.head_dim]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let abort_on = device.buffer_from_bytes(&2u32.to_le_bytes()).unwrap();
+
+        let enc = device.encode().unwrap();
+        encode_rope_k_paged_predicated(
+            &enc,
+            layout,
+            0,
+            &k_in,
+            0,
+            &pool,
+            &page_table,
+            1,
+            0,
+            layout.head_dim,
+            0,
+            10_000.0,
+            Some(&abort_on),
+        )
+        .unwrap();
+        encode_cache_write_v_paged_strided_predicated(
+            &enc,
+            layout,
+            0,
+            &v_in,
+            0,
+            layout.kv_heads * layout.head_dim,
+            0,
+            &pool,
+            &page_table,
+            1,
+            0,
+            Some(&abort_on),
+        )
+        .unwrap();
+        enc.finish().unwrap();
+        assert_eq!(pool.read_bytes(), pool_sentinel);
     }
 }

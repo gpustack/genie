@@ -1647,3 +1647,338 @@ kernel void dsa_twolevel_select_candidates_i32(
         sel_counts[t] = int(p.top_k);
     }
 }
+
+// ============================================================================
+// 8. Token-Level Unpooled (`block_size = 1`) NoPE (`rope_head_dim = 0`) DSA Indexer
+// ============================================================================
+
+struct DsaTokLayerNormParams {
+    uint tokens;
+    uint width;
+    float eps;
+    uint pad0;
+};
+
+struct DsaTokKStoreParams {
+    uint tokens;
+    uint p0;
+    uint ring_capacity;
+    float eps;
+};
+
+struct DsaTokScoreParams {
+    uint batch_rows;
+    uint token_offset;
+    uint num_heads;
+    uint head_dim;
+    uint p0;
+    uint ring_capacity;
+    uint score_stride;
+    uint topk;
+};
+
+struct DsaTokSelectParams {
+    uint batch_rows;
+    uint token_offset;
+    uint p0;
+    uint topk;
+    uint score_stride;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+// Standard LayerNorm(x, weight, bias, eps) over arbitrary width (`hidden_size` or `head_dim`).
+// Separate `sh_sum` and `sh_sq` arrays guarantee zero WAR race between reduction passes.
+kernel void dsa_tok_layernorm_f32(
+    device const float* x [[buffer(0)]],
+    device const float* weight [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant DsaTokLayerNormParams& p [[buffer(4)]],
+    uint tok [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    if (tok >= p.tokens) {
+        return;
+    }
+    threadgroup float sh_sum[8];
+    threadgroup float sh_sq[8];
+    threadgroup float mu_sh[1];
+    threadgroup float inv_sh[1];
+
+    device const float* xr = x + ulong(tok) * ulong(p.width);
+    device float* orow = out + ulong(tok) * ulong(p.width);
+
+    float local_sum = 0.0f;
+    for (uint d = tid; d < p.width; d += 256u) {
+        local_sum += xr[d];
+    }
+    float sg_s = simd_sum(local_sum);
+    if (lane == 0u) {
+        sh_sum[sg] = sg_s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float tot = simd_sum(lane < 8u ? sh_sum[lane] : 0.0f);
+        if (lane == 0u) {
+            mu_sh[0] = tot / float(p.width);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mu = mu_sh[0];
+
+    float local_var = 0.0f;
+    for (uint d = tid; d < p.width; d += 256u) {
+        float diff = xr[d] - mu;
+        local_var = fma(diff, diff, local_var);
+    }
+    float sg_v = simd_sum(local_var);
+    if (lane == 0u) {
+        sh_sq[sg] = sg_v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float tot = simd_sum(lane < 8u ? sh_sq[lane] : 0.0f);
+        if (lane == 0u) {
+            inv_sh[0] = rsqrt(tot / float(p.width) + p.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = inv_sh[0];
+
+    for (uint d = tid; d < p.width; d += 256u) {
+        orow[d] = fma((xr[d] - mu) * inv, weight[d], bias[d]);
+    }
+}
+
+// Fused K LayerNorm (`index_head_dim = 128`, NoPE) + store to `half` key cache `[slots, 128]`.
+// 1 simdgroup (32 threads) per token; each lane owns 1 `float4`.
+kernel void dsa_tok_k_norm_store_f16(
+    device const float* k_in [[buffer(0)]],
+    device const float* weight [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device half* k_cache [[buffer(3)]],
+    constant DsaTokKStoreParams& p [[buffer(4)]],
+    device const uint* abort_flag [[buffer(5)]],
+    uint tok [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    if (*abort_flag != 0u) {
+        return;
+    }
+    if (tok >= p.tokens) {
+        return;
+    }
+    device const float4* k4p = reinterpret_cast<device const float4*>(k_in + ulong(tok) * 128ul);
+    device const float4* w4p = reinterpret_cast<device const float4*>(weight);
+    device const float4* b4p = reinterpret_cast<device const float4*>(bias);
+    float4 v = k4p[lane];
+    float mu = simd_sum((v.x + v.y) + (v.z + v.w)) / 128.0f;
+    float4 d = v - mu;
+    float inv = rsqrt(simd_sum(dot(d, d)) / 128.0f + p.eps);
+    float4 y = fma(d * inv, w4p[lane], b4p[lane]);
+    uint phys = p.p0 + tok;
+    uint slot = (p.ring_capacity > 0u) ? (phys % p.ring_capacity) : phys;
+    reinterpret_cast<device half4*>(k_cache + ulong(slot) * 128ul)[lane] = half4(y);
+}
+
+// Micro-batched unpooled (`block_size = 1`), NoPE (`rope_head_dim = 0`) DSA scorer:
+// `score[b, j] = sum_{h=0..num_heads-1} (w[t, h] / sqrt(num_heads)) * relu(dot(q[t, h], k[j]) / sqrt(128))`
+// Grid: `(ceil(score_stride / 4), batch_rows)`, `128` threads (4 simdgroups, 1 SG per key `j`).
+kernel void dsa_tok_nope_score_f32(
+    device const float* q_all [[buffer(0)]],
+    device const float* w_all [[buffer(1)]],
+    device const half* k_cache [[buffer(2)]],
+    device float* scores [[buffer(3)]],
+    constant DsaTokScoreParams& p [[buffer(4)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    uint b = group.y;
+    if (b >= p.batch_rows) {
+        return;
+    }
+    uint tok = p.token_offset + b;
+    uint seq_len = p.p0 + tok + 1u;
+    uint j = group.x * 4u + sg;
+    if (j >= p.score_stride) {
+        return;
+    }
+    if (j >= seq_len) {
+        if (lane == 0u) {
+            scores[ulong(b) * ulong(p.score_stride) + ulong(j)] = -INFINITY;
+        }
+        return;
+    }
+
+    uint slot = (p.ring_capacity > 0u) ? (j % p.ring_capacity) : j;
+    float4 k4 = float4(reinterpret_cast<device const half4*>(k_cache + ulong(slot) * 128ul)[lane]);
+    device const float4* q4 = reinterpret_cast<device const float4*>(
+        q_all + ulong(tok) * ulong(p.num_heads * 128u));
+    device const float* wt = w_all + ulong(tok) * ulong(p.num_heads);
+    float d_scale = rsqrt(float(p.head_dim));
+    float h_scale = rsqrt(float(p.num_heads));
+
+    float total = 0.0f;
+    for (uint h = 0u; h < p.num_heads; ++h) {
+        float4 qh = q4[ulong(h) * 32ul + ulong(lane)];
+        float d = simd_sum(dot(qh, k4)) * d_scale;
+        total = fma(max(d, 0.0f), wt[h] * h_scale, total);
+    }
+    if (lane == 0u) {
+        scores[ulong(b) * ulong(p.score_stride) + ulong(j)] = total;
+    }
+}
+
+// Exact 4-pass 256-bin histogram radix top-k selector (`topk <= 2048`) per micro-batch row.
+// Uses `-ffast-math`-safe `dsa_f2key` ordering; emits `min(seq_len, topk)` valid token IDs.
+kernel void dsa_tok_select_topk_i32(
+    device const float* scores [[buffer(0)]],
+    device int* indices [[buffer(1)]],
+    device uint* key_counts [[buffer(2)]],
+    constant DsaTokSelectParams& p [[buffer(3)]],
+    uint b [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    if (b >= p.batch_rows) {
+        return;
+    }
+    uint tok = p.token_offset + b;
+    uint seq_len = p.p0 + tok + 1u;
+    device int* dst = indices + ulong(tok) * ulong(p.topk);
+
+    if (seq_len <= p.topk) {
+        if (tid == 0u) {
+            key_counts[tok] = seq_len;
+        }
+        for (uint j = tid; j < seq_len; j += 256u) {
+            dst[j] = int(j);
+        }
+        for (uint j = seq_len + tid; j < p.topk; j += 256u) {
+            dst[j] = -1;
+        }
+        return;
+    }
+
+    device const float* sc = scores + ulong(b) * ulong(p.score_stride);
+    threadgroup atomic_uint hist[256];
+    threadgroup uint chosen_prefix[1];
+    threadgroup uint remaining[1];
+    threadgroup int red_a[8];
+    threadgroup int red_b[8];
+
+    if (tid == 0u) {
+        chosen_prefix[0] = 0u;
+        remaining[0] = p.topk;
+        key_counts[tok] = p.topk;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 4 full radix passes (bits 24..31, 16..23, 8..15, 0..7) determine the exact 32-bit key
+    // and exact remaining count `n_eq_need` of threshold-tied entries needed.
+    for (uint pass = 0u; pass < 4u; ++pass) {
+        atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint shift = 24u - pass * 8u;
+        uint pfx = chosen_prefix[0];
+        for (uint j = tid; j < seq_len; j += 256u) {
+            uint k = dsa_f2key(sc[j]);
+            if (pass == 0u || (k >> (shift + 8u)) == pfx) {
+                uint bin = (k >> shift) & 255u;
+                atomic_fetch_add_explicit(&hist[bin], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            uint rem = remaining[0];
+            uint chosen_bin = 0u;
+            for (int i = 255; i >= 0; --i) {
+                uint c = atomic_load_explicit(&hist[i], memory_order_relaxed);
+                if (c >= rem) {
+                    chosen_bin = uint(i);
+                    break;
+                }
+                rem -= c;
+            }
+            chosen_prefix[0] = (pfx << 8u) | chosen_bin;
+            remaining[0] = rem;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint thresh = chosen_prefix[0];
+    const int n_eq_need = int(remaining[0]);
+
+    // Two-stage deterministic parallel prefix scan over contiguous `[j0, j1)` slices
+    // guarantees strictly increasing, bit-deterministic token indices even under mass ties.
+    const int n_seq = int(seq_len);
+    const int per = (n_seq + 255) / 256;
+    const int j0 = int(tid) * per;
+    const int j1 = min(n_seq, j0 + per);
+
+    int cnt_eq = 0;
+    for (int j = j0; j < j1; ++j) {
+        const uint k = dsa_f2key(sc[j]);
+        cnt_eq += (k == thresh) ? 1 : 0;
+    }
+    const int ex_eq = simd_prefix_exclusive_sum(cnt_eq);
+    if (lane == 31u) {
+        red_a[sg] = ex_eq + cnt_eq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int base_eq = 0;
+    for (uint w = 0u; w < sg; ++w) {
+        base_eq += red_a[w];
+    }
+    const int eq_rank_0 = base_eq + ex_eq;
+
+    int eq_rank = eq_rank_0;
+    int cnt_sel = 0;
+    for (int j = j0; j < j1; ++j) {
+        const uint k = dsa_f2key(sc[j]);
+        if (k > thresh) {
+            ++cnt_sel;
+        } else if (k == thresh) {
+            if (eq_rank < n_eq_need) {
+                ++cnt_sel;
+            }
+            ++eq_rank;
+        }
+    }
+
+    const int ex_sel = simd_prefix_exclusive_sum(cnt_sel);
+    if (lane == 31u) {
+        red_b[sg] = ex_sel + cnt_sel;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int base_sel = 0;
+    for (uint w = 0u; w < sg; ++w) {
+        base_sel += red_b[w];
+    }
+    int out_idx = base_sel + ex_sel;
+    eq_rank = eq_rank_0;
+    for (int j = j0; j < j1; ++j) {
+        const uint k = dsa_f2key(sc[j]);
+        bool take = false;
+        if (k > thresh) {
+            take = true;
+        } else if (k == thresh) {
+            if (eq_rank < n_eq_need) {
+                take = true;
+            }
+            ++eq_rank;
+        }
+        if (take && uint(out_idx) < p.topk) {
+            dst[out_idx] = j;
+            ++out_idx;
+        }
+    }
+}

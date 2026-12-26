@@ -243,7 +243,7 @@ pub const fn affine_g64_weight_bytes(
 
 const fn format_bits(format: WeightFormat) -> usize {
     match format {
-        WeightFormat::Q4G64 | WeightFormat::Fwht32Q4G64 => 4,
+        WeightFormat::Q4G64 | WeightFormat::Fwht32Q4G64 | WeightFormat::Mxfp4 => 4,
         WeightFormat::Q5G64 => 5,
         WeightFormat::Q6G64 => 6,
         WeightFormat::Q8G64 => 8,

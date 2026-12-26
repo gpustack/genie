@@ -1607,6 +1607,8 @@ pub fn encode_draft_attention(
     encoder.set_u32(9, causal_flag);
     let (groups_y, threads) = if shape.head_dim == 128 && repeat >= 4 && repeat.is_multiple_of(4) {
         (shape.query_heads / 4, 256)
+    } else if shape.head_dim == 128 && repeat == 3 {
+        (shape.kv_heads, 256)
     } else {
         (shape.query_heads, 32)
     };
@@ -1773,6 +1775,24 @@ pub fn encode_draft_attention_bf16(
                 256,
             )?;
         }
+    } else if shape.head_dim == 128 && repeat == 3 {
+        if shape.context_rows >= 512 && shape.rows >= 4 {
+            encoder.set_u32(9, 3u32 | causal_flag);
+            encoder.dispatch_threadgroups(
+                DRAFT_ATTENTION_KERNEL,
+                shape.rows,
+                shape.kv_heads,
+                256,
+            )?;
+        } else {
+            encoder.set_u32(9, 1u32 | causal_flag);
+            encoder.dispatch_threadgroups(
+                DRAFT_ATTENTION_KERNEL,
+                ceil_div(shape.rows, 2),
+                shape.kv_heads,
+                256,
+            )?;
+        }
     } else {
         encoder.set_u32(9, 2u32 | causal_flag);
         encoder.dispatch_threadgroups(DRAFT_ATTENTION_KERNEL, shape.rows, shape.query_heads, 32)?;
@@ -1880,6 +1900,24 @@ pub fn encode_draft_attention_bf16_indirect(
                 DRAFT_ATTENTION_KERNEL,
                 ceil_div(shape.rows, 2),
                 shape.query_heads / 4,
+                256,
+            )?;
+        }
+    } else if shape.head_dim == 128 && repeat == 3 {
+        if shape.context_rows >= 512 && shape.rows >= 4 {
+            encoder.set_u32(9, 3u32 | causal_flag);
+            encoder.dispatch_threadgroups(
+                DRAFT_ATTENTION_KERNEL,
+                shape.rows,
+                shape.kv_heads,
+                256,
+            )?;
+        } else {
+            encoder.set_u32(9, 1u32 | causal_flag);
+            encoder.dispatch_threadgroups(
+                DRAFT_ATTENTION_KERNEL,
+                ceil_div(shape.rows, 2),
+                shape.kv_heads,
                 256,
             )?;
         }
@@ -3658,6 +3696,172 @@ mod tests {
             );
             assert!(cap_conf[0] > 0.50 && cap_conf[1] < 0.50);
         }
+
+        #[test]
+        fn select_candidates_top32_fast_path_matches_cpu_reference() {
+            let device = Device::open(TEST_KERNELS).expect("Metal device");
+            // Large unaligned vocab (131_075) + 262_144 vocab across keep = 8, 16, 24, 32,
+            // exercising exact ties, -inf, NaN, and adversarial same-lane refill (>8 winners).
+            for &(vocab, positions, top_k) in &[
+                (262_144usize, 2usize, 32usize),
+                (131_075usize, 3usize, 24usize),
+                (131_075usize, 2usize, 16usize),
+                (65_539usize, 2usize, 8usize),
+            ] {
+                let geom = SelectGeometry::new(positions, top_k, 256, vocab).unwrap();
+                let mut logits: Vec<f32> = (0..positions * vocab)
+                    .map(|i| {
+                        let v =
+                            ((i.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)) >> 16) as u16;
+                        (f32::from(v) / 65535.0) * 20.0 - 15.0
+                    })
+                    .collect();
+
+                // Position 0: exact ties + NaN + -inf.
+                if vocab > 10_000 {
+                    logits[9001] = 42.0;
+                    logits[123] = 42.0;
+                    logits[5000] = 42.0;
+                    logits[77] = f32::NAN;
+                    logits[88] = f32::NEG_INFINITY;
+                }
+                // Position 1: adversarial >8 winners in lane 3 (`idx % 512 == 3` or `float4` lane 0).
+                if positions > 1 && vocab > 12 * SELECT_CANDIDATE_LANES * 4 {
+                    for k in 0..11usize {
+                        let idx = k * SELECT_CANDIDATE_LANES * 4;
+                        logits[vocab + idx] = 200.0 - (k as f32) * 0.25;
+                    }
+                }
+                // Position 2: mostly -inf with 3 finite entries and 1 NaN.
+                if positions > 2 {
+                    for v in 0..vocab {
+                        logits[2 * vocab + v] = f32::NEG_INFINITY;
+                    }
+                    logits[2 * vocab + 11] = f32::NAN;
+                    logits[2 * vocab + 4_444] = -2.5;
+                    logits[2 * vocab + 1_111] = -2.5;
+                    logits[2 * vocab + 2_222] = -9.0;
+                }
+
+                let logits_buf = device.buffer_from_bytes(&f32_bytes(&logits)).unwrap();
+                let ids_buf = device.buffer(geom.ids_bytes()).unwrap();
+                let unary_buf = device.buffer(geom.unary_bytes()).unwrap();
+
+                let enc = device.encode().unwrap();
+                encode_select_candidates(&enc, geom, &logits_buf, &ids_buf, &unary_buf).unwrap();
+                enc.finish().unwrap();
+
+                let got_ids = ids_buf.read_u32().unwrap();
+                let got_unary = unary_buf.read_f32().unwrap();
+
+                for p in 0..positions {
+                    let mut pairs: Vec<(usize, f32)> = logits[p * vocab..(p + 1) * vocab]
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .filter(|(_, v)| !v.is_nan())
+                        .collect();
+                    pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+                    for k in 0..top_k {
+                        let (want_id, want_score) = pairs
+                            .get(k)
+                            .map(|&(id, val)| (id as u32, val))
+                            .unwrap_or((vocab as u32, f32::NEG_INFINITY));
+                        assert_eq!(
+                            got_ids[p * top_k + k],
+                            want_id,
+                            "vocab={vocab} top_k={top_k} pos={p} rank={k} id mismatch"
+                        );
+                        assert_eq!(
+                            got_unary[p * top_k + k].to_bits(),
+                            want_score.to_bits(),
+                            "vocab={vocab} top_k={top_k} pos={p} rank={k} score mismatch"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn select_edges_rank256_fast_path_matches_cpu_reference() {
+            const TOL_REL: f32 = 1.0e-5;
+            let device = Device::open(TEST_KERNELS).expect("Metal device");
+            let rank = 256usize;
+            let vocab = 1_024usize;
+            let positions = 4usize;
+            let block = positions + 1;
+
+            let pred_cb: Vec<u16> = (0..vocab * rank)
+                .map(|i| f32_to_bf16_rne_host((((i * 17 + 5) % 97) as f32 - 48.0) * 0.02))
+                .collect();
+            let succ_cb: Vec<u16> = (0..vocab * rank)
+                .map(|i| f32_to_bf16_rne_host((((i * 29 + 11) % 89) as f32 - 44.0) * 0.02))
+                .collect();
+            let pred_buf = device.buffer_from_bytes(&u16_bytes(&pred_cb)).unwrap();
+            let succ_buf = device.buffer_from_bytes(&u16_bytes(&succ_cb)).unwrap();
+
+            for &candidates in &[8usize, 16, 24, 32, 64] {
+                let geom = SelectGeometry::new(positions, candidates, rank, vocab).unwrap();
+                let ids: Vec<u32> = (0..positions * candidates)
+                    .map(|i| ((i * 37 + 13) % vocab) as u32)
+                    .collect();
+                let anchor_tokens: Vec<u32> =
+                    (0..block).map(|i| ((i * 53 + 7) % vocab) as u32).collect();
+                let unary = vec![0.0f32; positions * candidates];
+                let hidden: Vec<f32> = (0..block * rank)
+                    .map(|i| (((i * 13 + 3) % 79) as f32 - 39.0) * 0.03)
+                    .collect();
+
+                let ids_buf = device.buffer_from_bytes(&u32_bytes(&ids)).unwrap();
+                let anchor_buf = device
+                    .buffer_from_bytes(&u32_bytes(&anchor_tokens))
+                    .unwrap();
+                let unary_buf = device.buffer_from_bytes(&f32_bytes(&unary)).unwrap();
+                let pairs_buf = device.buffer(geom.pairs_bytes()).unwrap();
+                let hidden_buf = device.buffer_from_bytes(&f32_bytes(&hidden)).unwrap();
+
+                let enc = device.encode().unwrap();
+                encode_select_edges(
+                    &enc,
+                    geom,
+                    &ids_buf,
+                    &anchor_buf,
+                    &unary_buf,
+                    &pairs_buf,
+                    &hidden_buf,
+                    &pred_buf,
+                    &succ_buf,
+                )
+                .unwrap();
+                enc.finish().unwrap();
+
+                let got_pairs = pairs_buf.read_f32().unwrap();
+                for p in 0..positions {
+                    let h_row = &hidden[(p + 1) * rank..(p + 2) * rank];
+                    let table =
+                        &got_pairs[p * candidates * candidates..(p + 1) * candidates * candidates];
+                    for pred_i in 0..candidates {
+                        let pred_tok = if p == 0 {
+                            anchor_tokens[0] as usize
+                        } else {
+                            ids[(p - 1) * candidates + pred_i] as usize
+                        };
+                        for cand_j in 0..candidates {
+                            let cand_tok = ids[p * candidates + cand_j] as usize;
+                            let want =
+                                select_edge(&pred_cb, &succ_cb, rank, pred_tok, cand_tok, h_row);
+                            let got = table[pred_i * candidates + cand_j];
+                            let tol = TOL_REL * want.abs().max(1.0);
+                            assert!(
+                                (got - want).abs() <= tol,
+                                "select_edges cands={candidates} p={p} pred={pred_i} cand={cand_j}: got {got}, want {want}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -3982,6 +4186,22 @@ pub fn encode_select_candidates_batch(
     Ok(())
 }
 
+/// Predecessor-tile grid count (`groups_y`) for `dflash_select_edges`:
+/// eligible shapes (`candidates` in `8..=64` divisible by `8`, `rank == 256`,
+/// `SELECT_EDGE_LANES >= 256`) split predecessors into `candidates / 8` tiles.
+fn select_edges_pred_tiles(geometry: SelectGeometry) -> usize {
+    if geometry.candidates >= 8
+        && geometry.candidates <= SELECT_MAX_CANDIDATES
+        && geometry.candidates.is_multiple_of(8)
+        && geometry.rank == 256
+        && SELECT_EDGE_LANES >= 256
+    {
+        geometry.candidates / 8
+    } else {
+        1
+    }
+}
+
 /// Bind and dispatch the pair table for every position.
 ///
 /// `anchor_tokens` is the block's own token rows; the shader reads `anchor_tokens[0]`
@@ -4037,7 +4257,7 @@ pub fn encode_select_edges(
     encoder.dispatch_threadgroups(
         SELECT_EDGES_KERNEL,
         geometry.positions,
-        1,
+        select_edges_pred_tiles(geometry),
         SELECT_EDGE_LANES,
     )?;
     Ok(())
@@ -4128,9 +4348,10 @@ pub fn encode_select_edges_batch(
             hidden_stride_elems as u32,
         ],
     );
-    encoder.dispatch_threadgroups(
+    encoder.dispatch_threadgroups_3d(
         SELECT_EDGES_KERNEL,
         geometry.positions,
+        select_edges_pred_tiles(geometry),
         batch_lanes,
         SELECT_EDGE_LANES,
     )?;
@@ -4477,11 +4698,11 @@ pub fn encode_capture_gather_indirect(
     Ok(())
 }
 
-/// Indirectly normalize, RoPE-rotate, and write accepted context KV rows
-/// (`d < meta[lane].kept_count`) directly into `1..=8` lanes' BF16 KV rings at
-/// `(snap_pos + d) % window`. Rows `d >= kept_count` are exact no-ops.
+/// Indirectly normalize, optionally RoPE-rotate (`apply_rope == false` for NoPE layers),
+/// and write accepted context KV rows (`d < meta[lane].kept_count`) directly into `1..=8`
+/// lanes' BF16 KV rings at `(snap_pos + d) % window`. Rows `d >= kept_count` are exact no-ops.
 #[allow(clippy::too_many_arguments)]
-pub fn encode_draft_context_kv_ring_ahead(
+pub fn encode_draft_context_kv_ring_ahead_with_rope(
     encoder: &Encoder<'_>,
     num_lanes: usize,
     max_commit_rows: usize,
@@ -4498,6 +4719,7 @@ pub fn encode_draft_context_kv_ring_ahead(
     meta: &Buffer,
     ring_keys: &[&Buffer],
     ring_values: &[&Buffer],
+    apply_rope: bool,
 ) -> Result<(), DflashError> {
     if num_lanes == 0 || num_lanes > DRAFT_AHEAD_MAX_LANES {
         return Err(DflashError::Gpu(GpuError::Encode(format!(
@@ -4514,21 +4736,23 @@ pub fn encode_draft_context_kv_ring_ahead(
             field: "context_kv_ring_ahead geometry",
         });
     }
-    let pairs = head_dim / 2;
+    let pairs = if apply_rope { head_dim / 2 } else { 0 };
     let total_rows = num_lanes * max_commit_rows;
     let ring_bytes = sliding_window * kheads * head_dim * 2;
     require_fits("context_kv_ring_ahead qkv", total_rows * qkv_width * 4, qkv)?;
     require_fits("context_kv_ring_ahead key_norm", head_dim * 2, key_norm)?;
-    require_fits(
-        "context_kv_ring_ahead rope_cosine",
-        total_rows * pairs * 4,
-        rope_cosine,
-    )?;
-    require_fits(
-        "context_kv_ring_ahead rope_sine",
-        total_rows * pairs * 4,
-        rope_sine,
-    )?;
+    if apply_rope {
+        require_fits(
+            "context_kv_ring_ahead rope_cosine",
+            total_rows * pairs * 4,
+            rope_cosine,
+        )?;
+        require_fits(
+            "context_kv_ring_ahead rope_sine",
+            total_rows * pairs * 4,
+            rope_sine,
+        )?;
+    }
     require_fits(
         "context_kv_ring_ahead meta",
         num_lanes * DRAFT_AHEAD_LANE_META_BYTES,
@@ -4564,7 +4788,7 @@ pub fn encode_draft_context_kv_ring_ahead(
     }
 
     let threads = if head_dim == 128
-        && pairs == 64
+        && (pairs == 64 || pairs == 0)
         && key_offset.is_multiple_of(4)
         && value_offset.is_multiple_of(4)
         && qkv_width.is_multiple_of(4)
@@ -4584,6 +4808,49 @@ pub fn encode_draft_context_kv_ring_ahead(
     Ok(())
 }
 
+/// Indirectly normalize, RoPE-rotate, and write accepted context KV rows
+/// (`d < meta[lane].kept_count`) directly into `1..=8` lanes' BF16 KV rings at
+/// `(snap_pos + d) % window`. Rows `d >= kept_count` are exact no-ops.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_draft_context_kv_ring_ahead(
+    encoder: &Encoder<'_>,
+    num_lanes: usize,
+    max_commit_rows: usize,
+    kheads: usize,
+    head_dim: usize,
+    key_offset: usize,
+    value_offset: usize,
+    qkv_width: usize,
+    sliding_window: usize,
+    key_norm: &Buffer,
+    rope_cosine: &Buffer,
+    rope_sine: &Buffer,
+    qkv: &Buffer,
+    meta: &Buffer,
+    ring_keys: &[&Buffer],
+    ring_values: &[&Buffer],
+) -> Result<(), DflashError> {
+    encode_draft_context_kv_ring_ahead_with_rope(
+        encoder,
+        num_lanes,
+        max_commit_rows,
+        kheads,
+        head_dim,
+        key_offset,
+        value_offset,
+        qkv_width,
+        sliding_window,
+        key_norm,
+        rope_cosine,
+        rope_sine,
+        qkv,
+        meta,
+        ring_keys,
+        ring_values,
+        true,
+    )
+}
+
 /// The context commit's key and value preparation.
 pub const CONTEXT_KV_KERNEL: &str = "dflash_draft_context_kv";
 
@@ -4601,6 +4868,66 @@ pub const CONTEXT_KV_RING_BF16_PAIR_KERNEL: &str = "dflash_draft_context_kv_ring
 pub const DRAFT_CONTEXT_THREADS: usize = 128;
 
 const _: () = assert!(DRAFT_CONTEXT_THREADS.is_multiple_of(32) && DRAFT_CONTEXT_THREADS > 0);
+
+/// Bind and dispatch one context commit's key and value rows, with optional per-layer
+/// RoPE bypass (`apply_rope == false` for NoPE layers).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_draft_context_kv_with_rope(
+    encoder: &Encoder<'_>,
+    shape: DraftAttentionShape,
+    key_norm: &Buffer,
+    rope_cosine: &Buffer,
+    rope_sine: &Buffer,
+    qkv: &Buffer,
+    keys: &Buffer,
+    values: &Buffer,
+    key_offset: usize,
+    value_offset: usize,
+    qkv_width: usize,
+    apply_rope: bool,
+) -> Result<(), DflashError> {
+    require_fits("context qkv", shape.qkv_bytes(qkv_width), qkv)?;
+    require_fits("context keys", shape.activation_bytes(shape.kv_heads), keys)?;
+    require_fits(
+        "context values",
+        shape.activation_bytes(shape.kv_heads),
+        values,
+    )?;
+    require_fits("context key norm", shape.head_dim * 2, key_norm)?;
+    if apply_rope {
+        require_fits("context rope cosine", shape.rope_bytes(), rope_cosine)?;
+        require_fits("context rope sine", shape.rope_bytes(), rope_sine)?;
+    }
+
+    let pairs = if apply_rope { shape.rope_pairs() } else { 0 };
+    encoder.bind(0, qkv);
+    encoder.bind(1, key_norm);
+    encoder.bind(2, rope_cosine);
+    encoder.bind(3, rope_sine);
+    encoder.bind(4, keys);
+    encoder.bind(5, values);
+    encoder.set_u32x4(
+        6,
+        [
+            shape.rows as u32,
+            shape.kv_heads as u32,
+            shape.head_dim as u32,
+            pairs as u32,
+        ],
+    );
+    encoder.set_u32x3(
+        7,
+        [key_offset as u32, value_offset as u32, qkv_width as u32],
+    );
+    encoder.set_u32x2(8, [0, 0]);
+    encoder.dispatch_threadgroups(
+        CONTEXT_KV_KERNEL,
+        shape.rows,
+        shape.kv_heads,
+        DRAFT_CONTEXT_THREADS,
+    )?;
+    Ok(())
+}
 
 /// Bind and dispatch one context commit's key and value rows.
 ///
@@ -4622,43 +4949,75 @@ pub fn encode_draft_context_kv(
     value_offset: usize,
     qkv_width: usize,
 ) -> Result<(), DflashError> {
-    require_fits("context qkv", shape.qkv_bytes(qkv_width), qkv)?;
-    require_fits("context keys", shape.activation_bytes(shape.kv_heads), keys)?;
-    require_fits(
-        "context values",
-        shape.activation_bytes(shape.kv_heads),
+    encode_draft_context_kv_with_rope(
+        encoder,
+        shape,
+        key_norm,
+        rope_cosine,
+        rope_sine,
+        qkv,
+        keys,
         values,
-    )?;
-    require_fits("context key norm", shape.head_dim * 2, key_norm)?;
-    require_fits("context rope cosine", shape.rope_bytes(), rope_cosine)?;
-    require_fits("context rope sine", shape.rope_bytes(), rope_sine)?;
+        key_offset,
+        value_offset,
+        qkv_width,
+        true,
+    )
+}
 
+/// Bind and dispatch fused context-commit key RMSNorm + optional `rotate_half` RoPE
+/// (`apply_rope == false` skips RoPE for NoPE layers) + value copy + direct modulo-window
+/// bfloat16 ring write in one zero-barrier simdgroup launch.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_draft_context_kv_ring_bf16_with_rope(
+    encoder: &Encoder<'_>,
+    shape: DraftAttentionShape,
+    key_norm: &Buffer,
+    rope_cosine: &Buffer,
+    rope_sine: &Buffer,
+    qkv: &Buffer,
+    ring_keys: &Buffer,
+    ring_values: &Buffer,
+    key_offset: usize,
+    value_offset: usize,
+    qkv_width: usize,
+    ring_position: u64,
+    apply_rope: bool,
+) -> Result<(), DflashError> {
+    require_multiple("context key_offset", key_offset, 4)?;
+    require_multiple("context value_offset", value_offset, 4)?;
+    require_multiple("context qkv_width", qkv_width, 4)?;
+    require_fits("context qkv", shape.qkv_bytes(qkv_width), qkv)?;
+    require_fits("context ring keys", shape.ring_bf16_bytes(), ring_keys)?;
+    require_fits("context ring values", shape.ring_bf16_bytes(), ring_values)?;
+    require_fits("context key norm", shape.head_dim * 2, key_norm)?;
+    if apply_rope {
+        require_fits("context rope cosine", shape.rope_bytes(), rope_cosine)?;
+        require_fits("context rope sine", shape.rope_bytes(), rope_sine)?;
+    }
+
+    let pairs = if apply_rope { shape.rope_pairs() } else { 0 };
     encoder.bind(0, qkv);
     encoder.bind(1, key_norm);
     encoder.bind(2, rope_cosine);
     encoder.bind(3, rope_sine);
-    encoder.bind(4, keys);
-    encoder.bind(5, values);
+    encoder.bind(4, ring_keys);
+    encoder.bind(5, ring_values);
     encoder.set_u32x4(
         6,
         [
             shape.rows as u32,
             shape.kv_heads as u32,
             shape.head_dim as u32,
-            shape.rope_pairs() as u32,
+            pairs as u32,
         ],
     );
     encoder.set_u32x3(
         7,
         [key_offset as u32, value_offset as u32, qkv_width as u32],
     );
-    encoder.set_u32x2(8, [0, 0]);
-    encoder.dispatch_threadgroups(
-        CONTEXT_KV_KERNEL,
-        shape.rows,
-        shape.kv_heads,
-        DRAFT_CONTEXT_THREADS,
-    )?;
+    encoder.set_u32x2(8, [shape.window as u32, ring_position as u32]);
+    encoder.dispatch_threadgroups(CONTEXT_KV_KERNEL, shape.rows, shape.kv_heads, 32)?;
     Ok(())
 }
 
@@ -4680,38 +5039,21 @@ pub fn encode_draft_context_kv_ring_bf16(
     qkv_width: usize,
     ring_position: u64,
 ) -> Result<(), DflashError> {
-    require_multiple("context key_offset", key_offset, 4)?;
-    require_multiple("context value_offset", value_offset, 4)?;
-    require_multiple("context qkv_width", qkv_width, 4)?;
-    require_fits("context qkv", shape.qkv_bytes(qkv_width), qkv)?;
-    require_fits("context ring keys", shape.ring_bf16_bytes(), ring_keys)?;
-    require_fits("context ring values", shape.ring_bf16_bytes(), ring_values)?;
-    require_fits("context key norm", shape.head_dim * 2, key_norm)?;
-    require_fits("context rope cosine", shape.rope_bytes(), rope_cosine)?;
-    require_fits("context rope sine", shape.rope_bytes(), rope_sine)?;
-
-    encoder.bind(0, qkv);
-    encoder.bind(1, key_norm);
-    encoder.bind(2, rope_cosine);
-    encoder.bind(3, rope_sine);
-    encoder.bind(4, ring_keys);
-    encoder.bind(5, ring_values);
-    encoder.set_u32x4(
-        6,
-        [
-            shape.rows as u32,
-            shape.kv_heads as u32,
-            shape.head_dim as u32,
-            shape.rope_pairs() as u32,
-        ],
-    );
-    encoder.set_u32x3(
-        7,
-        [key_offset as u32, value_offset as u32, qkv_width as u32],
-    );
-    encoder.set_u32x2(8, [shape.window as u32, ring_position as u32]);
-    encoder.dispatch_threadgroups(CONTEXT_KV_KERNEL, shape.rows, shape.kv_heads, 32)?;
-    Ok(())
+    encode_draft_context_kv_ring_bf16_with_rope(
+        encoder,
+        shape,
+        key_norm,
+        rope_cosine,
+        rope_sine,
+        qkv,
+        ring_keys,
+        ring_values,
+        key_offset,
+        value_offset,
+        qkv_width,
+        ring_position,
+        true,
+    )
 }
 
 /// Bind and dispatch fused 2-lane context-commit key RMSNorm + `rotate_half` RoPE +

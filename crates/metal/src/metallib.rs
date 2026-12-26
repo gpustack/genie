@@ -634,8 +634,16 @@ pub const DFLASH_COMMIT_KERNEL_FUNCTIONS: &[&str] = &[
     "dflash_draft_context_kv_ring_ahead",
 ];
 
-/// The embedding gather MSL function committed in `nn_core.metal`.
-pub const CORE_EMBED_KERNEL_FUNCTIONS: &[&str] = &["embed"];
+/// The embedding gather MSL functions committed in `nn_core.metal`.
+pub const CORE_EMBED_KERNEL_FUNCTIONS: &[&str] = &[
+    "embed",
+    "embed_gather_copy_hidden_q8_r1_f32",
+    "embed_gather_copy_hidden_q6_r1_f32",
+    "embed_gather_copy_hidden_q5_r1_f32",
+    "embed_gather_copy_hidden_q4_r1_f32",
+    "embed_gather_copy_hidden_bf16_r1_f32",
+    "embed_gather_copy_hidden_f32_r1_f32",
+];
 
 /// The file stem whose sidecar declares the one-row kernel's family set.
 ///
@@ -755,6 +763,20 @@ pub const Q6_Q8_KERNEL_FUNCTIONS: &[&str] = &[
     "q8_matmul_skinny_splitk_reduce",
     "q8_matmul_skinny_f16_fused2_r1_n1_s4",
     "q8_matmul_skinny_f16_fused3_r1_n1_s4",
+    "q6_matmul_skinny_f16_r1_n1_s4",
+    "q6_matmul_skinny_f16_r1_n2_s4",
+    "q6_matmul_skinny_f16_r1_n2_s8",
+    "q6_matmul_skinny_f16_r1_n2_ks4",
+    "q68_skinny_reduce_f32",
+    "quantize_q8_g64_to_q2_g64",
+    "q2_matmul_tile_winners_g64_r1",
+    "q2_matmul_tile_winners_g64_r2",
+    "q2_matmul_tile_winners_g64_r8",
+    "q8_matmul_indexed_argmax_g64_r1",
+    "q8_indexed_argmax_final_f32",
+    "q8_matmul_indexed_argmax_g64_r8",
+    "q8_indexed_argmax_final_r8",
+    "q8_matmul_indexed_scores_g64_r8",
 ];
 
 /// The file stem whose sidecar declares the looped-block, ShortConv, RelPos attention, and SITU kernels.
@@ -847,6 +869,7 @@ pub const MOE_GROUPED_KERNEL_FUNCTIONS: &[&str] = &[
     "moe_plan_indirect_gemv",
     "moe_route_topk_plan_indirect_gemv_f32",
     "moe_route_topk_plan_indirect_gemv_r1_f32",
+    "moe_route_remap_plan_e512_f32",
     "moe_hist_experts",
     "moe_scan_and_emit_buckets",
     "moe_scan_and_emit_buckets_4b",
@@ -1136,6 +1159,21 @@ pub const GATED_HC_KERNEL_STEM: &str = "nn_gated_hc";
 /// The file stem whose sidecar declares the Apple10+ Metal 4 `matmul2d`
 /// block-sparse causal GQA kernels (`nn_block_sparse_tensor.metal`).
 pub const BLOCK_SPARSE_TENSOR_KERNEL_STEM: &str = "nn_block_sparse_tensor";
+
+/// Re-exported `nn_paged_gqa_sparse_tensor` stem and kernel constants.
+pub use crate::nn::dsa::{
+    ATTN_PAGED_GQA_SPARSE_SPLIT_COMBINE_HD128_F32_KERNEL,
+    ATTN_PAGED_GQA_SPARSE_SPLIT_COMBINE_HD256_F32_KERNEL,
+    ATTN_PAGED_GQA_SPARSE_TENSOR_HD128_BF16_KERNEL, ATTN_PAGED_GQA_SPARSE_TENSOR_HD128_INT8_KERNEL,
+    ATTN_PAGED_GQA_SPARSE_TENSOR_HD256_BF16_KERNEL, ATTN_PAGED_GQA_SPARSE_TENSOR_HD256_INT8_KERNEL,
+    PAGED_GQA_SPARSE_TENSOR_KERNELS, PAGED_GQA_SPARSE_TENSOR_KERNEL_STEM,
+};
+
+/// Re-exported `nn_moe_q3` and `nn_moe_q3_tensor` stems and kernel manifests.
+pub use crate::nn::q3_moe::{
+    MOE_Q3_SINGLE_KERNELS, MOE_Q3_SINGLE_KERNEL_STEM, MOE_Q3_SINGLE_TENSOR_KERNELS,
+    MOE_Q3_SINGLE_TENSOR_KERNEL_STEM,
+};
 
 /// The file stem whose sidecar declares the portable single-threadgroup GPU
 /// speculative draft tree selector (`nn_draft_select_tree.metal`).
@@ -1852,6 +1890,30 @@ mod tests {
             ("SWA_ATTN_TENSOR_KERNELS", super::SWA_ATTN_TENSOR_KERNELS),
             ("GGML_DEQUANT_KERNELS", super::GGML_DEQUANT_KERNELS),
             ("GGML_LINEAR_KERNELS", super::GGML_LINEAR_KERNELS),
+            ("MXFP4_KERNELS", crate::nn::mxfp4::MXFP4_KERNELS),
+            (
+                "MXFP4_TENSOR_KERNELS",
+                crate::nn::mxfp4::MXFP4_TENSOR_KERNELS,
+            ),
+            ("MOE_Q3_SINGLE_KERNELS", super::MOE_Q3_SINGLE_KERNELS),
+            (
+                "MOE_Q3_SINGLE_TENSOR_KERNELS",
+                super::MOE_Q3_SINGLE_TENSOR_KERNELS,
+            ),
+            ("GDP_KERNELS", crate::nn::gdp::GDP_KERNELS),
+            (
+                "WIDE_RESIDUAL_KERNELS",
+                crate::nn::wide_residual::WIDE_RESIDUAL_KERNELS,
+            ),
+            ("DSA_INDEXER_KERNELS", crate::nn::dsa::DSA_INDEXER_KERNELS),
+            (
+                "DSA_MQA_PAGED_KERNELS",
+                crate::nn::dsa::DSA_MQA_PAGED_KERNELS,
+            ),
+            (
+                "PAGED_GQA_SPARSE_TENSOR_KERNELS",
+                super::PAGED_GQA_SPARSE_TENSOR_KERNELS,
+            ),
         ];
 
         for &(table_name, kernels) in tables {
@@ -2419,6 +2481,11 @@ mod tests {
             super::GDN_KERNEL_STEM,
             super::MOE_GROUPED_KERNEL_STEM,
             super::SAMPLING_KERNEL_STEM,
+            crate::nn::mxfp4::MXFP4_KERNEL_STEM,
+            crate::nn::q3_moe::MOE_Q3_SINGLE_KERNEL_STEM,
+            crate::nn::gdp::GDP_KERNEL_STEM,
+            crate::nn::wide_residual::WIDE_RESIDUAL_KERNEL_STEM,
+            crate::nn::dsa::DSA_INDEXER_KERNEL_STEM,
         ] {
             for family in ["apple7", "apple8", "apple9", "apple10", "apple11", "mac2"] {
                 assert!(
@@ -2462,6 +2529,118 @@ mod tests {
                 !super::TENSOR_KERNEL_FUNCTIONS.contains(&kernel),
                 "Metal 3.1 GGML kernel {kernel:?} must not be listed in TENSOR_KERNEL_FUNCTIONS"
             );
+        }
+    }
+
+    #[test]
+    fn mxfp4_dual_tier_registry_and_non_tensor_device_safety() {
+        use crate::identity::GpuFamily::{Apple10, Apple7, Apple8, Apple9, Metal3, Metal4};
+        use crate::nn::{
+            is_tensor_kernel_name, Device, DSA_INDEXER_KERNELS, DSA_MQA_PAGED_KERNELS, GDP_KERNELS,
+            MXFP4_KERNELS, MXFP4_TENSOR_KERNELS, MXFP4_TENSOR_KERNEL_STEM, WIDE_RESIDUAL_KERNELS,
+        };
+        use crate::routing::{DeviceFacts, RoutingPlan};
+
+        // `nn_mxfp4_tensor` and `nn_paged_gqa_sparse_tensor` must be gated strictly to Apple10+ / Metal 4.
+        for stem in [
+            MXFP4_TENSOR_KERNEL_STEM,
+            super::MOE_Q3_SINGLE_TENSOR_KERNEL_STEM,
+            super::PAGED_GQA_SPARSE_TENSOR_KERNEL_STEM,
+        ] {
+            assert!(kernel_serves_family(stem, "apple10"));
+            assert!(kernel_serves_family(stem, "apple11"));
+            assert!(kernel_serves_family(stem, "metal4"));
+            assert!(!kernel_serves_family(stem, "apple7"));
+            assert!(!kernel_serves_family(stem, "apple8"));
+            assert!(!kernel_serves_family(stem, "apple9"));
+            assert!(!kernel_serves_family(stem, "mac2"));
+        }
+
+        // Every MXFP4 and paged GQA sparse tensor kernel must be recognized by
+        // `is_tensor_kernel_name`, so Apple8/Apple9 `Device::open` skips it cleanly
+        // instead of failing with `GpuError::MissingKernel` against `genie.metallib`.
+        for &k in MXFP4_TENSOR_KERNELS
+            .iter()
+            .chain(super::MOE_Q3_SINGLE_TENSOR_KERNELS.iter())
+            .chain(super::PAGED_GQA_SPARSE_TENSOR_KERNELS.iter())
+        {
+            assert!(
+                is_tensor_kernel_name(k),
+                "tensor kernel {k:?} must return true from is_tensor_kernel_name"
+            );
+        }
+        for &k in MXFP4_KERNELS
+            .iter()
+            .chain(super::MOE_Q3_SINGLE_KERNELS.iter())
+            .chain(GDP_KERNELS.iter())
+            .chain(WIDE_RESIDUAL_KERNELS.iter())
+            .chain(DSA_INDEXER_KERNELS.iter())
+            .chain(DSA_MQA_PAGED_KERNELS.iter())
+        {
+            assert!(
+                !is_tensor_kernel_name(k),
+                "universal kernel {k:?} must return false from is_tensor_kernel_name"
+            );
+        }
+
+        // Verify Apple7/Apple8/Apple9 routing plans never enable TENSOR_KERNEL_STEM,
+        // and therefore `Device::open` skips every `is_tensor_kernel_name` entry.
+        for facts in [
+            DeviceFacts::stated(Apple7, Metal3),
+            DeviceFacts::stated(Apple8, Metal4),
+            DeviceFacts::stated(Apple9, Metal4),
+        ] {
+            let plan = RoutingPlan::resolve(facts).unwrap();
+            assert!(
+                !plan.runs(super::TENSOR_KERNEL_STEM),
+                "{facts:?} must not enable TENSOR_KERNEL_STEM"
+            );
+        }
+        let apple10_plan = RoutingPlan::resolve(DeviceFacts::stated(Apple10, Metal4)).unwrap();
+        assert!(apple10_plan.runs(super::TENSOR_KERNEL_STEM));
+
+        // On an actual GPU host, opening a Device with ALL universal + tensor kernels
+        // must succeed with zero `GpuError::MissingKernel` errors.
+        let mut all_new: Vec<&'static str> = Vec::new();
+        all_new.extend_from_slice(MXFP4_KERNELS);
+        all_new.extend_from_slice(MXFP4_TENSOR_KERNELS);
+        all_new.extend_from_slice(super::MOE_Q3_SINGLE_KERNELS);
+        all_new.extend_from_slice(super::MOE_Q3_SINGLE_TENSOR_KERNELS);
+        all_new.extend_from_slice(GDP_KERNELS);
+        all_new.extend_from_slice(WIDE_RESIDUAL_KERNELS);
+        all_new.extend_from_slice(DSA_INDEXER_KERNELS);
+        all_new.extend_from_slice(DSA_MQA_PAGED_KERNELS);
+        all_new.extend_from_slice(super::PAGED_GQA_SPARSE_TENSOR_KERNELS);
+        if let Ok(dev) = Device::open(&all_new) {
+            for &k in MXFP4_KERNELS
+                .iter()
+                .chain(super::MOE_Q3_SINGLE_KERNELS.iter())
+                .chain(GDP_KERNELS.iter())
+                .chain(WIDE_RESIDUAL_KERNELS.iter())
+                .chain(DSA_INDEXER_KERNELS.iter())
+                .chain(DSA_MQA_PAGED_KERNELS.iter())
+            {
+                assert!(
+                    dev.max_threads_per_threadgroup(k).is_some(),
+                    "universal kernel {k:?} missing compiled pipeline on open Device"
+                );
+            }
+            if dev.routing().runs(super::TENSOR_KERNEL_STEM) {
+                for &k in MXFP4_TENSOR_KERNELS
+                    .iter()
+                    .chain(super::MOE_Q3_SINGLE_TENSOR_KERNELS.iter())
+                    .chain(super::PAGED_GQA_SPARSE_TENSOR_KERNELS.iter())
+                {
+                    assert!(
+                        dev.max_threads_per_threadgroup(k).is_some(),
+                        "Apple10 tensor kernel {k:?} missing compiled pipeline on open Device"
+                    );
+                }
+                assert!(
+                    dev.supports_paged_gqa_sparse_tensor(),
+                    "Apple10 Device must report supports_paged_gqa_sparse_tensor() == true"
+                );
+            }
         }
     }
 }

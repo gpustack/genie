@@ -1000,3 +1000,255 @@ kernel void concat2_f32(device const float* a [[buffer(0)]],
     out[dst_base] = a[index];
     out[dst_base + width] = b[index];
 }
+
+struct ClampedSquaredReluParams {
+    uint len;
+    float clamp_scale;
+    uint pad0;
+    uint pad1;
+};
+
+// In-place FP32 Clamped Squared ReLU: `(clamp_scale * tanh(max(x, 0) / clamp_scale))^2`.
+// Matches `mxfp4_clamped_sq_relu` bit-for-bit across all regimes (zero for x <= 0,
+// 5th-order Taylor for r < 0.0625, exact saturation for r >= 15.0, NaN-preserving).
+kernel void clamped_squared_relu_f32(device float* data [[buffer(0)]],
+                                     constant ClampedSquaredReluParams& params [[buffer(1)]],
+                                     uint index [[thread_position_in_grid]]) {
+    if (index >= params.len) {
+        return;
+    }
+    const float x = data[index];
+    if (isnan(x)) {
+        return;
+    }
+    if (x <= 0.0f) {
+        data[index] = 0.0f;
+        return;
+    }
+    const float c = params.clamp_scale;
+    const float r = x / c;
+    float t;
+    if (r < 0.0625f) {
+        const float r2 = r * r;
+        t = fma(r * r2, fma(r2, 2.0f / 15.0f, -1.0f / 3.0f), r);
+    } else if (r >= 15.0f) {
+        t = 1.0f;
+    } else {
+        t = precise::tanh(r);
+    }
+    const float v = c * t;
+    data[index] = v * v;
+}
+
+// ---------------------------------------------------------------------------
+// Single-CB MTP GPU Bridge: Embed Gather + Copy Hidden State (`_r1_f32`)
+// ---------------------------------------------------------------------------
+
+struct EmbedGatherCopyHiddenParams {
+    uint vocab_size;
+    uint hidden_size;
+    uint groups_per_row;
+    uint src_tok_idx;
+    uint src_h_row;
+    uint dst_h_row;
+    uint draft_step_idx;
+    uint write_draft_tok;
+};
+
+inline float core_bf16_to_f32(ushort bits) {
+    return as_type<float>(uint(bits) << 16u);
+}
+
+inline uint core_resolve_and_record_tok(device const uint* sampled_tok_buf,
+                                        device uint* draft_tokens_out,
+                                        constant EmbedGatherCopyHiddenParams& p,
+                                        uint gid) {
+    uint tok = sampled_tok_buf[p.src_tok_idx];
+    if (tok >= p.vocab_size) {
+        tok = 0u;
+    }
+    if (p.write_draft_tok != 0u && gid == 0u) {
+        draft_tokens_out[p.draft_step_idx] = tok;
+    }
+    return tok;
+}
+
+inline void core_copy_hidden_row(device const float* h_src,
+                                 device float* h_dst,
+                                 constant EmbedGatherCopyHiddenParams& p,
+                                 uint gid) {
+    if (h_src == h_dst && p.src_h_row == p.dst_h_row) {
+        return;
+    }
+    ulong src_idx = ulong(p.src_h_row) * ulong(p.hidden_size) + ulong(gid);
+    ulong dst_idx = ulong(p.dst_h_row) * ulong(p.hidden_size) + ulong(gid);
+    h_dst[dst_idx] = h_src[src_idx];
+}
+
+kernel void embed_gather_copy_hidden_q8_r1_f32(device const uint* packed [[buffer(0)]],
+                                               device const ushort* scales [[buffer(1)]],
+                                               device const ushort* biases [[buffer(2)]],
+                                               device const uint* sampled_tok_buf [[buffer(3)]],
+                                               device float* emb_out [[buffer(4)]],
+                                               device const float* h_src [[buffer(5)]],
+                                               device float* h_dst [[buffer(6)]],
+                                               device uint* draft_tokens_out [[buffer(7)]],
+                                               constant EmbedGatherCopyHiddenParams& p [[buffer(8)]],
+                                               uint gid [[thread_position_in_grid]]) {
+    if (gid >= p.hidden_size) {
+        return;
+    }
+    uint tok = core_resolve_and_record_tok(sampled_tok_buf, draft_tokens_out, p, gid);
+    device const uchar* rbytes =
+        reinterpret_cast<device const uchar*>(packed) + ulong(tok) * ulong(p.hidden_size);
+    uint q = uint(rbytes[gid]);
+    ulong slot = ulong(tok) * ulong(p.groups_per_row) + ulong(gid / 64u);
+    float scale = core_bf16_to_f32(scales[slot]);
+    float bias = core_bf16_to_f32(biases[slot]);
+    emb_out[gid] = float(q) * scale + bias;
+    core_copy_hidden_row(h_src, h_dst, p, gid);
+}
+
+kernel void embed_gather_copy_hidden_q6_r1_f32(device const uint* packed [[buffer(0)]],
+                                               device const ushort* scales [[buffer(1)]],
+                                               device const ushort* biases [[buffer(2)]],
+                                               device const uint* sampled_tok_buf [[buffer(3)]],
+                                               device float* emb_out [[buffer(4)]],
+                                               device const float* h_src [[buffer(5)]],
+                                               device float* h_dst [[buffer(6)]],
+                                               device uint* draft_tokens_out [[buffer(7)]],
+                                               constant EmbedGatherCopyHiddenParams& p [[buffer(8)]],
+                                               uint gid [[thread_position_in_grid]]) {
+    if (gid >= p.hidden_size) {
+        return;
+    }
+    uint tok = core_resolve_and_record_tok(sampled_tok_buf, draft_tokens_out, p, gid);
+    ulong row_bytes = ulong(p.groups_per_row) * 48ul;
+    device const uchar* rbytes =
+        reinterpret_cast<device const uchar*>(packed) + ulong(tok) * row_bytes;
+    ulong tri = ulong(gid >> 2u) * 3ul;
+    uint b0 = uint(rbytes[tri + 0ul]);
+    uint b1 = uint(rbytes[tri + 1ul]);
+    uint b2 = uint(rbytes[tri + 2ul]);
+    uint sel = gid & 3u;
+    uint q = 0u;
+    if (sel == 0u) {
+        q = b0 & 0x3Fu;
+    } else if (sel == 1u) {
+        q = (b0 >> 6u) | ((b1 & 0x0Fu) << 2u);
+    } else if (sel == 2u) {
+        q = (b1 >> 4u) | ((b2 & 0x03u) << 4u);
+    } else {
+        q = b2 >> 2u;
+    }
+    ulong slot = ulong(tok) * ulong(p.groups_per_row) + ulong(gid / 64u);
+    float scale = core_bf16_to_f32(scales[slot]);
+    float bias = core_bf16_to_f32(biases[slot]);
+    emb_out[gid] = float(q) * scale + bias;
+    core_copy_hidden_row(h_src, h_dst, p, gid);
+}
+
+kernel void embed_gather_copy_hidden_q5_r1_f32(device const uint* packed [[buffer(0)]],
+                                               device const ushort* scales [[buffer(1)]],
+                                               device const ushort* biases [[buffer(2)]],
+                                               device const uint* sampled_tok_buf [[buffer(3)]],
+                                               device float* emb_out [[buffer(4)]],
+                                               device const float* h_src [[buffer(5)]],
+                                               device float* h_dst [[buffer(6)]],
+                                               device uint* draft_tokens_out [[buffer(7)]],
+                                               constant EmbedGatherCopyHiddenParams& p [[buffer(8)]],
+                                               uint gid [[thread_position_in_grid]]) {
+    if (gid >= p.hidden_size) {
+        return;
+    }
+    uint tok = core_resolve_and_record_tok(sampled_tok_buf, draft_tokens_out, p, gid);
+    ulong row_bytes = ulong(p.groups_per_row) * 40ul;
+    device const uchar* rbytes =
+        reinterpret_cast<device const uchar*>(packed) + ulong(tok) * row_bytes;
+    ulong blk = ulong(gid >> 3u) * 5ul;
+    uint b0 = uint(rbytes[blk + 0ul]);
+    uint b1 = uint(rbytes[blk + 1ul]);
+    uint b2 = uint(rbytes[blk + 2ul]);
+    uint b3 = uint(rbytes[blk + 3ul]);
+    uint b4 = uint(rbytes[blk + 4ul]);
+    uint sel = gid & 7u;
+    uint q = 0u;
+    if (sel == 0u) {
+        q = b0 & 0x1Fu;
+    } else if (sel == 1u) {
+        q = ((b0 >> 5u) & 0x07u) | ((b1 & 0x03u) << 3u);
+    } else if (sel == 2u) {
+        q = (b1 >> 2u) & 0x1Fu;
+    } else if (sel == 3u) {
+        q = ((b1 >> 7u) & 0x01u) | ((b2 & 0x0Fu) << 1u);
+    } else if (sel == 4u) {
+        q = ((b2 >> 4u) & 0x0Fu) | ((b3 & 0x01u) << 4u);
+    } else if (sel == 5u) {
+        q = (b3 >> 1u) & 0x1Fu;
+    } else if (sel == 6u) {
+        q = ((b3 >> 6u) & 0x03u) | ((b4 & 0x07u) << 2u);
+    } else {
+        q = (b4 >> 3u) & 0x1Fu;
+    }
+    ulong slot = ulong(tok) * ulong(p.groups_per_row) + ulong(gid / 64u);
+    float scale = core_bf16_to_f32(scales[slot]);
+    float bias = core_bf16_to_f32(biases[slot]);
+    emb_out[gid] = float(q) * scale + bias;
+    core_copy_hidden_row(h_src, h_dst, p, gid);
+}
+
+kernel void embed_gather_copy_hidden_q4_r1_f32(device const uint* packed [[buffer(0)]],
+                                               device const ushort* scales [[buffer(1)]],
+                                               device const ushort* biases [[buffer(2)]],
+                                               device const uint* sampled_tok_buf [[buffer(3)]],
+                                               device float* emb_out [[buffer(4)]],
+                                               device const float* h_src [[buffer(5)]],
+                                               device float* h_dst [[buffer(6)]],
+                                               device uint* draft_tokens_out [[buffer(7)]],
+                                               constant EmbedGatherCopyHiddenParams& p [[buffer(8)]],
+                                               uint gid [[thread_position_in_grid]]) {
+    if (gid >= p.hidden_size) {
+        return;
+    }
+    uint tok = core_resolve_and_record_tok(sampled_tok_buf, draft_tokens_out, p, gid);
+    ulong words_per_row = ulong(p.hidden_size >> 3u);
+    uint word = packed[ulong(tok) * words_per_row + ulong(gid >> 3u)];
+    uint nibble = (word >> ((gid & 7u) * 4u)) & 0xFu;
+    ulong slot = ulong(tok) * ulong(p.groups_per_row) + ulong(gid / 64u);
+    float scale = core_bf16_to_f32(scales[slot]);
+    float bias = core_bf16_to_f32(biases[slot]);
+    emb_out[gid] = float(nibble) * scale + bias;
+    core_copy_hidden_row(h_src, h_dst, p, gid);
+}
+
+kernel void embed_gather_copy_hidden_bf16_r1_f32(device const ushort* table [[buffer(0)]],
+                                                 device const uint* sampled_tok_buf [[buffer(1)]],
+                                                 device float* emb_out [[buffer(2)]],
+                                                 device const float* h_src [[buffer(3)]],
+                                                 device float* h_dst [[buffer(4)]],
+                                                 device uint* draft_tokens_out [[buffer(5)]],
+                                                 constant EmbedGatherCopyHiddenParams& p [[buffer(6)]],
+                                                 uint gid [[thread_position_in_grid]]) {
+    if (gid >= p.hidden_size) {
+        return;
+    }
+    uint tok = core_resolve_and_record_tok(sampled_tok_buf, draft_tokens_out, p, gid);
+    emb_out[gid] = core_bf16_to_f32(table[ulong(tok) * ulong(p.hidden_size) + ulong(gid)]);
+    core_copy_hidden_row(h_src, h_dst, p, gid);
+}
+
+kernel void embed_gather_copy_hidden_f32_r1_f32(device const float* table [[buffer(0)]],
+                                                device const uint* sampled_tok_buf [[buffer(1)]],
+                                                device float* emb_out [[buffer(2)]],
+                                                device const float* h_src [[buffer(3)]],
+                                                device float* h_dst [[buffer(4)]],
+                                                device uint* draft_tokens_out [[buffer(5)]],
+                                                constant EmbedGatherCopyHiddenParams& p [[buffer(6)]],
+                                                uint gid [[thread_position_in_grid]]) {
+    if (gid >= p.hidden_size) {
+        return;
+    }
+    uint tok = core_resolve_and_record_tok(sampled_tok_buf, draft_tokens_out, p, gid);
+    emb_out[gid] = table[ulong(tok) * ulong(p.hidden_size) + ulong(gid)];
+    core_copy_hidden_row(h_src, h_dst, p, gid);
+}

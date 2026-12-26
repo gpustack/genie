@@ -1,0 +1,10 @@
+# Supported GPU families for kernel nn_gdp.
+#
+# Universal Metal 3 rank-H Gated DeltaProduct (GDP) causal conv1d, decode/verify,
+# chunked WY prefill, and speculative tree-verify kernels (`genie.metallib`).
+apple7
+apple8
+apple9
+apple10
+apple11
+mac2

@@ -1,0 +1,10 @@
+# Supported GPU families for kernel nn_moe_q3.
+#
+# Universal Metal 3 affine Q3G64 (3-bit packed + BF16 per-64 scales & biases)
+# grouped 512-expert single-matrix MoE kernels (`genie.metallib`, Apple7-Apple11).
+apple7
+apple8
+apple9
+apple10
+apple11
+mac2

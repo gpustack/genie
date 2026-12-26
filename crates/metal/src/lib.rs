@@ -58,3 +58,18 @@ pub mod validate;
 // The validation gate and the switch protocol. `validate` is the per-key
 // entry point; `validation` holds the modules it is built from.
 pub mod validation;
+
+pub use nn::q3_moe::{
+    encode_moe_q3_g64_single_bucketed_mma, encode_moe_q3_g64_single_bucketed_mma_wave,
+    encode_moe_q3_g64_single_bucketed_mma_with_ids, encode_moe_q3_g64_single_bucketed_tensor,
+    encode_moe_q3_g64_single_bucketed_tensor_wave,
+    encode_moe_q3_g64_single_bucketed_tensor_with_ids, encode_moe_q3_g64_single_indirect_gemv,
+    encode_moe_q3_g64_single_indirect_gemv_planned_combine,
+    encode_moe_q3_g64_single_indirect_gemv_planned_combine_buffers,
+    encode_moe_q3_g64_single_indirect_gemv_wave, encode_moe_q3_g64_single_indirect_gemv_with_ids,
+    eval_single_act_f64, moe_q3_g64_w1_tiles_per_expert, moe_q3_g64_w2_combine_tiles_per_expert,
+    pack_q3_g64_group, q3_g64_matmul_reference_f64, required_moe_q3_single_kernels,
+    unpack_q3_g64_group, MOE_Q3_SINGLE_KERNELS, MOE_Q3_SINGLE_KERNEL_STEM,
+    MOE_Q3_SINGLE_TENSOR_KERNELS, MOE_Q3_SINGLE_TENSOR_KERNEL_STEM, Q3_G64_GROUP_SIZE,
+    Q3_G64_PACKED_BYTES_PER_GROUP, Q3_G64_WORDS_PER_GROUP,
+};
