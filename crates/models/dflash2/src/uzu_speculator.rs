@@ -864,6 +864,9 @@ impl UzuSpeculator {
             },
             final_logit_softcapping: None,
             selector_softcap_mode: SelectorSoftcapMode::BeforeCorrection,
+            layer_types: None,
+            no_rope_layers: Vec::new(),
+            tap_mode: crate::config::DflashTapMode::Default,
         };
 
         let geometry = DrafterGeometry {
@@ -882,6 +885,9 @@ impl UzuSpeculator {
             mask_token_id: draft.mask_token_id,
             is_causal: first_attn.is_causal,
             has_weaver_anchor: weaver.is_some(),
+            layer_types: None,
+            no_rope_layers: Vec::new(),
+            tap_mode: crate::config::DflashTapMode::Default,
         };
         geometry.check()?;
         let selector = SelectorGeometry::from_config(&dflash_cfg)?;

@@ -39,8 +39,8 @@ pub mod selector;
 pub mod uzu_speculator;
 
 pub use config::{
-    read, AttentionHeads, ConfigError, DflashConfig, Quantization, SelectorSoftcapMode,
-    SCALE_SUFFIX,
+    read, AttentionHeads, ConfigError, DflashConfig, DflashLayerType, DflashTapMode, Quantization,
+    SelectorSoftcapMode, SCALE_SUFFIX,
 };
 pub use ledger::{Consumer, Dtype, Header, HeaderTensor, Ledger, LedgerEntry, LedgerError};
 pub use model::{

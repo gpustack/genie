@@ -3907,6 +3907,9 @@ mod tests {
             },
             final_logit_softcapping: None,
             selector_softcap_mode: crate::config::SelectorSoftcapMode::BeforeCorrection,
+            layer_types: None,
+            no_rope_layers: Vec::new(),
+            tap_mode: crate::config::DflashTapMode::Default,
         };
         let geometry = SelectorGeometry::from_config(&config).expect("the configuration is usable");
         assert_eq!(geometry.positions, 7, "one anchor plus seven proposals");
@@ -3940,6 +3943,9 @@ mod tests {
             },
             final_logit_softcapping: None,
             selector_softcap_mode: crate::config::SelectorSoftcapMode::BeforeCorrection,
+            layer_types: None,
+            no_rope_layers: Vec::new(),
+            tap_mode: crate::config::DflashTapMode::Default,
         };
         assert_eq!(
             SelectorGeometry::from_config(&config).expect_err("block size one"),
