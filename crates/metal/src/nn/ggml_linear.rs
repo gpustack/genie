@@ -17,6 +17,7 @@ use super::{
 
 pub use crate::metallib::{
     GGML_DEQUANT_KERNELS, GGML_DEQUANT_KERNEL_STEM, GGML_LINEAR_KERNELS, GGML_LINEAR_KERNEL_STEM,
+    GGML_LINEAR_TENSOR_KERNELS, GGML_LINEAR_TENSOR_KERNEL_STEM,
 };
 
 // ---------------------------------------------------------------------------
@@ -52,6 +53,24 @@ pub const GGML_Q8_0_F16_MATMUL_M64_KERNEL: &str = "ggml_q8_0_f16_matmul_m64";
 
 /// `Q5_K` direct `64x64x32` FP16-staged HMMA (`9 <= M < 320` and `N % 64 != 0`).
 pub const GGML_Q5_K_F16_MATMUL_M64_KERNEL: &str = "ggml_q5_k_f16_matmul_m64";
+
+/// `Q8_0` Apple10+ Metal 4 `matmul2d` (`BM = 16`, `BN = 64`, `BK = 32`, `4 KiB` `w_tile`).
+pub const GGML_Q8_0_F16_MATMUL_TENSOR_M16_KERNEL: &str = "ggml_q8_0_f16_matmul_tensor_m16";
+
+/// `Q8_0` Apple10+ Metal 4 `matmul2d` (`BM = 32`, `BN = 64`, `BK = 32`, `4 KiB` `w_tile`).
+pub const GGML_Q8_0_F16_MATMUL_TENSOR_M32_KERNEL: &str = "ggml_q8_0_f16_matmul_tensor_m32";
+
+/// `Q8_0` Apple10+ Metal 4 `matmul2d` (`BM = 64`, `BN = 64`, `BK = 32`, `4 KiB` `w_tile`).
+pub const GGML_Q8_0_F16_MATMUL_TENSOR_M64_KERNEL: &str = "ggml_q8_0_f16_matmul_tensor_m64";
+
+/// `Q5_K` Apple10+ Metal 4 `matmul2d` (`BM = 16`, `BN = 64`, `BK = 32`, `4 KiB` `w_tile`).
+pub const GGML_Q5_K_F16_MATMUL_TENSOR_M16_KERNEL: &str = "ggml_q5_k_f16_matmul_tensor_m16";
+
+/// `Q5_K` Apple10+ Metal 4 `matmul2d` (`BM = 32`, `BN = 64`, `BK = 32`, `4 KiB` `w_tile`).
+pub const GGML_Q5_K_F16_MATMUL_TENSOR_M32_KERNEL: &str = "ggml_q5_k_f16_matmul_tensor_m32";
+
+/// `Q5_K` Apple10+ Metal 4 `matmul2d` (`BM = 64`, `BN = 64`, `BK = 32`, `4 KiB` `w_tile`).
+pub const GGML_Q5_K_F16_MATMUL_TENSOR_M64_KERNEL: &str = "ggml_q5_k_f16_matmul_tensor_m64";
 
 /// `Q8_0` embedding gather writing FP32 rows.
 pub const GGML_Q8_0_EMBED_GATHER_F32_KERNEL: &str = "ggml_q8_0_embed_gather_f32";
@@ -93,6 +112,7 @@ const GGML_DEQUANT_LANES: usize = 128;
 const GGML_GEMV_LANES: usize = 128;
 const GGML_SKINNY_LANES: usize = 128;
 const GGML_M64_LANES: usize = 128;
+const GGML_TENSOR_LANES: usize = 128;
 const GGML_EMBED_Q8_LANES: usize = 128;
 const GGML_EMBED_Q5_LANES: usize = 256;
 const GGML_F32_TO_F16_LANES: usize = 256;
@@ -324,11 +344,47 @@ pub enum GgmlLinearBackend {
     Q8_0SkinnyR8,
     Q8_0MatmulM64,
     Q8_0TiledF16,
+    Q8_0TensorM16,
+    Q8_0TensorM32,
+    Q8_0TensorM64,
     Q5KGemvR1,
     Q5KGemvR4,
     Q5KSkinnyR8,
     Q5KMatmulM64,
     Q5KTiledF16,
+    Q5KTensorM16,
+    Q5KTensorM32,
+    Q5KTensorM64,
+}
+
+/// Matrix-M tile width for Apple10+ Metal 4 dense GGML `matmul2d` kernels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GgmlTensorTileM {
+    M16,
+    M32,
+    M64,
+}
+
+impl GgmlTensorTileM {
+    /// Tile height (`BM`) in activation rows.
+    pub const fn tile_rows(self) -> usize {
+        match self {
+            Self::M16 => 16,
+            Self::M32 => 32,
+            Self::M64 => 64,
+        }
+    }
+
+    /// Select the canonical Apple10+ tile height for `rows`.
+    pub const fn for_rows(rows: usize) -> Self {
+        if rows <= 16 {
+            Self::M16
+        } else if rows <= 32 {
+            Self::M32
+        } else {
+            Self::M64
+        }
+    }
 }
 
 /// Compute the maximum 64-column-aligned `N`-panel width that fits in
@@ -582,17 +638,187 @@ fn validate_out_buffer(out_f32: &Buffer, rows: usize, out_features: usize) -> Re
     Ok(())
 }
 
+/// Encode an Apple10+ Metal 4 single-pass `matmul2d` GGML dense linear
+/// projection on pre-converted FP16 activations `x_half` (`[rows, in_features]`)
+/// into FP32 `out_f32`, with explicit weight `start_row`, `out_stride`, and
+/// `BM ∈ {16, 32, 64}` tile selection.
+///
+/// Uses a `4 KiB` (`64 × 32` `half`) `w_tile` in TG SRAM and direct hardware
+/// `dextents<int32_t, 2>(32, tile_rows)` activation DMA (eliminating the
+/// `<= 160 MiB` two-pass `w_tiled_scratch` round-trip on Apple10+).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_ggml_linear_tensor_f16(
+    encoder: &Encoder<'_>,
+    shape: GgmlLinearShape,
+    x_half: &Buffer,
+    weight: GgmlWeight<'_>,
+    out_f32: &Buffer,
+    start_row: usize,
+    out_stride: usize,
+    tile_m: GgmlTensorTileM,
+) -> Result<GgmlLinearBackend, GpuError> {
+    if !encoder.supports_ggml_linear_tensor() {
+        return Err(GpuError::Encode(
+            "encode_ggml_linear_tensor_f16 requires Apple10+ Metal 4 nn_ggml_linear_tensor support"
+                .into(),
+        ));
+    }
+    let shape = GgmlLinearShape::new(
+        weight.format,
+        shape.rows,
+        shape.out_features,
+        shape.in_features,
+    )?;
+    let total_w_rows = start_row
+        .checked_add(shape.out_features)
+        .ok_or_else(|| GpuError::Encode("ggml linear tensor start_row overflow".into()))?;
+    weight.validate_bounds(total_w_rows, shape.in_features)?;
+
+    let effective_stride = if out_stride == 0 {
+        shape.out_features
+    } else {
+        if out_stride < shape.out_features {
+            return Err(GpuError::Encode(format!(
+                "ggml linear tensor out_stride ({out_stride}) < out_features ({})",
+                shape.out_features
+            )));
+        }
+        out_stride
+    };
+    let req_out = (shape.rows - 1)
+        .checked_mul(effective_stride)
+        .and_then(|e| e.checked_add(shape.out_features))
+        .and_then(|e| e.checked_mul(size_of::<f32>()))
+        .ok_or_else(|| GpuError::Encode("ggml linear tensor out byte size overflow".into()))?;
+    let out_align = if effective_stride.is_multiple_of(2) {
+        size_of::<[f32; 2]>()
+    } else {
+        size_of::<f32>()
+    };
+    if !out_f32.span.start.is_multiple_of(out_align) || out_f32.len() < req_out {
+        return Err(GpuError::Encode(format!(
+            "ggml linear tensor out buffer invalid (len={}, offset={}, align={out_align}, needed={req_out})",
+            out_f32.len(),
+            out_f32.span.start
+        )));
+    }
+
+    let req_x_half = shape
+        .rows
+        .checked_mul(shape.in_features)
+        .and_then(|e| e.checked_mul(size_of::<u16>()))
+        .ok_or_else(|| GpuError::Encode("ggml linear tensor x_half size overflow".into()))?;
+    if !x_half.span.start.is_multiple_of(size_of::<[u16; 8]>()) || x_half.len() < req_x_half {
+        return Err(GpuError::Encode(format!(
+            "ggml linear tensor x_half invalid (len={}, offset={}, needed={req_x_half})",
+            x_half.len(),
+            x_half.span.start
+        )));
+    }
+
+    let (byte_offset_lo, byte_offset_hi) = split_u64(weight.byte_offset);
+    let params = GgmlLinearParams {
+        byte_offset_lo,
+        byte_offset_hi,
+        rows: u32::try_from(shape.rows)
+            .map_err(|_| GpuError::Encode("ggml linear tensor rows exceeds u32".into()))?,
+        out_features: u32::try_from(shape.out_features)
+            .map_err(|_| GpuError::Encode("ggml linear tensor out_features exceeds u32".into()))?,
+        in_features: u32::try_from(shape.in_features)
+            .map_err(|_| GpuError::Encode("ggml linear tensor in_features exceeds u32".into()))?,
+        start_row: u32::try_from(start_row)
+            .map_err(|_| GpuError::Encode("ggml linear tensor start_row exceeds u32".into()))?,
+        out_stride: u32::try_from(effective_stride)
+            .map_err(|_| GpuError::Encode("ggml linear tensor out_stride exceeds u32".into()))?,
+        reserved0: 0,
+    };
+
+    let (kernel, backend) = match (weight.format, tile_m) {
+        (GgmlWeightFormat::Q8_0, GgmlTensorTileM::M16) => (
+            GGML_Q8_0_F16_MATMUL_TENSOR_M16_KERNEL,
+            GgmlLinearBackend::Q8_0TensorM16,
+        ),
+        (GgmlWeightFormat::Q8_0, GgmlTensorTileM::M32) => (
+            GGML_Q8_0_F16_MATMUL_TENSOR_M32_KERNEL,
+            GgmlLinearBackend::Q8_0TensorM32,
+        ),
+        (GgmlWeightFormat::Q8_0, GgmlTensorTileM::M64) => (
+            GGML_Q8_0_F16_MATMUL_TENSOR_M64_KERNEL,
+            GgmlLinearBackend::Q8_0TensorM64,
+        ),
+        (GgmlWeightFormat::Q5K, GgmlTensorTileM::M16) => (
+            GGML_Q5_K_F16_MATMUL_TENSOR_M16_KERNEL,
+            GgmlLinearBackend::Q5KTensorM16,
+        ),
+        (GgmlWeightFormat::Q5K, GgmlTensorTileM::M32) => (
+            GGML_Q5_K_F16_MATMUL_TENSOR_M32_KERNEL,
+            GgmlLinearBackend::Q5KTensorM32,
+        ),
+        (GgmlWeightFormat::Q5K, GgmlTensorTileM::M64) => (
+            GGML_Q5_K_F16_MATMUL_TENSOR_M64_KERNEL,
+            GgmlLinearBackend::Q5KTensorM64,
+        ),
+    };
+
+    encode_ggml_direct_kernel(
+        encoder,
+        kernel,
+        x_half,
+        weight,
+        out_f32,
+        params,
+        (
+            shape.out_features.div_ceil(GGML_TILE_COLS),
+            shape.rows.div_ceil(tile_m.tile_rows()),
+            GGML_TENSOR_LANES,
+        ),
+    )?;
+    Ok(backend)
+}
+
 /// Encode a GGML dense linear projection on pre-converted FP16 activations
 /// `x_half` (`[rows, in_features]`) into FP32 `out_f32` (`[rows, out_features]`).
 ///
 /// Automatically selects:
+/// - `rows >= 9` + `encoder.supports_ggml_linear_tensor()` (Apple10+ Metal 4) ->
+///   single-pass `4 KiB` `w_tile` `matmul2d` (`ggml_{q8_0,q5_k}_f16_matmul_tensor_m{16,32,64}`),
+///   bypassing the two-pass `w_tiled_scratch` DRAM round-trip.
 /// - `rows >= 320` + `supports_f16_matmul_mma_tiled()` + `w_tiled_scratch`
-///   capable of `>= 64` columns -> `N`-paneled (`<= 16,384` cols, `<= 160 MiB`)
-///   `ggml_*_dequant_f16_tiled` + `f16_matmul_mma_tiled` across full 64-col
-///   panels, plus direct `_m64` for any remaining `< 64` unaligned tail cols.
-/// - `rows >= 9` (or unaligned / no tiled scratch) -> direct `64x64x32` HMMA (`_m64`).
+///   capable of `>= 64` columns (Apple7–Apple9) -> `N`-paneled (`<= 16,384` cols,
+///   `<= 160 MiB`) `ggml_*_dequant_f16_tiled` + `f16_matmul_mma_tiled` across full
+///   64-col panels, plus direct `_m64` for any remaining `< 64` unaligned tail cols.
+/// - `rows >= 9` (or unaligned / no tiled scratch on Apple7–Apple9) -> direct `64x64x32` HMMA (`_m64`).
 /// - `1 <= rows <= 8` -> small-batch skinny HMMA (`_r8`).
 pub fn encode_ggml_linear_f16(
+    encoder: &Encoder<'_>,
+    shape: GgmlLinearShape,
+    x_half: &Buffer,
+    weight: GgmlWeight<'_>,
+    out_f32: &Buffer,
+    w_tiled_scratch: Option<&Buffer>,
+) -> Result<GgmlLinearBackend, GpuError> {
+    if shape.rows >= 9 && encoder.supports_ggml_linear_tensor() {
+        return encode_ggml_linear_tensor_f16(
+            encoder,
+            shape,
+            x_half,
+            weight,
+            out_f32,
+            0,
+            shape.out_features,
+            GgmlTensorTileM::for_rows(shape.rows),
+        );
+    }
+    encode_ggml_linear_f16_metal3(encoder, shape, x_half, weight, out_f32, w_tiled_scratch)
+}
+
+/// Encode a GGML dense linear projection on pre-converted FP16 activations
+/// using the universal Metal 3.1 kernels (`_r8`, `_m64`, and `N`-paneled
+/// `dequant_f16_tiled` + `f16_matmul_mma_tiled`).
+///
+/// Exposed for Apple7–Apple9 fallback and same-process Apple10 Roofline
+/// benchmarking against [`encode_ggml_linear_tensor_f16`].
+pub fn encode_ggml_linear_f16_metal3(
     encoder: &Encoder<'_>,
     shape: GgmlLinearShape,
     x_half: &Buffer,
@@ -649,6 +875,7 @@ pub fn encode_ggml_linear_f16(
                         start_row,
                         w_tiled,
                     )?;
+                    encoder.memory_barrier_buffers();
                     let byte_off = start_row * size_of::<f32>();
                     let out_panel = out_f32.byte_slice(byte_off, out_f32.len() - byte_off)?;
                     encode_f16_matmul_mma_tiled_panel(
@@ -663,6 +890,9 @@ pub fn encode_ggml_linear_f16(
                         w_tiled,
                         &out_panel,
                     )?;
+                    if start_row + this_panel < aligned_n {
+                        encoder.memory_barrier_buffers();
+                    }
                     start_row += this_panel;
                 }
 
@@ -873,6 +1103,7 @@ pub fn encode_ggml_linear(
         GpuError::Encode("ggml linear with rows >= 5 requires scratch.x_half buffer".into())
     })?;
     encode_ggml_f32_to_f16(encoder, shape.rows, shape.in_features, x_f32, x_half)?;
+    encoder.memory_barrier_buffers();
     encode_ggml_linear_f16(encoder, shape, x_half, weight, out_f32, scratch.w_tiled)
 }
 

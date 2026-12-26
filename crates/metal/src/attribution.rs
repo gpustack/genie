@@ -818,6 +818,12 @@ impl KernelFamily {
             | "ggml_q5_k_f16_skinny_r8"
             | "ggml_q8_0_f16_matmul_m64"
             | "ggml_q5_k_f16_matmul_m64"
+            | "ggml_q8_0_f16_matmul_tensor_m16"
+            | "ggml_q8_0_f16_matmul_tensor_m32"
+            | "ggml_q8_0_f16_matmul_tensor_m64"
+            | "ggml_q5_k_f16_matmul_tensor_m16"
+            | "ggml_q5_k_f16_matmul_tensor_m32"
+            | "ggml_q5_k_f16_matmul_tensor_m64"
             | "ggml_q8_0_embed_gather_f32"
             | "ggml_q5_k_embed_gather_f32"
             | "pre_clamped_swiglu_f32"
@@ -843,6 +849,16 @@ impl KernelFamily {
             | "ggml_moe_grouped_down_iq2xxs_f16_bk32_constlut_m64"
             | "ggml_moe_grouped_down_iq2xs_f16_bk32_constlut_m64"
             | "ggml_moe_grouped_down_iq2s_f16_bk32_constlut_m64"
+            | "ggml_moe_grouped_gate_up_iq1s_f16_tensor_m64"
+            | "ggml_moe_grouped_gate_up_iq1m_f16_tensor_m64"
+            | "ggml_moe_grouped_gate_up_iq2xxs_f16_tensor_m64"
+            | "ggml_moe_grouped_gate_up_iq2xs_f16_tensor_m64"
+            | "ggml_moe_grouped_gate_up_iq2s_f16_tensor_m64"
+            | "ggml_moe_grouped_down_iq1s_f16_tensor_m64"
+            | "ggml_moe_grouped_down_iq1m_f16_tensor_m64"
+            | "ggml_moe_grouped_down_iq2xxs_f16_tensor_m64"
+            | "ggml_moe_grouped_down_iq2xs_f16_tensor_m64"
+            | "ggml_moe_grouped_down_iq2s_f16_tensor_m64"
             | "grouped_linear_f32_f32"
             | "grouped_linear_f16_f32"
             | "grouped_linear_bf16_f32"
@@ -2835,7 +2851,9 @@ mod tests {
         for &kernel in crate::metallib::GGML_DEQUANT_KERNELS
             .iter()
             .chain(crate::metallib::GGML_LINEAR_KERNELS.iter())
+            .chain(crate::metallib::GGML_LINEAR_TENSOR_KERNELS.iter())
             .chain(crate::metallib::GGML_MOE_KERNELS.iter())
+            .chain(crate::metallib::GGML_MOE_TENSOR_KERNELS.iter())
         {
             assert_eq!(
                 KernelFamily::classify(kernel),

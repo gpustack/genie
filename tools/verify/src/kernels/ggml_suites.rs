@@ -45,18 +45,22 @@ use metal::nn::mla::{
     HybridKvDtype, KvCompressPool2Shape, TrailingYarnRopeShape, YarnRopeConfig,
 };
 use metal::nn::moe::{
-    encode_ggml_moe, encode_ggml_moe_grouped_hmma, encode_ggml_moe_indirect_gemv,
-    encode_ggml_moe_route_and_plan_4b_small, encode_moe_indirect_gemv_w13_with_epilogue,
-    encode_pre_clamped_swiglu, required_ggml_moe_kernels, GgmlMoeFormat, GgmlMoeRouterLaunch,
-    GgmlMoeWeightSlice, MoeCombineEpilogue, MoeW13Weights,
+    encode_ggml_moe, encode_ggml_moe_grouped_hmma, encode_ggml_moe_grouped_hmma_metal3,
+    encode_ggml_moe_grouped_hmma_wave, encode_ggml_moe_indirect_gemv,
+    encode_ggml_moe_route_and_plan_4b_small, encode_moe_combine_canonical,
+    encode_moe_indirect_gemv_w13_with_epilogue, encode_pre_clamped_swiglu,
+    required_ggml_moe_kernels, GgmlMoeFormat, GgmlMoeRouterLaunch, GgmlMoeWeightSlice,
+    MoeCombineEpilogue, MoeW13Weights,
 };
+use metal::nn::moe_pool::MoeStreamWorkspace;
 use metal::nn::relpos_prefill::MoeTensorPrefillScratch;
 use metal::nn::{
-    encode_ggml_dequant_f16_panel, encode_ggml_embed_gather, encode_ggml_linear, ggml_panel_cols,
-    required_ggml_embed_kernels, required_ggml_linear_kernels, Buffer, Device, GgmlLinearBackend,
-    GgmlLinearScratch, GgmlLinearShape, GgmlWeight, GgmlWeightFormat, HardwareTier,
-    GGML_Q5_K_BLOCK_BYTES, GGML_Q5_K_BLOCK_ELEMS, GGML_Q8_0_BLOCK_BYTES, GGML_Q8_0_BLOCK_ELEMS,
-    GGML_TILE_COLS,
+    encode_ggml_dequant_f16_panel, encode_ggml_embed_gather, encode_ggml_f32_to_f16,
+    encode_ggml_linear, encode_ggml_linear_f16_metal3, encode_ggml_linear_tensor_f16,
+    ggml_panel_cols, required_ggml_embed_kernels, required_ggml_linear_kernels, Buffer, Device,
+    GgmlLinearBackend, GgmlLinearScratch, GgmlLinearShape, GgmlTensorTileM, GgmlWeight,
+    GgmlWeightFormat, HardwareTier, GGML_LINEAR_TENSOR_KERNELS, GGML_Q5_K_BLOCK_BYTES,
+    GGML_Q5_K_BLOCK_ELEMS, GGML_Q8_0_BLOCK_BYTES, GGML_Q8_0_BLOCK_ELEMS, GGML_TILE_COLS,
 };
 
 use super::{check_parity, f32_bytes, gpu_err, open_device, prng_f32, u16_bytes, SuiteOutcome};
@@ -422,6 +426,26 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
     if !device.supports_f16_matmul_mma_tiled() {
         return Err("supports_f16_matmul_mma_tiled must be true cross-family".to_owned());
     }
+    if device.supports_ggml_linear_tensor() {
+        for &kernel in GGML_LINEAR_TENSOR_KERNELS {
+            let max_tg = device
+                .max_threads_per_threadgroup(kernel)
+                .ok_or_else(|| format!("missing Apple10 GGML linear tensor PSO {kernel}"))?;
+            if max_tg < 256 {
+                return Err(format!(
+                    "{kernel} maxTotalThreadsPerThreadgroup={max_tg} < 256"
+                ));
+            }
+            let sram = device
+                .kernel_static_threadgroup_memory_length(kernel)
+                .ok_or_else(|| format!("missing static TG SRAM length for {kernel}"))?;
+            if sram > 4_608 {
+                return Err(format!(
+                    "{kernel} static_threadgroup_memory_length={sram} B > 4608 B"
+                ));
+            }
+        }
+    }
 
     let mut tracker = ParityTracker::new(inject_perturbation);
 
@@ -545,6 +569,14 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
         ),
         (
             GgmlWeightFormat::Q8_0,
+            31,
+            130,
+            288,
+            1026,
+            GgmlLinearBackend::Q8_0MatmulM64,
+        ),
+        (
+            GgmlWeightFormat::Q8_0,
             320,
             288,
             288,
@@ -586,6 +618,14 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
         (
             GgmlWeightFormat::Q5K,
             16,
+            130,
+            512,
+            514,
+            GgmlLinearBackend::Q5KMatmulM64,
+        ),
+        (
+            GgmlWeightFormat::Q5K,
+            31,
             130,
             512,
             514,
@@ -658,16 +698,57 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
             &out_buf,
             GgmlLinearScratch {
                 x_half: x_half_buf.as_ref(),
-                w_tiled: w_tiled_scratch.as_ref(),
+                w_tiled: (!device.supports_ggml_linear_tensor())
+                    .then_some(w_tiled_scratch.as_ref())
+                    .flatten(),
             },
         )
         .map_err(|e| gpu_err("encode_ggml_linear", e))?;
         enc.finish().map_err(|e| gpu_err("linear finish", e))?;
 
+        let expected_backend = if device.supports_ggml_linear_tensor() && m >= 9 {
+            match (format, GgmlTensorTileM::for_rows(m)) {
+                (GgmlWeightFormat::Q8_0, GgmlTensorTileM::M16) => GgmlLinearBackend::Q8_0TensorM16,
+                (GgmlWeightFormat::Q8_0, GgmlTensorTileM::M32) => GgmlLinearBackend::Q8_0TensorM32,
+                (GgmlWeightFormat::Q8_0, GgmlTensorTileM::M64) => GgmlLinearBackend::Q8_0TensorM64,
+                (GgmlWeightFormat::Q5K, GgmlTensorTileM::M16) => GgmlLinearBackend::Q5KTensorM16,
+                (GgmlWeightFormat::Q5K, GgmlTensorTileM::M32) => GgmlLinearBackend::Q5KTensorM32,
+                (GgmlWeightFormat::Q5K, GgmlTensorTileM::M64) => GgmlLinearBackend::Q5KTensorM64,
+            }
+        } else {
+            expected_backend
+        };
         if backend != expected_backend {
             return Err(format!(
                 "unexpected backend for {format:?} M={m} N={n} K={k}: got {backend:?}, expected {expected_backend:?}"
             ));
+        }
+
+        // Also explicitly verify the universal Metal 3.1 path on Apple10 hosts for M >= 9.
+        if device.supports_ggml_linear_tensor() && m >= 9 {
+            let out_m3 = device
+                .buffer(m * n * size_of::<f32>())
+                .map_err(|e| gpu_err("out_m3", e))?;
+            let enc_m3 = device.encode().map_err(|e| gpu_err("m3 enc", e))?;
+            encode_ggml_linear_f16_metal3(
+                &enc_m3,
+                shape,
+                x_half_buf.as_ref().expect("x_half allocated for m >= 9"),
+                GgmlWeight::new(format, &w_buf, byte_offset as u64),
+                &out_m3,
+                w_tiled_scratch.as_ref(),
+            )
+            .map_err(|e| gpu_err("encode_ggml_linear_f16_metal3", e))?;
+            enc_m3.finish().map_err(|e| gpu_err("m3 finish", e))?;
+            let mut got_m3 = read_f32_vec(&out_m3, m * n)?;
+            let got_m4 = read_f32_vec(&out_buf, m * n)?;
+            tracker.record(
+                &format!("ggml_linear_m4_vs_m3({format:?},M={m},N={n},K={k})"),
+                &got_m4,
+                &mut got_m3,
+                2.0e-3,
+                2.0e-3,
+            )?;
         }
 
         let mut got = read_f32_vec(&out_buf, m * n)?;
@@ -728,7 +809,206 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
         }
     }
 
-    // 3. Embedding gather (`Q8_0` & `Q5_K`) including OOB safety -> 0.0.
+    // 3. Apple10+ Metal 4 `matmul2d` NaN-tail isolation (`0x7E00`), custom `start_row`/
+    //    `out_stride`, `w_tiled: None` at `M = 320`, and `> 4 GiB` `u64` offset checks.
+    if device.supports_ggml_linear_tensor() {
+        for &(format, k, byte_offset, m, n, tile_m) in &[
+            (
+                GgmlWeightFormat::Q8_0,
+                288usize,
+                1026usize,
+                9usize,
+                130usize,
+                GgmlTensorTileM::M16,
+            ),
+            (
+                GgmlWeightFormat::Q8_0,
+                288usize,
+                1026usize,
+                31usize,
+                73usize,
+                GgmlTensorTileM::M32,
+            ),
+            (
+                GgmlWeightFormat::Q5K,
+                512usize,
+                514usize,
+                65usize,
+                130usize,
+                GgmlTensorTileM::M64,
+            ),
+        ] {
+            let start_row = 19usize;
+            let raw_w = match format {
+                GgmlWeightFormat::Q8_0 => {
+                    build_q8_0_bytes(start_row + n + 5, k, byte_offset, 0x5501)
+                }
+                GgmlWeightFormat::Q5K => {
+                    build_q5_k_bytes(start_row + n + 5, k, byte_offset, 0x5502)
+                }
+            };
+            let x_f32 = prng_f32(m * k, 0x5503 + m as u64, 1.0);
+            let bm = tile_m.tile_rows();
+            let padded_m = m.div_ceil(bm) * bm + bm;
+            let mut x_half_u16 = vec![0x7E00u16; padded_m * k];
+            for (i, &v) in x_f32.iter().enumerate() {
+                x_half_u16[i] = f32_to_f16_rne(v);
+            }
+            let out_stride = n + 17;
+            let sentinel = -77_777.5f32;
+            let x_half_buf = device
+                .buffer_from_bytes(&u16_bytes(&x_half_u16))
+                .map_err(|e| gpu_err("nan_tail x_half", e))?;
+            let w_buf = device
+                .buffer_from_bytes(&raw_w)
+                .map_err(|e| gpu_err("nan_tail w", e))?;
+            let out_buf = device
+                .buffer_from_bytes(&f32_bytes(&vec![sentinel; m * out_stride]))
+                .map_err(|e| gpu_err("nan_tail out", e))?;
+
+            let enc = device.encode().map_err(|e| gpu_err("nan_tail enc", e))?;
+            encode_ggml_linear_tensor_f16(
+                &enc,
+                GgmlLinearShape::new(format, m, n, k).map_err(|e| gpu_err("nan_tail shape", e))?,
+                &x_half_buf,
+                GgmlWeight::new(format, &w_buf, byte_offset as u64),
+                &out_buf,
+                start_row,
+                out_stride,
+                tile_m,
+            )
+            .map_err(|e| gpu_err("encode_ggml_linear_tensor_f16", e))?;
+            enc.finish().map_err(|e| gpu_err("nan_tail finish", e))?;
+
+            let raw_got = read_f32_vec(&out_buf, m * out_stride)?;
+            let mut got = Vec::with_capacity(m * n);
+            let mut want = Vec::with_capacity(m * n);
+            let w_rows: Vec<Vec<f64>> = (0..n)
+                .map(|c| dequant_ggml_dense_row_f64(format, &raw_w, byte_offset, start_row + c, k))
+                .collect();
+            for r in 0..m {
+                for c in 0..n {
+                    let v = raw_got[r * out_stride + c];
+                    if !v.is_finite() {
+                        return Err(format!(
+                            "0x7E00 NaN tail leaked into ({r},{c}) for {format:?} {tile_m:?}"
+                        ));
+                    }
+                    got.push(v);
+                    let mut acc = 0.0f64;
+                    for (&xv, &wv) in x_f32[r * k..(r + 1) * k].iter().zip(w_rows[c].iter()) {
+                        acc +=
+                            f16_to_f64(f32_to_f16_rne(xv)) * f16_to_f64(f32_to_f16_rne(wv as f32));
+                    }
+                    want.push(acc as f32);
+                }
+                for c in n..out_stride {
+                    if raw_got[r * out_stride + c] != sentinel {
+                        return Err(format!(
+                            "out_stride sentinel corrupted at ({r},{c}) for {format:?} {tile_m:?}"
+                        ));
+                    }
+                }
+            }
+            tracker.record(
+                &format!("ggml_linear_tensor_nan_tail({format:?},{tile_m:?},M={m})"),
+                &want,
+                &mut got,
+                3.0e-3,
+                3.0e-3,
+            )?;
+        }
+
+        // > 4 GiB u64 offset rejection on small buffer + live execution when max_buffer_length permits.
+        let over_4gib: u64 = (1u64 << 32) + 1026;
+        let k_big = 288usize;
+        let n_big = 66usize;
+        let m_big = 16usize;
+        let small_w = device.buffer(4096).map_err(|e| gpu_err("small_w", e))?;
+        let x_half_big = device
+            .buffer(m_big * k_big * size_of::<u16>())
+            .map_err(|e| gpu_err("x_half_big", e))?;
+        let out_big = device
+            .buffer(m_big * n_big * size_of::<f32>())
+            .map_err(|e| gpu_err("out_big", e))?;
+        let enc = device.encode().map_err(|e| gpu_err("u64_lin enc", e))?;
+        if encode_ggml_linear_tensor_f16(
+            &enc,
+            GgmlLinearShape::new(GgmlWeightFormat::Q8_0, m_big, n_big, k_big)
+                .map_err(|e| gpu_err("u64_lin shape", e))?,
+            &x_half_big,
+            GgmlWeight::new(GgmlWeightFormat::Q8_0, &small_w, over_4gib),
+            &out_big,
+            0,
+            n_big,
+            GgmlTensorTileM::M16,
+        )
+        .is_ok()
+        {
+            return Err("high-32-bit (>4 GiB) dense GGML offset unexpectedly passed".to_owned());
+        }
+        enc.finish().map_err(|e| gpu_err("u64_lin fin", e))?;
+
+        let raw_big = build_q8_0_bytes(n_big, k_big, 0, 0x9988);
+        let total_len = (over_4gib as usize) + raw_big.len();
+        if device.max_buffer_length() >= total_len {
+            let x_f32_big = prng_f32(m_big * k_big, 0x9989, 1.0);
+            let x_f32_buf = device
+                .buffer_from_bytes(&f32_bytes(&x_f32_big))
+                .map_err(|e| gpu_err("x_f32_big", e))?;
+            let mut large_w = device
+                .buffer(total_len)
+                .map_err(|e| gpu_err("large_w", e))?;
+            large_w
+                .write_range(over_4gib as usize, &raw_big)
+                .map_err(|e| gpu_err("large_w write", e))?;
+
+            let enc = device.encode().map_err(|e| gpu_err("u64_live enc", e))?;
+            encode_ggml_f32_to_f16(&enc, m_big, k_big, &x_f32_buf, &x_half_big)
+                .map_err(|e| gpu_err("u64_live f32_to_f16", e))?;
+            encode_ggml_linear_tensor_f16(
+                &enc,
+                GgmlLinearShape::new(GgmlWeightFormat::Q8_0, m_big, n_big, k_big)
+                    .map_err(|e| gpu_err("u64_live shape", e))?,
+                &x_half_big,
+                GgmlWeight::new(GgmlWeightFormat::Q8_0, &large_w, over_4gib),
+                &out_big,
+                0,
+                n_big,
+                GgmlTensorTileM::M16,
+            )
+            .map_err(|e| gpu_err("u64_live tensor", e))?;
+            enc.finish().map_err(|e| gpu_err("u64_live fin", e))?;
+
+            let mut got = read_f32_vec(&out_big, m_big * n_big)?;
+            let w_rows: Vec<Vec<f64>> = (0..n_big)
+                .map(|c| dequant_ggml_dense_row_f64(GgmlWeightFormat::Q8_0, &raw_big, 0, c, k_big))
+                .collect();
+            let mut want = vec![0.0f32; m_big * n_big];
+            for r in 0..m_big {
+                for c in 0..n_big {
+                    let mut acc = 0.0f64;
+                    for (&xv, &wv) in x_f32_big[r * k_big..(r + 1) * k_big]
+                        .iter()
+                        .zip(w_rows[c].iter())
+                    {
+                        acc +=
+                            f16_to_f64(f32_to_f16_rne(xv)) * f16_to_f64(f32_to_f16_rne(wv as f32));
+                    }
+                    want[r * n_big + c] = acc as f32;
+                }
+            }
+            tracker.record(
+                "ggml_linear_tensor_over_4gib_u64",
+                &want,
+                &mut got,
+                3.0e-3,
+                3.0e-3,
+            )?;
+        }
+    }
+
+    // 4. Embedding gather (`Q8_0` & `Q5_K`) including OOB safety -> 0.0.
     for &(format, vocab_size, hidden_size, byte_offset) in &[
         (GgmlWeightFormat::Q8_0, 64usize, 288usize, 1026usize),
         (GgmlWeightFormat::Q5K, 64usize, 512usize, 514usize),
@@ -1698,7 +1978,9 @@ pub(super) fn verify_ggml_moe_iq_and_router(
         return Err("supports_ggml_moe() returned false".to_owned());
     }
 
-    // 1. Assert `static_threadgroup_memory_length() <= 9216` for all 10 grouped HMMA PSOs.
+    // 1. Assert `static_threadgroup_memory_length() <= 9216` for all 10 grouped HMMA PSOs,
+    //    and on Apple10+ assert `maxTotalThreadsPerThreadgroup >= 256` and `<= 4608 B` static
+    //    TG SRAM for all 10 Metal 4 `matmul2d` MoE PSOs.
     for fmt in ALL_IQ_FORMATS {
         for &kernel in &[fmt.grouped_gate_up_kernel(), fmt.grouped_down_kernel()] {
             let sram_bytes = device
@@ -1707,6 +1989,26 @@ pub(super) fn verify_ggml_moe_iq_and_router(
             if sram_bytes > 9_216 {
                 return Err(format!(
                     "{kernel} static_threadgroup_memory_length={sram_bytes} B exceeds 9216 B ceiling"
+                ));
+            }
+        }
+    }
+    if device.supports_ggml_moe_tensor() {
+        for &kernel in metal::metallib::GGML_MOE_TENSOR_KERNELS {
+            let max_tg = device
+                .max_threads_per_threadgroup(kernel)
+                .ok_or_else(|| format!("missing Apple10 GGML MoE tensor PSO {kernel}"))?;
+            if max_tg < 256 {
+                return Err(format!(
+                    "{kernel} maxTotalThreadsPerThreadgroup={max_tg} < 256"
+                ));
+            }
+            let sram_bytes = device
+                .kernel_static_threadgroup_memory_length(kernel)
+                .ok_or_else(|| format!("missing static TG SRAM for {kernel}"))?;
+            if sram_bytes > 4_608 {
+                return Err(format!(
+                    "{kernel} static_threadgroup_memory_length={sram_bytes} B exceeds 4608 B ceiling"
                 ));
             }
         }
@@ -2228,6 +2530,18 @@ pub(super) fn verify_ggml_moe_iq_and_router(
 
                 let enc = device.encode().map_err(|e| gpu_err("iq enc", e))?;
                 if is_hmma {
+                    if device.supports_ggml_moe_tensor() {
+                        // Poison `ws.expert_y` and `ws.inter_buf` with `0x7E00` NaN before
+                        // Metal 4 grouped dispatch to prove `dextents` DMA tail isolation.
+                        let nan_y = [0x00u8, 0x7Eu8].repeat(ws.expert_y.len() / 2);
+                        let nan_i = [0x00u8, 0x7Eu8].repeat(ws.inter_buf.len() / 2);
+                        ws.expert_y
+                            .write_bytes(&nan_y)
+                            .map_err(|e| gpu_err("poison y", e))?;
+                        ws.inter_buf
+                            .write_bytes(&nan_i)
+                            .map_err(|e| gpu_err("poison inter", e))?;
+                    }
                     encode_ggml_moe_grouped_hmma(
                         &enc,
                         None,
@@ -2267,6 +2581,11 @@ pub(super) fn verify_ggml_moe_iq_and_router(
                 enc.finish().map_err(|e| gpu_err("iq fin", e))?;
 
                 let mut got = read_f32_vec(&out_buf, tokens * hidden_size)?;
+                if is_hmma && !got.iter().all(|v| v.is_finite()) {
+                    return Err(format!(
+                        "0x7E00 NaN tail leaked in GGML MoE grouped ({fmt:?}, T={tokens})"
+                    ));
+                }
                 let want = eval_iq_moe_reference(
                     &gate_raw,
                     &up_raw,
@@ -2297,6 +2616,135 @@ pub(super) fn verify_ggml_moe_iq_and_router(
                     ta,
                     tr,
                 )?;
+
+                // On Apple10+, also verify Metal 3.1 fallback parity and 2-wave RawSplit
+                // streaming parity at T = 17 for every IQ format.
+                if is_hmma && tokens == 17 && device.supports_ggml_moe_tensor() {
+                    let out_m3 = device
+                        .buffer(tokens * hidden_size * 4)
+                        .map_err(|e| gpu_err("iq m3 out", e))?;
+                    let enc_m3 = device.encode().map_err(|e| gpu_err("iq m3 enc", e))?;
+                    encode_ggml_moe_grouped_hmma_metal3(
+                        &enc_m3,
+                        None,
+                        &x_buf,
+                        gate_slice,
+                        up_slice,
+                        down_slice,
+                        &ws,
+                        tokens,
+                        num_experts,
+                        top_k,
+                        hidden_size,
+                        intermediate_size,
+                        activation,
+                        MoeCombineEpilogue::PlainOut(&out_m3),
+                    )
+                    .map_err(|e| gpu_err("iq hmma m3", e))?;
+                    enc_m3.finish().map_err(|e| gpu_err("iq m3 fin", e))?;
+                    let mut got_m3 = read_f32_vec(&out_m3, tokens * hidden_size)?;
+                    tracker.record(
+                        &format!("ggml_moe_m3_fallback({fmt:?},T={tokens})"),
+                        &want,
+                        &mut got_m3,
+                        ta,
+                        tr,
+                    )?;
+
+                    // 2-wave RawSplit streaming parity with NaN-poisoned buffers between waves.
+                    let slot_count = num_experts / 2;
+                    let total_assign = tokens * top_k;
+                    let stream_ws =
+                        MoeStreamWorkspace::allocate(&device, tokens, top_k, hidden_size)
+                            .map_err(|e| gpu_err("stream_ws", e))?;
+                    let mut wave_ids_buf = device
+                        .buffer(total_assign * 4)
+                        .map_err(|e| gpu_err("wave_ids", e))?;
+                    let nan_y = [0x00u8, 0x7Eu8].repeat(ws.expert_y.len() / 2);
+                    let nan_i = [0x00u8, 0x7Eu8].repeat(ws.inter_buf.len() / 2);
+                    for wave in 0..2usize {
+                        let e_lo = (wave * slot_count) as u32;
+                        let e_hi = ((wave + 1) * slot_count) as u32;
+                        let mut remapped = vec![u32::MAX; total_assign];
+                        let mut wave_assign = 0usize;
+                        for (i, &eid) in topk_ids[..total_assign].iter().enumerate() {
+                            if eid >= e_lo && eid < e_hi {
+                                remapped[i] = eid - e_lo;
+                                wave_assign += 1;
+                            }
+                        }
+                        wave_ids_buf
+                            .write_u32(&remapped)
+                            .map_err(|e| gpu_err("write wave ids", e))?;
+                        ws.expert_y
+                            .write_bytes(&nan_y)
+                            .map_err(|e| gpu_err("wave poison y", e))?;
+                        ws.inter_buf
+                            .write_bytes(&nan_i)
+                            .map_err(|e| gpu_err("wave poison i", e))?;
+
+                        let w_gate = gate_slice
+                            .with_offset(g_off + (e_lo as u64) * (gate_exp_stride as u64));
+                        let w_up =
+                            up_slice.with_offset(u_off + (e_lo as u64) * (gate_exp_stride as u64));
+                        let w_down = down_slice
+                            .with_offset(d_off + (e_lo as u64) * (down_exp_stride as u64));
+                        let enc_w = device.encode().map_err(|e| gpu_err("wave enc", e))?;
+                        encode_ggml_moe_grouped_hmma_wave(
+                            &enc_w,
+                            &wave_ids_buf,
+                            &x_buf,
+                            w_gate,
+                            w_up,
+                            w_down,
+                            &ws,
+                            tokens,
+                            slot_count,
+                            top_k,
+                            wave_assign,
+                            hidden_size,
+                            intermediate_size,
+                            activation,
+                        )
+                        .map_err(|e| gpu_err("wave hmma", e))?;
+                        stream_ws
+                            .encode_scatter_wave_y(
+                                &enc_w,
+                                &wave_ids_buf,
+                                &ws.assign_to_grouped,
+                                &ws.expert_y,
+                                total_assign,
+                                hidden_size,
+                                false,
+                            )
+                            .map_err(|e| gpu_err("wave scatter", e))?;
+                        enc_w.finish().map_err(|e| gpu_err("wave fin", e))?;
+                    }
+                    let out_wave = device
+                        .buffer(tokens * hidden_size * 4)
+                        .map_err(|e| gpu_err("out_wave", e))?;
+                    let enc_c = device.encode().map_err(|e| gpu_err("wave comb enc", e))?;
+                    encode_moe_combine_canonical(
+                        &enc_c,
+                        &stream_ws.wave_expert_y,
+                        &stream_ws.identity_assign_to_grouped,
+                        tokens,
+                        hidden_size,
+                        top_k,
+                        false,
+                        MoeCombineEpilogue::PlainOut(&out_wave),
+                    )
+                    .map_err(|e| gpu_err("wave comb", e))?;
+                    enc_c.finish().map_err(|e| gpu_err("wave comb fin", e))?;
+                    let mut got_wave = read_f32_vec(&out_wave, tokens * hidden_size)?;
+                    tracker.record(
+                        &format!("ggml_moe_rawsplit_wave({fmt:?},T={tokens})"),
+                        &got,
+                        &mut got_wave,
+                        1.0e-4,
+                        1.0e-4,
+                    )?;
+                }
             }
 
             // High-32-bit `> 4 GiB` `ulong` offset validation (must not truncate to u32).

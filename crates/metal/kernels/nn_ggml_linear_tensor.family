@@ -1,0 +1,7 @@
+# Supported GPU families for kernel nn_ggml_linear_tensor.
+#
+# Apple10+ Metal 4 `mpp::tensor_ops::matmul2d` dense GGML (`Q8_0`, `Q5_K`)
+# linear projection kernels (`genie-tensor.metallib`).
+apple10
+apple11
+metal4

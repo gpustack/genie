@@ -1265,6 +1265,18 @@ impl super::Device {
             .all(|k| self.pipelines.contains_key(*k))
     }
 
+    /// Whether this device compiled the Apple10+ Metal 4 `nn_ggml_moe_tensor`
+    /// grouped sub-2-bit GGML MoE `matmul2d` pipelines and contiguous `x_half` gather.
+    pub fn supports_ggml_moe_tensor(&self) -> bool {
+        self.routing.runs(crate::metallib::TENSOR_KERNEL_STEM)
+            && self
+                .pipelines
+                .contains_key(super::relpos_prefill::MOE_GATHER_X_HALF_KERNEL)
+            && crate::metallib::GGML_MOE_TENSOR_KERNELS
+                .iter()
+                .all(|k| self.pipelines.contains_key(*k))
+    }
+
     /// Static threadgroup memory length in bytes for a compiled pipeline on this device.
     pub fn kernel_static_threadgroup_memory_length(&self, name: &str) -> Option<usize> {
         use mtl::MTLComputePipelineState;
@@ -1283,6 +1295,11 @@ impl Encoder<'_> {
     /// Whether this encoder's device has the GGML IQ1/IQ2 MoE and pre-clamped SwiGLU kernels loaded.
     pub fn supports_ggml_moe(&self) -> bool {
         self.device.supports_ggml_moe()
+    }
+
+    /// Whether this encoder's device runs the Apple10+ Metal 4 `nn_ggml_moe_tensor` pipelines.
+    pub fn supports_ggml_moe_tensor(&self) -> bool {
+        self.device.supports_ggml_moe_tensor()
     }
 
     /// Bind a compute pipeline and dispatch whole 1D threadgroups over a 3D grid `(gx, gy, gz)`.
@@ -13771,6 +13788,28 @@ impl GgmlMoeFormat {
             Self::Iq2S => "ggml_moe_grouped_down_iq2s_f16_bk32_constlut_m64",
         }
     }
+
+    /// Apple10+ Metal 4 `matmul2d` grouped `gate_up` kernel name (`nn_ggml_moe_tensor.metal`).
+    pub const fn grouped_gate_up_tensor_kernel(self) -> &'static str {
+        match self {
+            Self::Iq1S => "ggml_moe_grouped_gate_up_iq1s_f16_tensor_m64",
+            Self::Iq1M => "ggml_moe_grouped_gate_up_iq1m_f16_tensor_m64",
+            Self::Iq2Xxs => "ggml_moe_grouped_gate_up_iq2xxs_f16_tensor_m64",
+            Self::Iq2Xs => "ggml_moe_grouped_gate_up_iq2xs_f16_tensor_m64",
+            Self::Iq2S => "ggml_moe_grouped_gate_up_iq2s_f16_tensor_m64",
+        }
+    }
+
+    /// Apple10+ Metal 4 `matmul2d` grouped `down` kernel name (`nn_ggml_moe_tensor.metal`).
+    pub const fn grouped_down_tensor_kernel(self) -> &'static str {
+        match self {
+            Self::Iq1S => "ggml_moe_grouped_down_iq1s_f16_tensor_m64",
+            Self::Iq1M => "ggml_moe_grouped_down_iq1m_f16_tensor_m64",
+            Self::Iq2Xxs => "ggml_moe_grouped_down_iq2xxs_f16_tensor_m64",
+            Self::Iq2Xs => "ggml_moe_grouped_down_iq2xs_f16_tensor_m64",
+            Self::Iq2S => "ggml_moe_grouped_down_iq2s_f16_tensor_m64",
+        }
+    }
 }
 
 /// Byte-addressed 3D `[num_experts, rows_per_expert, cols]` weight slice with 64-bit offsets.
@@ -13936,8 +13975,13 @@ const _: () = assert!(std::mem::size_of::<PreClampedSwiGluParams>() == 16);
 /// Return all Metal kernel names needed for end-to-end GGML IQ1/IQ2 MoE execution
 /// (`nn_ggml_moe.metal` + routers + planners + `f32_to_f16` + combine).
 pub fn required_ggml_moe_kernels() -> Vec<&'static str> {
-    let mut names = Vec::with_capacity(crate::metallib::GGML_MOE_KERNELS.len() + 16);
+    let mut names = Vec::with_capacity(
+        crate::metallib::GGML_MOE_KERNELS.len()
+            + crate::metallib::GGML_MOE_TENSOR_KERNELS.len()
+            + 18,
+    );
     names.extend_from_slice(crate::metallib::GGML_MOE_KERNELS);
+    names.extend_from_slice(crate::metallib::GGML_MOE_TENSOR_KERNELS);
     for &extra in &[
         "moe_route_topk_f32",
         super::loop_ops::MOE_ROUTE_TOPK_E512_F32_KERNEL,
@@ -13949,6 +13993,7 @@ pub fn required_ggml_moe_kernels() -> Vec<&'static str> {
         MOE_ROUTE_TOPK_PLAN_TENSOR_4B_SMALL_E512_F32_KERNEL,
         MOE_HIST_EXPERTS_KERNEL,
         MOE_PLACE_TOKENS_KERNEL,
+        super::relpos_prefill::MOE_GATHER_X_HALF_KERNEL,
         "moe_f32_to_f16_sat",
         "moe_combine_topk_f32",
         super::loop_ops::MOE_SCATTER_WAVE_Y_F32_KERNEL,
@@ -14362,7 +14407,11 @@ pub fn encode_ggml_moe_indirect_gemv(
     encode_moe_combine_epilogue(encoder, ws, num_tokens, hidden_size, top_k, false, epilogue)
 }
 
-/// Encode GGML IQ1/IQ2 Grouped HMMA MoE (`bk32_constlut_m64`, `9,216 B` TG SRAM) for batched/prefill tokens.
+/// Encode GGML IQ1/IQ2 Grouped MoE for batched/prefill tokens.
+///
+/// Routes additively to Apple10+ Metal 4 `matmul2d` (`nn_ggml_moe_tensor.metal`)
+/// when `encoder.supports_ggml_moe_tensor()` is true, and falls back unchanged
+/// to Metal 3.1 `bk32_constlut_m64` on Apple7–Apple9.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_ggml_moe_grouped_hmma(
     encoder: &Encoder<'_>,
@@ -14380,6 +14429,82 @@ pub fn encode_ggml_moe_grouped_hmma(
     activation: MoeActivationKind,
     epilogue: MoeCombineEpilogue<'_>,
 ) -> Result<(), GpuError> {
+    encode_ggml_moe_grouped_inner(
+        encoder,
+        router,
+        x,
+        gate,
+        up,
+        down,
+        ws,
+        num_tokens,
+        num_experts,
+        top_k,
+        hidden_size,
+        intermediate_size,
+        activation,
+        epilogue,
+        encoder.supports_ggml_moe_tensor(),
+    )
+}
+
+/// Encode GGML IQ1/IQ2 Grouped HMMA MoE strictly using the universal Metal 3.1
+/// `bk32_constlut_m64` kernels (for Apple7–Apple9 and same-process Apple10
+/// Roofline comparisons against Metal 4 `matmul2d`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_ggml_moe_grouped_hmma_metal3(
+    encoder: &Encoder<'_>,
+    router: Option<GgmlMoeRouterLaunch<'_>>,
+    x: &Buffer,
+    gate: GgmlMoeWeightSlice<'_>,
+    up: GgmlMoeWeightSlice<'_>,
+    down: GgmlMoeWeightSlice<'_>,
+    ws: &MoeGroupedWorkspace,
+    num_tokens: usize,
+    num_experts: usize,
+    top_k: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    activation: MoeActivationKind,
+    epilogue: MoeCombineEpilogue<'_>,
+) -> Result<(), GpuError> {
+    encode_ggml_moe_grouped_inner(
+        encoder,
+        router,
+        x,
+        gate,
+        up,
+        down,
+        ws,
+        num_tokens,
+        num_experts,
+        top_k,
+        hidden_size,
+        intermediate_size,
+        activation,
+        epilogue,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_ggml_moe_grouped_inner(
+    encoder: &Encoder<'_>,
+    router: Option<GgmlMoeRouterLaunch<'_>>,
+    x: &Buffer,
+    gate: GgmlMoeWeightSlice<'_>,
+    up: GgmlMoeWeightSlice<'_>,
+    down: GgmlMoeWeightSlice<'_>,
+    ws: &MoeGroupedWorkspace,
+    num_tokens: usize,
+    num_experts: usize,
+    top_k: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    activation: MoeActivationKind,
+    epilogue: MoeCombineEpilogue<'_>,
+    use_tensor: bool,
+) -> Result<(), GpuError> {
     let validated = validate_ggml_moe_launch(
         x,
         gate,
@@ -14393,11 +14518,13 @@ pub fn encode_ggml_moe_grouped_hmma(
         intermediate_size,
         activation,
     )?;
-    check_buf_bytes(
-        &ws.x_half,
-        checked_f16_bytes(num_tokens, hidden_size, "ggml x_half")?,
-        "ggml x_half",
-    )?;
+    if !use_tensor {
+        check_buf_bytes(
+            &ws.x_half,
+            checked_f16_bytes(num_tokens, hidden_size, "ggml x_half")?,
+            "ggml x_half",
+        )?;
+    }
 
     if let Some(router) = router {
         super::loop_ops::encode_moe_route_topk_configured(
@@ -14411,6 +14538,7 @@ pub fn encode_ggml_moe_grouped_hmma(
             top_k,
             router.config,
         )?;
+        encoder.memory_barrier_buffers();
     }
 
     let w13_gx = intermediate_size.div_ceil(64) as u32;
@@ -14430,6 +14558,7 @@ pub fn encode_ggml_moe_grouped_hmma(
     encoder.bind(1, &ws.expert_counts);
     encoder.set_bytes(2, plan_params.as_bytes());
     encoder.dispatch_threadgroups(MOE_HIST_EXPERTS_KERNEL, num_experts, 1, 128)?;
+    encoder.memory_barrier_buffers();
 
     let (scan_kernel, scan_threads) = if num_experts <= MAX_MOE_EXPERTS_BASE {
         (GGML_MOE_SCAN_M64_KERNEL, 256)
@@ -14442,6 +14571,7 @@ pub fn encode_ggml_moe_grouped_hmma(
     encoder.bind(3, &ws.indirect_args);
     encoder.set_bytes(4, plan_params.as_bytes());
     encoder.dispatch_threadgroups(scan_kernel, 1, 1, scan_threads)?;
+    encoder.memory_barrier_buffers();
 
     encoder.bind(0, &ws.topk_ids);
     encoder.bind(1, &ws.topk_weights);
@@ -14451,41 +14581,121 @@ pub fn encode_ggml_moe_grouped_hmma(
     encoder.bind(5, &ws.assign_to_grouped);
     encoder.set_bytes(6, plan_params.as_bytes());
     encoder.dispatch_threadgroups(MOE_PLACE_TOKENS_KERNEL, num_experts, 1, 32)?;
+    encoder.memory_barrier_buffers();
 
-    let x_elems = num_tokens * hidden_size;
-    encoder.bind(0, x);
-    encoder.bind(1, &ws.x_half);
-    encoder.set_u32(2, x_elems as u32);
-    encoder.dispatch_1d("moe_f32_to_f16_sat", x_elems.div_ceil(4))?;
-
-    encoder.bind(0, &ws.x_half);
-    encoder.bind(1, gate.buffer);
-    encoder.bind(2, up.buffer);
-    encoder.bind(3, &ws.tiles_64);
-    encoder.bind(4, &ws.grouped_tokens);
-    encoder.bind(5, &ws.inter_buf);
-    encoder.set_bytes(6, validated.gate_up.as_bytes());
-    encoder.dispatch_threadgroups_indirect(
-        gate.format.grouped_gate_up_kernel(),
-        &ws.indirect_args,
-        0,
-        128,
-    )?;
-
-    encoder.bind(0, &ws.inter_buf);
-    encoder.bind(1, down.buffer);
-    encoder.bind(2, &ws.tiles_64);
-    encoder.bind(3, &ws.grouped_weights);
-    encoder.bind(4, &ws.expert_y);
-    encoder.set_bytes(5, validated.down.as_bytes());
-    encoder.dispatch_threadgroups_indirect(
-        down.format.grouped_down_kernel(),
-        &ws.indirect_args,
-        12,
-        128,
+    encode_ggml_moe_grouped_stages(
+        encoder,
+        x,
+        gate,
+        up,
+        down,
+        ws,
+        &validated,
+        num_tokens,
+        num_tokens * top_k,
+        hidden_size,
+        use_tensor,
     )?;
 
     encode_moe_combine_epilogue(encoder, ws, num_tokens, hidden_size, top_k, false, epilogue)
+}
+
+/// Shared grouped GGML MoE compute stages (`gate_up` + `down`) for both
+/// full-resident (`encode_ggml_moe_grouped_inner`) and streamed-wave
+/// (`encode_ggml_moe_grouped_hmma_wave`) paths, ending with a buffer memory
+/// barrier over `ws.expert_y`.
+#[allow(clippy::too_many_arguments)]
+fn encode_ggml_moe_grouped_stages(
+    encoder: &Encoder<'_>,
+    x: &Buffer,
+    gate: GgmlMoeWeightSlice<'_>,
+    up: GgmlMoeWeightSlice<'_>,
+    down: GgmlMoeWeightSlice<'_>,
+    ws: &MoeGroupedWorkspace,
+    validated: &ValidatedGgmlMoeParams,
+    num_tokens: usize,
+    assign_rows: usize,
+    hidden_size: usize,
+    use_tensor: bool,
+) -> Result<(), GpuError> {
+    if use_tensor {
+        // Reuse `ws.expert_y` (`assign_rows * hidden_size * 4 B`) as contiguous
+        // FP16 `x_grouped_half` (`assign_rows * hidden_size * 2 B`) during `gate_up`;
+        // `down` overwrites `ws.expert_y` cleanly after `gate_up` completes.
+        super::relpos_prefill::encode_moe_gather_x_half(
+            encoder,
+            x,
+            &ws.grouped_tokens,
+            &ws.expert_y,
+            assign_rows,
+            hidden_size,
+        )?;
+        encoder.memory_barrier_buffers();
+
+        encoder.bind(0, &ws.expert_y);
+        encoder.bind(1, gate.buffer);
+        encoder.bind(2, up.buffer);
+        encoder.bind(3, &ws.tiles_64);
+        encoder.bind(4, &ws.inter_buf);
+        encoder.set_bytes(5, validated.gate_up.as_bytes());
+        encoder.dispatch_threadgroups_indirect(
+            gate.format.grouped_gate_up_tensor_kernel(),
+            &ws.indirect_args,
+            0,
+            128,
+        )?;
+        encoder.memory_barrier_buffers();
+
+        encoder.bind(0, &ws.inter_buf);
+        encoder.bind(1, down.buffer);
+        encoder.bind(2, &ws.tiles_64);
+        encoder.bind(3, &ws.grouped_weights);
+        encoder.bind(4, &ws.expert_y);
+        encoder.set_bytes(5, validated.down.as_bytes());
+        encoder.dispatch_threadgroups_indirect(
+            down.format.grouped_down_tensor_kernel(),
+            &ws.indirect_args,
+            12,
+            128,
+        )?;
+    } else {
+        let x_elems = num_tokens * hidden_size;
+        encoder.bind(0, x);
+        encoder.bind(1, &ws.x_half);
+        encoder.set_u32(2, x_elems as u32);
+        encoder.dispatch_1d("moe_f32_to_f16_sat", x_elems.div_ceil(4))?;
+        encoder.memory_barrier_buffers();
+
+        encoder.bind(0, &ws.x_half);
+        encoder.bind(1, gate.buffer);
+        encoder.bind(2, up.buffer);
+        encoder.bind(3, &ws.tiles_64);
+        encoder.bind(4, &ws.grouped_tokens);
+        encoder.bind(5, &ws.inter_buf);
+        encoder.set_bytes(6, validated.gate_up.as_bytes());
+        encoder.dispatch_threadgroups_indirect(
+            gate.format.grouped_gate_up_kernel(),
+            &ws.indirect_args,
+            0,
+            128,
+        )?;
+        encoder.memory_barrier_buffers();
+
+        encoder.bind(0, &ws.inter_buf);
+        encoder.bind(1, down.buffer);
+        encoder.bind(2, &ws.tiles_64);
+        encoder.bind(3, &ws.grouped_weights);
+        encoder.bind(4, &ws.expert_y);
+        encoder.set_bytes(5, validated.down.as_bytes());
+        encoder.dispatch_threadgroups_indirect(
+            down.format.grouped_down_kernel(),
+            &ws.indirect_args,
+            12,
+            128,
+        )?;
+    }
+    encoder.memory_barrier_buffers();
+    Ok(())
 }
 
 /// Encode GGML IQ1/IQ2 MoE, dispatching indirect GEMV for `num_tokens <= 16` and grouped HMMA for `num_tokens > 16`.
@@ -14648,9 +14858,10 @@ pub fn encode_ggml_moe_indirect_gemv_wave(
     )
 }
 
-/// Encode one partial wave of GGML IQ1/IQ2 Grouped HMMA MoE (`bk32_constlut_m64`)
-/// using remapped `topk_ids_buf` (`0..slot_count`, `SLOT_ABSENT = u32::MAX`)
-/// without running final combine.
+/// Encode one partial wave of GGML IQ1/IQ2 Grouped MoE using remapped
+/// `topk_ids_buf` (`0..slot_count`, `SLOT_ABSENT = u32::MAX`) without running
+/// final combine. Routes additively to Apple10+ Metal 4 `matmul2d` when
+/// `encoder.supports_ggml_moe_tensor()` is true.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_ggml_moe_grouped_hmma_wave(
     encoder: &Encoder<'_>,
@@ -14671,6 +14882,13 @@ pub fn encode_ggml_moe_grouped_hmma_wave(
     if wave_assign == 0 {
         return Ok(());
     }
+    let max_assign = num_tokens.saturating_mul(top_k);
+    if wave_assign > max_assign {
+        return Err(GpuError::Encode(format!(
+            "ggml moe wave_assign ({wave_assign}) exceeds num_tokens * top_k ({max_assign})"
+        )));
+    }
+    let use_tensor = encoder.supports_ggml_moe_tensor();
     let validated = validate_ggml_moe_launch(
         x,
         gate,
@@ -14689,11 +14907,13 @@ pub fn encode_ggml_moe_grouped_hmma_wave(
         checked_f32_bytes(num_tokens, top_k, "ggml wave topk_ids")?,
         "ggml wave topk_ids",
     )?;
-    check_buf_bytes(
-        &ws.x_half,
-        checked_f16_bytes(num_tokens, hidden_size, "ggml x_half")?,
-        "ggml x_half",
-    )?;
+    if !use_tensor {
+        check_buf_bytes(
+            &ws.x_half,
+            checked_f16_bytes(num_tokens, hidden_size, "ggml x_half")?,
+            "ggml x_half",
+        )?;
+    }
 
     let w13_gx = intermediate_size.div_ceil(64) as u32;
     let w2_gx = hidden_size.div_ceil(64) as u32;
@@ -14712,6 +14932,7 @@ pub fn encode_ggml_moe_grouped_hmma_wave(
     encoder.bind(1, &ws.expert_counts);
     encoder.set_bytes(2, plan_params.as_bytes());
     encoder.dispatch_threadgroups(MOE_HIST_EXPERTS_KERNEL, slot_count, 1, 128)?;
+    encoder.memory_barrier_buffers();
 
     let (scan_kernel, scan_threads) = if slot_count <= MAX_MOE_EXPERTS_BASE {
         (GGML_MOE_SCAN_M64_KERNEL, 256)
@@ -14724,6 +14945,7 @@ pub fn encode_ggml_moe_grouped_hmma_wave(
     encoder.bind(3, &ws.indirect_args);
     encoder.set_bytes(4, plan_params.as_bytes());
     encoder.dispatch_threadgroups(scan_kernel, 1, 1, scan_threads)?;
+    encoder.memory_barrier_buffers();
 
     encoder.bind(0, topk_ids_buf);
     encoder.bind(1, &ws.topk_weights);
@@ -14733,38 +14955,20 @@ pub fn encode_ggml_moe_grouped_hmma_wave(
     encoder.bind(5, &ws.assign_to_grouped);
     encoder.set_bytes(6, plan_params.as_bytes());
     encoder.dispatch_threadgroups(MOE_PLACE_TOKENS_KERNEL, slot_count, 1, 32)?;
+    encoder.memory_barrier_buffers();
 
-    let x_elems = num_tokens * hidden_size;
-    encoder.bind(0, x);
-    encoder.bind(1, &ws.x_half);
-    encoder.set_u32(2, x_elems as u32);
-    encoder.dispatch_1d("moe_f32_to_f16_sat", x_elems.div_ceil(4))?;
-
-    encoder.bind(0, &ws.x_half);
-    encoder.bind(1, gate.buffer);
-    encoder.bind(2, up.buffer);
-    encoder.bind(3, &ws.tiles_64);
-    encoder.bind(4, &ws.grouped_tokens);
-    encoder.bind(5, &ws.inter_buf);
-    encoder.set_bytes(6, validated.gate_up.as_bytes());
-    encoder.dispatch_threadgroups_indirect(
-        gate.format.grouped_gate_up_kernel(),
-        &ws.indirect_args,
-        0,
-        128,
-    )?;
-
-    encoder.bind(0, &ws.inter_buf);
-    encoder.bind(1, down.buffer);
-    encoder.bind(2, &ws.tiles_64);
-    encoder.bind(3, &ws.grouped_weights);
-    encoder.bind(4, &ws.expert_y);
-    encoder.set_bytes(5, validated.down.as_bytes());
-    encoder.dispatch_threadgroups_indirect(
-        down.format.grouped_down_kernel(),
-        &ws.indirect_args,
-        12,
-        128,
+    encode_ggml_moe_grouped_stages(
+        encoder,
+        x,
+        gate,
+        up,
+        down,
+        ws,
+        &validated,
+        num_tokens,
+        wave_assign,
+        hidden_size,
+        use_tensor,
     )
 }
 

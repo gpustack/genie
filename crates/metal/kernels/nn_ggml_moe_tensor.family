@@ -1,0 +1,8 @@
+# Supported GPU families for kernel nn_ggml_moe_tensor.
+#
+# Apple10+ Metal 4 `mpp::tensor_ops::matmul2d` grouped sub-2-bit GGML MoE
+# (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`) `gate_up` and `down`
+# kernels (`genie-tensor.metallib`).
+apple10
+apple11
+metal4
