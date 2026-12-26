@@ -2554,21 +2554,13 @@ impl DeepSeekV4FlashModel {
                     }
                 }
                 _ => {
-                    // Dense fallback for tiny non-IQ test fixtures: route top-K on GPU,
-                    // then run dense expert projections cleanly.
-                    encode_moe_route_topk_configured(
-                        &enc,
-                        &scratch.router_logits,
-                        Some(&layer.exp_probs_b),
-                        &scratch.moe_ws.topk_ids,
-                        &scratch.moe_ws.topk_weights,
-                        total_tokens,
-                        n_exp,
-                        exp_top_k,
-                        router_cfg,
-                    )?;
+                    let _ = enc.flush_and_wait();
+                    if let Some(st_mtx) = &self.moe_stream {
+                        let mut st = st_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                        st.release_all_pins_after_drain();
+                    }
                     return Err(DeepSeekV4ModelError::InvalidInput(
-                        "non-IQ routed expert dense fallback requires IQ1/IQ2 expert tensors"
+                        "routed MoE expert tensors must share a consistent resident or streamed IQ1/IQ2 backing"
                             .to_owned(),
                     ));
                 }

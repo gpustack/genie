@@ -444,11 +444,20 @@ impl DeepSeekV4FlashState {
                     snap_src.layer_idx
                 )));
             }
+            let old_comp_len = dst_src.comp_len;
             if !snap_src.comp_kv_bytes.is_empty() {
                 dst_src.comp_kv.write_range(0, &snap_src.comp_kv_bytes)?;
             }
             if !snap_src.ik_cache_bytes.is_empty() {
                 dst_src.ik_cache.write_range(0, &snap_src.ik_cache_bytes)?;
+            }
+            if old_comp_len > snap_src.comp_len {
+                let _ = dst_src
+                    .comp_kv
+                    .advise_release_rows(snap_src.comp_len, old_comp_len);
+                let _ = dst_src
+                    .ik_cache
+                    .advise_release_rows(snap_src.comp_len, old_comp_len);
             }
             dst_src.comp_len = snap_src.comp_len;
             dst_src.has_carry = snap_src.has_carry;

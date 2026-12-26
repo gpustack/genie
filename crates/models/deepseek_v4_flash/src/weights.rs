@@ -191,15 +191,6 @@ pub enum RoutedExpertWeight {
         slot_stride_bytes: u64,
         row_stride_bytes: usize,
     },
-    /// Dense fallback (`Q8_0` / `Q5_K` / `F32` / `BF16`) for tiny synthetic test fixtures.
-    DenseFallback {
-        ggml_type: GgmlType,
-        shard_index: usize,
-        byte_offset: u64,
-        expert_stride_bytes: u64,
-        out_features: usize,
-        in_features: usize,
-    },
 }
 
 impl RoutedExpertWeight {
@@ -219,7 +210,7 @@ impl RoutedExpertWeight {
                 expert_stride_bytes,
                 row_stride_bytes,
             }),
-            Self::Streamed { .. } | Self::DenseFallback { .. } => None,
+            Self::Streamed { .. } => None,
         }
     }
 }
@@ -1227,40 +1218,27 @@ impl<'a> BindCtx<'a> {
                 context: "routed row stride",
             })
         })?;
-        let moe_fmt = match entry.info.ggml_type {
-            GgmlType::Iq1S => Some(GgmlMoeFormat::Iq1S),
-            GgmlType::Iq1M => Some(GgmlMoeFormat::Iq1M),
-            GgmlType::Iq2Xxs => Some(GgmlMoeFormat::Iq2Xxs),
-            GgmlType::Iq2Xs => Some(GgmlMoeFormat::Iq2Xs),
-            GgmlType::Iq2S => Some(GgmlMoeFormat::Iq2S),
-            _ => None,
-        };
-        if let Some(format) = moe_fmt {
-            return Ok(RoutedExpertWeight::GgmlIq {
-                format,
-                shard_index: entry.shard_index,
-                byte_offset: entry.info.data_offset,
-                expert_stride_bytes,
-                row_stride_bytes,
-            });
-        }
-        match entry.info.ggml_type {
-            GgmlType::Q8_0 | GgmlType::Q5_K | GgmlType::F32 | GgmlType::Bf16 => {
-                Ok(RoutedExpertWeight::DenseFallback {
-                    ggml_type: entry.info.ggml_type,
-                    shard_index: entry.shard_index,
-                    byte_offset: entry.info.data_offset,
-                    expert_stride_bytes,
-                    out_features,
-                    in_features,
-                })
+        let format = match entry.info.ggml_type {
+            GgmlType::Iq1S => GgmlMoeFormat::Iq1S,
+            GgmlType::Iq1M => GgmlMoeFormat::Iq1M,
+            GgmlType::Iq2Xxs => GgmlMoeFormat::Iq2Xxs,
+            GgmlType::Iq2Xs => GgmlMoeFormat::Iq2Xs,
+            GgmlType::Iq2S => GgmlMoeFormat::Iq2S,
+            other => {
+                return Err(DeepSeekV4WeightsError::UnsupportedType {
+                    tensor: name.to_owned(),
+                    ggml_type: other,
+                    role: "routed MoE expert tensor (requires IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S)",
+                });
             }
-            other => Err(DeepSeekV4WeightsError::UnsupportedType {
-                tensor: name.to_owned(),
-                ggml_type: other,
-                role: "routed MoE expert tensor",
-            }),
-        }
+        };
+        Ok(RoutedExpertWeight::GgmlIq {
+            format,
+            shard_index: entry.shard_index,
+            byte_offset: entry.info.data_offset,
+            expert_stride_bytes,
+            row_stride_bytes,
+        })
     }
 }
 
