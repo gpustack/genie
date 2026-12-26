@@ -87,6 +87,7 @@ mod info;
 mod inkling_resident;
 mod memory_guard;
 mod minicpm5_resident;
+mod mistral_large5_resident;
 mod muse_glimmer_resident;
 mod prefix_cache;
 mod qwen3_5_resident;
@@ -142,6 +143,7 @@ pub use metal::kv_pool::KvFormat;
 /// Intermediate prefill activation precision (`fp32`, `bf16`).
 pub use metal::nn::ActivationFormat;
 pub use minicpm5_resident::is_minicpm5_directory;
+pub use mistral_large5_resident::is_mistral_large5_directory;
 pub use muse_glimmer_resident::is_muse_glimmer_directory;
 pub use prefix_cache::{
     GdnCodec, NamespaceFacts, PrefixCache, PrefixCacheConfig, PrefixCacheError, ReuseTelemetry,

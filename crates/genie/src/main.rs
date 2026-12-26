@@ -789,6 +789,7 @@ fn resolve_expert_residency_policy(
 
 /// Total safetensors weight bytes in `directory`, falling back to `index.json`
 /// or `model.safetensors.index.json` `metadata.total_size` when shards are absent.
+#[cfg(test)]
 fn directory_weight_bytes(directory: &Path) -> u64 {
     let mut shard_sum = 0u64;
     if let Ok(entries) = std::fs::read_dir(directory) {
@@ -1028,6 +1029,11 @@ fn is_clover_model(directory: &Path) -> bool {
 /// Detect whether `directory/config.json` declares a `muse_glimmer` checkpoint.
 fn is_muse_glimmer_model(directory: &Path) -> bool {
     engine::is_muse_glimmer_directory(directory)
+}
+
+/// Detect whether `directory/config.json` declares a `mistral_large5` checkpoint.
+fn is_mistral_large5_model(directory: &Path) -> bool {
+    engine::is_mistral_large5_directory(directory)
 }
 
 /// Detect whether `directory/config.json` declares an `Inkling2Loop` checkpoint.
@@ -1301,29 +1307,37 @@ fn run(arguments: &[String]) -> Result<(), String> {
     // ever being loaded, and a plan inside the bounds says what it is before
     // anything claims to have run it. A text-only request runs none of this.
     if !options.visuals.is_empty() {
-        for line in plan_visuals(&options.visuals, patch_geometry(&model_dir)?)? {
+        for line in plan_visuals_with_config(
+            &options.visuals,
+            patch_geometry(&model_dir)?,
+            vision_processor_config(&model_dir)?,
+        )? {
             eprintln!("genie: {line}");
         }
         if !is_hy4_flash_model(&model_dir)
             && !is_qwen4_model(&model_dir)
             && !is_muse_glimmer_model(&model_dir)
+            && !is_mistral_large5_model(&model_dir)
         {
             return Err(refuse_visual_inference());
         }
-        if is_hy4_flash_model(&model_dir)
+        if (is_hy4_flash_model(&model_dir) || is_mistral_large5_model(&model_dir))
             && options
                 .visuals
                 .iter()
                 .any(|v| v.kind != VisualInputKind::Image)
         {
             return Err(
-                "Hy4-flash currently supports --image inputs only (--frames is not supported yet)"
+                "this model currently supports --image inputs only (--frames is not supported)"
                     .to_string(),
             );
         }
     }
 
-    if is_qwen4_model(&model_dir) || is_muse_glimmer_model(&model_dir) {
+    if is_qwen4_model(&model_dir)
+        || is_muse_glimmer_model(&model_dir)
+        || is_mistral_large5_model(&model_dir)
+    {
         let spec_config = options
             .speculative
             .clone()
@@ -1730,6 +1744,11 @@ fn stop_tokens(directory: &std::path::Path) -> std::collections::BTreeSet<u32> {
                 ids.extend(config.generation_config.resolved_eos_token_ids());
                 ids.remove(&muse_glimmer::EOM_TOKEN_ID);
             }
+        } else if is_mistral_large5_model(directory) {
+            if let Ok(config) = mistral_large5::MistralLarge5Config::from_dir(directory) {
+                ids.insert(config.text_config.eos_token_id);
+                ids.extend(config.generation_config.eos_token_ids);
+            }
         } else if is_inkling2_model(directory) {
             if let Ok(config) = inkling2::Inkling2Config::from_json(&document) {
                 ids.extend(config.stop_ids());
@@ -1760,7 +1779,10 @@ fn build_generate_planner_constraints(
     expert_residency: blocks::ExpertResidencyPolicy,
 ) -> planner::PlannerConstraints {
     let external_drafter_bytes = match drafter_dir {
-        Some(dir) if !dir.starts_with(model_dir) => directory_weight_bytes(dir),
+        Some(dir) if !dir.starts_with(model_dir) => planner::estimate_local_drafter_bytes(
+            dir,
+            options.context.unwrap_or(planner::DEFAULT_TARGET_CONTEXT),
+        ),
         _ => 0,
     };
     planner::PlannerConstraints {
@@ -1781,6 +1803,7 @@ fn build_generate_planner_constraints(
         mode: planner::PlannerMode::Generate,
         hotset_profile: None,
         hotset_knee_bandwidths: None,
+        live_genie_ceiling_bytes: None,
     }
 }
 
@@ -1821,6 +1844,10 @@ fn resolve_generate_plan(
     );
     let cold_dir = default_cold_dir_from_env_fn(&env_lookup)?;
     constraints.apply_local_expert_hotset(&host, model_dir, &profile, cold_dir.as_deref());
+    let is_streaming_shards = profile.architecture.supports_expert_streaming()
+        && expert_residency != blocks::ExpertResidencyPolicy::ForceResident;
+    constraints.live_genie_ceiling_bytes =
+        host.live_genie_ceiling_bytes_for_streaming(is_streaming_shards);
     let plan = planner::plan_runtime(&host, &profile, &constraints);
     if let Some(warning) = &plan.warning {
         metal::log_warn!(metal::log::LogDomain::Engine, "{warning}");
@@ -1902,7 +1929,12 @@ fn generate_via_engine(
             .with_auto_expert_pool_cap_bytes(resolved_plan.auto_expert_pool_cap_bytes)
             .with_disable_async_schedule(options.disable_async_schedule)
             .with_mask_eos_on_ignore_eos(options.mask_eos_on_ignore_eos)
-            .with_speculative_max_proposals(options.speculative.max_proposals),
+            .with_speculative_max_proposals(options.speculative.max_proposals)
+            .with_speculative_lookup_window(if options.speculative.disable_lookup {
+                Some(0)
+            } else {
+                options.speculative.lookup_window
+            }),
     )
     .map_err(|error| format!("cannot open the model: {error}"))?;
     let mut req = if options.visuals.is_empty() {
@@ -3115,6 +3147,13 @@ impl SpeculativeFlags {
             );
         }
         let Some((drafter, fail_open)) = self.resolve_drafter(model_dir) else {
+            // `mistral_large5` supports built-in native MoE-MTP and LookupOnly tuning
+            // via `--speculative-max-proposals` / `--speculative-lookup-window` without
+            // requiring an external `--speculative <dir>` drafter.
+            if is_mistral_large5_model(model_dir) && !self.automatic && self.min_proposals.is_none()
+            {
+                return Ok(None);
+            }
             // A knob with no drafter is a mistake rather than a silent default:
             // the caller clearly meant to turn the feature on.
             if self.automatic
@@ -3826,7 +3865,9 @@ fn parse_with_env(
         ModelSource::LocalDir(dir) if is_clover_model(dir) => Some(dir.as_path()),
         _ => None,
     };
-    speculative.validate_before_download(local_clover_dir.is_none())?;
+    let is_local_mistral5 =
+        matches!(&model, ModelSource::LocalDir(dir) if is_mistral_large5_model(dir));
+    speculative.validate_before_download(local_clover_dir.is_none() && !is_local_mistral5)?;
     validate_clover_options(local_clover_dir, &speculative, &env)?;
     let extra_gguf_shards = resolve_extra_gguf_shards(cli_gguf_shards, &env)?;
     let cached_state_format_explicit = cached_state_format.is_some();
@@ -3895,6 +3936,24 @@ struct ProbedSource {
 fn patch_geometry(model: &Path) -> Result<PatchGeometry, String> {
     let document = std::fs::read_to_string(model.join("config.json"))
         .map_err(|error| format!("cannot read the model's config: {error}"))?;
+    if is_mistral_large5_model(model) {
+        let cfg = mistral_large5::MistralLarge5Config::from_dir(model)
+            .map_err(|error| format!("cannot use the model's config: {error}"))?;
+        let declared = cfg.vision_config.ok_or_else(|| {
+            "the model's visual surface refuses: language-model-only checkpoint has no vision_config"
+                .to_string()
+        })?;
+        let edge = |name: &str, value: usize| {
+            u32::try_from(value)
+                .map_err(|_| format!("the surface's {name} {value} does not fit u32"))
+        };
+        return PatchGeometry::new(
+            edge("patch_size", declared.patch_size)?,
+            1,
+            edge("spatial_merge_size", declared.spatial_merge_size)?,
+        )
+        .map_err(|error| format!("the model's patch geometry refuses: {error}"));
+    }
     if is_muse_glimmer_model(model) {
         let cfg = muse_glimmer::MuseGlimmerConfig::from_dir(model)
             .map_err(|error| format!("cannot use the model's config: {error}"))?;
@@ -3985,17 +4044,41 @@ fn patch_geometry(model: &Path) -> Result<PatchGeometry, String> {
     .map_err(|error| format!("the model's patch geometry refuses: {error}"))
 }
 
+/// Return a model-specific [`vision::VisionProcessorConfig`] when the architecture uses
+/// non-default resize rules (e.g. Pixtral downscale-only without the 65,536-pixel floor).
+fn vision_processor_config(model: &Path) -> Result<Option<vision::VisionProcessorConfig>, String> {
+    if is_mistral_large5_model(model) {
+        let cfg = mistral_large5::MistralLarge5Config::from_dir(model)
+            .map_err(|error| format!("cannot use the model's config: {error}"))?;
+        let declared = cfg.vision_config.ok_or_else(|| {
+            "the model's visual surface refuses: language-model-only checkpoint has no vision_config"
+                .to_string()
+        })?;
+        return Ok(Some(declared.processor_config()));
+    }
+    Ok(None)
+}
+
 /// Every input's plan, as one report line per asset plus one for the request.
 ///
 /// The request-level bounds are asked once, over every plan, through the one
 /// entry point that owns them. A refusal therefore names the whole request
 /// rather than the asset that happened to cross a bound first, and nothing is
 /// reported for a request the bounds refuse.
+#[cfg_attr(not(test), allow(dead_code))]
 fn plan_visuals(visuals: &[VisualInput], geometry: PatchGeometry) -> Result<Vec<String>, String> {
+    plan_visuals_with_config(visuals, geometry, None)
+}
+
+fn plan_visuals_with_config(
+    visuals: &[VisualInput],
+    geometry: PatchGeometry,
+    processor_config: Option<vision::VisionProcessorConfig>,
+) -> Result<Vec<String>, String> {
     let mut lines = Vec::with_capacity(visuals.len() + 1);
     let mut plans = Vec::with_capacity(visuals.len());
     for (index, input) in visuals.iter().enumerate() {
-        let (source, plan) = plan_one(input, geometry)?;
+        let (source, plan) = plan_one(input, geometry, processor_config)?;
         let merged = plan
             .merged_tokens()
             .ok_or_else(|| named_refusal(input.source.display(), "holds no merged token count"))?;
@@ -4012,12 +4095,18 @@ fn plan_visuals(visuals: &[VisualInput], geometry: PatchGeometry) -> Result<Vec<
 fn plan_one(
     input: &VisualInput,
     geometry: PatchGeometry,
+    processor_config: Option<vision::VisionProcessorConfig>,
 ) -> Result<(ProbedSource, VisualPlan), String> {
     match input.kind {
         VisualInputKind::Image => {
             let dimensions = probe_source(&input.source)?;
-            let plan = VisualPlan::image(geometry, dimensions.width, dimensions.height)
-                .map_err(|error| named_refusal(input.source.display(), error))?;
+            let plan = match processor_config {
+                Some(cfg) => {
+                    VisualPlan::image_with_config(&cfg, dimensions.width, dimensions.height)
+                }
+                None => VisualPlan::image(geometry, dimensions.width, dimensions.height),
+            }
+            .map_err(|error| named_refusal(input.source.display(), error))?;
             Ok((
                 ProbedSource {
                     width: dimensions.width,
@@ -4576,6 +4665,9 @@ fn plan_command(arguments: &[String]) -> Result<(), String> {
         ModelSource::HfRepo(spec) => planner::ModelProfile::from_hf_spec(spec)?,
     };
 
+    let drafter_context_hint = options
+        .context
+        .unwrap_or_else(|| profile.default_target_context());
     let external_drafter_bytes = match &options.drafter {
         Some(ModelSource::LocalDir(dir)) => {
             if !dir.is_dir() {
@@ -4584,11 +4676,11 @@ fn plan_command(arguments: &[String]) -> Result<(), String> {
                     dir.display()
                 ));
             }
-            directory_weight_bytes(dir)
+            planner::estimate_local_drafter_bytes(dir, drafter_context_hint)
         }
         Some(ModelSource::HfRepo(spec)) => {
             if let Some(cached) = hub::resolve_cached_hf_snapshot(spec) {
-                directory_weight_bytes(&cached)
+                planner::estimate_local_drafter_bytes(&cached, drafter_context_hint)
             } else {
                 hub::fetch_remote_repo_weight_bytes_blocking(spec).map_err(|err| err.to_string())?
             }
@@ -4616,6 +4708,10 @@ fn plan_command(arguments: &[String]) -> Result<(), String> {
         lookup_window_tokens,
         expert_residency,
         mode: planner::PlannerMode::Serve,
+        live_genie_ceiling_bytes: host.live_genie_ceiling_bytes_for_streaming(
+            profile.architecture.supports_expert_streaming()
+                && expert_residency != blocks::ExpertResidencyPolicy::ForceResident,
+        ),
         ..planner::PlannerConstraints::default()
     };
     if options.prefix_cache_enabled {
@@ -5005,6 +5101,67 @@ fn run_deepseek_v4_flash_eval_ppl(
         .map_err(|err| format!("eval-ppl failed: {err}"))
 }
 
+fn run_mistral_large5_eval_ppl(
+    model_dir: &Path,
+    corpus_path: &Path,
+    max_tokens: Option<usize>,
+    kv_format: KvFormat,
+) -> Result<EvalPplReport, String> {
+    let tok_raw = std::fs::read_to_string(model_dir.join("tokenizer.json"))
+        .map_err(|err| format!("cannot read mistral_large5 tokenizer.json: {err}"))?;
+    let tokenizer = Tokenizer::from_json(&tok_raw)
+        .map_err(|err| format!("cannot parse mistral_large5 tokenizer: {err}"))?;
+    let mut tokens = load_eval_ppl_corpus_tokens(corpus_path, max_tokens, |text| {
+        tokenizer
+            .encode(text)
+            .map_err(|err| format!("cannot tokenize corpus: {err}"))
+    })?;
+    let cfg = mistral_large5::MistralLarge5Config::from_dir(model_dir)
+        .map_err(|err| format!("cannot load mistral_large5 config: {err}"))?;
+    let max_context = tokens
+        .len()
+        .min(cfg.text_config.max_position_embeddings)
+        .max(64);
+    if tokens.len() > max_context {
+        eprintln!(
+            "genie: warning: corpus tokenized to {} tokens (exceeds max_position_embeddings {}); \
+             truncating evaluation to the first {} tokens",
+            tokens.len(),
+            cfg.text_config.max_position_embeddings,
+            max_context,
+        );
+        tokens.truncate(max_context);
+    }
+    let max_batch_tokens = mistral_large5::DEFAULT_MAX_BATCH_TOKENS
+        .min(tokens.len())
+        .max(16);
+    let expert_residency = resolve_expert_residency_policy(
+        false,
+        std::env::var(EXPERT_CACHE_BYTES_ENV).ok().as_deref(),
+    )?;
+    let mut model = mistral_large5::MistralLarge5Model::open(
+        model_dir,
+        mistral_large5::MistralLarge5RuntimeOptions {
+            max_context,
+            max_batch_tokens,
+            kv_format,
+            expert_residency,
+            include_vision_kernels: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|err| format!("cannot open mistral_large5 model: {err}"))?;
+    let report = model
+        .eval_nll(&tokens)
+        .map_err(|err| format!("eval-ppl failed: {err}"))?;
+    Ok(EvalPplReport {
+        token_count: report.token_count,
+        total_nll: report.total_nll,
+        mean_nll: report.mean_nll,
+        perplexity: report.perplexity,
+    })
+}
+
 fn run_eval_ppl_on_dir(
     model_dir: &Path,
     extra_gguf_shards: &[PathBuf],
@@ -5039,8 +5196,11 @@ fn run_eval_ppl_on_dir(
             max_tokens,
         );
     }
+    if is_mistral_large5_model(model_dir) {
+        return run_mistral_large5_eval_ppl(model_dir, corpus_path, max_tokens, kv_format);
+    }
     Err(format!(
-        "eval-ppl supports muse_glimmer, qwen4_moe, qwen4_moe_text, and deepseek41 checkpoints; '{}' is not a supported model",
+        "eval-ppl supports muse_glimmer, qwen4_moe, qwen4_moe_text, deepseek41, and mistral_large5 checkpoints; '{}' is not a supported model",
         model_dir.display()
     ))
 }
@@ -6907,7 +7067,12 @@ impl registry::ModelLoader for RealModelLoader {
             let resolved_drafter = options.speculative.resolve_drafter(dir);
             let drafter_dir = resolved_drafter.as_ref().map(|(path, _)| path.as_path());
             let external_drafter_bytes = match drafter_dir {
-                Some(d) if !d.starts_with(dir) => directory_weight_bytes(d),
+                Some(d) if !d.starts_with(dir) => planner::estimate_local_drafter_bytes(
+                    d,
+                    options
+                        .context
+                        .unwrap_or_else(|| profile.default_target_context()),
+                ),
                 _ => 0,
             };
             let lookup_window_tokens = options
@@ -6936,6 +7101,10 @@ impl registry::ModelLoader for RealModelLoader {
                 mode: planner::PlannerMode::Serve,
                 hotset_profile: None,
                 hotset_knee_bandwidths: None,
+                live_genie_ceiling_bytes: host.live_genie_ceiling_bytes_for_streaming(
+                    profile.architecture.supports_expert_streaming()
+                        && expert_residency != inkling2::ExpertResidencyPolicy::ForceResident,
+                ),
             };
             constraints.apply_local_expert_hotset(
                 &host,
@@ -7116,7 +7285,12 @@ impl registry::ModelLoader for RealModelLoader {
             planner::ModelProfile::from_local_path(&model_dir, &options.extra_gguf_shards)?;
         let host = planner::HostProfile::probe_current();
         let external_drafter_bytes = match drafter_dir {
-            Some(dir) if !dir.starts_with(&model_dir) => directory_weight_bytes(dir),
+            Some(dir) if !dir.starts_with(&model_dir) => planner::estimate_local_drafter_bytes(
+                dir,
+                options
+                    .context
+                    .unwrap_or_else(|| profile.default_target_context()),
+            ),
             _ => 0,
         };
         let mut constraints = planner::PlannerConstraints {
@@ -7137,6 +7311,10 @@ impl registry::ModelLoader for RealModelLoader {
             mode: planner::PlannerMode::Serve,
             hotset_profile: None,
             hotset_knee_bandwidths: None,
+            live_genie_ceiling_bytes: host.live_genie_ceiling_bytes_for_streaming(
+                profile.architecture.supports_expert_streaming()
+                    && expert_residency != inkling2::ExpertResidencyPolicy::ForceResident,
+            ),
         };
         constraints.apply_local_expert_hotset(
             &host,
@@ -7197,6 +7375,11 @@ impl registry::ModelLoader for RealModelLoader {
             )?
         };
         let speculative_max_proposals = options.speculative.max_proposals;
+        let speculative_lookup_window = if options.speculative.disable_lookup {
+            Some(0)
+        } else {
+            options.speculative.lookup_window
+        };
         let speculative_config = if matches!(
             kind,
             server::engine::ModelKind::Decision | server::engine::ModelKind::Transcription
@@ -7229,7 +7412,8 @@ impl registry::ModelLoader for RealModelLoader {
             .with_cold_dir_optional(cold_dir_optional)
             .with_disable_async_schedule(options.disable_async_schedule)
             .with_mask_eos_on_ignore_eos(options.mask_eos_on_ignore_eos)
-            .with_speculative_max_proposals(speculative_max_proposals);
+            .with_speculative_max_proposals(speculative_max_proposals)
+            .with_speculative_lookup_window(speculative_lookup_window);
 
         Ok(registry::PreparedModel {
             kind,
@@ -9711,6 +9895,8 @@ mod tests {
             kv_heads: 4,
             head_dim: 256,
             fixed_kv_bytes_per_token: None,
+            extra_kv_bytes_per_token: 0,
+            lazy_vision_weight_bytes: 0,
             gdn_layers: 48,
             gdn_conv_bytes_per_layer: 10_240 * 3 * 4,
             gdn_state_bytes_per_layer_bf16: 48 * 128 * 128 * 4 + 10_240 * 3 * 4,
@@ -9726,6 +9912,8 @@ mod tests {
             moe_shared_staging_bytes: 0,
             bundled_speculator_bytes: 0,
             bundled_speculator_label: None,
+            native_mtp_fallback_bytes: 0,
+            native_mtp_fallback_label: None,
             total_download_bytes: 16 * GIB,
             asr_per_chunk_workspace_bytes: 0,
             asr_per_stream_decoder_bytes: 0,
@@ -9851,6 +10039,8 @@ mod tests {
             kv_heads: 4,
             head_dim: 256,
             fixed_kv_bytes_per_token: None,
+            extra_kv_bytes_per_token: 0,
+            lazy_vision_weight_bytes: 0,
             gdn_layers: 48,
             gdn_conv_bytes_per_layer: 0,
             gdn_state_bytes_per_layer_bf16: 3_145_728,
@@ -9866,6 +10056,8 @@ mod tests {
             moe_shared_staging_bytes: 0,
             bundled_speculator_bytes: 0,
             bundled_speculator_label: None,
+            native_mtp_fallback_bytes: 0,
+            native_mtp_fallback_label: None,
             total_download_bytes: (19.3 * GIB as f64) as u64,
             asr_per_chunk_workspace_bytes: 0,
             asr_per_stream_decoder_bytes: 0,
@@ -9967,6 +10159,8 @@ mod tests {
             kv_heads: 4,
             head_dim: 256,
             fixed_kv_bytes_per_token: None,
+            extra_kv_bytes_per_token: 0,
+            lazy_vision_weight_bytes: 0,
             gdn_layers: 48,
             gdn_conv_bytes_per_layer: 0,
             gdn_state_bytes_per_layer_bf16: 3 * MIB,
@@ -9982,6 +10176,8 @@ mod tests {
             moe_shared_staging_bytes: 0,
             bundled_speculator_bytes: 0,
             bundled_speculator_label: None,
+            native_mtp_fallback_bytes: 0,
+            native_mtp_fallback_label: None,
             total_download_bytes: weight_gib * GIB,
             asr_per_chunk_workspace_bytes: 0,
             asr_per_stream_decoder_bytes: 0,
@@ -10353,6 +10549,8 @@ mod tests {
             kv_heads: 4,
             head_dim: 256,
             fixed_kv_bytes_per_token: None,
+            extra_kv_bytes_per_token: 0,
+            lazy_vision_weight_bytes: 0,
             gdn_layers: 48,
             gdn_conv_bytes_per_layer: 0,
             gdn_state_bytes_per_layer_bf16: 2 * MIB,
@@ -10368,6 +10566,8 @@ mod tests {
             moe_shared_staging_bytes: 0,
             bundled_speculator_bytes: 0,
             bundled_speculator_label: None,
+            native_mtp_fallback_bytes: 0,
+            native_mtp_fallback_label: None,
             total_download_bytes: 20 * GIB,
             asr_per_chunk_workspace_bytes: 0,
             asr_per_stream_decoder_bytes: 0,
@@ -11476,6 +11676,8 @@ mod tests {
                 kv_heads: 8,
                 head_dim: 128,
                 fixed_kv_bytes_per_token: None,
+                extra_kv_bytes_per_token: 0,
+                lazy_vision_weight_bytes: 0,
                 gdn_layers: 40,
                 gdn_conv_bytes_per_layer: 0,
                 gdn_state_bytes_per_layer_bf16: 2 * MIB,
@@ -11499,6 +11701,8 @@ mod tests {
                 moe_shared_staging_bytes: 0,
                 bundled_speculator_bytes: 0,
                 bundled_speculator_label: None,
+                native_mtp_fallback_bytes: 0,
+                native_mtp_fallback_label: None,
                 total_download_bytes: non_exp.saturating_add(exact_routed),
                 asr_per_chunk_workspace_bytes: 0,
                 asr_per_stream_decoder_bytes: 0,

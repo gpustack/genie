@@ -392,6 +392,8 @@ pub enum ModelFamily {
     MuseGlimmer,
     /// DeepSeek-V4.1-Flash GGUF (`deepseek41`).
     DeepSeekV4Flash,
+    /// Mistral 5 Nano (`mistral_large5`).
+    MistralLarge5,
 }
 
 impl ModelFamily {
@@ -405,6 +407,7 @@ impl ModelFamily {
             Self::Clover => "clover_moe",
             Self::MuseGlimmer => "muse_glimmer",
             Self::DeepSeekV4Flash => deepseek_v4_flash::ARCHITECTURE,
+            Self::MistralLarge5 => "mistral_large5",
         }
     }
 }
@@ -430,6 +433,8 @@ pub fn detect_model_family(path: &Path) -> ModelFamily {
         ModelFamily::Qwen4
     } else if crate::muse_glimmer_resident::is_muse_glimmer_directory(path) {
         ModelFamily::MuseGlimmer
+    } else if crate::mistral_large5_resident::is_mistral_large5_directory(path) {
+        ModelFamily::MistralLarge5
     } else {
         ModelFamily::Qwen3_5
     }
@@ -556,6 +561,15 @@ impl Engine {
                     crate::EngineOpenOptions::default(),
                 );
             }
+            if crate::mistral_large5_resident::is_mistral_large5_directory(directory) {
+                return crate::mistral_large5_resident::load_mistral_large5_with_pressure_and_options(
+                    directory,
+                    config,
+                    None,
+                    Arc::new(MacOsMemoryPressure::default()),
+                    crate::EngineOpenOptions::default(),
+                );
+            }
             crate::qwen3_5_resident::load(directory, config)
         })
     }
@@ -631,6 +645,15 @@ impl Engine {
                     options,
                 );
             }
+            if crate::mistral_large5_resident::is_mistral_large5_directory(directory) {
+                return crate::mistral_large5_resident::load_mistral_large5_with_pressure_and_options(
+                    directory,
+                    config,
+                    None,
+                    Arc::new(MacOsMemoryPressure::default()),
+                    options,
+                );
+            }
             crate::qwen3_5_resident::load_with_full_options(directory, config, None, mlp, options)
         })
     }
@@ -692,6 +715,15 @@ impl Engine {
             }
             if crate::muse_glimmer_resident::is_muse_glimmer_directory(directory) {
                 return crate::muse_glimmer_resident::load_muse_glimmer_with_pressure_and_options(
+                    directory,
+                    config,
+                    cold,
+                    Arc::new(MacOsMemoryPressure::default()),
+                    crate::EngineOpenOptions::default(),
+                );
+            }
+            if crate::mistral_large5_resident::is_mistral_large5_directory(directory) {
+                return crate::mistral_large5_resident::load_mistral_large5_with_pressure_and_options(
                     directory,
                     config,
                     cold,
@@ -767,6 +799,15 @@ impl Engine {
                 }
                 if crate::muse_glimmer_resident::is_muse_glimmer_directory(directory) {
                     return crate::muse_glimmer_resident::load_muse_glimmer_with_pressure_and_options(
+                        directory,
+                        config,
+                        None,
+                        pressure_for_resident,
+                        crate::EngineOpenOptions::default(),
+                    );
+                }
+                if crate::mistral_large5_resident::is_mistral_large5_directory(directory) {
+                    return crate::mistral_large5_resident::load_mistral_large5_with_pressure_and_options(
                         directory,
                         config,
                         None,

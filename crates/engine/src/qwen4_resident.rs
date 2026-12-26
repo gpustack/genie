@@ -8330,6 +8330,7 @@ struct PlannedGpuCheckpoint {
     drafter_captured_on_gpu: bool,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum PendingCkptPayload {
     HostSnapshot {
         snap: Qwen4ChunkedSnapshot,
