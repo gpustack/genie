@@ -14583,17 +14583,51 @@ fn encode_ggml_moe_grouped_inner(
     encoder.dispatch_threadgroups(MOE_PLACE_TOKENS_KERNEL, num_experts, 1, 32)?;
     encoder.memory_barrier_buffers();
 
+    encode_ggml_moe_grouped_stages(
+        encoder,
+        x,
+        gate,
+        up,
+        down,
+        ws,
+        &validated,
+        num_tokens,
+        num_tokens * top_k,
+        hidden_size,
+        use_tensor,
+    )?;
+
+    encode_moe_combine_epilogue(encoder, ws, num_tokens, hidden_size, top_k, false, epilogue)
+}
+
+/// Shared grouped GGML MoE compute stages (`gate_up` + `down`) for both
+/// full-resident (`encode_ggml_moe_grouped_inner`) and streamed-wave
+/// (`encode_ggml_moe_grouped_hmma_wave`) paths, ending with a buffer memory
+/// barrier over `ws.expert_y`.
+#[allow(clippy::too_many_arguments)]
+fn encode_ggml_moe_grouped_stages(
+    encoder: &Encoder<'_>,
+    x: &Buffer,
+    gate: GgmlMoeWeightSlice<'_>,
+    up: GgmlMoeWeightSlice<'_>,
+    down: GgmlMoeWeightSlice<'_>,
+    ws: &MoeGroupedWorkspace,
+    validated: &ValidatedGgmlMoeParams,
+    num_tokens: usize,
+    assign_rows: usize,
+    hidden_size: usize,
+    use_tensor: bool,
+) -> Result<(), GpuError> {
     if use_tensor {
-        // Reuse `ws.expert_y` (`total_assign * hidden_size * 4 B`) as contiguous
-        // FP16 `x_grouped_half` (`total_assign * hidden_size * 2 B`) during `gate_up`;
+        // Reuse `ws.expert_y` (`assign_rows * hidden_size * 4 B`) as contiguous
+        // FP16 `x_grouped_half` (`assign_rows * hidden_size * 2 B`) during `gate_up`;
         // `down` overwrites `ws.expert_y` cleanly after `gate_up` completes.
-        let total_assign = num_tokens * top_k;
         super::relpos_prefill::encode_moe_gather_x_half(
             encoder,
             x,
             &ws.grouped_tokens,
             &ws.expert_y,
-            total_assign,
+            assign_rows,
             hidden_size,
         )?;
         encoder.memory_barrier_buffers();
@@ -14661,8 +14695,7 @@ fn encode_ggml_moe_grouped_inner(
         )?;
     }
     encoder.memory_barrier_buffers();
-
-    encode_moe_combine_epilogue(encoder, ws, num_tokens, hidden_size, top_k, false, epilogue)
+    Ok(())
 }
 
 /// Encode GGML IQ1/IQ2 MoE, dispatching indirect GEMV for `num_tokens <= 16` and grouped HMMA for `num_tokens > 16`.
@@ -14924,81 +14957,19 @@ pub fn encode_ggml_moe_grouped_hmma_wave(
     encoder.dispatch_threadgroups(MOE_PLACE_TOKENS_KERNEL, slot_count, 1, 32)?;
     encoder.memory_barrier_buffers();
 
-    if use_tensor {
-        super::relpos_prefill::encode_moe_gather_x_half(
-            encoder,
-            x,
-            &ws.grouped_tokens,
-            &ws.expert_y,
-            wave_assign,
-            hidden_size,
-        )?;
-        encoder.memory_barrier_buffers();
-
-        encoder.bind(0, &ws.expert_y);
-        encoder.bind(1, gate.buffer);
-        encoder.bind(2, up.buffer);
-        encoder.bind(3, &ws.tiles_64);
-        encoder.bind(4, &ws.inter_buf);
-        encoder.set_bytes(5, validated.gate_up.as_bytes());
-        encoder.dispatch_threadgroups_indirect(
-            gate.format.grouped_gate_up_tensor_kernel(),
-            &ws.indirect_args,
-            0,
-            128,
-        )?;
-        encoder.memory_barrier_buffers();
-
-        encoder.bind(0, &ws.inter_buf);
-        encoder.bind(1, down.buffer);
-        encoder.bind(2, &ws.tiles_64);
-        encoder.bind(3, &ws.grouped_weights);
-        encoder.bind(4, &ws.expert_y);
-        encoder.set_bytes(5, validated.down.as_bytes());
-        encoder.dispatch_threadgroups_indirect(
-            down.format.grouped_down_tensor_kernel(),
-            &ws.indirect_args,
-            12,
-            128,
-        )?;
-    } else {
-        let x_elems = num_tokens * hidden_size;
-        encoder.bind(0, x);
-        encoder.bind(1, &ws.x_half);
-        encoder.set_u32(2, x_elems as u32);
-        encoder.dispatch_1d("moe_f32_to_f16_sat", x_elems.div_ceil(4))?;
-        encoder.memory_barrier_buffers();
-
-        encoder.bind(0, &ws.x_half);
-        encoder.bind(1, gate.buffer);
-        encoder.bind(2, up.buffer);
-        encoder.bind(3, &ws.tiles_64);
-        encoder.bind(4, &ws.grouped_tokens);
-        encoder.bind(5, &ws.inter_buf);
-        encoder.set_bytes(6, validated.gate_up.as_bytes());
-        encoder.dispatch_threadgroups_indirect(
-            gate.format.grouped_gate_up_kernel(),
-            &ws.indirect_args,
-            0,
-            128,
-        )?;
-        encoder.memory_barrier_buffers();
-
-        encoder.bind(0, &ws.inter_buf);
-        encoder.bind(1, down.buffer);
-        encoder.bind(2, &ws.tiles_64);
-        encoder.bind(3, &ws.grouped_weights);
-        encoder.bind(4, &ws.expert_y);
-        encoder.set_bytes(5, validated.down.as_bytes());
-        encoder.dispatch_threadgroups_indirect(
-            down.format.grouped_down_kernel(),
-            &ws.indirect_args,
-            12,
-            128,
-        )?;
-    }
-    encoder.memory_barrier_buffers();
-    Ok(())
+    encode_ggml_moe_grouped_stages(
+        encoder,
+        x,
+        gate,
+        up,
+        down,
+        ws,
+        &validated,
+        num_tokens,
+        wave_assign,
+        hidden_size,
+        use_tensor,
+    )
 }
 
 /// Encode one partial wave of GGML IQ1/IQ2 MoE (`indirect_gemv_wave` for `num_tokens <= 16`,

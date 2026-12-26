@@ -798,7 +798,7 @@ fn ggml_canonical_shapes_and_multipanel_lm_head_parity() {
 
             // Also explicitly verify the universal Metal 3.1 multi-panel tiled path
             // on Apple10 hosts so Metal 3.1 regression coverage never goes dark.
-            if dev.supports_ggml_linear_tensor() {
+            let got_m3 = if dev.supports_ggml_linear_tensor() {
                 let out_m3 = dev.buffer(m_wide * n_lm * size_of::<f32>()).unwrap();
                 let enc_m3 = dev.encode().unwrap();
                 let m3_backend = encode_ggml_linear_f16_metal3(
@@ -818,7 +818,12 @@ fn ggml_canonical_shapes_and_multipanel_lm_head_parity() {
                         GgmlWeightFormat::Q5K => GgmlLinearBackend::Q5KTiledF16,
                     }
                 );
-            }
+                let vals = out_m3.read_f32().unwrap();
+                assert!(vals.iter().all(|v| v.is_finite()));
+                Some(vals)
+            } else {
+                None
+            };
 
             let got = out_buf.read_f32().unwrap();
             assert!(got.iter().all(|v| v.is_finite()));
@@ -852,6 +857,17 @@ fn ggml_canonical_shapes_and_multipanel_lm_head_parity() {
                         &w_row,
                         true,
                     );
+                    if let Some(ref m3) = got_m3 {
+                        assert_close_dot(
+                            &format!("lm_head_m3 {format:?} N={n_lm} K={k_lm}"),
+                            r,
+                            c,
+                            m3[r * n_lm + c] as f64,
+                            &x_f32[r * k_lm..(r + 1) * k_lm],
+                            &w_row,
+                            true,
+                        );
+                    }
                 }
             }
         }

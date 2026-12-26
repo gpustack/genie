@@ -2090,8 +2090,7 @@ fn test_ggml_moe_384e_end_to_end_and_negative_controls() {
 
 #[test]
 fn test_iq_2bit_grid_tables_match_metal_kernel_source() {
-    let msl = include_str!("../kernels/nn_ggml_moe.metal");
-    let extract_u16_table = |decl_prefix: &str| -> Vec<u16> {
+    fn extract_u16_table(msl: &str, decl_prefix: &str) -> Vec<u16> {
         let start = msl
             .find(decl_prefix)
             .unwrap_or_else(|| panic!("missing Metal table declaration `{decl_prefix}`"));
@@ -2119,64 +2118,62 @@ fn test_iq_2bit_grid_tables_match_metal_kernel_source() {
                 })
             })
             .collect()
-    };
+    }
 
+    let msl = include_str!("../kernels/nn_ggml_moe.metal");
     assert_eq!(
-        extract_u16_table("static constant ushort GGML_IQ1S_GRID_2BIT[2048]"),
+        extract_u16_table(msl, "static constant ushort GGML_IQ1S_GRID_2BIT[2048]"),
         IQ1S_GRID_2BIT.as_slice(),
         "test IQ1S_GRID_2BIT drifted from crates/metal/kernels/nn_ggml_moe.metal"
     );
     assert_eq!(
-        extract_u16_table("static constant ushort GGML_IQ2XXS_GRID_2BIT[256]"),
+        extract_u16_table(msl, "static constant ushort GGML_IQ2XXS_GRID_2BIT[256]"),
         IQ2XXS_GRID_2BIT.as_slice(),
         "test IQ2XXS_GRID_2BIT drifted from crates/metal/kernels/nn_ggml_moe.metal"
     );
     assert_eq!(
-        extract_u16_table("static constant ushort GGML_IQ2XS_GRID_2BIT[512]"),
+        extract_u16_table(msl, "static constant ushort GGML_IQ2XS_GRID_2BIT[512]"),
         IQ2XS_GRID_2BIT.as_slice(),
         "test IQ2XS_GRID_2BIT drifted from crates/metal/kernels/nn_ggml_moe.metal"
     );
     assert_eq!(
-        extract_u16_table("static constant ushort GGML_IQ2S_GRID_2BIT[1024]"),
+        extract_u16_table(msl, "static constant ushort GGML_IQ2S_GRID_2BIT[1024]"),
         IQ2S_GRID_2BIT.as_slice(),
         "test IQ2S_GRID_2BIT drifted from crates/metal/kernels/nn_ggml_moe.metal"
     );
 
     let tensor_msl = include_str!("../kernels/nn_ggml_moe_tensor.metal");
-    let extract_tensor_table = |decl_prefix: &str| -> Vec<u16> {
-        let start = tensor_msl
-            .find(decl_prefix)
-            .unwrap_or_else(|| panic!("missing tensor Metal table `{decl_prefix}`"));
-        let after_brace = tensor_msl[start..]
-            .find('{')
-            .map(|i| start + i + 1)
-            .unwrap();
-        let end_brace = tensor_msl[after_brace..]
-            .find("};")
-            .map(|i| after_brace + i)
-            .unwrap();
-        tensor_msl[after_brace..end_brace]
-            .split(',')
-            .map(str::trim)
-            .filter(|tok| !tok.is_empty())
-            .map(|tok| u16::from_str_radix(tok.trim_start_matches("0x"), 16).unwrap())
-            .collect()
-    };
     assert_eq!(
-        extract_tensor_table("static constant ushort GGML_IQ1S_GRID_2BIT[2048]"),
-        IQ1S_GRID_2BIT.as_slice()
+        extract_u16_table(
+            tensor_msl,
+            "static constant ushort GGML_IQ1S_GRID_2BIT[2048]"
+        ),
+        IQ1S_GRID_2BIT.as_slice(),
+        "test IQ1S_GRID_2BIT drifted from crates/metal/kernels/nn_ggml_moe_tensor.metal"
     );
     assert_eq!(
-        extract_tensor_table("static constant ushort GGML_IQ2XXS_GRID_2BIT[256]"),
-        IQ2XXS_GRID_2BIT.as_slice()
+        extract_u16_table(
+            tensor_msl,
+            "static constant ushort GGML_IQ2XXS_GRID_2BIT[256]"
+        ),
+        IQ2XXS_GRID_2BIT.as_slice(),
+        "test IQ2XXS_GRID_2BIT drifted from crates/metal/kernels/nn_ggml_moe_tensor.metal"
     );
     assert_eq!(
-        extract_tensor_table("static constant ushort GGML_IQ2XS_GRID_2BIT[512]"),
-        IQ2XS_GRID_2BIT.as_slice()
+        extract_u16_table(
+            tensor_msl,
+            "static constant ushort GGML_IQ2XS_GRID_2BIT[512]"
+        ),
+        IQ2XS_GRID_2BIT.as_slice(),
+        "test IQ2XS_GRID_2BIT drifted from crates/metal/kernels/nn_ggml_moe_tensor.metal"
     );
     assert_eq!(
-        extract_tensor_table("static constant ushort GGML_IQ2S_GRID_2BIT[1024]"),
-        IQ2S_GRID_2BIT.as_slice()
+        extract_u16_table(
+            tensor_msl,
+            "static constant ushort GGML_IQ2S_GRID_2BIT[1024]"
+        ),
+        IQ2S_GRID_2BIT.as_slice(),
+        "test IQ2S_GRID_2BIT drifted from crates/metal/kernels/nn_ggml_moe_tensor.metal"
     );
 }
 
@@ -2400,8 +2397,9 @@ fn test_ggml_moe_tensor_wave_rawsplit_nan_tail_mod4_eq_2_and_over_4gib() {
             ws.expert_y.write_bytes(&nan_pattern_y).unwrap();
             ws.inter_buf.write_bytes(&nan_pattern_inter).unwrap();
 
+            let exp_bytes_up = up_slice.expert_stride_bytes;
             let w_gate = gate_slice.with_offset(base_off + (e_lo as u64) * exp_bytes_gu);
-            let w_up = up_slice.with_offset(base_off + (e_lo as u64) * exp_bytes_gu);
+            let w_up = up_slice.with_offset(base_off + (e_lo as u64) * exp_bytes_up);
             let w_down = down_slice.with_offset(base_off + (e_lo as u64) * exp_bytes_dn);
 
             let enc = device.encode().unwrap();
@@ -2718,6 +2716,11 @@ fn bench_ggml_moe_metal4_vs_metal3() {
         let one_u = fill_random_ggml_weights(fmt, 1, inter, h, 0x4200, 0.015);
         let one_d = fill_random_ggml_weights(fmt, 1, h, inter, 0x4300, 0.015);
 
+        let max_needed = (num_experts * g_exp_b).max(num_experts * d_exp_b);
+        if device.max_buffer_length() < max_needed {
+            println!("skipping {fmt:?}: needs {max_needed} B > maxBufferLength");
+            continue;
+        }
         let mut g_buf = device.buffer(num_experts * g_exp_b).unwrap();
         let mut u_buf = device.buffer(num_experts * g_exp_b).unwrap();
         let mut d_buf = device.buffer(num_experts * d_exp_b).unwrap();
