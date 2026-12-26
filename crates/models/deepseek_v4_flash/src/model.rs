@@ -67,7 +67,7 @@ use crate::cache::{
 use crate::config::{DeepSeekV4ConfigError, DeepSeekV4FlashConfig, EXPERT_GATING_SQRTSOFTPLUS};
 use crate::engram::{
     EngramBatchStats, EngramPrefetchTicket, EngramStoreError, NvmeIq4NlEngramStore,
-    DEFAULT_ENGRAM_CACHE_BYTES, DEFAULT_ENGRAM_PREAD_THREADS,
+    DEFAULT_ENGRAM_CACHE_BYTES, DEFAULT_ENGRAM_PREAD_THREADS, ENGRAM_DEAD_TOKEN,
 };
 use crate::weights::{
     DeepSeekV4FlashWeights, DeepSeekV4MoeDiskIndex, DeepSeekV4MoeLayerDiskIndex,
@@ -230,10 +230,138 @@ impl Default for DeepSeekV4OpenOptions {
 /// Controls which output rows compute the final `output_norm` + `output.weight` logits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeepSeekV4LogitMode {
+    /// Skip final `output_norm` + `output.weight` projection (for intermediate prefill chunks).
+    None,
     /// Only the final token of each sequence (`[1, vocab_size]` per lane).
     LastTokenPerLane,
     /// Every token of each sequence (`[lane_tokens, vocab_size]` per lane).
     AllTokens,
+}
+
+/// One contiguous input span for multimodal `DeepSeek-V4.1-Flash` execution.
+#[derive(Debug, Clone, Copy)]
+pub enum DeepSeekV4InputSegment<'a> {
+    /// Text token IDs embedded via `token_embd.weight`, hashed through Engram,
+    /// and routed with `exp_probs_b`.
+    Text(&'a [u32]),
+    /// Pre-computed vision embeddings (`[token_count, hidden_size]` row-major FP32)
+    /// injected directly into the residual stream with `engram_keep = 0.0`,
+    /// [`ENGRAM_DEAD_TOKEN`] rolling history entries, and vision router bias
+    /// `exp_probs_b_vl` (falling back to `exp_probs_b` when absent).
+    ImageEmbeddings {
+        embeddings_f32: &'a [f32],
+        token_count: usize,
+    },
+}
+
+impl DeepSeekV4InputSegment<'_> {
+    /// Number of sequence positions contributed by this segment.
+    pub const fn token_count(&self) -> usize {
+        match self {
+            Self::Text(tokens) => tokens.len(),
+            Self::ImageEmbeddings { token_count, .. } => *token_count,
+        }
+    }
+
+    /// Whether this segment contributes zero sequence positions.
+    pub const fn is_empty(&self) -> bool {
+        self.token_count() == 0
+    }
+
+    /// Whether this segment carries pre-computed image embeddings.
+    pub const fn is_image(&self) -> bool {
+        matches!(self, Self::ImageEmbeddings { .. })
+    }
+
+    fn validate(&self, hidden_size: usize) -> Result<(), DeepSeekV4ModelError> {
+        if let Self::ImageEmbeddings {
+            embeddings_f32,
+            token_count,
+        } = self
+        {
+            let expected = token_count.checked_mul(hidden_size).ok_or_else(|| {
+                DeepSeekV4ModelError::InvalidInput(
+                    "ImageEmbeddings token_count * hidden_size overflow".to_owned(),
+                )
+            })?;
+            if embeddings_f32.len() != expected {
+                return Err(DeepSeekV4ModelError::InvalidInput(format!(
+                    "ImageEmbeddings length {} != token_count ({token_count}) * hidden_size ({hidden_size}) = {expected}",
+                    embeddings_f32.len()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RowRun {
+    start: usize,
+    len: usize,
+    is_image: bool,
+}
+
+fn coalesce_row_runs(spans: &[(usize, bool)]) -> Vec<RowRun> {
+    let mut runs: Vec<RowRun> = Vec::new();
+    let mut cursor = 0usize;
+    for &(len, is_image) in spans {
+        if len == 0 {
+            continue;
+        }
+        if let Some(last) = runs.last_mut() {
+            if last.is_image == is_image {
+                last.len += len;
+                cursor += len;
+                continue;
+            }
+        }
+        runs.push(RowRun {
+            start: cursor,
+            len,
+            is_image,
+        });
+        cursor += len;
+    }
+    runs
+}
+
+fn f32_slice_to_le_bytes(values: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(std::mem::size_of_val(values));
+    for &v in values {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    bytes
+}
+
+fn next_history_after_text(existing: &[i32], chunk: &[u32], cap: usize) -> Vec<i32> {
+    if cap == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(cap);
+    if chunk.len() < cap {
+        let need = (cap - chunk.len()).min(existing.len());
+        out.extend_from_slice(&existing[existing.len() - need..]);
+    }
+    let start = chunk.len().saturating_sub(cap);
+    for &tok in &chunk[start..] {
+        out.push(i32::try_from(tok).unwrap_or(ENGRAM_DEAD_TOKEN));
+    }
+    out
+}
+
+fn next_history_after_dead(existing: &[i32], dead_count: usize, cap: usize) -> Vec<i32> {
+    if cap == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(cap);
+    let push_dead = dead_count.min(cap);
+    if push_dead < cap {
+        let need = (cap - push_dead).min(existing.len());
+        out.extend_from_slice(&existing[existing.len() - need..]);
+    }
+    out.extend(std::iter::repeat_n(ENGRAM_DEAD_TOKEN, push_dead));
+    out
 }
 
 /// Output produced for one sequence lane by a forward pass.
@@ -1323,76 +1451,179 @@ impl DeepSeekV4FlashModel {
                 "prefill requires at least one token".to_owned(),
             ));
         }
+        self.forward_multimodal_segments(
+            state,
+            &[DeepSeekV4InputSegment::Text(tokens)],
+            chunk_size,
+            logit_mode,
+        )
+    }
+
+    /// Execute alternating text token spans and pre-computed vision embedding spans
+    /// (`[text_0, img_0, text_1, ...]`) on a single sequence state with automatic
+    /// chunking (`<= min(chunk_size, state.swa_max_chunk_tokens())`), causal 1D
+    /// positions, `exp_probs_b_vl` routing on image spans, `engram_keep = 0.0` +
+    /// [`ENGRAM_DEAD_TOKEN`] rolling history on image spans, and cross-chunk
+    /// non-blocking Engram prefetch overlap for upcoming text chunks.
+    pub fn forward_multimodal_segments(
+        &self,
+        state: &mut DeepSeekV4FlashState,
+        segments: &[DeepSeekV4InputSegment<'_>],
+        chunk_size: usize,
+        logit_mode: DeepSeekV4LogitMode,
+    ) -> Result<DeepSeekV4ForwardOutput, DeepSeekV4ModelError> {
+        let h = self.config.hidden_size;
+        let mut total_tokens = 0usize;
+        let mut active_segments = Vec::with_capacity(segments.len());
+        for &seg in segments {
+            seg.validate(h)?;
+            if !seg.is_empty() {
+                total_tokens = total_tokens.checked_add(seg.token_count()).ok_or_else(|| {
+                    DeepSeekV4ModelError::InvalidInput(
+                        "forward_multimodal_segments total token count overflow".to_owned(),
+                    )
+                })?;
+                active_segments.push(seg);
+            }
+        }
+        if total_tokens == 0 {
+            return Err(DeepSeekV4ModelError::InvalidInput(
+                "forward_multimodal_segments requires at least one token".to_owned(),
+            ));
+        }
+        let requested_end = state.seq_len().checked_add(total_tokens).ok_or_else(|| {
+            DeepSeekV4ModelError::InvalidInput(
+                "forward_multimodal_segments sequence length overflow".to_owned(),
+            )
+        })?;
+        if requested_end > state.max_context_tokens() {
+            return Err(DeepSeekV4ModelError::Cache(
+                DeepSeekV4CacheError::ContextExceeded {
+                    requested_end,
+                    max_context: state.max_context_tokens(),
+                },
+            ));
+        }
+
         let eff_chunk = chunk_size.max(1).min(state.swa_max_chunk_tokens().max(1));
+        let hist_cap = self
+            .config
+            .engram
+            .as_ref()
+            .map_or(0, |e| e.ngram_size.saturating_sub(1));
 
         let mut all_logits = Vec::new();
         let mut all_taps: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
         let mut total_engram = EngramBatchStats::default();
         let mut total_logit_rows = 0usize;
-
-        let mut offset = 0usize;
         let mut pending_prefetch: Option<EngramPrefetchTicket> = None;
 
-        while offset < tokens.len() {
-            let end = (offset + eff_chunk).min(tokens.len());
-            let chunk = &tokens[offset..end];
+        for (seg_idx, &seg) in active_segments.iter().enumerate() {
+            let seg_len = seg.token_count();
+            let mut offset = 0usize;
+            while offset < seg_len {
+                let end = (offset + eff_chunk).min(seg_len);
+                let is_last_in_seg = end == seg_len;
+                let is_last_overall = seg_idx + 1 == active_segments.len() && is_last_in_seg;
 
-            // Wait for any in-flight prefetch of THIS chunk before gathering,
-            // then launch background prefetch for the NEXT chunk while GPU executes!
-            if let Some(ticket) = pending_prefetch.take() {
-                let _ = ticket.wait();
-            }
-            if end < tokens.len() {
-                let next_end = (end + eff_chunk).min(tokens.len());
-                let next_chunk = &tokens[end..next_end];
-                // Build exact 3-token history ending at `tokens[end - 1]` for next chunk!
-                let mut next_hist = Vec::with_capacity(3);
-                if end < 3 {
-                    let existing = state.engram_history();
-                    let need_from_state = (3 - end).min(existing.len());
-                    next_hist.extend_from_slice(&existing[existing.len() - need_from_state..]);
+                if let Some(ticket) = pending_prefetch.take() {
+                    let _ = ticket.wait();
                 }
-                let start_tok = end.saturating_sub(3);
-                for &tk in &tokens[start_tok..end] {
-                    next_hist.push(i32::try_from(tk).unwrap_or(-1));
+
+                // Launch non-blocking Engram prefetch ONLY when the immediately
+                // following chunk is a Text span (never for image chunks).
+                match seg {
+                    DeepSeekV4InputSegment::Text(toks) => {
+                        let chunk = &toks[offset..end];
+                        if !is_last_in_seg {
+                            let next_end = (end + eff_chunk).min(seg_len);
+                            let next_hist =
+                                next_history_after_text(state.engram_history(), chunk, hist_cap);
+                            pending_prefetch =
+                                self.prefetch_engram_tokens(&toks[end..next_end], &next_hist);
+                        } else if let Some(DeepSeekV4InputSegment::Text(next_toks)) =
+                            active_segments.get(seg_idx + 1)
+                        {
+                            let next_end = eff_chunk.min(next_toks.len());
+                            let next_hist =
+                                next_history_after_text(state.engram_history(), chunk, hist_cap);
+                            pending_prefetch =
+                                self.prefetch_engram_tokens(&next_toks[..next_end], &next_hist);
+                        }
+                    }
+                    DeepSeekV4InputSegment::ImageEmbeddings { .. } => {
+                        if is_last_in_seg {
+                            if let Some(DeepSeekV4InputSegment::Text(next_toks)) =
+                                active_segments.get(seg_idx + 1)
+                            {
+                                let next_end = eff_chunk.min(next_toks.len());
+                                let next_hist = next_history_after_dead(
+                                    state.engram_history(),
+                                    end - offset,
+                                    hist_cap,
+                                );
+                                pending_prefetch =
+                                    self.prefetch_engram_tokens(&next_toks[..next_end], &next_hist);
+                            }
+                        }
+                    }
                 }
-                pending_prefetch = self.prefetch_engram_tokens(next_chunk, &next_hist);
-            }
 
-            let is_last_chunk = end == tokens.len();
-            let mut lanes = [(state as &mut DeepSeekV4FlashState, chunk)];
-            let step_out = self.forward_batch_inner(
-                &mut lanes,
-                logit_mode,
-                is_last_chunk || logit_mode == DeepSeekV4LogitMode::AllTokens,
-            )?;
-            let lane_out = step_out.into_iter().next().expect("single lane");
+                let chunk_seg = match seg {
+                    DeepSeekV4InputSegment::Text(toks) => {
+                        DeepSeekV4InputSegment::Text(&toks[offset..end])
+                    }
+                    DeepSeekV4InputSegment::ImageEmbeddings { embeddings_f32, .. } => {
+                        DeepSeekV4InputSegment::ImageEmbeddings {
+                            embeddings_f32: &embeddings_f32[offset * h..end * h],
+                            token_count: end - offset,
+                        }
+                    }
+                };
 
-            total_engram.lookups += lane_out.engram_stats.lookups;
-            total_engram.hits += lane_out.engram_stats.hits;
-            total_engram.misses += lane_out.engram_stats.misses;
-            total_engram.unique_disk_reads += lane_out.engram_stats.unique_disk_reads;
+                let chunk_logit_mode = match logit_mode {
+                    DeepSeekV4LogitMode::None => DeepSeekV4LogitMode::None,
+                    DeepSeekV4LogitMode::AllTokens => DeepSeekV4LogitMode::AllTokens,
+                    DeepSeekV4LogitMode::LastTokenPerLane => {
+                        if is_last_overall {
+                            DeepSeekV4LogitMode::LastTokenPerLane
+                        } else {
+                            DeepSeekV4LogitMode::None
+                        }
+                    }
+                };
 
-            for (layer_idx, data) in lane_out.hidden_taps {
-                all_taps
-                    .entry(layer_idx)
-                    .or_default()
-                    .extend_from_slice(&data);
-            }
+                let mut lanes = [(state as &mut DeepSeekV4FlashState, chunk_seg)];
+                let step_out = self.forward_batch_with_embeddings(&mut lanes, chunk_logit_mode)?;
+                let lane_out = step_out.into_iter().next().expect("single lane");
 
-            match logit_mode {
-                DeepSeekV4LogitMode::AllTokens => {
-                    all_logits.extend_from_slice(&lane_out.logits);
-                    total_logit_rows += lane_out.logit_rows;
+                total_engram.lookups += lane_out.engram_stats.lookups;
+                total_engram.hits += lane_out.engram_stats.hits;
+                total_engram.misses += lane_out.engram_stats.misses;
+                total_engram.unique_disk_reads += lane_out.engram_stats.unique_disk_reads;
+
+                for (layer_idx, data) in lane_out.hidden_taps {
+                    all_taps
+                        .entry(layer_idx)
+                        .or_default()
+                        .extend_from_slice(&data);
                 }
-                DeepSeekV4LogitMode::LastTokenPerLane if is_last_chunk => {
-                    all_logits = lane_out.logits;
-                    total_logit_rows = lane_out.logit_rows;
-                }
-                DeepSeekV4LogitMode::LastTokenPerLane => {}
-            }
 
-            offset = end;
+                match logit_mode {
+                    DeepSeekV4LogitMode::None => {}
+                    DeepSeekV4LogitMode::AllTokens => {
+                        all_logits.extend_from_slice(&lane_out.logits);
+                        total_logit_rows += lane_out.logit_rows;
+                    }
+                    DeepSeekV4LogitMode::LastTokenPerLane if is_last_overall => {
+                        all_logits = lane_out.logits;
+                        total_logit_rows = lane_out.logit_rows;
+                    }
+                    DeepSeekV4LogitMode::LastTokenPerLane => {}
+                }
+
+                offset = end;
+            }
         }
 
         if let Some(ticket) = pending_prefetch {
@@ -1414,20 +1645,36 @@ impl DeepSeekV4FlashModel {
         lanes: &mut [(&mut DeepSeekV4FlashState, &[u32])],
         logit_mode: DeepSeekV4LogitMode,
     ) -> Result<Vec<DeepSeekV4ForwardOutput>, DeepSeekV4ModelError> {
-        self.forward_batch_inner(lanes, logit_mode, true)
+        let mut seg_lanes: Vec<(&mut DeepSeekV4FlashState, DeepSeekV4InputSegment<'_>)> = lanes
+            .iter_mut()
+            .map(|(state, toks)| (&mut **state, DeepSeekV4InputSegment::Text(toks)))
+            .collect();
+        self.forward_batch_with_embeddings(&mut seg_lanes, logit_mode)
     }
 
-    fn forward_batch_inner(
+    /// Multi-sequence batched forward step supporting pure-text, pure-image, and
+    /// mixed text + image lanes (`c = 1..=8`) in one GPU command buffer.
+    ///
+    /// - Pure-text batches run the zero-overhead text path (`token_embd`, Engram, `exp_probs_b`).
+    /// - Pure-image batches bypass `token_embd` and Engram completely, upload FP32
+    ///   embeddings directly into `inp_embd`, route with `exp_probs_b_vl` (falling
+    ///   back to `exp_probs_b`), and push [`ENGRAM_DEAD_TOKEN`] entries into history.
+    /// - Mixed text + image batches run per-run `token_embd` gather on text spans,
+    ///   set `engram_keep = 0.0` (with zero NVMe reads) on image spans, and apply
+    ///   `exp_probs_b` vs `exp_probs_b_vl` per contiguous text/image run.
+    pub fn forward_batch_with_embeddings(
         &self,
-        lanes: &mut [(&mut DeepSeekV4FlashState, &[u32])],
+        lanes: &mut [(&mut DeepSeekV4FlashState, DeepSeekV4InputSegment<'_>)],
         logit_mode: DeepSeekV4LogitMode,
-        compute_logits: bool,
     ) -> Result<Vec<DeepSeekV4ForwardOutput>, DeepSeekV4ModelError> {
         if lanes.is_empty() {
             return Err(DeepSeekV4ModelError::InvalidInput(
                 "forward_batch requires at least one lane".to_owned(),
             ));
         }
+
+        let h = self.config.hidden_size;
+        let compute_logits = logit_mode != DeepSeekV4LogitMode::None;
 
         struct LaneSpan {
             tok_offset: usize,
@@ -1437,23 +1684,29 @@ impl DeepSeekV4FlashModel {
         }
 
         let mut spans = Vec::with_capacity(lanes.len());
+        let mut run_inputs = Vec::with_capacity(lanes.len());
         let mut total_tokens = 0usize;
-        let mut flat_tokens = Vec::new();
-        for (state, toks) in lanes.iter() {
-            if toks.is_empty() {
+        let mut has_text = false;
+        let mut has_image = false;
+
+        for (state, seg) in lanes.iter() {
+            seg.validate(h)?;
+            let tok_len = seg.token_count();
+            if tok_len == 0 {
                 return Err(DeepSeekV4ModelError::InvalidInput(
                     "every lane in forward_batch must have >= 1 token".to_owned(),
                 ));
             }
-            if toks.len() > state.swa_max_chunk_tokens() {
+            if tok_len > state.swa_max_chunk_tokens() {
                 return Err(DeepSeekV4ModelError::InvalidInput(format!(
-                    "lane token count {} exceeds state swa_max_chunk_tokens ({}); split with prefill()",
-                    toks.len(),
+                    "lane token count {tok_len} exceeds state swa_max_chunk_tokens ({}); split with prefill() or forward_multimodal_segments()",
                     state.swa_max_chunk_tokens()
                 )));
             }
             let p0 = state.seq_len();
-            let end = p0 + toks.len();
+            let end = p0.checked_add(tok_len).ok_or_else(|| {
+                DeepSeekV4ModelError::InvalidInput("lane sequence length overflow".to_owned())
+            })?;
             if end > state.max_context_tokens() {
                 return Err(DeepSeekV4ModelError::Cache(
                     DeepSeekV4CacheError::ContextExceeded {
@@ -1462,15 +1715,22 @@ impl DeepSeekV4FlashModel {
                     },
                 ));
             }
+            let is_image = seg.is_image();
+            has_image |= is_image;
+            has_text |= !is_image;
             spans.push(LaneSpan {
                 tok_offset: total_tokens,
-                tokens: toks.len(),
+                tokens: tok_len,
                 p0,
                 engram_stats: EngramBatchStats::default(),
             });
-            total_tokens += toks.len();
-            flat_tokens.extend_from_slice(toks);
+            run_inputs.push((tok_len, is_image));
+            total_tokens = total_tokens.checked_add(tok_len).ok_or_else(|| {
+                DeepSeekV4ModelError::InvalidInput("batch total token count overflow".to_owned())
+            })?;
         }
+
+        let row_runs = coalesce_row_runs(&run_inputs);
 
         let tap_layers = self
             .tap_layers
@@ -1505,9 +1765,101 @@ impl DeepSeekV4FlashModel {
             total_tokens * max_blocks,
         )?;
 
-        // Stage token IDs and gather Engram IQ4_NL rows on CPU BEFORE opening the single GPU encoder!
-        let tok_bytes: Vec<u8> = flat_tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
-        scratch.token_ids.write_range(0, &tok_bytes)?;
+        // Stage text token IDs for GPU embed gather (if any text lanes exist).
+        let cpu_gathered_text_embd = matches!(
+            self.weights.token_embd,
+            DenseLinearWeight::F32 { .. } | DenseLinearWeight::F16 { .. }
+        );
+        if has_text && !cpu_gathered_text_embd {
+            let mut token_ids_bytes = vec![0u8; total_tokens * size_of::<u32>()];
+            for (lane_idx, (_, seg)) in lanes.iter().enumerate() {
+                if let DeepSeekV4InputSegment::Text(toks) = seg {
+                    let span = &spans[lane_idx];
+                    let dst_off = span.tok_offset * size_of::<u32>();
+                    for (t_idx, &tid) in toks.iter().enumerate() {
+                        let off = dst_off + t_idx * size_of::<u32>();
+                        token_ids_bytes[off..off + size_of::<u32>()]
+                            .copy_from_slice(&tid.to_le_bytes());
+                    }
+                }
+            }
+            scratch.token_ids.write_range(0, &token_ids_bytes)?;
+        }
+
+        // Upload pre-computed image embeddings directly into `scratch.inp_embd`.
+        if has_image {
+            for (lane_idx, (_, seg)) in lanes.iter().enumerate() {
+                if let DeepSeekV4InputSegment::ImageEmbeddings { embeddings_f32, .. } = seg {
+                    let span = &spans[lane_idx];
+                    let bytes = f32_slice_to_le_bytes(embeddings_f32);
+                    scratch
+                        .inp_embd
+                        .write_range(span.tok_offset * h * size_of::<f32>(), &bytes)?;
+                }
+            }
+        }
+
+        // Handle F32/F16 token_embd host gather for text lanes if needed (Q8_0/Q5_K/BF16 run on GPU below).
+        if has_text && cpu_gathered_text_embd {
+            match &self.weights.token_embd {
+                DenseLinearWeight::F32 {
+                    buffer,
+                    in_features,
+                    ..
+                } => {
+                    let row_bytes = in_features * size_of::<f32>();
+                    for (lane_idx, (_, seg)) in lanes.iter().enumerate() {
+                        if let DeepSeekV4InputSegment::Text(toks) = seg {
+                            let span = &spans[lane_idx];
+                            let mut out = vec![0u8; toks.len() * row_bytes];
+                            for (t_idx, &tid) in toks.iter().enumerate() {
+                                if (tid as usize) < self.config.vocab_size {
+                                    let row =
+                                        buffer.read_range((tid as usize) * row_bytes, row_bytes)?;
+                                    out[t_idx * row_bytes..(t_idx + 1) * row_bytes]
+                                        .copy_from_slice(&row);
+                                }
+                            }
+                            scratch
+                                .inp_embd
+                                .write_range(span.tok_offset * row_bytes, &out)?;
+                        }
+                    }
+                }
+                DenseLinearWeight::F16 {
+                    buffer,
+                    in_features,
+                    ..
+                } => {
+                    let row_bytes_f16 = in_features * size_of::<u16>();
+                    let row_bytes_f32 = in_features * size_of::<f32>();
+                    for (lane_idx, (_, seg)) in lanes.iter().enumerate() {
+                        if let DeepSeekV4InputSegment::Text(toks) = seg {
+                            let span = &spans[lane_idx];
+                            let mut out = Vec::with_capacity(toks.len() * row_bytes_f32);
+                            for &tid in *toks {
+                                if (tid as usize) < self.config.vocab_size {
+                                    let row = buffer.read_range(
+                                        (tid as usize) * row_bytes_f16,
+                                        row_bytes_f16,
+                                    )?;
+                                    for &c in row.as_chunks::<2>().0 {
+                                        let f = blocks::engram::f16_to_f32(u16::from_le_bytes(c));
+                                        out.extend_from_slice(&f.to_le_bytes());
+                                    }
+                                } else {
+                                    out.resize(out.len() + row_bytes_f32, 0);
+                                }
+                            }
+                            scratch
+                                .inp_embd
+                                .write_range(span.tok_offset * row_bytes_f32, &out)?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
 
         // Pre-populate per-lane ratio=2 pair positions for all lanes into comp_pair_pos.
         let mut pair_pos_i32 = Vec::with_capacity(total_tokens);
@@ -1526,90 +1878,57 @@ impl DeepSeekV4FlashModel {
             scratch.comp_pair_pos.write_range(0, &pos_bytes)?;
         }
 
-        // Gather Engram rows across all PLE layers for all lanes before GPU submission.
+        // Gather Engram rows across all PLE layers for text lanes before GPU submission.
+        // Pure-image batches bypass Engram NVMe gather and GPU Engram kernels completely
+        // (`engram_keep = 0.0` everywhere); mixed batches leave image rows zeroed with
+        // `engram_keep = 0.0` and zero NVMe reads.
         let mut engram_layer_byte_stride = 0usize;
-        if let (Some(store), Some(ec)) = (&self.engram_store, &self.config.engram) {
-            let n_ple = ec.layers.len();
-            let heads_per_layer = ec.heads_per_layer();
-            let row_bytes = store.tensor().row_bytes;
-            let tok_row_bytes = heads_per_layer * row_bytes;
-            engram_layer_byte_stride = total_tokens * tok_row_bytes;
-            let mut host_raw = vec![0u8; n_ple * engram_layer_byte_stride];
-            let mut host_keep = vec![1.0f32; total_tokens];
+        let apply_engram = has_text && self.engram_store.is_some() && self.config.engram.is_some();
+        if apply_engram {
+            if let (Some(store), Some(ec)) = (&self.engram_store, &self.config.engram) {
+                let n_ple = ec.layers.len();
+                let heads_per_layer = ec.heads_per_layer();
+                let row_bytes = store.tensor().row_bytes;
+                let tok_row_bytes = heads_per_layer * row_bytes;
+                engram_layer_byte_stride = total_tokens * tok_row_bytes;
+                let mut host_raw = vec![0u8; n_ple * engram_layer_byte_stride];
+                let mut host_keep = vec![0.0f32; total_tokens];
 
-            for (lane_idx, (state, toks)) in lanes.iter().enumerate() {
-                let span = &mut spans[lane_idx];
-                let hist = state.engram_history();
-                for ple_slot in 0..n_ple {
-                    let dst_off =
-                        ple_slot * engram_layer_byte_stride + span.tok_offset * tok_row_bytes;
-                    let dst_slice = &mut host_raw[dst_off..dst_off + span.tokens * tok_row_bytes];
-                    let keep_arg = if ple_slot == 0 {
-                        Some(&mut host_keep[span.tok_offset..span.tok_offset + span.tokens])
-                    } else {
-                        None
+                for (lane_idx, (state, seg)) in lanes.iter().enumerate() {
+                    let DeepSeekV4InputSegment::Text(toks) = seg else {
+                        continue;
                     };
-                    let st =
-                        store.gather_raw_rows_into(ple_slot, toks, hist, dst_slice, keep_arg)?;
-                    span.engram_stats.lookups += st.lookups;
-                    span.engram_stats.hits += st.hits;
-                    span.engram_stats.misses += st.misses;
-                    span.engram_stats.unique_disk_reads += st.unique_disk_reads;
+                    let span = &mut spans[lane_idx];
+                    let hist = state.engram_history();
+                    for ple_slot in 0..n_ple {
+                        let dst_off =
+                            ple_slot * engram_layer_byte_stride + span.tok_offset * tok_row_bytes;
+                        let dst_slice =
+                            &mut host_raw[dst_off..dst_off + span.tokens * tok_row_bytes];
+                        let keep_arg = if ple_slot == 0 {
+                            Some(&mut host_keep[span.tok_offset..span.tok_offset + span.tokens])
+                        } else {
+                            None
+                        };
+                        let st = store
+                            .gather_raw_rows_into(ple_slot, toks, hist, dst_slice, keep_arg)?;
+                        span.engram_stats.lookups += st.lookups;
+                        span.engram_stats.hits += st.hits;
+                        span.engram_stats.misses += st.misses;
+                        span.engram_stats.unique_disk_reads += st.unique_disk_reads;
+                    }
                 }
-            }
 
-            if let Some(raw_buf) = scratch.engram_raw.as_mut() {
-                raw_buf.write_range(0, &host_raw)?;
-            }
-            if let Some(keep_buf) = scratch.engram_keep.as_mut() {
-                let kb: Vec<u8> = host_keep.iter().flat_map(|v| v.to_le_bytes()).collect();
-                keep_buf.write_range(0, &kb)?;
+                if let Some(raw_buf) = scratch.engram_raw.as_mut() {
+                    raw_buf.write_range(0, &host_raw)?;
+                }
+                if let Some(keep_buf) = scratch.engram_keep.as_mut() {
+                    let kb = f32_slice_to_le_bytes(&host_keep);
+                    keep_buf.write_range(0, &kb)?;
+                }
             }
         }
 
-        // Handle F32/F16 token_embd host gather if needed (Q8_0/Q5_K/BF16 run on GPU below).
-        let cpu_gathered_embd = match &self.weights.token_embd {
-            DenseLinearWeight::F32 {
-                buffer,
-                in_features,
-                ..
-            } => {
-                let row_bytes = in_features * size_of::<f32>();
-                let mut out = vec![0u8; total_tokens * row_bytes];
-                for (t_idx, &tid) in flat_tokens.iter().enumerate() {
-                    if (tid as usize) < self.config.vocab_size {
-                        let row = buffer.read_range((tid as usize) * row_bytes, row_bytes)?;
-                        out[t_idx * row_bytes..(t_idx + 1) * row_bytes].copy_from_slice(&row);
-                    }
-                }
-                scratch.inp_embd.write_range(0, &out)?;
-                true
-            }
-            DenseLinearWeight::F16 {
-                buffer,
-                in_features,
-                ..
-            } => {
-                let row_bytes = in_features * size_of::<u16>();
-                let mut out = Vec::with_capacity(total_tokens * in_features * size_of::<f32>());
-                for &tid in &flat_tokens {
-                    if (tid as usize) < self.config.vocab_size {
-                        let row = buffer.read_range((tid as usize) * row_bytes, row_bytes)?;
-                        for &c in row.as_chunks::<2>().0 {
-                            let f = blocks::engram::f16_to_f32(u16::from_le_bytes(c));
-                            out.extend_from_slice(&f.to_le_bytes());
-                        }
-                    } else {
-                        out.resize(out.len() + in_features * 4, 0);
-                    }
-                }
-                scratch.inp_embd.write_range(0, &out)?;
-                true
-            }
-            _ => false,
-        };
-
-        let h = self.config.hidden_size;
         let n_head = self.config.num_q_heads;
         let hd = self.config.head_dim;
         let q_rank = self.config.q_lora_rank;
@@ -1663,41 +1982,67 @@ impl DeepSeekV4FlashModel {
         // SINGLE GPU COMMAND BUFFER FOR FULL-RESIDENT; MULTI-WAVE FENCED FOR STREAMED.
         let mut enc = self.device.encode()?;
 
-        // Step 0: GPU embedding gather (for Q8_0 / Q5_K / BF16) + 4-stream expansion.
-        if !cpu_gathered_embd {
-            match &self.weights.token_embd {
-                DenseLinearWeight::Ggml {
-                    format,
-                    shard_index,
-                    byte_offset,
-                    ..
-                } => {
-                    encode_ggml_embed_gather(
-                        &enc,
-                        GgmlWeight::new(
-                            *format,
-                            &self.weights.shard_buffers[*shard_index],
-                            *byte_offset,
-                        ),
-                        &scratch.token_ids,
-                        &scratch.inp_embd,
-                        total_tokens,
-                        h,
-                        self.config.vocab_size,
-                    )?;
+        // Step 0: GPU embedding gather for text rows (for Q8_0 / Q5_K / BF16) + 4-stream expansion.
+        // Image rows already contain pre-computed FP32 embeddings uploaded to `scratch.inp_embd`.
+        if has_text && !cpu_gathered_text_embd {
+            let embed_runs: &[RowRun] = &row_runs;
+            for run in embed_runs {
+                if run.is_image {
+                    continue;
                 }
-                DenseLinearWeight::Bf16 { buffer, .. } => {
-                    encode_embed_gather_bf16(
-                        &enc,
-                        total_tokens,
-                        self.config.vocab_size,
-                        h,
-                        buffer,
-                        &scratch.token_ids,
-                        &scratch.inp_embd,
-                    )?;
+                let tok_slice = if !has_image {
+                    scratch
+                        .token_ids
+                        .byte_slice(0, total_tokens * size_of::<u32>())?
+                } else {
+                    scratch
+                        .token_ids
+                        .byte_slice(run.start * size_of::<u32>(), run.len * size_of::<u32>())?
+                };
+                let out_slice = if !has_image {
+                    scratch
+                        .inp_embd
+                        .byte_slice(0, total_tokens * h * size_of::<f32>())?
+                } else {
+                    scratch.inp_embd.byte_slice(
+                        run.start * h * size_of::<f32>(),
+                        run.len * h * size_of::<f32>(),
+                    )?
+                };
+                match &self.weights.token_embd {
+                    DenseLinearWeight::Ggml {
+                        format,
+                        shard_index,
+                        byte_offset,
+                        ..
+                    } => {
+                        encode_ggml_embed_gather(
+                            &enc,
+                            GgmlWeight::new(
+                                *format,
+                                &self.weights.shard_buffers[*shard_index],
+                                *byte_offset,
+                            ),
+                            &tok_slice,
+                            &out_slice,
+                            run.len,
+                            h,
+                            self.config.vocab_size,
+                        )?;
+                    }
+                    DenseLinearWeight::Bf16 { buffer, .. } => {
+                        encode_embed_gather_bf16(
+                            &enc,
+                            run.len,
+                            self.config.vocab_size,
+                            h,
+                            buffer,
+                            &tok_slice,
+                            &out_slice,
+                        )?;
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         encode_ihc_expand_4stream(&enc, total_tokens, h, &scratch.inp_embd, &scratch.inp_4s)?;
@@ -1709,51 +2054,54 @@ impl DeepSeekV4FlashModel {
             let yarn_cfg = self.config.yarn_rope_config_for_layer(il);
 
             // Step A: Direct 24-head IQ4_NL Engram (`build_engram`, NO lookup_norm, NO Conv1d).
-            if let (Some(ple_slot), Some(engram_w), Some(ec)) = (
-                self.config.engram_slot_for_layer[il],
-                &layer.engram,
-                &self.config.engram,
-            ) {
-                if let (Some(raw_buf), Some(keep_buf), Some(unpacked_buf), Some(kv_out_buf)) = (
-                    scratch.engram_raw.as_ref(),
-                    scratch.engram_keep.as_ref(),
-                    scratch.engram_unpacked.as_ref(),
-                    scratch.engram_kv_out.as_ref(),
+            // Skipped entirely on pure-image batches (`engram_keep == 0.0` for all rows).
+            if apply_engram {
+                if let (Some(ple_slot), Some(engram_w), Some(ec)) = (
+                    self.config.engram_slot_for_layer[il],
+                    &layer.engram,
+                    &self.config.engram,
                 ) {
-                    let blocks_per_head = ec.head_dim / IQ4_NL_BLOCK_VALUES;
-                    let total_blocks = total_tokens * ec.heads_per_layer() * blocks_per_head;
-                    encode_iq4_nl_unpack_rows(
-                        &enc,
-                        total_blocks,
-                        Iq4NlOutDtype::F32,
-                        raw_buf,
-                        ple_slot * engram_layer_byte_stride,
-                        unpacked_buf,
-                    )?;
-                    self.encode_dense_linear(
-                        &enc,
-                        total_tokens,
-                        unpacked_buf,
-                        &engram_w.engram_kv,
-                        kv_out_buf,
-                        &scratch.x_half_shared,
-                        scratch.w_tiled.as_ref(),
-                    )?;
-                    let gate_shape = EngramDirectGateShape::fused_kv(
-                        total_tokens,
-                        h,
-                        rms_eps,
-                        DEFAULT_DIRECT_ENGRAM_GATE_FLOOR,
-                    )?;
-                    encode_engram_direct_gate_apply(
-                        &enc,
-                        gate_shape,
-                        &scratch.inp_4s,
-                        kv_out_buf,
-                        kv_out_buf,
-                        &engram_w.engram_gate,
-                        Some(keep_buf),
-                    )?;
+                    if let (Some(raw_buf), Some(keep_buf), Some(unpacked_buf), Some(kv_out_buf)) = (
+                        scratch.engram_raw.as_ref(),
+                        scratch.engram_keep.as_ref(),
+                        scratch.engram_unpacked.as_ref(),
+                        scratch.engram_kv_out.as_ref(),
+                    ) {
+                        let blocks_per_head = ec.head_dim / IQ4_NL_BLOCK_VALUES;
+                        let total_blocks = total_tokens * ec.heads_per_layer() * blocks_per_head;
+                        encode_iq4_nl_unpack_rows(
+                            &enc,
+                            total_blocks,
+                            Iq4NlOutDtype::F32,
+                            raw_buf,
+                            ple_slot * engram_layer_byte_stride,
+                            unpacked_buf,
+                        )?;
+                        self.encode_dense_linear(
+                            &enc,
+                            total_tokens,
+                            unpacked_buf,
+                            &engram_w.engram_kv,
+                            kv_out_buf,
+                            &scratch.x_half_shared,
+                            scratch.w_tiled.as_ref(),
+                        )?;
+                        let gate_shape = EngramDirectGateShape::fused_kv(
+                            total_tokens,
+                            h,
+                            rms_eps,
+                            DEFAULT_DIRECT_ENGRAM_GATE_FLOOR,
+                        )?;
+                        encode_engram_direct_gate_apply(
+                            &enc,
+                            gate_shape,
+                            &scratch.inp_4s,
+                            kv_out_buf,
+                            kv_out_buf,
+                            &engram_w.engram_gate,
+                            Some(keep_buf),
+                        )?;
+                    }
                 }
             }
 
@@ -2448,6 +2796,52 @@ impl DeepSeekV4FlashModel {
             let exp_clamp = self.config.moe.swiglu_clamp_exp[il];
             let shexp_clamp = self.config.moe.swiglu_clamp_shexp[il];
 
+            // Select MoE router bias:
+            // - Pure-text (or layers lacking `exp_probs_b_vl`): uniform `exp_probs_b`.
+            // - Pure-image: uniform `exp_probs_b_vl` (falling back to `exp_probs_b`).
+            // - Mixed text + image with distinct `exp_probs_b_vl`: pre-route each
+            //   contiguous text/image run into `moe_ws.topk_{ids,weights}` with its
+            //   own bias buffer, then invoke MoE with `router = None`.
+            let uniform_router_bias: Option<&Buffer> = if !has_image {
+                Some(&layer.exp_probs_b)
+            } else if !has_text {
+                Some(layer.exp_probs_b_vl.as_ref().unwrap_or(&layer.exp_probs_b))
+            } else if let Some(bias_vl) = layer.exp_probs_b_vl.as_ref() {
+                for run in &row_runs {
+                    let run_bias = if run.is_image {
+                        bias_vl
+                    } else {
+                        &layer.exp_probs_b
+                    };
+                    let logits_slice = scratch.router_logits.byte_slice(
+                        run.start * n_exp * size_of::<f32>(),
+                        run.len * n_exp * size_of::<f32>(),
+                    )?;
+                    let topk_ids_slice = scratch.moe_ws.topk_ids.byte_slice(
+                        run.start * exp_top_k * size_of::<u32>(),
+                        run.len * exp_top_k * size_of::<u32>(),
+                    )?;
+                    let topk_weights_slice = scratch.moe_ws.topk_weights.byte_slice(
+                        run.start * exp_top_k * size_of::<f32>(),
+                        run.len * exp_top_k * size_of::<f32>(),
+                    )?;
+                    encode_moe_route_topk_configured(
+                        &enc,
+                        &logits_slice,
+                        Some(run_bias),
+                        &topk_ids_slice,
+                        &topk_weights_slice,
+                        run.len,
+                        n_exp,
+                        exp_top_k,
+                        router_cfg,
+                    )?;
+                }
+                None
+            } else {
+                Some(&layer.exp_probs_b)
+            };
+
             match (
                 &layer.ffn_gate_exps,
                 &layer.ffn_up_exps,
@@ -2470,13 +2864,14 @@ impl DeepSeekV4FlashModel {
                         .ffn_down_exps
                         .as_ggml_moe(&self.weights.shard_buffers)
                         .expect("GgmlIq down");
+                    let router_launch = uniform_router_bias.map(|bias| GgmlMoeRouterLaunch {
+                        logits: &scratch.router_logits,
+                        bias: Some(bias),
+                        config: router_cfg,
+                    });
                     encode_ggml_moe(
                         &enc,
-                        Some(GgmlMoeRouterLaunch {
-                            logits: &scratch.router_logits,
-                            bias: Some(&layer.exp_probs_b),
-                            config: router_cfg,
-                        }),
+                        router_launch,
                         &scratch.normed_h,
                         g_slice,
                         u_slice,
@@ -2529,7 +2924,7 @@ impl DeepSeekV4FlashModel {
                         st,
                         &scratch,
                         pool_layer_idx,
-                        &layer.exp_probs_b,
+                        uniform_router_bias,
                         router_cfg,
                         *g_fmt,
                         *g_stride,
@@ -2653,6 +3048,7 @@ impl DeepSeekV4FlashModel {
             )?;
 
             match logit_mode {
+                DeepSeekV4LogitMode::None => {}
                 DeepSeekV4LogitMode::AllTokens => {
                     total_logit_rows = total_tokens;
                     for span in &spans {
@@ -2724,8 +3120,13 @@ impl DeepSeekV4FlashModel {
         }
 
         // Advance every lane's sequence counters, compressed lengths, carry flags, and Engram history.
-        for (state, toks) in lanes.iter_mut() {
-            state.commit_tokens(toks);
+        for (state, seg) in lanes.iter_mut() {
+            match seg {
+                DeepSeekV4InputSegment::Text(toks) => state.commit_tokens(toks),
+                DeepSeekV4InputSegment::ImageEmbeddings { token_count, .. } => {
+                    state.commit_dead_tokens(*token_count);
+                }
+            }
         }
 
         // Read back logits and optional hidden-state taps per lane.
@@ -2774,7 +3175,7 @@ impl DeepSeekV4FlashModel {
         st: &mut DeepSeekV4MoeStreamState,
         scratch: &ForwardScratch,
         pool_layer_idx: usize,
-        exp_probs_b: &Buffer,
+        uniform_router_bias: Option<&Buffer>,
         router_cfg: MoeRouterConfig,
         g_fmt: metal::nn::moe::GgmlMoeFormat,
         g_stride: u64,
@@ -2822,13 +3223,14 @@ impl DeepSeekV4FlashModel {
                 expert_stride_bytes: d_stride,
                 row_stride_bytes: d_row,
             };
+            let router_launch = uniform_router_bias.map(|bias| GgmlMoeRouterLaunch {
+                logits: &scratch.router_logits,
+                bias: Some(bias),
+                config: router_cfg,
+            });
             encode_ggml_moe(
                 enc,
-                Some(GgmlMoeRouterLaunch {
-                    logits: &scratch.router_logits,
-                    bias: Some(exp_probs_b),
-                    config: router_cfg,
-                }),
+                router_launch,
                 &scratch.normed_h,
                 g_slice,
                 u_slice,
@@ -2849,18 +3251,21 @@ impl DeepSeekV4FlashModel {
             st.stream_ws = MoeStreamWorkspace::allocate(&self.device, total_tokens, exp_top_k, h)?;
         }
 
-        // 1. Route top-K on GPU, drain so CPU reads `topk_ids`.
-        encode_moe_route_topk_configured(
-            enc,
-            &scratch.router_logits,
-            Some(exp_probs_b),
-            &scratch.moe_ws.topk_ids,
-            &scratch.moe_ws.topk_weights,
-            total_tokens,
-            n_exp,
-            exp_top_k,
-            router_cfg,
-        )?;
+        // 1. Route top-K on GPU (unless already pre-routed per run for mixed text/image),
+        //    then drain so CPU reads `topk_ids`.
+        if let Some(exp_probs_b) = uniform_router_bias {
+            encode_moe_route_topk_configured(
+                enc,
+                &scratch.router_logits,
+                Some(exp_probs_b),
+                &scratch.moe_ws.topk_ids,
+                &scratch.moe_ws.topk_weights,
+                total_tokens,
+                n_exp,
+                exp_top_k,
+                router_cfg,
+            )?;
+        }
         enc.flush_and_wait()?;
 
         let total_assign = total_tokens * exp_top_k;
@@ -3203,5 +3608,68 @@ mod tests {
         assert!(row_nll_f64(&[0.0, f32::INFINITY], 0).is_err());
         assert!(row_nll_f64(&[0.0, 1.0], 2).is_err());
         assert!(perplexity_report_from_nll(0.0, 0).is_err());
+    }
+
+    #[test]
+    fn multimodal_segment_validation_row_runs_and_history_helpers() {
+        let emb = vec![0.25f32; 3 * 16];
+        let valid_img = DeepSeekV4InputSegment::ImageEmbeddings {
+            embeddings_f32: &emb,
+            token_count: 3,
+        };
+        assert_eq!(valid_img.token_count(), 3);
+        assert!(!valid_img.is_empty());
+        assert!(valid_img.is_image());
+        valid_img.validate(16).expect("valid image segment");
+
+        // Mismatched embedding buffer length rejected without panicking.
+        let bad_len = DeepSeekV4InputSegment::ImageEmbeddings {
+            embeddings_f32: &emb[..30],
+            token_count: 3,
+        };
+        assert!(bad_len.validate(16).is_err());
+
+        // Overflowing token_count * hidden_size rejected without panicking.
+        let overflow = DeepSeekV4InputSegment::ImageEmbeddings {
+            embeddings_f32: &[],
+            token_count: usize::MAX,
+        };
+        assert!(overflow.validate(16).is_err());
+
+        // Contiguous text/image runs coalesce adjacent lanes of the same modality.
+        let runs = coalesce_row_runs(&[(2, false), (3, false), (4, true), (5, true), (1, false)]);
+        assert_eq!(
+            runs,
+            vec![
+                RowRun {
+                    start: 0,
+                    len: 5,
+                    is_image: false,
+                },
+                RowRun {
+                    start: 5,
+                    len: 9,
+                    is_image: true,
+                },
+                RowRun {
+                    start: 14,
+                    len: 1,
+                    is_image: false,
+                },
+            ]
+        );
+
+        assert_eq!(
+            next_history_after_dead(&[10, 20], 1, 3),
+            vec![10, 20, ENGRAM_DEAD_TOKEN]
+        );
+        assert_eq!(
+            next_history_after_dead(&[10, 20], 4, 3),
+            vec![ENGRAM_DEAD_TOKEN; 3]
+        );
+        assert_eq!(
+            next_history_after_text(&[20, ENGRAM_DEAD_TOKEN], &[30], 3),
+            vec![20, ENGRAM_DEAD_TOKEN, 30]
+        );
     }
 }

@@ -202,7 +202,7 @@ Task DAG (T1, T2, and T3 have disjoint ownership and run in parallel):
       Acceptance: Match `llama.cpp` `mtmd_image_preprocessor_deepseek41v` on grid dimensions, token count `n_llm_h * (n_llm_w + 1) + 2`, bicubic resize via `vision::resample::resample_bicubic`, centered `(127, 127, 127)` gray pad with half-to-even rounding, `(x / 255 - mean) / std` normalization, BF16 RNE rounding, and `SHA-256` content+geometry digest across tiny (`< min_pixels`), portrait, landscape, and extreme aspect ratios.
       Verify: `cargo test -p deepseek_v4_flash --lib vision_preprocess`
 
-- [ ] **T3 · Multimodal `forward_batch` (`exp_probs_b_vl`, `engram_keep=0`, `DEAD` history)**
+- [x] **T3 · Multimodal `forward_batch` (`exp_probs_b_vl`, `engram_keep=0`, `DEAD` history)**
       Blocked by: None
       Owns: `crates/models/deepseek_v4_flash/src/{model.rs,engram.rs,cache.rs}`, `crates/models/deepseek_v4_flash/tests/synthetic_6l.rs`
       Gate: review

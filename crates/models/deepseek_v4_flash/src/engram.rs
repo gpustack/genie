@@ -27,6 +27,13 @@ pub const DEFAULT_ENGRAM_PREAD_THREADS: usize = 16;
 /// Default host-RAM Clock-LRU byte budget for compressed `144 B` `IQ4_NL` rows (`256 MiB`).
 pub const DEFAULT_ENGRAM_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
+/// Sentinel token ID pushed into per-sequence Engram rolling history for image
+/// (embedding) positions, matching `llama.cpp`'s `DSV41_ENGRAM_DEAD = -1`.
+///
+/// Any n-gram shift encountering [`ENGRAM_DEAD_TOKEN`] is blocked to `pad_cid`
+/// and cascades across all longer shifts under [`EngramHistoryPolicy::CascadeBlocked`].
+pub const ENGRAM_DEAD_TOKEN: i32 = -1;
+
 /// Minimum unique cache misses before fanning out across the `QD = 16` pool.
 const MIN_PARALLEL_PREAD_MISSES: usize = 4;
 
@@ -427,20 +434,17 @@ impl StoreInner {
         })
     }
 
-    fn hash_slot(
+    fn hash_slot_i32(
         &self,
         ple_slot: usize,
-        tokens: &[u32],
+        tokens: &[i32],
         history: &[i32],
     ) -> Result<(Vec<u64>, Vec<u8>), EngramStoreError> {
         let hist_len = history.len().min(self.hasher.history_len());
         let hist_tail = &history[history.len().saturating_sub(hist_len)..];
         let mut combined = Vec::with_capacity(hist_len + tokens.len());
         combined.extend_from_slice(hist_tail);
-        for &tok in tokens {
-            let as_i32 = i32::try_from(tok).unwrap_or(-1);
-            combined.push(as_i32);
-        }
+        combined.extend_from_slice(tokens);
         let n_heads = self.hasher.num_heads();
         let mut row_ids = vec![0u64; tokens.len() * n_heads];
         let mut valid = vec![0u8; tokens.len() * n_heads];
@@ -453,6 +457,19 @@ impl StoreInner {
             &mut valid,
         )?;
         Ok((row_ids, valid))
+    }
+
+    fn hash_slot(
+        &self,
+        ple_slot: usize,
+        tokens: &[u32],
+        history: &[i32],
+    ) -> Result<(Vec<u64>, Vec<u8>), EngramStoreError> {
+        let tokens_i32: Vec<i32> = tokens
+            .iter()
+            .map(|&tok| i32::try_from(tok).unwrap_or(ENGRAM_DEAD_TOKEN))
+            .collect();
+        self.hash_slot_i32(ple_slot, &tokens_i32, history)
     }
 
     fn warm_rows(&self, unique_rows: &[u64]) -> Result<EngramBatchStats, EngramStoreError> {
@@ -517,17 +534,22 @@ impl StoreInner {
         })
     }
 
-    fn gather_raw_rows_into(
+    fn gather_raw_rows_i32_into(
         &self,
         ple_slot: usize,
-        tokens: &[u32],
+        tokens: &[i32],
         history: &[i32],
         dst_raw_bytes: &mut [u8],
         keep_out: Option<&mut [f32]>,
     ) -> Result<EngramBatchStats, EngramStoreError> {
         let n_heads = self.hasher.num_heads();
         let row_bytes = self.tensor.row_bytes;
-        let expected_bytes = tokens.len() * n_heads * row_bytes;
+        let tok_row_bytes = n_heads.checked_mul(row_bytes).ok_or_else(|| {
+            EngramStoreError::InvalidParameter("Engram token row byte overflow".into())
+        })?;
+        let expected_bytes = tokens.len().checked_mul(tok_row_bytes).ok_or_else(|| {
+            EngramStoreError::InvalidParameter("Engram output byte overflow".into())
+        })?;
         if dst_raw_bytes.len() != expected_bytes {
             return Err(EngramStoreError::LengthMismatch {
                 expected: expected_bytes,
@@ -546,7 +568,7 @@ impl StoreInner {
             return Ok(EngramBatchStats::default());
         }
 
-        let (row_ids, valid) = self.hash_slot(ple_slot, tokens, history)?;
+        let (row_ids, valid) = self.hash_slot_i32(ple_slot, tokens, history)?;
         if let Some(keep) = keep_out {
             for (t, slot) in keep.iter_mut().enumerate() {
                 *slot = if valid[t * n_heads] != 0 { 1.0 } else { 0.0 };
@@ -560,20 +582,30 @@ impl StoreInner {
 
         {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            for (pos, &row) in row_ids.iter().enumerate() {
-                let key = EngramRowKey {
-                    module: 0,
-                    row_id: row,
-                };
-                let dst = &mut dst_raw_bytes[pos * row_bytes..(pos + 1) * row_bytes];
-                if cache.get_into(key, dst)? {
-                    hits += 1;
-                } else {
-                    miss_positions.push((pos, row));
-                    if let std::collections::hash_map::Entry::Vacant(e) = unique_miss_idx.entry(row)
-                    {
-                        e.insert(unique_misses.len());
-                        unique_misses.push(row);
+            for (t, tok_dst) in dst_raw_bytes.chunks_exact_mut(tok_row_bytes).enumerate() {
+                if valid[t * n_heads] == 0 {
+                    // Dead / image positions receive `engram_keep = 0.0` and skip
+                    // cache lookups and NVMe reads; zero-filled IQ4_NL blocks unpack to 0.0f.
+                    tok_dst.fill(0);
+                    continue;
+                }
+                for (h_idx, dst) in tok_dst.chunks_exact_mut(row_bytes).enumerate() {
+                    let pos = t * n_heads + h_idx;
+                    let row = row_ids[pos];
+                    let key = EngramRowKey {
+                        module: 0,
+                        row_id: row,
+                    };
+                    if cache.get_into(key, dst)? {
+                        hits += 1;
+                    } else {
+                        miss_positions.push((pos, row));
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            unique_miss_idx.entry(row)
+                        {
+                            e.insert(unique_misses.len());
+                            unique_misses.push(row);
+                        }
                     }
                 }
             }
@@ -608,20 +640,35 @@ impl StoreInner {
                 }
             }
 
-            for (pos, row) in &miss_positions {
-                let idx = unique_miss_idx[row];
+            for &(pos, row) in &miss_positions {
+                let idx = unique_miss_idx[&row];
                 let src = &fetched[idx * row_bytes..(idx + 1) * row_bytes];
-                let dst = &mut dst_raw_bytes[*pos * row_bytes..(*pos + 1) * row_bytes];
+                let dst = &mut dst_raw_bytes[pos * row_bytes..(pos + 1) * row_bytes];
                 dst.copy_from_slice(src);
             }
         }
 
         Ok(EngramBatchStats {
-            lookups: row_ids.len(),
+            lookups: hits + miss_positions.len(),
             hits,
             misses: miss_positions.len(),
             unique_disk_reads: unique_misses.len(),
         })
+    }
+
+    fn gather_raw_rows_into(
+        &self,
+        ple_slot: usize,
+        tokens: &[u32],
+        history: &[i32],
+        dst_raw_bytes: &mut [u8],
+        keep_out: Option<&mut [f32]>,
+    ) -> Result<EngramBatchStats, EngramStoreError> {
+        let tokens_i32: Vec<i32> = tokens
+            .iter()
+            .map(|&tok| i32::try_from(tok).unwrap_or(ENGRAM_DEAD_TOKEN))
+            .collect();
+        self.gather_raw_rows_i32_into(ple_slot, &tokens_i32, history, dst_raw_bytes, keep_out)
     }
 }
 
@@ -800,6 +847,36 @@ impl NvmeIq4NlEngramStore {
     ) -> Result<EngramBatchStats, EngramStoreError> {
         self.inner
             .gather_raw_rows_into(ple_slot, tokens, history, dst_raw_bytes, keep_out)
+    }
+
+    /// Hash `i32` tokens (where [`ENGRAM_DEAD_TOKEN`] marks an image/embedding position)
+    /// against `history` using [`EngramHistoryPolicy::CascadeBlocked`], returning
+    /// `(row_ids, valid)` of length `tokens.len() * heads_per_layer`.
+    pub fn hash_tokens_with_dead(
+        &self,
+        ple_slot: usize,
+        tokens: &[i32],
+        history: &[i32],
+    ) -> Result<(Vec<u64>, Vec<u8>), EngramStoreError> {
+        self.inner.hash_slot_i32(ple_slot, tokens, history)
+    }
+
+    /// Gather compressed `IQ4_NL` rows for `i32` tokens that may include
+    /// [`ENGRAM_DEAD_TOKEN`] (`-1`) image/embedding positions.
+    ///
+    /// Dead positions receive `keep_out[t] = 0.0`, zeroed raw bytes, and trigger
+    /// zero cache lookups or NVMe disk reads, while cascading `DEAD` into
+    /// subsequent tokens' n-gram windows.
+    pub fn gather_raw_rows_with_dead_into(
+        &self,
+        ple_slot: usize,
+        tokens: &[i32],
+        history: &[i32],
+        dst_raw_bytes: &mut [u8],
+        keep_out: Option<&mut [f32]>,
+    ) -> Result<EngramBatchStats, EngramStoreError> {
+        self.inner
+            .gather_raw_rows_i32_into(ple_slot, tokens, history, dst_raw_bytes, keep_out)
     }
 
     /// Launch non-blocking token-ahead / chunk-ahead async prefetch across all Engram layers.
@@ -1213,5 +1290,138 @@ mod tests {
         assert_eq!(after_clear_refill.misses, after_clear_refill.lookups);
         assert_eq!(store.cache_stats().len, filled_stats.len);
         assert_eq!(store.cache_stats().capacity, initial_capacity);
+    }
+
+    #[test]
+    fn dead_token_cascade_matches_llama_cpp_engram_hash_and_skips_io() {
+        let fixture = TempEngramFixture::create("dead-cascade");
+        let store = NvmeIq4NlEngramStore::open(
+            fixture.tensor.clone(),
+            fixture.config.clone(),
+            256 * 1024,
+            4,
+        )
+        .expect("open engram store");
+
+        let cfg = &fixture.config;
+        let n_gram = cfg.ngram_size; // 4
+        let n_head = cfg.heads_per_ngram; // 8
+        let n_cols = cfg.heads_per_layer(); // 24
+        let pad = cfg.token_map[cfg.pad_token_id as usize] as u64;
+
+        // Reference implementation mirroring `llama.cpp/src/models/deepseek41.cpp` `engram_hash`.
+        let llama_cpp_ref = |seq: &[i32]| -> Vec<u64> {
+            let cid = |t: i32| -> i64 {
+                if t < 0 || (t as usize) >= cfg.token_map.len() {
+                    i64::from(ENGRAM_DEAD_TOKEN)
+                } else {
+                    i64::from(cfg.token_map[t as usize])
+                }
+            };
+            let mut out = vec![0u64; seq.len() * n_cols];
+            for (i, &tok) in seq.iter().enumerate() {
+                let mut toks = [pad; 4];
+                let c0 = cid(tok);
+                let mut blocked = c0 == i64::from(ENGRAM_DEAD_TOKEN);
+                toks[0] = if blocked { pad } else { c0 as u64 };
+                for (s, slot) in toks.iter_mut().enumerate().take(n_gram).skip(1) {
+                    let c = if i < s {
+                        i64::from(ENGRAM_DEAD_TOKEN)
+                    } else {
+                        cid(seq[i - s])
+                    };
+                    blocked = blocked || c == i64::from(ENGRAM_DEAD_TOKEN);
+                    *slot = if blocked { pad } else { c as u64 };
+                }
+                let mut rolling = toks[0].wrapping_mul(cfg.layer_multipliers[0]);
+                for o in 1..n_gram {
+                    rolling ^= toks[o].wrapping_mul(cfg.layer_multipliers[o]);
+                    for h in 0..n_head {
+                        let col = (o - 1) * n_head + h;
+                        out[i * n_cols + col] =
+                            (rolling % cfg.head_vocab_sizes[col]) + cfg.head_offsets[col];
+                    }
+                }
+            }
+            out
+        };
+
+        // Sequence: [t0, t1, t2, DEAD, t3, t4, t5, t6] — single image token between text runs.
+        // Verifies CascadeBlocked prevents t0..t2 from leaking across DEAD into t3, t4, t5.
+        let full_seq: [i32; 8] = [5, 11, 17, ENGRAM_DEAD_TOKEN, 23, 29, 31, 37];
+        let expected_rows = llama_cpp_ref(&full_seq);
+
+        // 1. Whole-sequence hashing with inline DEAD matches llama.cpp bit-for-bit.
+        let (got_full, valid_full) = store
+            .hash_tokens_with_dead(0, &full_seq, &[])
+            .expect("hash full seq");
+        assert_eq!(got_full, expected_rows);
+        for (pos, chunk) in valid_full.chunks_exact(n_cols).enumerate() {
+            let expected_valid = u8::from(full_seq[pos] != ENGRAM_DEAD_TOKEN);
+            assert!(chunk.iter().all(|&v| v == expected_valid));
+        }
+
+        // 2. Split across image boundary with rolling history `[t1, t2, DEAD]` matches
+        //    both full-sequence hashing and fresh-start `[t3, t4, t5, t6]`!
+        let history_after_single_dead = [11i32, 17, ENGRAM_DEAD_TOKEN];
+        let post_image_text = [23i32, 29, 31, 37];
+        let (got_split, valid_split) = store
+            .hash_tokens_with_dead(0, &post_image_text, &history_after_single_dead)
+            .expect("hash split seq");
+        assert_eq!(got_split, expected_rows[4 * n_cols..]);
+        assert!(valid_split.iter().all(|&v| v == 1));
+
+        // Crucially, post_image_text hashed after `[t1, t2, DEAD]` MUST equal hashing
+        // post_image_text at sequence start (no pre-image tokens leak through DEAD!).
+        let (got_fresh, _) = store
+            .hash_tokens_with_dead(0, &post_image_text, &[])
+            .expect("hash fresh seq");
+        assert_eq!(got_split, got_fresh);
+
+        // Changing pre-image history before DEAD does NOT alter post-image hashes.
+        let alt_history = [41i32, 43, ENGRAM_DEAD_TOKEN];
+        let (got_alt, _) = store
+            .hash_tokens_with_dead(0, &post_image_text, &alt_history)
+            .expect("hash alt history");
+        assert_eq!(got_alt, got_split);
+
+        // Multi-token image block history `[-1, -1, -1]` also matches fresh start.
+        let all_dead_hist = [ENGRAM_DEAD_TOKEN; 3];
+        let (got_multi_dead, _) = store
+            .hash_tokens_with_dead(0, &post_image_text, &all_dead_hist)
+            .expect("hash multi dead");
+        assert_eq!(got_multi_dead, got_fresh);
+
+        // 3. Gather with pure DEAD tokens triggers zero lookups/disk reads and zeroes output.
+        store.clear_cache();
+        let row_bytes = fixture.tensor.row_bytes;
+        let dead_only = [ENGRAM_DEAD_TOKEN; 4];
+        let mut raw_dead = vec![0xAAu8; dead_only.len() * n_cols * row_bytes];
+        let mut keep_dead = vec![1.0f32; dead_only.len()];
+        let dead_stats = store
+            .gather_raw_rows_with_dead_into(0, &dead_only, &[], &mut raw_dead, Some(&mut keep_dead))
+            .expect("gather dead only");
+        assert_eq!(dead_stats.lookups, 0);
+        assert_eq!(dead_stats.hits, 0);
+        assert_eq!(dead_stats.misses, 0);
+        assert_eq!(dead_stats.unique_disk_reads, 0);
+        assert!(keep_dead.iter().all(|&k| k == 0.0));
+        assert!(raw_dead.iter().all(|&b| b == 0));
+
+        // 4. Gather with mixed `[DEAD, t3, DEAD, t4]` reads ONLY text positions.
+        store.clear_cache();
+        let mixed = [ENGRAM_DEAD_TOKEN, 23, ENGRAM_DEAD_TOKEN, 29];
+        let mut raw_mixed = vec![0xFFu8; mixed.len() * n_cols * row_bytes];
+        let mut keep_mixed = vec![-1.0f32; mixed.len()];
+        let mixed_stats = store
+            .gather_raw_rows_with_dead_into(0, &mixed, &[], &mut raw_mixed, Some(&mut keep_mixed))
+            .expect("gather mixed");
+        assert_eq!(mixed_stats.lookups, 2 * n_cols);
+        assert_eq!(keep_mixed, vec![0.0, 1.0, 0.0, 1.0]);
+        let tok_stride = n_cols * row_bytes;
+        assert!(raw_mixed[..tok_stride].iter().all(|&b| b == 0));
+        assert!(raw_mixed[2 * tok_stride..3 * tok_stride]
+            .iter()
+            .all(|&b| b == 0));
     }
 }

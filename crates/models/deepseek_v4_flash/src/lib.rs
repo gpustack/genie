@@ -45,12 +45,14 @@ pub use encoding::{
 pub use engram::{
     EngramBatchStats, EngramPrefetchTicket, EngramStoreError, ExternalEngramTensor,
     NvmeIq4NlEngramStore, DEFAULT_ENGRAM_CACHE_BYTES, DEFAULT_ENGRAM_PREAD_THREADS,
+    ENGRAM_DEAD_TOKEN,
 };
 pub use mmap::MmapError;
 pub use model::{
     required_deepseek_v4_flash_kernels, DeepSeekV4FlashModel, DeepSeekV4ForwardOutput,
-    DeepSeekV4LogitMode, DeepSeekV4ModelError, DeepSeekV4OpenOptions, PerplexityReport,
-    DEFAULT_EVAL_PPL_CHUNK_TOKENS, DEFAULT_MAX_BATCH_TOKENS, DEFAULT_PREFILL_CHUNK_TOKENS,
+    DeepSeekV4InputSegment, DeepSeekV4LogitMode, DeepSeekV4ModelError, DeepSeekV4OpenOptions,
+    PerplexityReport, DEFAULT_EVAL_PPL_CHUNK_TOKENS, DEFAULT_MAX_BATCH_TOKENS,
+    DEFAULT_PREFILL_CHUNK_TOKENS,
 };
 pub use vision::{
     required_deepseek_v4_vision_kernels, DeepSeekV4VisionEncoder, DeepSeekV4VisionError,

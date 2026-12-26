@@ -27,6 +27,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use blocks::engram::RawEngramRowSource;
 use blocks::gguf::{GgmlType, GGUF_MAGIC, GGUF_VERSION_3, PLE_TENSOR_NAME};
+use deepseek_v4_flash::engram::ENGRAM_DEAD_TOKEN;
+use deepseek_v4_flash::model::DeepSeekV4InputSegment;
 use deepseek_v4_flash::{
     DeepSeekV4FlashConfig, DeepSeekV4FlashModel, DeepSeekV4LogitMode, DeepSeekV4OpenOptions,
     DeepSeekV4PrefixSnapshot,
@@ -54,6 +56,10 @@ impl Rng {
     fn next_f32(&mut self, scale: f32) -> f32 {
         let unit = ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32);
         (unit * 2.0 - 1.0) * scale
+    }
+
+    fn next_byte(&mut self) -> u8 {
+        ((self.next_u64() >> 40) & 0xFF) as u8
     }
 }
 
@@ -225,6 +231,16 @@ fn gen_f32(rng: &mut Rng, count: usize, scale: f32, bias: f32) -> Vec<u8> {
 }
 
 fn gen_q8_0(rng: &mut Rng, rows: usize, cols: usize, scale: f32) -> Vec<u8> {
+    gen_q8_0_impl(rng, rows, cols, scale, false)
+}
+
+fn gen_q8_0_impl(
+    rng: &mut Rng,
+    rows: usize,
+    cols: usize,
+    scale: f32,
+    high_entropy: bool,
+) -> Vec<u8> {
     assert_eq!(cols % 32, 0);
     let nblk = rows * (cols / 32);
     let mut out = Vec::with_capacity(nblk * 34);
@@ -232,7 +248,12 @@ fn gen_q8_0(rng: &mut Rng, rows: usize, cols: usize, scale: f32) -> Vec<u8> {
     for _ in 0..nblk {
         out.extend_from_slice(&d_bits);
         for _ in 0..32 {
-            let q = ((rng.next_u64() & 0x7F) as i8).wrapping_sub(64);
+            let raw = if high_entropy {
+                rng.next_byte() & 0x7F
+            } else {
+                (rng.next_u64() & 0x7F) as u8
+            };
+            let q = (raw as i8).wrapping_sub(64);
             out.push(q as u8);
         }
     }
@@ -260,7 +281,14 @@ fn gen_q5_k(rng: &mut Rng, rows: usize, cols: usize, scale: f32) -> Vec<u8> {
     out
 }
 
-fn gen_iq1_m(rng: &mut Rng, experts: usize, rows: usize, cols: usize, scale: f32) -> Vec<u8> {
+fn gen_iq1_m(
+    rng: &mut Rng,
+    experts: usize,
+    rows: usize,
+    cols: usize,
+    scale: f32,
+    high_entropy: bool,
+) -> Vec<u8> {
     assert_eq!(cols % 256, 0);
     let nblk = experts * rows * (cols / 256);
     let mut out = Vec::with_capacity(nblk * 56);
@@ -272,7 +300,12 @@ fn gen_iq1_m(rng: &mut Rng, experts: usize, rows: usize, cols: usize, scale: f32
     for _ in 0..nblk {
         // 32 B qs + 16 B qh
         for _ in 0..48 {
-            out.push((rng.next_u64() & 0xFF) as u8);
+            let b = if high_entropy {
+                rng.next_byte()
+            } else {
+                (rng.next_u64() & 0xFF) as u8
+            };
+            out.push(b);
         }
         // 8 B scales with nibble-encoded FP16 `d`
         out.extend_from_slice(&sc0.to_le_bytes());
@@ -283,7 +316,14 @@ fn gen_iq1_m(rng: &mut Rng, experts: usize, rows: usize, cols: usize, scale: f32
     out
 }
 
-fn gen_iq2_xxs(rng: &mut Rng, experts: usize, rows: usize, cols: usize, scale: f32) -> Vec<u8> {
+fn gen_iq2_xxs(
+    rng: &mut Rng,
+    experts: usize,
+    rows: usize,
+    cols: usize,
+    scale: f32,
+    high_entropy: bool,
+) -> Vec<u8> {
     assert_eq!(cols % 256, 0);
     let nblk = experts * rows * (cols / 256);
     let mut out = Vec::with_capacity(nblk * 66);
@@ -291,7 +331,12 @@ fn gen_iq2_xxs(rng: &mut Rng, experts: usize, rows: usize, cols: usize, scale: f
     for _ in 0..nblk {
         out.extend_from_slice(&d_bits);
         for _ in 0..64 {
-            out.push((rng.next_u64() & 0xFF) as u8);
+            let b = if high_entropy {
+                rng.next_byte()
+            } else {
+                (rng.next_u64() & 0xFF) as u8
+            };
+            out.push(b);
         }
     }
     out
@@ -339,7 +384,42 @@ impl Drop for TempModelDir {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SyntheticVlBiasMode {
+    /// Legacy fixture: only L5 carries `exp_probs_b_vl.bias`.
+    Layer5Only,
+    /// Every layer carries a strongly distinct `exp_probs_b_vl.bias` vs `exp_probs_b.bias`.
+    AllLayersDistinct,
+    /// Every layer carries `exp_probs_b_vl.bias` identical to `exp_probs_b.bias`.
+    AllLayersEqualToText,
+}
+
+#[derive(Clone, Copy)]
+struct SyntheticFixtureOptions {
+    vl_bias_mode: SyntheticVlBiasMode,
+    engram_seed_xor: u64,
+    routed_moe_scale: f32,
+    shared_expert_scale: f32,
+    zero_mean_q5_k: bool,
+}
+
+impl Default for SyntheticFixtureOptions {
+    fn default() -> Self {
+        Self {
+            vl_bias_mode: SyntheticVlBiasMode::Layer5Only,
+            engram_seed_xor: 0,
+            routed_moe_scale: 0.02,
+            shared_expert_scale: 0.1,
+            zero_mean_q5_k: false,
+        }
+    }
+}
+
 fn build_synthetic_6l_fixture(dir: &Path) -> PathBuf {
+    build_synthetic_6l_fixture_with_options(dir, SyntheticFixtureOptions::default())
+}
+
+fn build_synthetic_6l_fixture_with_options(dir: &Path, opts: SyntheticFixtureOptions) -> PathBuf {
     let mut rng = Rng::new(0xD504_1214);
 
     let vocab = 64usize;
@@ -396,11 +476,12 @@ fn build_synthetic_6l_fixture(dir: &Path) -> PathBuf {
     let mut shard2_tensors = Vec::new();
 
     // Root tensors in shard 1
+    let hi = opts.zero_mean_q5_k;
     shard1_tensors.push(TensorEntry {
         name: "token_embd.weight".to_owned(),
         dims: vec![hidden as u64, vocab as u64],
         ggml_type: GgmlType::Q8_0,
-        data: gen_q8_0(&mut rng, vocab, hidden, 0.25),
+        data: gen_q8_0_impl(&mut rng, vocab, hidden, 0.25, hi),
     });
     shard1_tensors.push(TensorEntry {
         name: "output_norm.weight".to_owned(),
@@ -408,11 +489,20 @@ fn build_synthetic_6l_fixture(dir: &Path) -> PathBuf {
         ggml_type: GgmlType::F32,
         data: gen_f32(&mut rng, hidden, 0.05, 1.0),
     });
-    shard1_tensors.push(TensorEntry {
-        name: "output.weight".to_owned(),
-        dims: vec![hidden as u64, vocab as u64],
-        ggml_type: GgmlType::Q5_K,
-        data: gen_q5_k(&mut rng, vocab, hidden, 0.15),
+    shard1_tensors.push(if opts.zero_mean_q5_k {
+        TensorEntry {
+            name: "output.weight".to_owned(),
+            dims: vec![hidden as u64, vocab as u64],
+            ggml_type: GgmlType::Q8_0,
+            data: gen_q8_0_impl(&mut rng, vocab, hidden, 0.15, true),
+        }
+    } else {
+        TensorEntry {
+            name: "output.weight".to_owned(),
+            dims: vec![hidden as u64, vocab as u64],
+            ggml_type: GgmlType::Q5_K,
+            data: gen_q5_k(&mut rng, vocab, hidden, 0.15),
+        }
     });
 
     let compress_ratios: [u32; 6] = [0, 0, 2, 2, 1, 1];
@@ -475,11 +565,20 @@ fn build_synthetic_6l_fixture(dir: &Path) -> PathBuf {
             ggml_type: GgmlType::F32,
             data: gen_f32(&mut rng, n_head, 0.2, 0.0),
         });
-        dst.push(TensorEntry {
-            name: format!("blk.{i}.attn_q_a.weight"),
-            dims: vec![hidden as u64, q_rank as u64],
-            ggml_type: GgmlType::Q5_K,
-            data: gen_q5_k(&mut rng, q_rank, hidden, 0.12),
+        dst.push(if opts.zero_mean_q5_k {
+            TensorEntry {
+                name: format!("blk.{i}.attn_q_a.weight"),
+                dims: vec![hidden as u64, q_rank as u64],
+                ggml_type: GgmlType::Q8_0,
+                data: gen_q8_0_impl(&mut rng, q_rank, hidden, 0.12, true),
+            }
+        } else {
+            TensorEntry {
+                name: format!("blk.{i}.attn_q_a.weight"),
+                dims: vec![hidden as u64, q_rank as u64],
+                ggml_type: GgmlType::Q5_K,
+                data: gen_q5_k(&mut rng, q_rank, hidden, 0.12),
+            }
         });
         dst.push(TensorEntry {
             name: format!("blk.{i}.attn_q_a_norm.weight"),
@@ -491,13 +590,13 @@ fn build_synthetic_6l_fixture(dir: &Path) -> PathBuf {
             name: format!("blk.{i}.attn_q_b.weight"),
             dims: vec![q_rank as u64, (n_head * head_dim) as u64],
             ggml_type: GgmlType::Q8_0,
-            data: gen_q8_0(&mut rng, n_head * head_dim, q_rank, 0.12),
+            data: gen_q8_0_impl(&mut rng, n_head * head_dim, q_rank, 0.12, hi),
         });
         dst.push(TensorEntry {
             name: format!("blk.{i}.attn_kv.weight"),
             dims: vec![hidden as u64, head_dim as u64],
             ggml_type: GgmlType::Q8_0,
-            data: gen_q8_0(&mut rng, head_dim, hidden, 0.12),
+            data: gen_q8_0_impl(&mut rng, head_dim, hidden, 0.12, hi),
         });
         // Exact T0 name: `attn_kv_a_norm.weight`
         dst.push(TensorEntry {
@@ -510,13 +609,22 @@ fn build_synthetic_6l_fixture(dir: &Path) -> PathBuf {
             name: format!("blk.{i}.attn_output_a.weight"),
             dims: vec![group_in as u64, (o_groups * o_rank) as u64],
             ggml_type: GgmlType::Q8_0,
-            data: gen_q8_0(&mut rng, o_groups * o_rank, group_in, 0.12),
+            data: gen_q8_0_impl(&mut rng, o_groups * o_rank, group_in, 0.12, hi),
         });
-        dst.push(TensorEntry {
-            name: format!("blk.{i}.attn_output_b.weight"),
-            dims: vec![(o_groups * o_rank) as u64, hidden as u64],
-            ggml_type: GgmlType::Q5_K,
-            data: gen_q5_k(&mut rng, hidden, o_groups * o_rank, 0.12),
+        dst.push(if opts.zero_mean_q5_k {
+            TensorEntry {
+                name: format!("blk.{i}.attn_output_b.weight"),
+                dims: vec![(o_groups * o_rank) as u64, hidden as u64],
+                ggml_type: GgmlType::Q8_0,
+                data: gen_q8_0_impl(&mut rng, hidden, o_groups * o_rank, 0.12, true),
+            }
+        } else {
+            TensorEntry {
+                name: format!("blk.{i}.attn_output_b.weight"),
+                dims: vec![(o_groups * o_rank) as u64, hidden as u64],
+                ggml_type: GgmlType::Q5_K,
+                data: gen_q5_k(&mut rng, hidden, o_groups * o_rank, 0.12),
+            }
         });
 
         if kv_sources.contains(&(i as u32)) {
@@ -599,80 +707,120 @@ fn build_synthetic_6l_fixture(dir: &Path) -> PathBuf {
             data: gen_f32(&mut rng, n_exp * hidden, 0.15, 0.0),
         });
         // Exact T0 name: `exp_probs_b.bias`
+        let exp_probs_b_bytes = gen_f32(&mut rng, n_exp, 0.05, 0.0);
         dst.push(TensorEntry {
             name: format!("blk.{i}.exp_probs_b.bias"),
             dims: vec![n_exp as u64],
             ggml_type: GgmlType::F32,
-            data: gen_f32(&mut rng, n_exp, 0.05, 0.0),
+            data: exp_probs_b_bytes.clone(),
         });
-        if i == 5 {
-            // Optional vision router bias parsed & retained for v2a!
-            dst.push(TensorEntry {
-                name: format!("blk.{i}.exp_probs_b_vl.bias"),
-                dims: vec![n_exp as u64],
-                ggml_type: GgmlType::F32,
-                data: gen_f32(&mut rng, n_exp, 0.05, 0.0),
-            });
+        match opts.vl_bias_mode {
+            SyntheticVlBiasMode::Layer5Only => {
+                if i == 5 {
+                    // Optional vision router bias parsed & retained for v2a!
+                    dst.push(TensorEntry {
+                        name: format!("blk.{i}.exp_probs_b_vl.bias"),
+                        dims: vec![n_exp as u64],
+                        ggml_type: GgmlType::F32,
+                        data: gen_f32(&mut rng, n_exp, 0.05, 0.0),
+                    });
+                }
+            }
+            SyntheticVlBiasMode::AllLayersEqualToText => {
+                dst.push(TensorEntry {
+                    name: format!("blk.{i}.exp_probs_b_vl.bias"),
+                    dims: vec![n_exp as u64],
+                    ggml_type: GgmlType::F32,
+                    data: exp_probs_b_bytes,
+                });
+            }
+            SyntheticVlBiasMode::AllLayersDistinct => {
+                // Strong deterministic bias shift that flips routed experts on image tokens
+                // without consuming from the shared backbone `rng`.
+                let mut vl_bytes = Vec::with_capacity(n_exp * 4);
+                for e in 0..n_exp {
+                    let rotated = (e + i) % n_exp;
+                    let val = (rotated as f32 - 3.5) * 2.5;
+                    vl_bytes.extend_from_slice(&val.to_le_bytes());
+                }
+                dst.push(TensorEntry {
+                    name: format!("blk.{i}.exp_probs_b_vl.bias"),
+                    dims: vec![n_exp as u64],
+                    ggml_type: GgmlType::F32,
+                    data: vl_bytes,
+                });
+            }
         }
 
         // Mix IQ1_M (even layers) and IQ2_XXS (odd layers) routed MoE weights!
+        let moe_scale = opts.routed_moe_scale;
         if i % 2 == 0 {
             dst.push(TensorEntry {
                 name: format!("blk.{i}.ffn_gate_exps.weight"),
                 dims: vec![hidden as u64, exp_ff as u64, n_exp as u64],
                 ggml_type: GgmlType::Iq1M,
-                data: gen_iq1_m(&mut rng, n_exp, exp_ff, hidden, 0.02),
+                data: gen_iq1_m(&mut rng, n_exp, exp_ff, hidden, moe_scale, hi),
             });
             dst.push(TensorEntry {
                 name: format!("blk.{i}.ffn_up_exps.weight"),
                 dims: vec![hidden as u64, exp_ff as u64, n_exp as u64],
                 ggml_type: GgmlType::Iq1M,
-                data: gen_iq1_m(&mut rng, n_exp, exp_ff, hidden, 0.02),
+                data: gen_iq1_m(&mut rng, n_exp, exp_ff, hidden, moe_scale, hi),
             });
             dst.push(TensorEntry {
                 name: format!("blk.{i}.ffn_down_exps.weight"),
                 dims: vec![exp_ff as u64, hidden as u64, n_exp as u64],
                 ggml_type: GgmlType::Iq1M,
-                data: gen_iq1_m(&mut rng, n_exp, hidden, exp_ff, 0.02),
+                data: gen_iq1_m(&mut rng, n_exp, hidden, exp_ff, moe_scale, hi),
             });
         } else {
             dst.push(TensorEntry {
                 name: format!("blk.{i}.ffn_gate_exps.weight"),
                 dims: vec![hidden as u64, exp_ff as u64, n_exp as u64],
                 ggml_type: GgmlType::Iq2Xxs,
-                data: gen_iq2_xxs(&mut rng, n_exp, exp_ff, hidden, 0.02),
+                data: gen_iq2_xxs(&mut rng, n_exp, exp_ff, hidden, moe_scale, hi),
             });
             dst.push(TensorEntry {
                 name: format!("blk.{i}.ffn_up_exps.weight"),
                 dims: vec![hidden as u64, exp_ff as u64, n_exp as u64],
                 ggml_type: GgmlType::Iq2Xxs,
-                data: gen_iq2_xxs(&mut rng, n_exp, exp_ff, hidden, 0.02),
+                data: gen_iq2_xxs(&mut rng, n_exp, exp_ff, hidden, moe_scale, hi),
             });
             dst.push(TensorEntry {
                 name: format!("blk.{i}.ffn_down_exps.weight"),
                 dims: vec![exp_ff as u64, hidden as u64, n_exp as u64],
                 ggml_type: GgmlType::Iq2Xxs,
-                data: gen_iq2_xxs(&mut rng, n_exp, hidden, exp_ff, 0.02),
+                data: gen_iq2_xxs(&mut rng, n_exp, hidden, exp_ff, moe_scale, hi),
             });
         }
 
+        let shexp_scale = opts.shared_expert_scale;
         dst.push(TensorEntry {
             name: format!("blk.{i}.ffn_gate_shexp.weight"),
             dims: vec![hidden as u64, exp_ff as u64],
             ggml_type: GgmlType::Q8_0,
-            data: gen_q8_0(&mut rng, exp_ff, hidden, 0.1),
+            data: gen_q8_0_impl(&mut rng, exp_ff, hidden, shexp_scale, hi),
         });
         dst.push(TensorEntry {
             name: format!("blk.{i}.ffn_up_shexp.weight"),
             dims: vec![hidden as u64, exp_ff as u64],
             ggml_type: GgmlType::Q8_0,
-            data: gen_q8_0(&mut rng, exp_ff, hidden, 0.1),
+            data: gen_q8_0_impl(&mut rng, exp_ff, hidden, shexp_scale, hi),
         });
-        dst.push(TensorEntry {
-            name: format!("blk.{i}.ffn_down_shexp.weight"),
-            dims: vec![exp_ff as u64, hidden as u64],
-            ggml_type: GgmlType::Q5_K,
-            data: gen_q5_k(&mut rng, hidden, exp_ff, 0.1),
+        dst.push(if opts.zero_mean_q5_k {
+            TensorEntry {
+                name: format!("blk.{i}.ffn_down_shexp.weight"),
+                dims: vec![exp_ff as u64, hidden as u64],
+                ggml_type: GgmlType::Q8_0,
+                data: gen_q8_0_impl(&mut rng, hidden, exp_ff, shexp_scale, true),
+            }
+        } else {
+            TensorEntry {
+                name: format!("blk.{i}.ffn_down_shexp.weight"),
+                dims: vec![exp_ff as u64, hidden as u64],
+                ggml_type: GgmlType::Q5_K,
+                data: gen_q5_k(&mut rng, hidden, exp_ff, shexp_scale),
+            }
         });
     }
 
@@ -863,6 +1011,9 @@ fn build_synthetic_6l_fixture(dir: &Path) -> PathBuf {
     write_gguf_file(&shard2_path, &shard2_kvs, &shard2_tensors);
 
     // Standalone PLE-only Engram-IQ4_NL.gguf shard (`144 B/row` IQ4_NL)
+    if opts.engram_seed_xor != 0 {
+        rng.0 = (rng.0 ^ opts.engram_seed_xor) | 1;
+    }
     let ple_tensor = TensorEntry {
         name: PLE_TENSOR_NAME.to_owned(),
         dims: vec![ple_head_dim as u64, total_ple_rows],
@@ -1493,5 +1644,857 @@ fn synthetic_6l_streamed_moe_slot_pool_matches_full_resident_100_percent() {
                 .expect("prewarmed prefill");
             assert_logits_exact("half_slots/prewarmed", &pw_out.logits, &ref_prefill.logits);
         }
+    }
+}
+
+fn gen_synthetic_image_embeddings(seed: u64, token_count: usize, hidden_size: usize) -> Vec<f32> {
+    let mut rng = Rng::new(seed);
+    let mut out = Vec::with_capacity(token_count * hidden_size);
+    for _ in 0..(token_count * hidden_size) {
+        out.push(rng.next_f32(0.35));
+    }
+    out
+}
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| (x - y).abs())
+        .fold(0.0f32, f32::max)
+}
+
+#[test]
+fn synthetic_6l_multimodal_router_bias_vl_and_mixed_batch_parity() {
+    let tmp_distinct = TempModelDir::new("mm-vl-distinct");
+    let tmp_equal = TempModelDir::new("mm-vl-equal");
+    let shard_distinct = build_synthetic_6l_fixture_with_options(
+        &tmp_distinct.dir,
+        SyntheticFixtureOptions {
+            vl_bias_mode: SyntheticVlBiasMode::AllLayersDistinct,
+            engram_seed_xor: 0,
+            // Zero-mean Q5_K + balanced routed MoE scale keep residual norms O(1)
+            // so expert routing flips via exp_probs_b_vl produce a clear signal
+            // in both image hidden states/logits and downstream text tokens.
+            routed_moe_scale: 0.4,
+            shared_expert_scale: 0.05,
+            zero_mean_q5_k: true,
+        },
+    );
+    let shard_equal = build_synthetic_6l_fixture_with_options(
+        &tmp_equal.dir,
+        SyntheticFixtureOptions {
+            vl_bias_mode: SyntheticVlBiasMode::AllLayersEqualToText,
+            engram_seed_xor: 0,
+            routed_moe_scale: 0.4,
+            shared_expert_scale: 0.05,
+            zero_mean_q5_k: true,
+        },
+    );
+
+    let open_opts = || DeepSeekV4OpenOptions {
+        engram_cache_bytes: 512 * 1024,
+        engram_pread_threads: 4,
+        tap_layers: vec![4, 5],
+        max_batch_tokens: 64,
+        ..Default::default()
+    };
+    let model_distinct =
+        DeepSeekV4FlashModel::open(&shard_distinct, open_opts()).expect("open distinct model");
+    let model_equal =
+        DeepSeekV4FlashModel::open(&shard_equal, open_opts()).expect("open equal model");
+
+    assert!(model_distinct
+        .weights()
+        .layers
+        .iter()
+        .all(|l| l.exp_probs_b_vl.is_some()));
+    assert!(model_equal
+        .weights()
+        .layers
+        .iter()
+        .all(|l| l.exp_probs_b_vl.is_some()));
+
+    let h = model_distinct.config().hidden_size;
+    let vocab = model_distinct.config().vocab_size;
+
+    // 1. Input validation: mismatched embedding length & empty segments rejected cleanly.
+    let mut bad_st = model_distinct.new_state(128).unwrap();
+    let short_emb = vec![0.1f32; h - 1];
+    assert!(model_distinct
+        .forward_multimodal_segments(
+            &mut bad_st,
+            &[DeepSeekV4InputSegment::ImageEmbeddings {
+                embeddings_f32: &short_emb,
+                token_count: 1,
+            }],
+            16,
+            DeepSeekV4LogitMode::LastTokenPerLane,
+        )
+        .is_err());
+    assert!(model_distinct
+        .forward_multimodal_segments(
+            &mut bad_st,
+            &[DeepSeekV4InputSegment::Text(&[])],
+            16,
+            DeepSeekV4LogitMode::LastTokenPerLane,
+        )
+        .is_err());
+
+    // 2. Pure-text sequence is bit-for-bit identical across distinct vs equal exp_probs_b_vl.
+    let pure_text = [2u32, 5, 11, 19, 27, 33];
+    let mut st_t_a = model_distinct.new_state(128).unwrap();
+    let mut st_t_b = model_equal.new_state(128).unwrap();
+    let out_t_a = model_distinct
+        .prefill(&mut st_t_a, &pure_text, 16, DeepSeekV4LogitMode::AllTokens)
+        .unwrap();
+    let out_t_b = model_equal
+        .prefill(&mut st_t_b, &pure_text, 16, DeepSeekV4LogitMode::AllTokens)
+        .unwrap();
+    assert_eq!(
+        max_abs_diff(&out_t_a.logits, &out_t_b.logits),
+        0.0,
+        "pure-text logits must be bit-for-bit unaffected by exp_probs_b_vl"
+    );
+    assert_eq!(
+        max_abs_diff(&out_t_a.hidden_taps[&5], &out_t_b.hidden_taps[&5]),
+        0.0
+    );
+
+    // 3. Mixed [text_0, image, text_1]: text_0 stays bit-for-bit identical, while image
+    //    rows and downstream text_1 rows diverge measurably under distinct exp_probs_b_vl.
+    let text_0 = [3u32, 7, 13];
+    let img_tokens = 6usize;
+    let img_emb = gen_synthetic_image_embeddings(0x1122_3344, img_tokens, h);
+    let text_1 = [21u32, 29, 37, 43];
+    let segments = [
+        DeepSeekV4InputSegment::Text(&text_0),
+        DeepSeekV4InputSegment::ImageEmbeddings {
+            embeddings_f32: &img_emb,
+            token_count: img_tokens,
+        },
+        DeepSeekV4InputSegment::Text(&text_1),
+    ];
+
+    let mut st_mm_a = model_distinct.new_state(128).unwrap();
+    let mut st_mm_b = model_equal.new_state(128).unwrap();
+    let out_mm_a = model_distinct
+        .forward_multimodal_segments(&mut st_mm_a, &segments, 16, DeepSeekV4LogitMode::AllTokens)
+        .unwrap();
+    let out_mm_b = model_equal
+        .forward_multimodal_segments(&mut st_mm_b, &segments, 16, DeepSeekV4LogitMode::AllTokens)
+        .unwrap();
+    assert_eq!(
+        out_mm_a.logit_rows,
+        text_0.len() + img_tokens + text_1.len()
+    );
+
+    let text0_end = text_0.len() * vocab;
+    let img_end = (text_0.len() + img_tokens) * vocab;
+    assert_eq!(
+        max_abs_diff(&out_mm_a.logits[..text0_end], &out_mm_b.logits[..text0_end]),
+        0.0,
+        "pre-image text_0 logits must be bit-for-bit identical"
+    );
+    let img_tap5_a = &out_mm_a.hidden_taps[&5][text_0.len() * h..(text_0.len() + img_tokens) * h];
+    let img_tap5_b = &out_mm_b.hidden_taps[&5][text_0.len() * h..(text_0.len() + img_tokens) * h];
+    let img_tap5_diff = max_abs_diff(img_tap5_a, img_tap5_b);
+    let post_tap5_a = &out_mm_a.hidden_taps[&5][(text_0.len() + img_tokens) * h..];
+    let post_tap5_b = &out_mm_b.hidden_taps[&5][(text_0.len() + img_tokens) * h..];
+    let post_tap5_diff = max_abs_diff(post_tap5_a, post_tap5_b);
+    let img_diff = max_abs_diff(
+        &out_mm_a.logits[text0_end..img_end],
+        &out_mm_b.logits[text0_end..img_end],
+    );
+    let post_diff = max_abs_diff(&out_mm_a.logits[img_end..], &out_mm_b.logits[img_end..]);
+    assert!(
+        img_tap5_diff > 1e-2,
+        "image segment hidden states must diverge when exp_probs_b_vl != exp_probs_b (got {img_tap5_diff})"
+    );
+    assert!(
+        img_diff > 1e-2,
+        "image segment logits must diverge when exp_probs_b_vl != exp_probs_b (got {img_diff})"
+    );
+    assert!(
+        post_tap5_diff > 1e-3,
+        "downstream post-image hidden states must reflect image KV states (got {post_tap5_diff})"
+    );
+    assert!(
+        post_diff > 1e-3,
+        "downstream post-image text logits must reflect image KV states (got {post_diff})"
+    );
+
+    // 4. Mixed-modality c=2 continuous batching via `forward_batch_with_embeddings`:
+    //    Lane 0 (Text -> exp_probs_b) and Lane 1 (ImageEmbeddings -> exp_probs_b_vl)
+    //    in ONE GPU batch match their isolated c=1 references!
+    let mut iso_text_st = model_distinct.new_state(128).unwrap();
+    let mut iso_img_st = model_distinct.new_state(128).unwrap();
+    model_distinct
+        .prefill(&mut iso_text_st, &text_0, 16, DeepSeekV4LogitMode::None)
+        .unwrap();
+    model_distinct
+        .prefill(&mut iso_img_st, &text_0, 16, DeepSeekV4LogitMode::None)
+        .unwrap();
+    let iso_text_out = model_distinct
+        .forward_batch_with_embeddings(
+            &mut [(&mut iso_text_st, DeepSeekV4InputSegment::Text(&text_1))],
+            DeepSeekV4LogitMode::AllTokens,
+        )
+        .unwrap()
+        .remove(0);
+    let iso_img_out = model_distinct
+        .forward_batch_with_embeddings(
+            &mut [(
+                &mut iso_img_st,
+                DeepSeekV4InputSegment::ImageEmbeddings {
+                    embeddings_f32: &img_emb,
+                    token_count: img_tokens,
+                },
+            )],
+            DeepSeekV4LogitMode::AllTokens,
+        )
+        .unwrap()
+        .remove(0);
+
+    let mut mix_text_st = model_distinct.new_state(128).unwrap();
+    let mut mix_img_st = model_distinct.new_state(128).unwrap();
+    let none_out = model_distinct
+        .prefill(&mut mix_text_st, &text_0, 16, DeepSeekV4LogitMode::None)
+        .unwrap();
+    assert_eq!(none_out.logit_rows, 0);
+    assert!(none_out.logits.is_empty());
+    model_distinct
+        .prefill(&mut mix_img_st, &text_0, 16, DeepSeekV4LogitMode::None)
+        .unwrap();
+
+    let mix_out = model_distinct
+        .forward_batch_with_embeddings(
+            &mut [
+                (&mut mix_text_st, DeepSeekV4InputSegment::Text(&text_1)),
+                (
+                    &mut mix_img_st,
+                    DeepSeekV4InputSegment::ImageEmbeddings {
+                        embeddings_f32: &img_emb,
+                        token_count: img_tokens,
+                    },
+                ),
+            ],
+            DeepSeekV4LogitMode::AllTokens,
+        )
+        .unwrap();
+    assert_eq!(mix_out[1].engram_stats.lookups, 0);
+    assert_eq!(mix_out[1].engram_stats.unique_disk_reads, 0);
+    assert!(mix_out[0].engram_stats.lookups > 0);
+
+    let cos_text = cosine_similarity(&mix_out[0].logits, &iso_text_out.logits);
+    let cos_img = cosine_similarity(&mix_out[1].logits, &iso_img_out.logits);
+    // Also compare against same-M pure-text and pure-image batches so the Q8_0 schedule
+    // is identical (M=10 vs M=10), isolating pure bias/Engram correctness from M=4 vs M=10
+    // router tie-flips.
+    let mut pt_l0 = model_distinct.new_state(128).unwrap();
+    let mut pt_l1 = model_distinct.new_state(128).unwrap();
+    model_distinct
+        .prefill(&mut pt_l0, &text_0, 16, DeepSeekV4LogitMode::None)
+        .unwrap();
+    model_distinct
+        .prefill(&mut pt_l1, &text_0, 16, DeepSeekV4LogitMode::None)
+        .unwrap();
+    let pad_text6 = [2u32, 4, 6, 8, 10, 12];
+    let same_m_text = model_distinct
+        .forward_batch_with_embeddings(
+            &mut [
+                (&mut pt_l0, DeepSeekV4InputSegment::Text(&text_1)),
+                (&mut pt_l1, DeepSeekV4InputSegment::Text(&pad_text6)),
+            ],
+            DeepSeekV4LogitMode::AllTokens,
+        )
+        .unwrap();
+    let mut pi_l0 = model_distinct.new_state(128).unwrap();
+    let mut pi_l1 = model_distinct.new_state(128).unwrap();
+    model_distinct
+        .prefill(&mut pi_l0, &text_0, 16, DeepSeekV4LogitMode::None)
+        .unwrap();
+    model_distinct
+        .prefill(&mut pi_l1, &text_0, 16, DeepSeekV4LogitMode::None)
+        .unwrap();
+    let pad_img4 = gen_synthetic_image_embeddings(0x9999_8888, 4, h);
+    let same_m_img = model_distinct
+        .forward_batch_with_embeddings(
+            &mut [
+                (
+                    &mut pi_l0,
+                    DeepSeekV4InputSegment::ImageEmbeddings {
+                        embeddings_f32: &pad_img4,
+                        token_count: 4,
+                    },
+                ),
+                (
+                    &mut pi_l1,
+                    DeepSeekV4InputSegment::ImageEmbeddings {
+                        embeddings_f32: &img_emb,
+                        token_count: img_tokens,
+                    },
+                ),
+            ],
+            DeepSeekV4LogitMode::AllTokens,
+        )
+        .unwrap();
+    let same_m_text_diff = max_abs_diff(&mix_out[0].logits, &same_m_text[0].logits);
+    let same_m_text_cos = cosine_similarity(&mix_out[0].logits, &same_m_text[0].logits);
+    let same_m_img_diff = max_abs_diff(&mix_out[1].logits, &same_m_img[1].logits);
+    let same_m_img_cos = cosine_similarity(&mix_out[1].logits, &same_m_img[1].logits);
+    assert!(
+        same_m_text_cos >= 0.99999 && same_m_text_diff < 1e-3,
+        "mixed batch text lane vs same-M pure-text cos={same_m_text_cos} diff={same_m_text_diff} (c=1 cos={cos_text})"
+    );
+    assert!(
+        same_m_img_cos >= 0.99999 && same_m_img_diff < 1e-3,
+        "mixed batch image lane vs same-M pure-image cos={same_m_img_cos} diff={same_m_img_diff} (c=1 cos={cos_img})"
+    );
+    assert!(
+        cos_img >= 0.99,
+        "mixed batch image lane vs c=1 cos_sim={cos_img} < 0.99"
+    );
+    for (row, (got, exp)) in mix_out[0]
+        .logits
+        .chunks_exact(vocab)
+        .zip(same_m_text[0].logits.chunks_exact(vocab))
+        .enumerate()
+    {
+        assert_eq!(
+            argmax(got),
+            argmax(exp),
+            "mixed batch text lane row {row} greedy mismatch"
+        );
+    }
+    for (row, (got, exp)) in mix_out[1]
+        .logits
+        .chunks_exact(vocab)
+        .zip(same_m_img[1].logits.chunks_exact(vocab))
+        .enumerate()
+    {
+        assert_eq!(
+            argmax(got),
+            argmax(exp),
+            "mixed batch image lane row {row} greedy mismatch"
+        );
+    }
+}
+
+#[test]
+fn synthetic_6l_multimodal_engram_keep_zero_and_dead_history_cascade() {
+    let tmp_a = TempModelDir::new("mm-engram-a");
+    let tmp_b = TempModelDir::new("mm-engram-b");
+    let shard_a = build_synthetic_6l_fixture_with_options(
+        &tmp_a.dir,
+        SyntheticFixtureOptions {
+            vl_bias_mode: SyntheticVlBiasMode::AllLayersDistinct,
+            engram_seed_xor: 0,
+            ..Default::default()
+        },
+    );
+    let shard_b = build_synthetic_6l_fixture_with_options(
+        &tmp_b.dir,
+        SyntheticFixtureOptions {
+            vl_bias_mode: SyntheticVlBiasMode::AllLayersDistinct,
+            engram_seed_xor: 0xDEAD_BEEF_1234_5678,
+            ..Default::default()
+        },
+    );
+
+    let open_opts = || DeepSeekV4OpenOptions {
+        engram_cache_bytes: 512 * 1024,
+        engram_pread_threads: 4,
+        tap_layers: vec![4, 5],
+        max_batch_tokens: 64,
+        ..Default::default()
+    };
+    let model_a = DeepSeekV4FlashModel::open(&shard_a, open_opts()).expect("open model A");
+    let model_b = DeepSeekV4FlashModel::open(&shard_b, open_opts()).expect("open model B");
+    let h = model_a.config().hidden_size;
+
+    // 1. Pure-image forward is bit-for-bit invariant to Engram table mutations
+    //    and triggers zero Engram cache lookups or NVMe disk reads.
+    let img_emb = gen_synthetic_image_embeddings(0xCAFE_BABE, 5, h);
+    let mut st_img_a = model_a.new_state(128).unwrap();
+    let mut st_img_b = model_b.new_state(128).unwrap();
+    let out_img_a = model_a
+        .forward_multimodal_segments(
+            &mut st_img_a,
+            &[DeepSeekV4InputSegment::ImageEmbeddings {
+                embeddings_f32: &img_emb,
+                token_count: 5,
+            }],
+            16,
+            DeepSeekV4LogitMode::AllTokens,
+        )
+        .unwrap();
+    let out_img_b = model_b
+        .forward_multimodal_segments(
+            &mut st_img_b,
+            &[DeepSeekV4InputSegment::ImageEmbeddings {
+                embeddings_f32: &img_emb,
+                token_count: 5,
+            }],
+            16,
+            DeepSeekV4LogitMode::AllTokens,
+        )
+        .unwrap();
+    assert_eq!(out_img_a.engram_stats.lookups, 0);
+    assert_eq!(out_img_a.engram_stats.unique_disk_reads, 0);
+    assert_eq!(st_img_a.engram_history(), &[ENGRAM_DEAD_TOKEN; 3]);
+    assert_eq!(
+        max_abs_diff(&out_img_a.logits, &out_img_b.logits),
+        0.0,
+        "pure-image logits must be bit-for-bit invariant to Engram table weights"
+    );
+    assert_eq!(
+        max_abs_diff(&out_img_a.hidden_taps[&4], &out_img_b.hidden_taps[&4]),
+        0.0
+    );
+
+    // Sanity check: mutating Engram table DOES measurably change pure-text logits.
+    let text_probe = [4u32, 9, 15, 22, 31];
+    let mut st_txt_a = model_a.new_state(128).unwrap();
+    let mut st_txt_b = model_b.new_state(128).unwrap();
+    let out_txt_a = model_a
+        .prefill(
+            &mut st_txt_a,
+            &text_probe,
+            16,
+            DeepSeekV4LogitMode::AllTokens,
+        )
+        .unwrap();
+    let out_txt_b = model_b
+        .prefill(
+            &mut st_txt_b,
+            &text_probe,
+            16,
+            DeepSeekV4LogitMode::AllTokens,
+        )
+        .unwrap();
+    assert!(
+        max_abs_diff(&out_txt_a.logits, &out_txt_b.logits) > 1e-3,
+        "expected Engram table mutation to change text logits"
+    );
+
+    // 2. Single-token image between text runs pushes DEAD into rolling history and
+    //    blocks cross-boundary n-grams for the first 1..(ngram_size - 1) text tokens.
+    let prefix_text = [6u32, 12, 18];
+    let single_img = gen_synthetic_image_embeddings(0x7788_99AA, 1, h);
+    let suffix_text = [25u32, 33, 41, 49];
+
+    let mut st_single = model_a.new_state(128).unwrap();
+    model_a
+        .forward_multimodal_segments(
+            &mut st_single,
+            &[
+                DeepSeekV4InputSegment::Text(&prefix_text),
+                DeepSeekV4InputSegment::ImageEmbeddings {
+                    embeddings_f32: &single_img,
+                    token_count: 1,
+                },
+            ],
+            16,
+            DeepSeekV4LogitMode::None,
+        )
+        .unwrap();
+    assert_eq!(
+        st_single.engram_history(),
+        &[12, 18, ENGRAM_DEAD_TOKEN],
+        "1-token image must append ENGRAM_DEAD_TOKEN after prefix history"
+    );
+
+    // Verify store hashes post-image suffix identically to sequence start (no leakage of 12/18).
+    let store = model_a.engram_store().expect("engram store");
+    let suffix_i32: Vec<i32> = suffix_text.iter().map(|&t| t as i32).collect();
+    let (post_img_rows, post_img_valid) = store
+        .hash_tokens_with_dead(0, &suffix_i32, st_single.engram_history())
+        .unwrap();
+    let (fresh_rows, fresh_valid) = store.hash_tokens_with_dead(0, &suffix_i32, &[]).unwrap();
+    assert_eq!(post_img_rows, fresh_rows);
+    assert_eq!(post_img_valid, fresh_valid);
+
+    // 3. Chunking parity (chunk_size = 2 vs chunk_size = 32) across [text, image, text].
+    let multi_img = gen_synthetic_image_embeddings(0x3344_5566, 7, h);
+    let full_segments = [
+        DeepSeekV4InputSegment::Text(&prefix_text),
+        DeepSeekV4InputSegment::ImageEmbeddings {
+            embeddings_f32: &multi_img,
+            token_count: 7,
+        },
+        DeepSeekV4InputSegment::Text(&suffix_text),
+    ];
+    let mut st_c2 = model_a.new_state(128).unwrap();
+    let mut st_c32 = model_a.new_state(128).unwrap();
+    let out_c2 = model_a
+        .forward_multimodal_segments(
+            &mut st_c2,
+            &full_segments,
+            2,
+            DeepSeekV4LogitMode::AllTokens,
+        )
+        .unwrap();
+    let out_c32 = model_a
+        .forward_multimodal_segments(
+            &mut st_c32,
+            &full_segments,
+            32,
+            DeepSeekV4LogitMode::AllTokens,
+        )
+        .unwrap();
+    assert_eq!(st_c2.engram_history(), st_c32.engram_history());
+    let vocab = model_a.config().vocab_size;
+    for (pos, (got, exp)) in out_c2
+        .logits
+        .chunks_exact(vocab)
+        .zip(out_c32.logits.chunks_exact(vocab))
+        .enumerate()
+    {
+        let cos = cosine_similarity(got, exp);
+        assert!(
+            cos >= 0.9999,
+            "multimodal chunk parity pos={pos}: cos_sim={cos} < 0.9999"
+        );
+        assert_eq!(
+            argmax(got),
+            argmax(exp),
+            "multimodal chunk parity pos={pos}: greedy mismatch"
+        );
+    }
+}
+
+#[test]
+fn synthetic_6l_multimodal_prefix_snapshot_across_image_boundary() {
+    let tmp = TempModelDir::new("mm-snapshot");
+    let shard1 = build_synthetic_6l_fixture_with_options(
+        &tmp.dir,
+        SyntheticFixtureOptions {
+            vl_bias_mode: SyntheticVlBiasMode::AllLayersDistinct,
+            engram_seed_xor: 0,
+            ..Default::default()
+        },
+    );
+    let model = DeepSeekV4FlashModel::open(
+        &shard1,
+        DeepSeekV4OpenOptions {
+            engram_cache_bytes: 512 * 1024,
+            engram_pread_threads: 4,
+            max_batch_tokens: 64,
+            ..Default::default()
+        },
+    )
+    .expect("open multimodal snapshot model");
+
+    let h = model.config().hidden_size;
+    let vocab = model.config().vocab_size;
+
+    // Cut 1: Snapshot immediately after [text_prefix(7), image_block(6)] -> seq_len=13
+    // (odd pos % 2 == 1 compressor carry + pos % 8 == 5 partial block + [-1, -1, -1] history).
+    let text_prefix: [u32; 7] = [2, 5, 9, 14, 19, 24, 30];
+    let img_block = gen_synthetic_image_embeddings(0xABCD_1234, 6, h);
+    let text_suffix: [u32; 10] = [35, 40, 45, 50, 55, 11, 17, 23, 29, 37];
+
+    let mut ref_st = model.new_state(128).unwrap();
+    let ref_out = model
+        .forward_multimodal_segments(
+            &mut ref_st,
+            &[
+                DeepSeekV4InputSegment::Text(&text_prefix),
+                DeepSeekV4InputSegment::ImageEmbeddings {
+                    embeddings_f32: &img_block,
+                    token_count: 6,
+                },
+                DeepSeekV4InputSegment::Text(&text_suffix),
+            ],
+            16,
+            DeepSeekV4LogitMode::AllTokens,
+        )
+        .unwrap();
+
+    let mut pre_st = model.new_state(128).unwrap();
+    model
+        .forward_multimodal_segments(
+            &mut pre_st,
+            &[
+                DeepSeekV4InputSegment::Text(&text_prefix),
+                DeepSeekV4InputSegment::ImageEmbeddings {
+                    embeddings_f32: &img_block,
+                    token_count: 6,
+                },
+            ],
+            16,
+            DeepSeekV4LogitMode::None,
+        )
+        .unwrap();
+    assert_eq!(pre_st.seq_len(), 13);
+    assert_eq!(pre_st.engram_history(), &[ENGRAM_DEAD_TOKEN; 3]);
+
+    let snap = model.capture_prefix_snapshot(&pre_st).unwrap();
+    let decoded = DeepSeekV4PrefixSnapshot::from_bytes(&snap.to_bytes()).unwrap();
+    assert_eq!(decoded, snap);
+
+    let mut restored = model.new_state(128).unwrap();
+    model
+        .restore_prefix_snapshot(&mut restored, &decoded)
+        .unwrap();
+    assert_eq!(restored.seq_len(), 13);
+    assert_eq!(restored.engram_history(), &[ENGRAM_DEAD_TOKEN; 3]);
+
+    let suffix_out = model
+        .prefill(
+            &mut restored,
+            &text_suffix,
+            16,
+            DeepSeekV4LogitMode::AllTokens,
+        )
+        .unwrap();
+    let ref_suffix_logits = &ref_out.logits[13 * vocab..];
+    for (pos, (got, exp)) in suffix_out
+        .logits
+        .chunks_exact(vocab)
+        .zip(ref_suffix_logits.chunks_exact(vocab))
+        .enumerate()
+    {
+        let cos = cosine_similarity(got, exp);
+        assert!(
+            cos >= 0.99999,
+            "snapshot right-after-image pos={pos}: cos_sim={cos} < 0.99999"
+        );
+        assert_eq!(
+            argmax(got),
+            argmax(exp),
+            "snapshot right-after-image pos={pos}: greedy mismatch"
+        );
+    }
+
+    // Cut 2: Snapshot mid-cascade right after [text(3), image(1), text_after_0(1)]
+    // where engram_history == [t2, ENGRAM_DEAD_TOKEN, t_after_0]!
+    let short_prefix: [u32; 3] = [4, 8, 12];
+    let one_img = gen_synthetic_image_embeddings(0x9988_7766, 1, h);
+    let post_first: [u32; 1] = [16];
+    let post_rest: [u32; 5] = [20, 24, 28, 32, 36];
+
+    let mut ref2 = model.new_state(128).unwrap();
+    let ref2_out = model
+        .forward_multimodal_segments(
+            &mut ref2,
+            &[
+                DeepSeekV4InputSegment::Text(&short_prefix),
+                DeepSeekV4InputSegment::ImageEmbeddings {
+                    embeddings_f32: &one_img,
+                    token_count: 1,
+                },
+                DeepSeekV4InputSegment::Text(&[16, 20, 24, 28, 32, 36]),
+            ],
+            16,
+            DeepSeekV4LogitMode::AllTokens,
+        )
+        .unwrap();
+
+    let mut cut2_st = model.new_state(128).unwrap();
+    model
+        .forward_multimodal_segments(
+            &mut cut2_st,
+            &[
+                DeepSeekV4InputSegment::Text(&short_prefix),
+                DeepSeekV4InputSegment::ImageEmbeddings {
+                    embeddings_f32: &one_img,
+                    token_count: 1,
+                },
+                DeepSeekV4InputSegment::Text(&post_first),
+            ],
+            16,
+            DeepSeekV4LogitMode::None,
+        )
+        .unwrap();
+    assert_eq!(cut2_st.engram_history(), &[12, ENGRAM_DEAD_TOKEN, 16]);
+
+    let snap2 = model.capture_prefix_snapshot(&cut2_st).unwrap();
+    let decoded2 = DeepSeekV4PrefixSnapshot::from_bytes(&snap2.to_bytes()).unwrap();
+    let mut restored2 = model.new_state(128).unwrap();
+    model
+        .restore_prefix_snapshot(&mut restored2, &decoded2)
+        .unwrap();
+    assert_eq!(restored2.engram_history(), &[12, ENGRAM_DEAD_TOKEN, 16]);
+
+    let rest_out = model
+        .prefill(
+            &mut restored2,
+            &post_rest,
+            16,
+            DeepSeekV4LogitMode::AllTokens,
+        )
+        .unwrap();
+    let ref2_rest = &ref2_out.logits[5 * vocab..];
+    for (pos, (got, exp)) in rest_out
+        .logits
+        .chunks_exact(vocab)
+        .zip(ref2_rest.chunks_exact(vocab))
+        .enumerate()
+    {
+        let cos = cosine_similarity(got, exp);
+        assert!(
+            cos >= 0.99999,
+            "mid-cascade snapshot pos={pos}: cos_sim={cos} < 0.99999"
+        );
+        assert_eq!(
+            argmax(got),
+            argmax(exp),
+            "mid-cascade snapshot pos={pos}: greedy mismatch"
+        );
+    }
+}
+
+#[test]
+fn synthetic_6l_multimodal_streamed_moe_slot_pool_parity() {
+    let tmp = TempModelDir::new("mm-streamed-moe");
+    let shard1 = build_synthetic_6l_fixture_with_options(
+        &tmp.dir,
+        SyntheticFixtureOptions {
+            vl_bias_mode: SyntheticVlBiasMode::AllLayersDistinct,
+            engram_seed_xor: 0,
+            routed_moe_scale: 0.4,
+            ..Default::default()
+        },
+    );
+
+    let full_model = DeepSeekV4FlashModel::open(
+        &shard1,
+        DeepSeekV4OpenOptions {
+            engram_cache_bytes: 512 * 1024,
+            engram_pread_threads: 4,
+            max_batch_tokens: 64,
+            expert_residency: deepseek_v4_flash::ExpertResidencyPolicy::ForceResident,
+            ..Default::default()
+        },
+    )
+    .expect("open FullResident multimodal model");
+    assert!(!full_model.is_moe_streamed());
+
+    let shards =
+        deepseek_v4_flash::DeepSeekV4FlashWeights::open_shard_set(&shard1, &[]).expect("shards");
+    let specs = full_model
+        .config()
+        .moe_layer_specs(&shards)
+        .expect("moe_layer_specs");
+    let tight_cap_bytes: usize = specs.iter().map(|s| s.top_k * s.bytes_per_expert).sum();
+    let half_cap_bytes: usize = specs
+        .iter()
+        .map(|s| (s.num_experts / 2).max(s.top_k) * s.bytes_per_expert)
+        .sum();
+
+    let h = full_model.config().hidden_size;
+    let vocab = full_model.config().vocab_size;
+    let text_0: [u32; 5] = [3, 8, 15, 22, 29];
+    // 20 image tokens (> 16) exercises the streamed Grouped HMMA wave path with `exp_probs_b_vl`.
+    let img_20 = gen_synthetic_image_embeddings(0x5566_7788, 20, h);
+    let text_1: [u32; 6] = [34, 41, 47, 53, 12, 18];
+    let segments = [
+        DeepSeekV4InputSegment::Text(&text_0),
+        DeepSeekV4InputSegment::ImageEmbeddings {
+            embeddings_f32: &img_20,
+            token_count: 20,
+        },
+        DeepSeekV4InputSegment::Text(&text_1),
+    ];
+
+    let mut ref_st = full_model.new_state(128).unwrap();
+    let ref_mm = full_model
+        .forward_multimodal_segments(&mut ref_st, &segments, 32, DeepSeekV4LogitMode::AllTokens)
+        .unwrap();
+
+    // Mixed c=2 batch (Text + ImageEmbeddings) golden reference.
+    let img_4 = gen_synthetic_image_embeddings(0x2233_4455, 4, h);
+    let mut ref_lane_txt = full_model.new_state(128).unwrap();
+    let mut ref_lane_img = full_model.new_state(128).unwrap();
+    let ref_mix = full_model
+        .forward_batch_with_embeddings(
+            &mut [
+                (&mut ref_lane_txt, DeepSeekV4InputSegment::Text(&text_0)),
+                (
+                    &mut ref_lane_img,
+                    DeepSeekV4InputSegment::ImageEmbeddings {
+                        embeddings_f32: &img_4,
+                        token_count: 4,
+                    },
+                ),
+            ],
+            DeepSeekV4LogitMode::AllTokens,
+        )
+        .unwrap();
+
+    let assert_exact = |label: &str, got: &[f32], exp: &[f32]| {
+        let diff = max_abs_diff(got, exp);
+        let max_mag = exp.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+        let rel = diff / max_mag;
+        let cos = cosine_similarity(got, exp);
+        assert!(
+            rel < 1e-4 && cos >= 0.99999,
+            "{label}: max_abs={diff}, rel={rel}, cos_sim={cos}"
+        );
+        for (row, (g_row, e_row)) in got
+            .chunks_exact(vocab)
+            .zip(exp.chunks_exact(vocab))
+            .enumerate()
+        {
+            assert_eq!(
+                argmax(g_row),
+                argmax(e_row),
+                "{label}: row {row} greedy token mismatch"
+            );
+        }
+    };
+
+    for (label, cap_bytes) in [
+        ("tight_slots_eq_topk", tight_cap_bytes),
+        ("half_slots", half_cap_bytes),
+    ] {
+        let streamed = DeepSeekV4FlashModel::open(
+            &shard1,
+            DeepSeekV4OpenOptions {
+                engram_cache_bytes: 512 * 1024,
+                engram_pread_threads: 4,
+                max_batch_tokens: 64,
+                expert_residency: deepseek_v4_flash::ExpertResidencyPolicy::CappedBytes(cap_bytes),
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{label}: open streamed model failed: {e}"));
+        assert!(streamed.is_moe_streamed());
+
+        let mut st = streamed.new_state(128).unwrap();
+        let got_mm = streamed
+            .forward_multimodal_segments(&mut st, &segments, 32, DeepSeekV4LogitMode::AllTokens)
+            .unwrap();
+        assert_exact(&format!("{label}/segments"), &got_mm.logits, &ref_mm.logits);
+
+        let mut s_txt = streamed.new_state(128).unwrap();
+        let mut s_img = streamed.new_state(128).unwrap();
+        let got_mix = streamed
+            .forward_batch_with_embeddings(
+                &mut [
+                    (&mut s_txt, DeepSeekV4InputSegment::Text(&text_0)),
+                    (
+                        &mut s_img,
+                        DeepSeekV4InputSegment::ImageEmbeddings {
+                            embeddings_f32: &img_4,
+                            token_count: 4,
+                        },
+                    ),
+                ],
+                DeepSeekV4LogitMode::AllTokens,
+            )
+            .unwrap();
+        assert_exact(
+            &format!("{label}/mixed_lane_text"),
+            &got_mix[0].logits,
+            &ref_mix[0].logits,
+        );
+        assert_exact(
+            &format!("{label}/mixed_lane_img"),
+            &got_mix[1].logits,
+            &ref_mix[1].logits,
+        );
     }
 }
