@@ -725,7 +725,16 @@ def server_command(
             model_path,
             active_model.gguf_include or "*.gguf",
             ple_file=active_model.ple_file,
-        ) or find_gguf_shard1(model_path, "*.gguf", ple_file=active_model.ple_file)
+        )
+        if resolved_shard is None and active_model.gguf_include:
+            resolved_shard = find_gguf_shard1(
+                model_path, "*.gguf", ple_file=active_model.ple_file
+            )
+            if resolved_shard is not None:
+                print(
+                    f"[runner] warning: no GGUF matched {active_model.gguf_include!r} under "
+                    f"{model_path}; falling back to {resolved_shard.name}"
+                )
         if resolved_shard is not None:
             model_path = resolved_shard
 

@@ -452,6 +452,24 @@ class DeepSeekV4BenchTests(unittest.TestCase):
                 "--eval-reasoning-effort",
                 "101",
             ])
+        # Non-DeepSeek models reject numeric reasoning-effort levels (1..100).
+        with self.assertRaises(ValueError):
+            BenchConfig(
+                paths=BenchPaths(Path("/tmp/test-non-dsv4-eval"), Path(".")),
+                model=MODEL_CATALOG["qwen3.8-27b"],
+                engines=("genie",),
+                suites=("aime2025",),
+                eval_reasoning_effort="50",
+            )
+        # Disabling with "0" remains accepted on non-DeepSeek models.
+        cfg_zero = BenchConfig(
+            paths=BenchPaths(Path("/tmp/test-non-dsv4-eval"), Path(".")),
+            model=MODEL_CATALOG["qwen3.8-27b"],
+            engines=("genie",),
+            suites=("aime2025",),
+            eval_reasoning_effort="0",
+        )
+        self.assertEqual(cfg_zero.eval_reasoning_effort, "0")
         with self.assertRaises(SystemExit):
             parse_config([
                 "--home",

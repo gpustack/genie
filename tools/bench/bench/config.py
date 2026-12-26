@@ -288,6 +288,7 @@ class ModelSpec:
     # Explicit engine/architecture capability flags
     has_gdn_cached_state: bool = False
     is_sparse_moe: bool = False
+    supports_numeric_reasoning_effort: bool = False
     is_decision_model: bool = False
     is_asr_model: bool = False
     is_self_speculative: bool = False
@@ -735,6 +736,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         mlx_repo="",
         base_repo="deepseek-ai/DeepSeek-V4.1-Flash-1214",
         is_sparse_moe=True,
+        supports_numeric_reasoning_effort=True,
         has_gdn_cached_state=False,
         unsupported_engines=tuple(
             (
@@ -755,6 +757,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         mlx_repo="",
         base_repo="deepseek-ai/DeepSeek-V4.1-Flash-1214",
         is_sparse_moe=True,
+        supports_numeric_reasoning_effort=True,
         has_gdn_cached_state=False,
         unsupported_engines=tuple(
             (
@@ -1212,6 +1215,18 @@ class BenchConfig:
                 f"invalid eval_reasoning_effort {eval_reasoning_effort!r}; "
                 f"expected one of {EVAL_REASONING_EFFORTS} or integer 0..100"
             )
+        if eval_reasoning_effort is not None:
+            norm_effort = eval_reasoning_effort.strip().lower()
+            if norm_effort.isdigit() and int(norm_effort) > 0:
+                unsupported_models = [
+                    m.key for m in resolved_models if not m.supports_numeric_reasoning_effort
+                ]
+                if unsupported_models:
+                    raise ValueError(
+                        f"numeric eval_reasoning_effort {eval_reasoning_effort!r} is only "
+                        f"supported on DeepSeek-V4.1 models, not {', '.join(unsupported_models)}; "
+                        f"use one of {EVAL_REASONING_EFFORTS}"
+                    )
         if eval_temperature is not None and eval_temperature < 0.0:
             raise ValueError(f"eval_temperature must be >= 0, got {eval_temperature!r}")
         if eval_top_p is not None and not (0.0 < eval_top_p <= 1.0):

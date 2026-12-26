@@ -94,6 +94,7 @@ def is_gguf_ready(directory: Path, filename: str) -> bool:
 
 
 _GGUF_SPLIT_RE = re.compile(r"^(?P<prefix>.+)-(?P<no>\d+)-of-(?P<total>\d+)\.gguf$", re.IGNORECASE)
+_PLE_TOKEN_RE = re.compile(r"(?:^|[^a-z0-9])(?:engram|ple)(?:[^a-z0-9]|$)")
 
 
 def _is_auxiliary_gguf(path: Path, ple_file: str = "") -> bool:
@@ -102,7 +103,7 @@ def _is_auxiliary_gguf(path: Path, ple_file: str = "") -> bool:
         return True
     if ple_file and path.name == Path(ple_file).name:
         return True
-    if not ple_file and ("engram" in name_low or "ple" in name_low) and not _GGUF_SPLIT_RE.match(path.name):
+    if not ple_file and _PLE_TOKEN_RE.search(name_low) and not _GGUF_SPLIT_RE.match(path.name):
         return True
     return False
 
@@ -290,6 +291,13 @@ def ensure_gguf(config: BenchConfig, model: ModelSpec) -> Path | None:
                         snap / model.ple_file,
                         dry_run=config.dry_run,
                     )
+                if not config.dry_run:
+                    linked_ready = find_gguf_shard1(dest, model.gguf_include, ple_file=model.ple_file)
+                    if linked_ready is None or not _ple_ready(dest):
+                        print(
+                            f"[models] warning: could not materialize all HF cache links under {dest}; "
+                            f"using snapshot path directly: {snap_shard1}"
+                        )
                 print(f"[models] reuse cached multi-shard GGUF from HF Hub cache: {linked_shard1}")
                 return linked_shard1
 
