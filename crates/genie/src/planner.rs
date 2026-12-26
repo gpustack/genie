@@ -397,6 +397,18 @@ pub struct ModelProfile {
     pub asr_per_stream_decoder_bytes: u64,
 }
 
+/// Optional auxiliary GGUF inputs passed to
+/// [`ModelProfile::from_local_path_with_gguf_options`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GgufAuxOptions<'a> {
+    /// Explicit auxiliary GGUF shards (`--gguf-shard` / `--ple`).
+    pub extra_gguf_shards: &'a [PathBuf],
+    /// Optional explicit multimodal vision projector GGUF file (`--mmproj`).
+    pub mmproj_path: Option<&'a Path>,
+    /// Disable multimodal vision projector loading and auto-discovery (`--no-vision`).
+    pub disable_vision: bool,
+}
+
 impl ModelProfile {
     /// Default target context for the planner: capped at `64K` (`65_536`) for
     /// [`ModelKind::Decision`] models, `DEFAULT_MAX_LENGTH` (`512`) for
@@ -499,12 +511,30 @@ impl ModelProfile {
         model_path: &Path,
         extra_gguf_shards: &[PathBuf],
     ) -> Result<Self, String> {
+        Self::from_local_path_with_gguf_options(
+            model_path,
+            GgufAuxOptions {
+                extra_gguf_shards,
+                mmproj_path: None,
+                disable_vision: false,
+            },
+        )
+    }
+
+    /// Inspect a local checkpoint path (either a safetensors directory with
+    /// `config.json`, a `.gguf` shard file, or a directory containing `.gguf`
+    /// shards) with explicit auxiliary GGUF options (`--gguf-shard` / `--ple`,
+    /// `--mmproj`, `--no-vision`).
+    pub fn from_local_path_with_gguf_options(
+        model_path: &Path,
+        aux: GgufAuxOptions<'_>,
+    ) -> Result<Self, String> {
         if is_gguf_file_path(model_path)
             || (model_path.is_dir()
                 && !model_path.join("config.json").is_file()
                 && dir_contains_gguf_files(model_path))
         {
-            return Self::from_local_gguf(model_path, extra_gguf_shards);
+            return Self::from_local_gguf(model_path, aux);
         }
         let model_dir = model_path;
         let config_path = model_dir.join("config.json");
@@ -1184,28 +1214,72 @@ impl ModelProfile {
     /// Inspect a local GGUF shard file or directory directly from GGUF metadata
     /// (without requiring `config.json` or touching GPU memory).
     ///
-    /// GPU UMA weight budget is computed strictly from
-    /// [`deepseek_v4_flash::DeepSeekV4FlashConfig::backbone_weight_bytes`],
+    /// GPU UMA weight budget is computed from
+    /// [`deepseek_v4_flash::DeepSeekV4FlashConfig::backbone_weight_bytes`] plus
+    /// any selected/discovered `deepseek41v` `mmproj` resident weight bytes,
     /// excluding external NVMe `per_layer_token_embd.weight` Engram bytes.
-    fn from_local_gguf(model_path: &Path, extra_gguf_shards: &[PathBuf]) -> Result<Self, String> {
-        if model_path.is_file() && matches!(blocks::gguf::is_ple_only_shard(model_path), Ok(true)) {
-            return Err(format!(
-                "'{}' is a PLE-only Engram shard ({}); pass the backbone .gguf shard to --model and this file to --ple / --gguf-shard",
-                model_path.display(),
-                blocks::gguf::PLE_TENSOR_NAME,
-            ));
+    fn from_local_gguf(model_path: &Path, aux: GgufAuxOptions<'_>) -> Result<Self, String> {
+        if aux.disable_vision && aux.mmproj_path.is_some() {
+            return Err("cannot specify both --mmproj and --no-vision".to_string());
+        }
+        if model_path.is_file() {
+            if matches!(blocks::gguf::is_ple_only_shard(model_path), Ok(true)) {
+                return Err(format!(
+                    "'{}' is a PLE-only Engram shard ({}); pass the backbone .gguf shard to --model and this file to --ple / --gguf-shard",
+                    model_path.display(),
+                    blocks::gguf::PLE_TENSOR_NAME,
+                ));
+            }
+            if matches!(
+                blocks::gguf::GgufFile::open(model_path).map(|file| file.is_mmproj()),
+                Ok(true)
+            ) {
+                return Err(format!(
+                    "'{}' is a multimodal vision projector (mmproj) GGUF file; pass the backbone .gguf shard to --model and this file to --mmproj",
+                    model_path.display(),
+                ));
+            }
         }
 
         let shards = deepseek_v4_flash::DeepSeekV4FlashWeights::open_shard_set(
             model_path,
-            extra_gguf_shards,
+            aux.extra_gguf_shards,
         )
         .map_err(|err| format_gguf_weights_error(model_path, err))?;
         let cfg = deepseek_v4_flash::DeepSeekV4FlashConfig::from_shard_set(&shards)
             .map_err(|err| format!("cannot parse DeepSeek-V4.1-Flash GGUF metadata: {err}"))?;
 
+        let mmproj_bytes = if aux.disable_vision {
+            0u64
+        } else if let Some(explicit) = aux.mmproj_path {
+            let meta = blocks::gguf::inspect_mmproj_gguf(explicit)
+                .map_err(|err| format!("invalid --mmproj '{}': {err}", explicit.display()))?;
+            deepseek_v4_flash::DeepSeekV4VisionConfig::from_mmproj_metadata(&meta, cfg.hidden_size)
+                .map_err(|err| format!("incompatible --mmproj '{}': {err}", explicit.display()))?;
+            let file = blocks::gguf::GgufFile::open(explicit)
+                .map_err(|err| format!("cannot open --mmproj '{}': {err}", explicit.display()))?;
+            deepseek_v4_flash::DeepSeekV4VisionConfig::mmproj_resident_bytes(&file)
+        } else {
+            match blocks::gguf::discover_compatible_mmproj(
+                model_path,
+                deepseek_v4_flash::VISION_PROJECTOR_TYPE,
+                cfg.hidden_size,
+            )
+            .map_err(|err| format!("mmproj auto-discovery failed: {err}"))?
+            {
+                blocks::gguf::MmprojDiscovery::Disabled => 0u64,
+                blocks::gguf::MmprojDiscovery::Selected { path, .. } => {
+                    let file = blocks::gguf::GgufFile::open(&path).map_err(|err| {
+                        format!("cannot open discovered mmproj '{}': {err}", path.display())
+                    })?;
+                    deepseek_v4_flash::DeepSeekV4VisionConfig::mmproj_resident_bytes(&file)
+                }
+            }
+        };
+
         let backbone_bytes =
             deepseek_v4_flash::DeepSeekV4FlashConfig::backbone_weight_bytes(&shards);
+        let resident_weight_bytes = backbone_bytes.saturating_add(mmproj_bytes);
         let engram_nvme_bytes =
             deepseek_v4_flash::DeepSeekV4FlashConfig::engram_nvme_bytes(&shards);
         let moe_layer_specs = cfg.moe_layer_specs(&shards).unwrap_or_default();
@@ -1213,7 +1287,10 @@ impl ModelProfile {
             (None, None)
         } else {
             (
-                Some(deepseek_v4_flash::DeepSeekV4FlashConfig::non_expert_backbone_bytes(&shards)),
+                Some(
+                    deepseek_v4_flash::DeepSeekV4FlashConfig::non_expert_backbone_bytes(&shards)
+                        .saturating_add(mmproj_bytes),
+                ),
                 Some(
                     deepseek_v4_flash::DeepSeekV4FlashConfig::routed_expert_backbone_bytes(&shards),
                 ),
@@ -1245,7 +1322,7 @@ impl ModelProfile {
             gdn_state_bytes_per_layer_bf16: swa_and_carry_bytes,
             gdn_state_bytes_per_layer_int8: swa_and_carry_bytes,
             self_spec_staging_bytes_per_lane: 0,
-            resident_weight_bytes: backbone_bytes,
+            resident_weight_bytes,
             joint_head_weight_bytes: 0,
             disk_backed_weight_bytes: engram_nvme_bytes,
             disk_backed_label: Some("Engram (NVMe IQ4_NL)"),
@@ -1258,7 +1335,7 @@ impl ModelProfile {
             bundled_speculator_is_native_mtp: false,
             native_mtp_fallback_bytes: 0,
             native_mtp_fallback_label: None,
-            total_download_bytes: backbone_bytes.saturating_add(engram_nvme_bytes),
+            total_download_bytes: resident_weight_bytes.saturating_add(engram_nvme_bytes),
             asr_per_chunk_workspace_bytes: 0,
             asr_per_stream_decoder_bytes: 0,
         })
@@ -8916,10 +8993,12 @@ pub(crate) mod tests {
         use std::io::Write;
         use std::path::{Path, PathBuf};
 
+        pub(crate) const GGML_TYPE_F32: u32 = 0;
         pub(crate) const GGML_TYPE_Q8_0: u32 = 8;
         pub(crate) const GGML_TYPE_IQ2_XXS: u32 = 16;
         pub(crate) const GGML_TYPE_IQ4_NL: u32 = 20;
         pub(crate) const GGML_TYPE_IQ1_M: u32 = 29;
+        pub(crate) const GGML_TYPE_BF16: u32 = 30;
 
         enum KvVal {
             U16(u16),
@@ -8930,6 +9009,7 @@ pub(crate) mod tests {
             Str(String),
             ArrU32(Vec<u32>),
             ArrI32(Vec<i32>),
+            ArrF32(Vec<f32>),
             ArrU64(Vec<u64>),
             ArrStr(Vec<String>),
         }
@@ -8984,6 +9064,14 @@ pub(crate) mod tests {
                 KvVal::ArrI32(v) => {
                     buf.extend_from_slice(&9u32.to_le_bytes());
                     buf.extend_from_slice(&5u32.to_le_bytes());
+                    buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                    for x in v {
+                        buf.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                KvVal::ArrF32(v) => {
+                    buf.extend_from_slice(&9u32.to_le_bytes());
+                    buf.extend_from_slice(&6u32.to_le_bytes());
                     buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
                     for x in v {
                         buf.extend_from_slice(&x.to_le_bytes());
@@ -9268,6 +9356,44 @@ pub(crate) mod tests {
             );
             let bytes = tensor.byte_len as u64;
             write_gguf(path, &kvs, &[tensor]);
+            bytes
+        }
+
+        /// Write a synthetic `mmproj` GGUF file matching `blocks::gguf::inspect_mmproj_gguf`
+        /// and return its exact tensor payload byte size (`GgufFile::tensor_bytes()`).
+        pub(crate) fn write_mmproj(
+            path: &Path,
+            projector_type: &str,
+            projection_dim: u32,
+            matrix_type: u32,
+            matrix_rows: u64,
+        ) -> u64 {
+            let kvs = vec![
+                ("general.architecture", KvVal::Str("clip".to_owned())),
+                ("general.type", KvVal::Str("mmproj".to_owned())),
+                ("general.alignment", KvVal::U32(32)),
+                ("clip.projector_type", KvVal::Str(projector_type.to_owned())),
+                ("clip.has_vision_encoder", KvVal::Bool(true)),
+                ("clip.vision.embedding_length", KvVal::U32(64)),
+                ("clip.vision.block_count", KvVal::U32(2)),
+                ("clip.vision.attention.head_count", KvVal::U32(4)),
+                ("clip.vision.feed_forward_length", KvVal::U32(128)),
+                ("clip.vision.patch_size", KvVal::U32(14)),
+                ("clip.vision.image_size", KvVal::U32(672)),
+                ("clip.vision.image_min_pixels", KvVal::U32(295_936)),
+                ("clip.vision.image_mean", KvVal::ArrF32(vec![0.5, 0.5, 0.5])),
+                ("clip.vision.image_std", KvVal::ArrF32(vec![0.5, 0.5, 0.5])),
+                ("clip.vision.attention.layer_norm_epsilon", KvVal::F32(1e-6)),
+                ("clip.vision.projector.scale_factor", KvVal::U32(3)),
+                ("clip.vision.projection_dim", KvVal::U32(projection_dim)),
+                ("clip.use_silu", KvVal::Bool(true)),
+            ];
+            let tensors = vec![
+                make_tensor("v.blk.0.attn_qkv.weight", &[64, matrix_rows], matrix_type),
+                make_tensor("v.post_ln.weight", &[64], GGML_TYPE_F32),
+            ];
+            let bytes: u64 = tensors.iter().map(|t| t.byte_len as u64).sum();
+            write_gguf(path, &kvs, &tensors);
             bytes
         }
     }
@@ -10209,5 +10335,96 @@ pub(crate) mod tests {
             Some("speculator")
         );
         assert_eq!(plan_64_explicit.drafter_weight_bytes, 2 * GIB);
+    }
+
+    #[test]
+    fn deepseek_v4_flash_plan_accounts_for_mmproj_and_respects_disable_vision() {
+        let root =
+            std::env::temp_dir().join(format!("genie-planner-dsv4-mmproj-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let build_dir = root.join("IQ1_M");
+        std::fs::create_dir_all(&build_dir).unwrap();
+
+        let (shard1, _shard2, backbone_bytes) = gguf_test_fixtures::write_split_backbone(
+            &build_dir,
+            "DeepSeek-V4.1-IQ1_M",
+            gguf_test_fixtures::GGML_TYPE_IQ1_M,
+        );
+        // Synthetic backbone has hidden_size = 256.
+        // Place both BF16 (higher precision, auto-selected) and Q8_0 in parent dir.
+        let bf16_mmproj = root.join("mmproj-DeepSeek-V4.1-BF16.gguf");
+        let bf16_bytes = gguf_test_fixtures::write_mmproj(
+            &bf16_mmproj,
+            deepseek_v4_flash::VISION_PROJECTOR_TYPE,
+            256,
+            gguf_test_fixtures::GGML_TYPE_BF16,
+            512,
+        );
+        let q8_mmproj = root.join("mmproj-DeepSeek-V4.1-Q8_0.gguf");
+        let q8_bytes = gguf_test_fixtures::write_mmproj(
+            &q8_mmproj,
+            deepseek_v4_flash::VISION_PROJECTOR_TYPE,
+            256,
+            gguf_test_fixtures::GGML_TYPE_Q8_0,
+            256,
+        );
+        assert_ne!(bf16_bytes, q8_bytes);
+
+        let shards =
+            deepseek_v4_flash::DeepSeekV4FlashWeights::open_shard_set(&shard1, &[]).unwrap();
+        let base_non_expert =
+            deepseek_v4_flash::DeepSeekV4FlashConfig::non_expert_backbone_bytes(&shards);
+
+        // 1. Auto-discovery prefers BF16 and adds exact BF16 mmproj tensor bytes.
+        let auto_profile =
+            ModelProfile::from_local_path_with_gguf_options(&shard1, GgufAuxOptions::default())
+                .expect("auto-discovered BF16 mmproj profile");
+        assert_eq!(
+            auto_profile.resident_weight_bytes,
+            backbone_bytes + bf16_bytes
+        );
+        if let Some(non_expert) = auto_profile.non_expert_weight_bytes {
+            assert_eq!(non_expert, base_non_expert + bf16_bytes);
+        }
+
+        // 2. Explicit Q8_0 override adds exact Q8_0 mmproj tensor bytes instead.
+        let q8_profile = ModelProfile::from_local_path_with_gguf_options(
+            &shard1,
+            GgufAuxOptions {
+                extra_gguf_shards: &[],
+                mmproj_path: Some(&q8_mmproj),
+                disable_vision: false,
+            },
+        )
+        .expect("explicit Q8_0 mmproj profile");
+        assert_eq!(q8_profile.resident_weight_bytes, backbone_bytes + q8_bytes);
+        if let Some(non_expert) = q8_profile.non_expert_weight_bytes {
+            assert_eq!(non_expert, base_non_expert + q8_bytes);
+        }
+
+        // 3. disable_vision = true excludes mmproj bytes completely (0 vision overhead).
+        let disabled_profile = ModelProfile::from_local_path_with_gguf_options(
+            &shard1,
+            GgufAuxOptions {
+                extra_gguf_shards: &[],
+                mmproj_path: None,
+                disable_vision: true,
+            },
+        )
+        .expect("disable_vision profile");
+        assert_eq!(disabled_profile.resident_weight_bytes, backbone_bytes);
+        if let Some(non_expert) = disabled_profile.non_expert_weight_bytes {
+            assert_eq!(non_expert, base_non_expert);
+        }
+
+        // 4. Passing an mmproj file directly as --model is rejected with clear guidance.
+        let direct_err = ModelProfile::from_local_path(&bf16_mmproj, &[])
+            .expect_err("passing mmproj directly as --model must fail");
+        assert!(
+            direct_err.contains("mmproj") && direct_err.contains("--mmproj"),
+            "unexpected error: {direct_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -70,6 +70,7 @@ Run 'genie <command> --help' for detailed options on a subcommand.
 const GENERATE_USAGE: &str = "\
 genie generate (--model <dir-or-gguf> | --model-hf <owner/repo[/subdir][@rev]>)
                   [--gguf-shard <path> ... | --ple <path>]
+                  [--mmproj <path> | --no-vision]
                   --prompt <text> [--max-tokens <n>] [--context <n|auto>]
                   [--reasoning-effort <0..=100|off|none|low|medium|high|xhigh|max>]
                   [--speculative <dir> | --speculative-hf <owner/repo[/subdir][@rev]> | --no-speculative]
@@ -81,6 +82,10 @@ genie generate (--model <dir-or-gguf> | --model-hf <owner/repo[/subdir][@rev]>)
                 (auto-discovers sibling split shards and sibling/parent PLE)
   --gguf-shard  additional GGUF shard file (repeatable; alias: --ple; env:
                 GENIE_GGUF_SHARDS colon/comma-separated, GENIE_PLE single path)
+  --mmproj      explicit multimodal vision projector GGUF file (env:
+                GENIE_MMPROJ; mutually exclusive with --no-vision)
+  --no-vision   disable multimodal vision projector loading and auto-discovery
+                (env: GENIE_NO_VISION=1; mutually exclusive with --mmproj)
   --model-hf    Hugging Face Hub repo (and optional /subdir and @revision)
                 downloaded into the standard HF Hub cache via hf-hub/Xet;
                 mutually exclusive with --model (env: GENIE_MODEL_HF)
@@ -144,6 +149,7 @@ Environment variables:
 const SERVE_USAGE: &str = "\
 genie serve [--model <dir-or-gguf> | --model-hf <owner/repo[/subdir][@rev]>]
                [--gguf-shard <path> ... | --ple <path>]
+               [--mmproj <path> | --no-vision]
                [--served-model-name <name>] [--host <addr>] [--port <n>]
                [--control-socket <path>] [--registry <path>]
                [--idle-timeout <dur|off>] [--max-loaded-models <n|auto>]
@@ -157,6 +163,11 @@ genie serve [--model <dir-or-gguf> | --model-hf <owner/repo[/subdir][@rev]>]
                      preloaded at startup (auto-discovers split shards & PLE)
   --gguf-shard       additional GGUF shard file (repeatable; alias: --ple; env:
                      GENIE_GGUF_SHARDS colon/comma-separated, GENIE_PLE single)
+  --mmproj           explicit multimodal vision projector GGUF file (env:
+                     GENIE_MMPROJ; mutually exclusive with --no-vision)
+  --no-vision        disable multimodal vision projector loading and
+                     auto-discovery (env: GENIE_NO_VISION=1; mutually exclusive
+                     with --mmproj)
   --model-hf         Hugging Face Hub repo (and optional /subdir and @revision)
                      downloaded into the standard HF Hub cache via hf-hub/Xet;
                      mutually exclusive with --model (env: GENIE_MODEL_HF)
@@ -348,6 +359,7 @@ const ATTACH_USAGE: &str = "\
 genie attach --served-model-name <name>
              (--model <dir-or-gguf> | --model-hf <owner/repo[/subdir][@rev]>)
              [--gguf-shard <path> ... | --ple <path>]
+             [--mmproj <path> | --no-vision]
              [--preload] [--replace] [--idle-timeout <dur|off>]
              [--control-socket <path>] [per-model `genie serve` options...]
 
@@ -362,6 +374,10 @@ genie attach --served-model-name <name>
                               (canonicalized to an absolute path before sending)
   --gguf-shard <path>         additional GGUF shard file (repeatable; alias:
                               --ple; canonicalized before sending)
+  --mmproj <path>             explicit multimodal vision projector GGUF file
+                              (env: GENIE_MMPROJ; canonicalized before sending)
+  --no-vision                 disable vision projector loading and auto-discovery
+                              (env: GENIE_NO_VISION=1)
   --model-hf <repo>           Hugging Face repo spec (`owner/repo[/subdir][@rev]`)
   --preload                   download (if needed) and load into Metal memory
                               immediately instead of waiting for the first request
@@ -548,6 +564,7 @@ genie cache rm (<id|model>... | --all) [-y|--yes]
 const PLAN_USAGE: &str = "\
 genie plan (--model <dir-or-gguf> | --model-hf <owner/repo[/subdir][@rev]> | <path-or-hf-repo>)
            [--gguf-shard <path> ... | --ple <path>]
+           [--mmproj <path> | --no-vision]
            [--context <n|auto>] [--kv-format <bf16|int8|fp32>]
            [--activation-format <bf16|int8|auto|fp32>]
            [--cached-state-format <exact|int8>] [--concurrency <n>]
@@ -571,6 +588,10 @@ genie plan (--model <dir-or-gguf> | --model-hf <owner/repo[/subdir][@rev]> | <pa
   --model <dir-or-gguf>       local model directory or `.gguf` backbone shard
   --gguf-shard <path>         additional GGUF shard file (repeatable; alias:
                               --ple; env: GENIE_GGUF_SHARDS, GENIE_PLE)
+  --mmproj <path>             include an explicit multimodal vision projector
+                              GGUF in the UMA budget (env: GENIE_MMPROJ)
+  --no-vision                 exclude vision projector auto-discovery from the
+                              UMA budget (env: GENIE_NO_VISION=1)
   --model-hf <repo>           Hugging Face repo spec (`owner/repo[/subdir][@rev]`)
   --context <n|auto>          pin a target context window (default: model max,
                               capped at 256k)
@@ -829,6 +850,12 @@ const GGUF_SHARDS_ENV: &str = "GENIE_GGUF_SHARDS";
 /// Single PLE/Engram GGUF shard path fallback environment variable.
 const PLE_ENV: &str = "GENIE_PLE";
 
+/// Single multimodal vision projector (`mmproj`) GGUF path fallback environment variable.
+const MMPROJ_ENV: &str = "GENIE_MMPROJ";
+
+/// Disable multimodal vision projector loading (`--no-vision`) environment variable.
+const NO_VISION_ENV: &str = "GENIE_NO_VISION";
+
 /// Detect whether `path` is a `.gguf` file on disk.
 fn is_gguf_file_path(path: &Path) -> bool {
     path.is_file()
@@ -893,6 +920,200 @@ fn resolve_extra_gguf_shards(
     Ok(out)
 }
 
+/// Resolve `--mmproj` / `GENIE_MMPROJ` and `--no-vision` / `GENIE_NO_VISION`.
+///
+/// Precedence mirrors [`ExclusiveSource`]:
+/// - Combining `--mmproj` and `--no-vision` on the CLI is rejected immediately.
+/// - Combining `GENIE_MMPROJ` and `GENIE_NO_VISION=1` with neither CLI flag is rejected.
+/// - Explicit CLI `--mmproj` overrides both `GENIE_MMPROJ` and `GENIE_NO_VISION`.
+/// - Explicit CLI `--no-vision` overrides both `GENIE_NO_VISION` and `GENIE_MMPROJ`.
+fn resolve_vision_mmproj_options(
+    cli_mmproj: Option<PathBuf>,
+    cli_no_vision: bool,
+    env: &impl Fn(&str) -> Option<String>,
+) -> Result<(Option<PathBuf>, bool), String> {
+    if let Some(ref path) = cli_mmproj {
+        if path.to_string_lossy().trim().is_empty() {
+            return Err("--mmproj path must not be empty".to_string());
+        }
+    }
+    if cli_mmproj.is_some() && cli_no_vision {
+        return Err("--mmproj and --no-vision cannot be combined".to_string());
+    }
+
+    let env_no_vision = match env(NO_VISION_ENV) {
+        Some(raw) => parse_env_bool(NO_VISION_ENV, &raw)?,
+        None => false,
+    };
+    let env_mmproj = env(MMPROJ_ENV).and_then(|raw| {
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+    });
+
+    if cli_no_vision {
+        return Ok((None, true));
+    }
+    if let Some(path) = cli_mmproj {
+        return Ok((Some(path), false));
+    }
+    if env_mmproj.is_some() && env_no_vision {
+        return Err(format!(
+            "{MMPROJ_ENV} and {NO_VISION_ENV} cannot both be set \
+             (--mmproj and --no-vision are mutually exclusive)"
+        ));
+    }
+    Ok((env_mmproj, env_no_vision))
+}
+
+/// Validate an explicit `--mmproj` path exists, is a regular file, and parses
+/// as a valid `mmproj` GGUF v3 header.
+fn validate_mmproj_path(
+    mmproj_path: Option<&Path>,
+) -> Result<Option<blocks::gguf::MmprojHeaderMetadata>, String> {
+    let Some(path) = mmproj_path else {
+        return Ok(None);
+    };
+    if path.to_string_lossy().trim().is_empty() {
+        return Err("--mmproj path must not be empty".to_string());
+    }
+    if !path.is_file() {
+        return Err(format!(
+            "mmproj file '{}' does not exist or is not a regular file",
+            path.display()
+        ));
+    }
+    let meta = blocks::gguf::inspect_mmproj_gguf(path)
+        .map_err(|err| format!("invalid --mmproj '{}': {err}", path.display()))?;
+    Ok(Some(meta))
+}
+
+/// Validate an explicit `--mmproj` path and, for local `DeepSeek-V4.1-Flash`
+/// GGUF checkpoints, verify `projector_type` and `projection_dim` compatibility.
+fn validate_mmproj_for_local_model(
+    model_path: &Path,
+    extra_gguf_shards: &[PathBuf],
+    mmproj_path: Option<&Path>,
+) -> Result<(), String> {
+    let Some(meta) = validate_mmproj_path(mmproj_path)? else {
+        return Ok(());
+    };
+    if is_deepseek_v4_flash_model(model_path) {
+        let shards = deepseek_v4_flash::DeepSeekV4FlashWeights::open_shard_set(
+            model_path,
+            extra_gguf_shards,
+        )
+        .map_err(|err| format!("cannot inspect DeepSeek-V4.1-Flash shards: {err}"))?;
+        let cfg = deepseek_v4_flash::DeepSeekV4FlashConfig::from_shard_set(&shards)
+            .map_err(|err| format!("cannot parse DeepSeek-V4.1-Flash GGUF metadata: {err}"))?;
+        deepseek_v4_flash::DeepSeekV4VisionConfig::from_mmproj_metadata(&meta, cfg.hidden_size)
+            .map_err(|err| {
+                format!(
+                    "incompatible --mmproj '{}': {err}",
+                    mmproj_path.unwrap_or_else(|| Path::new("")).display()
+                )
+            })?;
+    }
+    Ok(())
+}
+
+/// Plan static `--image` inputs for `DeepSeek-V4.1-Flash` (`deepseek41v`)
+/// directly from GGUF headers and image file headers (no `config.json` needed).
+fn plan_deepseek_v4_visuals(
+    model_path: &Path,
+    extra_gguf_shards: &[PathBuf],
+    mmproj_path: Option<&Path>,
+    disable_vision: bool,
+    visuals: &[VisualInput],
+) -> Result<Vec<String>, String> {
+    if disable_vision {
+        return Err(
+            "vision is disabled (--no-vision); remove --no-vision to use --image with DeepSeek-V4.1-Flash"
+                .to_string(),
+        );
+    }
+    if visuals
+        .iter()
+        .any(|visual| visual.kind != VisualInputKind::Image)
+    {
+        return Err(
+            "DeepSeek-V4.1-Flash (deepseek41v) supports static --image inputs only (--frames is not supported)"
+                .to_string(),
+        );
+    }
+    if visuals.len() > engine::DEFAULT_MAX_IMAGES {
+        return Err(format!(
+            "the visual plans are refused: {} images requested, limit is {}",
+            visuals.len(),
+            engine::DEFAULT_MAX_IMAGES
+        ));
+    }
+
+    let shards =
+        deepseek_v4_flash::DeepSeekV4FlashWeights::open_shard_set(model_path, extra_gguf_shards)
+            .map_err(|err| format!("cannot inspect DeepSeek-V4.1-Flash shards: {err}"))?;
+    let cfg = deepseek_v4_flash::DeepSeekV4FlashConfig::from_shard_set(&shards)
+        .map_err(|err| format!("cannot parse DeepSeek-V4.1-Flash GGUF metadata: {err}"))?;
+
+    let resolved_mmproj = if let Some(explicit) = mmproj_path {
+        explicit.to_path_buf()
+    } else {
+        match blocks::gguf::discover_compatible_mmproj(
+            model_path,
+            deepseek_v4_flash::VISION_PROJECTOR_TYPE,
+            cfg.hidden_size,
+        )
+        .map_err(|err| format!("mmproj auto-discovery failed: {err}"))?
+        {
+            blocks::gguf::MmprojDiscovery::Disabled => {
+                return Err(
+                    "DeepSeek-V4.1-Flash requires a compatible deepseek41v mmproj GGUF file for --image inputs; pass --mmproj <path>"
+                        .to_string(),
+                );
+            }
+            blocks::gguf::MmprojDiscovery::Selected { path, .. } => path,
+        }
+    };
+
+    let meta = blocks::gguf::inspect_mmproj_gguf(&resolved_mmproj)
+        .map_err(|err| format!("invalid --mmproj '{}': {err}", resolved_mmproj.display()))?;
+    let vision_cfg =
+        deepseek_v4_flash::DeepSeekV4VisionConfig::from_mmproj_metadata(&meta, cfg.hidden_size)
+            .map_err(|err| {
+                format!(
+                    "incompatible --mmproj '{}': {err}",
+                    resolved_mmproj.display()
+                )
+            })?;
+    let preprocess_cfg = vision_cfg.preprocess_config();
+
+    let mut lines = Vec::with_capacity(visuals.len() + 1);
+    let mut total_tokens = 0usize;
+    for (index, input) in visuals.iter().enumerate() {
+        let dimensions = probe_source(&input.source)?;
+        let grid =
+            deepseek_v4_flash::plan_grid(dimensions.width, dimensions.height, &preprocess_cfg)
+                .map_err(|err| named_refusal(input.source.display(), err))?;
+        total_tokens = total_tokens.saturating_add(grid.token_count);
+        lines.push(format!(
+            "visual plan {}: image {} source {}x{} planned {}x{} grid h={} w={} merged {}",
+            index + 1,
+            input.source.display(),
+            dimensions.width,
+            dimensions.height,
+            grid.best_width,
+            grid.best_height,
+            grid.merged_rows,
+            grid.merged_cols,
+            grid.token_count,
+        ));
+    }
+    lines.push(format!(
+        "visual plan request: {}, 0 sequences, {total_tokens} vision tokens",
+        counted(visuals.len() as u64, "image"),
+    ));
+    Ok(lines)
+}
+
 /// Validate a local `--model` path (directory or `.gguf` shard file) and any
 /// explicit `--gguf-shard` / `--ple` auxiliary shard files.
 fn validate_local_model_path_and_shards(
@@ -912,6 +1133,15 @@ fn validate_local_model_path_and_shards(
                 "'{}' is a PLE-only Engram shard ({}); pass the backbone .gguf shard to --model and this file to --ple / --gguf-shard",
                 model_path.display(),
                 blocks::gguf::PLE_TENSOR_NAME,
+            ));
+        }
+        if matches!(
+            blocks::gguf::GgufFile::open(model_path).map(|file| file.is_mmproj()),
+            Ok(true)
+        ) {
+            return Err(format!(
+                "'{}' is a multimodal vision projector (mmproj) GGUF file; pass the backbone .gguf shard to --model and this file to --mmproj",
+                model_path.display(),
             ));
         }
         blocks::gguf::discover_gguf_shards(model_path)
@@ -1175,6 +1405,8 @@ impl ExclusiveSource {
 struct Options {
     model: ModelSource,
     extra_gguf_shards: Vec<PathBuf>,
+    mmproj_path: Option<PathBuf>,
+    disable_vision: bool,
     prompt: String,
     max_tokens: usize,
     context: Option<usize>,
@@ -1296,6 +1528,11 @@ fn run(arguments: &[String]) -> Result<(), String> {
         (ModelSource::HfRepo(_), None) => unreachable!("HF model spec must resolve to a path"),
     };
     validate_local_model_path_and_shards(&model_dir, &options.extra_gguf_shards)?;
+    validate_mmproj_for_local_model(
+        &model_dir,
+        &options.extra_gguf_shards,
+        options.mmproj_path.as_deref(),
+    )?;
     guard_generate_model_dir(&model_dir)?;
     if let Some(drafter_path) = downloaded_drafter {
         options.speculative.drafter = Some(drafter_path);
@@ -1307,30 +1544,42 @@ fn run(arguments: &[String]) -> Result<(), String> {
     // ever being loaded, and a plan inside the bounds says what it is before
     // anything claims to have run it. A text-only request runs none of this.
     if !options.visuals.is_empty() {
-        for line in plan_visuals_with_config(
-            &options.visuals,
-            patch_geometry(&model_dir)?,
-            vision_processor_config(&model_dir)?,
-        )? {
-            eprintln!("genie: {line}");
-        }
-        if !is_hy4_flash_model(&model_dir)
-            && !is_qwen4_model(&model_dir)
-            && !is_muse_glimmer_model(&model_dir)
-            && !is_mistral_large5_model(&model_dir)
-        {
-            return Err(refuse_visual_inference());
-        }
-        if (is_hy4_flash_model(&model_dir) || is_mistral_large5_model(&model_dir))
-            && options
-                .visuals
-                .iter()
-                .any(|v| v.kind != VisualInputKind::Image)
-        {
-            return Err(
-                "this model currently supports --image inputs only (--frames is not supported)"
-                    .to_string(),
-            );
+        if is_deepseek_v4_flash_model(&model_dir) {
+            for line in plan_deepseek_v4_visuals(
+                &model_dir,
+                &options.extra_gguf_shards,
+                options.mmproj_path.as_deref(),
+                options.disable_vision,
+                &options.visuals,
+            )? {
+                eprintln!("genie: {line}");
+            }
+        } else {
+            for line in plan_visuals_with_config(
+                &options.visuals,
+                patch_geometry(&model_dir)?,
+                vision_processor_config(&model_dir)?,
+            )? {
+                eprintln!("genie: {line}");
+            }
+            if !is_hy4_flash_model(&model_dir)
+                && !is_qwen4_model(&model_dir)
+                && !is_muse_glimmer_model(&model_dir)
+                && !is_mistral_large5_model(&model_dir)
+            {
+                return Err(refuse_visual_inference());
+            }
+            if (is_hy4_flash_model(&model_dir) || is_mistral_large5_model(&model_dir))
+                && options
+                    .visuals
+                    .iter()
+                    .any(|v| v.kind != VisualInputKind::Image)
+            {
+                return Err(
+                    "this model currently supports --image inputs only (--frames is not supported)"
+                        .to_string(),
+                );
+            }
         }
     }
 
@@ -1834,7 +2083,14 @@ fn resolve_generate_plan(
     lookup_window_tokens: usize,
     expert_residency: blocks::ExpertResidencyPolicy,
 ) -> Result<ResolvedGeneratePlan, String> {
-    let profile = planner::ModelProfile::from_local_path(model_dir, &options.extra_gguf_shards)?;
+    let profile = planner::ModelProfile::from_local_path_with_gguf_options(
+        model_dir,
+        planner::GgufAuxOptions {
+            extra_gguf_shards: &options.extra_gguf_shards,
+            mmproj_path: options.mmproj_path.as_deref(),
+            disable_vision: options.disable_vision,
+        },
+    )?;
     let host = planner::HostProfile::probe_current();
     let mut constraints = build_generate_planner_constraints(
         model_dir,
@@ -1919,8 +2175,8 @@ fn generate_via_engine(
             .count()
             .max(engine::DEFAULT_MAX_IMAGES),
         extra_gguf_shards: options.extra_gguf_shards.clone(),
-        mmproj_path: None,
-        disable_vision: false,
+        mmproj_path: options.mmproj_path.clone(),
+        disable_vision: options.disable_vision,
     };
     let eng = engine::Engine::open_with_options(
         model_dir,
@@ -3681,6 +3937,8 @@ fn parse_with_env(
     let mut model_sources = ExclusiveSource::default();
     let mut speculative_sources = ExclusiveSource::default();
     let mut cli_gguf_shards: Vec<PathBuf> = Vec::new();
+    let mut cli_mmproj: Option<PathBuf> = None;
+    let mut cli_no_vision = false;
     let mut prompt = None;
     let mut max_tokens = 32usize;
     let mut context: Option<usize> = None;
@@ -3722,6 +3980,20 @@ fn parse_with_env(
                 }
                 cli_gguf_shards.push(PathBuf::from(raw));
                 index += 2;
+                continue;
+            }
+            "--mmproj" => {
+                let raw = value()?;
+                if raw.trim().is_empty() {
+                    return Err("--mmproj path must not be empty".to_string());
+                }
+                cli_mmproj = Some(PathBuf::from(raw));
+                index += 2;
+                continue;
+            }
+            "--no-vision" => {
+                cli_no_vision = true;
+                index += 1;
                 continue;
             }
             "--model-hf" => {
@@ -3885,12 +4157,16 @@ fn parse_with_env(
     speculative.validate_before_download(require_explicit_for_knobs)?;
     validate_clover_options(local_clover_dir, &speculative, &env)?;
     let extra_gguf_shards = resolve_extra_gguf_shards(cli_gguf_shards, &env)?;
+    let (mmproj_path, disable_vision) =
+        resolve_vision_mmproj_options(cli_mmproj, cli_no_vision, &env)?;
     let cached_state_format_explicit = cached_state_format.is_some();
     let cached_state_format =
         cached_state_format.unwrap_or_else(|| derive_cached_state_format(kv_format));
     Ok(Options {
         model,
         extra_gguf_shards,
+        mmproj_path,
+        disable_vision,
         prompt,
         max_tokens,
         context,
@@ -4339,6 +4615,8 @@ const DEFAULT_SERVED_MODEL_NAME: &str = "genie";
 struct ServeOptions {
     model: Option<ModelSource>,
     extra_gguf_shards: Vec<PathBuf>,
+    mmproj_path: Option<PathBuf>,
+    disable_vision: bool,
     served_model_name: String,
     host: String,
     port: u16,
@@ -4436,6 +4714,8 @@ fn parse_control_socket_arg(arguments: &[String], index: usize) -> Result<PathBu
 struct PlanOptions {
     model: ModelSource,
     extra_gguf_shards: Vec<PathBuf>,
+    mmproj_path: Option<PathBuf>,
+    disable_vision: bool,
     drafter: Option<ModelSource>,
     speculative_disabled: bool,
     context: Option<usize>,
@@ -4460,6 +4740,8 @@ fn parse_plan_cli_with_env(
     let mut model_sources = ExclusiveSource::default();
     let mut drafter_sources = ExclusiveSource::default();
     let mut cli_gguf_shards: Vec<PathBuf> = Vec::new();
+    let mut cli_mmproj: Option<PathBuf> = None;
+    let mut cli_no_vision = false;
     let mut positional_model: Option<String> = None;
     let mut speculative_disabled = false;
     let mut context: Option<usize> = None;
@@ -4496,6 +4778,18 @@ fn parse_plan_cli_with_env(
                 }
                 cli_gguf_shards.push(PathBuf::from(raw));
                 index += 2;
+            }
+            "--mmproj" => {
+                let raw = value()?;
+                if raw.trim().is_empty() {
+                    return Err("--mmproj path must not be empty".to_string());
+                }
+                cli_mmproj = Some(PathBuf::from(raw));
+                index += 2;
+            }
+            "--no-vision" => {
+                cli_no_vision = true;
+                index += 1;
             }
             "--model-hf" => {
                 model_sources.set_hf(value()?, true);
@@ -4620,10 +4914,14 @@ fn parse_plan_cli_with_env(
     }
 
     let extra_gguf_shards = resolve_extra_gguf_shards(cli_gguf_shards, &env)?;
+    let (mmproj_path, disable_vision) =
+        resolve_vision_mmproj_options(cli_mmproj, cli_no_vision, &env)?;
 
     Ok(PlanOptions {
         model,
         extra_gguf_shards,
+        mmproj_path,
+        disable_vision,
         drafter,
         speculative_disabled,
         context,
@@ -4645,6 +4943,11 @@ fn format_plan_source_flags(options: &PlanOptions) -> String {
     }];
     for shard in &options.extra_gguf_shards {
         source_parts.push(format!("--gguf-shard {}", shard.display()));
+    }
+    if let Some(ref mmproj) = options.mmproj_path {
+        source_parts.push(format!("--mmproj {}", mmproj.display()));
+    } else if options.disable_vision {
+        source_parts.push("--no-vision".to_string());
     }
     match &options.drafter {
         Some(ModelSource::LocalDir(dir)) => {
@@ -4675,9 +4978,20 @@ fn plan_command(arguments: &[String]) -> Result<(), String> {
     let profile = match &options.model {
         ModelSource::LocalDir(path) => {
             validate_local_model_path_and_shards(path, &options.extra_gguf_shards)?;
-            planner::ModelProfile::from_local_path(path, &options.extra_gguf_shards)?
+            validate_mmproj_path(options.mmproj_path.as_deref())?;
+            planner::ModelProfile::from_local_path_with_gguf_options(
+                path,
+                planner::GgufAuxOptions {
+                    extra_gguf_shards: &options.extra_gguf_shards,
+                    mmproj_path: options.mmproj_path.as_deref(),
+                    disable_vision: options.disable_vision,
+                },
+            )?
         }
-        ModelSource::HfRepo(spec) => planner::ModelProfile::from_hf_spec(spec)?,
+        ModelSource::HfRepo(spec) => {
+            validate_mmproj_path(options.mmproj_path.as_deref())?;
+            planner::ModelProfile::from_hf_spec(spec)?
+        }
     };
 
     let drafter_context_hint = options
@@ -5300,6 +5614,19 @@ fn materialize_per_model_arguments(
             with_env.push(shard.to_string_lossy().into_owned());
         }
     }
+    let cli_has_mmproj = arguments.iter().any(|arg| arg == "--mmproj");
+    let cli_has_no_vision = arguments.iter().any(|arg| arg == "--no-vision");
+    if !cli_has_mmproj && !cli_has_no_vision {
+        let (env_mmproj, env_no_vision) = resolve_vision_mmproj_options(None, false, &env)?;
+        if let Some(mmproj) = env_mmproj {
+            with_env.push("--mmproj".to_string());
+            with_env.push(mmproj.to_string_lossy().into_owned());
+        } else if env_no_vision {
+            with_env.push("--no-vision".to_string());
+        }
+    } else if let Some(raw) = env(NO_VISION_ENV) {
+        let _ = parse_env_bool(NO_VISION_ENV, &raw)?;
+    }
     let normalized = launchd::normalize_serve_args(&with_env, cwd);
     let mut out = Vec::with_capacity(normalized.len());
     let mut i = 0usize;
@@ -5353,8 +5680,14 @@ fn validate_model_serve_options(
     }
     if let Some(ModelSource::LocalDir(ref path)) = options.model {
         validate_local_model_path_and_shards(path, &options.extra_gguf_shards)?;
+        validate_mmproj_for_local_model(
+            path,
+            &options.extra_gguf_shards,
+            options.mmproj_path.as_deref(),
+        )?;
     } else {
         validate_extra_gguf_shards(&options.extra_gguf_shards)?;
+        validate_mmproj_path(options.mmproj_path.as_deref())?;
     }
     options.speculative.validate_before_download(false)?;
     let local_clover_dir = match &options.model {
@@ -7076,8 +7409,15 @@ impl registry::ModelLoader for RealModelLoader {
         let model = options.model.as_ref().expect("validated model exists");
 
         let plan_for_local_dir = |dir: &Path| -> Option<(usize, usize)> {
-            let profile =
-                planner::ModelProfile::from_local_path(dir, &options.extra_gguf_shards).ok()?;
+            let profile = planner::ModelProfile::from_local_path_with_gguf_options(
+                dir,
+                planner::GgufAuxOptions {
+                    extra_gguf_shards: &options.extra_gguf_shards,
+                    mmproj_path: options.mmproj_path.as_deref(),
+                    disable_vision: options.disable_vision,
+                },
+            )
+            .ok()?;
             let host = planner::HostProfile::probe_current();
             let resolved_drafter = options.speculative.resolve_drafter(dir);
             let drafter_dir = resolved_drafter.as_ref().map(|(path, _)| path.as_path());
@@ -7296,8 +7636,14 @@ impl registry::ModelLoader for RealModelLoader {
             .speculative
             .effective_lookup_window(drafter_dir.is_some());
         let prefix_cache_enabled = !options.prefix_cache.disabled;
-        let profile =
-            planner::ModelProfile::from_local_path(&model_dir, &options.extra_gguf_shards)?;
+        let profile = planner::ModelProfile::from_local_path_with_gguf_options(
+            &model_dir,
+            planner::GgufAuxOptions {
+                extra_gguf_shards: &options.extra_gguf_shards,
+                mmproj_path: options.mmproj_path.as_deref(),
+                disable_vision: options.disable_vision,
+            },
+        )?;
         let host = planner::HostProfile::probe_current();
         let external_drafter_bytes = match drafter_dir {
             Some(dir) if !dir.starts_with(&model_dir) => planner::estimate_local_drafter_bytes(
@@ -7418,8 +7764,8 @@ impl registry::ModelLoader for RealModelLoader {
             gpu_keepalive: options.gpu_keepalive,
             max_images,
             extra_gguf_shards: options.extra_gguf_shards.clone(),
-            mmproj_path: None,
-            disable_vision: false,
+            mmproj_path: options.mmproj_path.clone(),
+            disable_vision: options.disable_vision,
         };
         let open_options = engine::EngineOpenOptions::default()
             .with_cached_state_format(options.cached_state_format)
@@ -7670,6 +8016,8 @@ fn parse_serve_with_env(
     let mut model_sources = ExclusiveSource::default();
     let mut speculative_sources = ExclusiveSource::default();
     let mut cli_gguf_shards: Vec<PathBuf> = Vec::new();
+    let mut cli_mmproj: Option<PathBuf> = None;
+    let mut cli_no_vision = false;
     let mut served_model_name = DEFAULT_SERVED_MODEL_NAME.to_string();
     let mut host = "0.0.0.0".to_string();
     let mut port = 8000u16;
@@ -7737,6 +8085,20 @@ fn parse_serve_with_env(
                 }
                 cli_gguf_shards.push(PathBuf::from(raw));
                 index += 2;
+                continue;
+            }
+            "--mmproj" => {
+                let raw = value()?;
+                if raw.trim().is_empty() {
+                    return Err("--mmproj path must not be empty".to_string());
+                }
+                cli_mmproj = Some(PathBuf::from(raw));
+                index += 2;
+                continue;
+            }
+            "--no-vision" => {
+                cli_no_vision = true;
+                index += 1;
                 continue;
             }
             "--model-hf" => {
@@ -7997,6 +8359,8 @@ fn parse_serve_with_env(
         return Err("--max-images must be at least 1 (got 0)".to_string());
     }
     let extra_gguf_shards = resolve_extra_gguf_shards(cli_gguf_shards, &env)?;
+    let (mmproj_path, disable_vision) =
+        resolve_vision_mmproj_options(cli_mmproj, cli_no_vision, &env)?;
     let cached_state_format =
         cached_state_format.unwrap_or_else(|| derive_cached_state_format(kv_format));
     Ok(ServeOptions {
@@ -8010,6 +8374,8 @@ fn parse_serve_with_env(
         block_private_image_urls,
         model,
         extra_gguf_shards,
+        mmproj_path,
+        disable_vision,
         served_model_name,
         host,
         port,
@@ -13861,6 +14227,408 @@ mod tests {
         validate_local_model_path_and_shards(&iq1, &[]).expect("explicit IQ1_M shard validates");
         validate_local_model_path_and_shards(&iq2, std::slice::from_ref(&ple))
             .expect("explicit IQ2_XXS shard + --ple validates");
+    }
+
+    #[test]
+    fn gguf_mmproj_and_no_vision_cli_env_conflicts_validation_and_launchd() {
+        let root = TempDir::new("gguf-mmproj-cli");
+        let build_dir = root.path().join("IQ1_M");
+        let (shard1, _shard2, _) = planner::tests::gguf_test_fixtures::write_split_backbone(
+            &build_dir,
+            "DeepSeek-V4.1-IQ1_M",
+            planner::tests::gguf_test_fixtures::GGML_TYPE_IQ1_M,
+        );
+        let mmproj_bf16 = root.path().join("mmproj-DeepSeek-V4.1-BF16.gguf");
+        planner::tests::gguf_test_fixtures::write_mmproj(
+            &mmproj_bf16,
+            deepseek_v4_flash::VISION_PROJECTOR_TYPE,
+            256,
+            planner::tests::gguf_test_fixtures::GGML_TYPE_BF16,
+            128,
+        );
+        let mmproj_q8 = root.path().join("mmproj-DeepSeek-V4.1-Q8_0.gguf");
+        planner::tests::gguf_test_fixtures::write_mmproj(
+            &mmproj_q8,
+            deepseek_v4_flash::VISION_PROJECTOR_TYPE,
+            256,
+            planner::tests::gguf_test_fixtures::GGML_TYPE_Q8_0,
+            64,
+        );
+        let mmproj_wrong_proj = root.path().join("mmproj-Other-BF16.gguf");
+        planner::tests::gguf_test_fixtures::write_mmproj(
+            &mmproj_wrong_proj,
+            "qwen2vl",
+            256,
+            planner::tests::gguf_test_fixtures::GGML_TYPE_BF16,
+            64,
+        );
+
+        let s1 = shard1.to_string_lossy().into_owned();
+        let m_bf16 = mmproj_bf16.to_string_lossy().into_owned();
+        let m_q8 = mmproj_q8.to_string_lossy().into_owned();
+        let m_wrong = mmproj_wrong_proj.to_string_lossy().into_owned();
+
+        // 1. CLI `--mmproj` and `--no-vision` across generate, serve, start, attach, plan.
+        let gen = parse_with_env(
+            &arguments(&["--model", &s1, "--mmproj", &m_bf16, "--prompt", "hi"]),
+            |_| None,
+        )
+        .expect("generate parses --mmproj");
+        assert_eq!(gen.mmproj_path.as_deref(), Some(mmproj_bf16.as_path()));
+        assert!(!gen.disable_vision);
+
+        let gen_nv = parse_with_env(
+            &arguments(&["--model", &s1, "--no-vision", "--prompt", "hi"]),
+            |_| None,
+        )
+        .expect("generate parses --no-vision");
+        assert_eq!(gen_nv.mmproj_path, None);
+        assert!(gen_nv.disable_vision);
+
+        let srv = parse_serve_with_env(&arguments(&["--model", &s1, "--mmproj", &m_q8]), |_| None)
+            .expect("serve parses --mmproj");
+        assert_eq!(srv.mmproj_path.as_deref(), Some(mmproj_q8.as_path()));
+        assert!(!srv.disable_vision);
+
+        let srv_nv = parse_serve_with_env(&arguments(&["--model", &s1, "--no-vision"]), |_| None)
+            .expect("serve parses --no-vision");
+        assert_eq!(srv_nv.mmproj_path, None);
+        assert!(srv_nv.disable_vision);
+
+        let pln = parse_plan_cli_with_env(&arguments(&[&s1, "--mmproj", &m_bf16]), |_| None)
+            .expect("plan parses --mmproj");
+        assert_eq!(pln.mmproj_path.as_deref(), Some(mmproj_bf16.as_path()));
+        assert!(!pln.disable_vision);
+        assert!(format_plan_source_flags(&pln).contains("--mmproj "));
+
+        let pln_nv = parse_plan_cli_with_env(&arguments(&[&s1, "--no-vision"]), |_| None)
+            .expect("plan parses --no-vision");
+        assert_eq!(pln_nv.mmproj_path, None);
+        assert!(pln_nv.disable_vision);
+        assert!(format_plan_source_flags(&pln_nv).contains("--no-vision"));
+
+        // `genie start` validation accepts both `--mmproj` and `--no-vision`.
+        let start_mm =
+            validate_start_arguments(&arguments(&["--model", &s1, "--mmproj", &m_bf16]), |_| None)
+                .expect("start validates --mmproj");
+        assert_eq!(start_mm.mmproj_path.as_deref(), Some(mmproj_bf16.as_path()));
+        let start_nv =
+            validate_start_arguments(&arguments(&["--model", &s1, "--no-vision"]), |_| None)
+                .expect("start validates --no-vision");
+        assert!(start_nv.disable_vision);
+
+        // 2. Env vars: GENIE_MMPROJ and GENIE_NO_VISION (true/yes/on/1 vs false/no/off/0).
+        let env_mm = parse_serve_with_env(&arguments(&["--model", &s1]), |k| {
+            (k == "GENIE_MMPROJ").then(|| m_q8.clone())
+        })
+        .expect("GENIE_MMPROJ fallback");
+        assert_eq!(env_mm.mmproj_path.as_deref(), Some(mmproj_q8.as_path()));
+        assert!(!env_mm.disable_vision);
+
+        for truthy in ["1", "true", "TRUE", "yes", "on"] {
+            let parsed = parse_plan_cli_with_env(&arguments(&[&s1]), |k| {
+                (k == "GENIE_NO_VISION").then(|| truthy.to_string())
+            })
+            .expect("truthy GENIE_NO_VISION parses");
+            assert!(parsed.disable_vision, "expected true for {truthy}");
+        }
+        for falsy in ["0", "false", "no", "off", ""] {
+            let parsed = parse_plan_cli_with_env(&arguments(&[&s1]), |k| {
+                (k == "GENIE_NO_VISION").then(|| falsy.to_string())
+            })
+            .expect("falsy GENIE_NO_VISION parses");
+            assert!(!parsed.disable_vision, "expected false for {falsy}");
+        }
+        assert!(
+            parse_serve_with_env(&arguments(&["--model", &s1]), |k| {
+                (k == "GENIE_NO_VISION").then(|| "maybe".to_string())
+            })
+            .is_err(),
+            "invalid GENIE_NO_VISION value must fail"
+        );
+
+        // 3. Precedence: CLI overrides env (CLI --mmproj > GENIE_MMPROJ & GENIE_NO_VISION;
+        //    CLI --no-vision > GENIE_NO_VISION & GENIE_MMPROJ).
+        let cli_beats_env_mm = parse_serve_with_env(
+            &arguments(&["--model", &s1, "--mmproj", &m_q8]),
+            |k| match k {
+                "GENIE_MMPROJ" => Some(m_bf16.clone()),
+                "GENIE_NO_VISION" => Some("1".to_string()),
+                _ => None,
+            },
+        )
+        .expect("CLI --mmproj overrides GENIE_MMPROJ and GENIE_NO_VISION");
+        assert_eq!(
+            cli_beats_env_mm.mmproj_path.as_deref(),
+            Some(mmproj_q8.as_path())
+        );
+        assert!(!cli_beats_env_mm.disable_vision);
+
+        let cli_beats_env_nv =
+            parse_serve_with_env(&arguments(&["--model", &s1, "--no-vision"]), |k| match k {
+                "GENIE_MMPROJ" => Some(m_bf16.clone()),
+                "GENIE_NO_VISION" => Some("0".to_string()),
+                _ => None,
+            })
+            .expect("CLI --no-vision overrides GENIE_MMPROJ and GENIE_NO_VISION");
+        assert_eq!(cli_beats_env_nv.mmproj_path, None);
+        assert!(cli_beats_env_nv.disable_vision);
+
+        // 4. Conflict rejection: CLI --mmproj + --no-vision AND env GENIE_MMPROJ + GENIE_NO_VISION=1.
+        for err in [
+            parse_with_env(
+                &arguments(&[
+                    "--model",
+                    &s1,
+                    "--mmproj",
+                    &m_bf16,
+                    "--no-vision",
+                    "--prompt",
+                    "hi",
+                ]),
+                |_| None,
+            )
+            .expect_err("generate conflict must fail"),
+            parse_serve_with_env(
+                &arguments(&["--model", &s1, "--mmproj", &m_bf16, "--no-vision"]),
+                |_| None,
+            )
+            .expect_err("serve conflict must fail"),
+            parse_plan_cli_with_env(
+                &arguments(&[&s1, "--mmproj", &m_bf16, "--no-vision"]),
+                |_| None,
+            )
+            .expect_err("plan conflict must fail"),
+            parse_serve_with_env(&arguments(&["--model", &s1]), |k| match k {
+                "GENIE_MMPROJ" => Some(m_bf16.clone()),
+                "GENIE_NO_VISION" => Some("1".to_string()),
+                _ => None,
+            })
+            .expect_err("env GENIE_MMPROJ + GENIE_NO_VISION conflict must fail"),
+        ] {
+            assert!(
+                err.contains("--mmproj") && err.contains("--no-vision"),
+                "conflict error must name both flags, got: {err}"
+            );
+        }
+
+        // Empty `--mmproj` rejected at parse time.
+        assert!(
+            parse_serve_with_env(&arguments(&["--model", &s1, "--mmproj", "   "]), |_| None)
+                .is_err()
+        );
+
+        // 5. Missing, non-file (directory), and incompatible explicit `--mmproj` rejected.
+        let missing = root.path().join("does-not-exist-mmproj.gguf");
+        let missing_err = validate_start_arguments(
+            &arguments(&["--model", &s1, "--mmproj", &missing.to_string_lossy()]),
+            |_| None,
+        )
+        .expect_err("missing --mmproj must fail");
+        assert!(
+            missing_err.contains("does not exist") || missing_err.contains("regular file"),
+            "got: {missing_err}"
+        );
+
+        let dir_err = validate_start_arguments(
+            &arguments(&["--model", &s1, "--mmproj", &build_dir.to_string_lossy()]),
+            |_| None,
+        )
+        .expect_err("directory as --mmproj must fail");
+        assert!(
+            dir_err.contains("regular file") || dir_err.contains("does not exist"),
+            "got: {dir_err}"
+        );
+
+        let wrong_proj_err =
+            validate_start_arguments(&arguments(&["--model", &s1, "--mmproj", &m_wrong]), |_| {
+                None
+            })
+            .expect_err("incompatible projector_type --mmproj must fail");
+        assert!(
+            wrong_proj_err.contains("incompatible --mmproj")
+                && wrong_proj_err.contains("deepseek41v"),
+            "got: {wrong_proj_err}"
+        );
+
+        // 6. Passing an mmproj file directly to `--model` is rejected with clear guidance.
+        let mmproj_as_model_err = validate_local_model_path_and_shards(&mmproj_bf16, &[])
+            .expect_err("mmproj passed as --model must fail");
+        assert!(
+            mmproj_as_model_err.contains("mmproj") && mmproj_as_model_err.contains("--mmproj"),
+            "got: {mmproj_as_model_err}"
+        );
+
+        // 7. `genie attach` canonicalizes relative `--mmproj` / `GENIE_MMPROJ` and forwards `--no-vision`.
+        let canon_mmproj = std::fs::canonicalize(&mmproj_q8)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let attached_cli = parse_attach_cli(
+            &arguments(&[
+                "--served-model-name",
+                "dsv4-vl",
+                "--model",
+                "./IQ1_M/DeepSeek-V4.1-IQ1_M-00001-of-00002.gguf",
+                "--mmproj",
+                "./mmproj-DeepSeek-V4.1-Q8_0.gguf",
+            ]),
+            root.path(),
+            |_| None,
+        )
+        .expect("attach with relative --mmproj succeeds");
+        let mm_idx = attached_cli
+            .model_arguments
+            .iter()
+            .position(|a| a == "--mmproj")
+            .expect("--mmproj preserved");
+        assert_eq!(attached_cli.model_arguments[mm_idx + 1], canon_mmproj);
+
+        let attached_env_mm = parse_attach_cli(
+            &arguments(&["--served-model-name", "dsv4-vl-env", "--model", "./IQ1_M"]),
+            root.path(),
+            |k| (k == "GENIE_MMPROJ").then(|| "./mmproj-DeepSeek-V4.1-Q8_0.gguf".to_string()),
+        )
+        .expect("attach materializes GENIE_MMPROJ");
+        let env_mm_idx = attached_env_mm
+            .model_arguments
+            .iter()
+            .position(|a| a == "--mmproj")
+            .expect("GENIE_MMPROJ materialized as --mmproj");
+        assert_eq!(
+            attached_env_mm.model_arguments[env_mm_idx + 1],
+            canon_mmproj
+        );
+
+        let attached_env_nv = parse_attach_cli(
+            &arguments(&["--served-model-name", "dsv4-text", "--model", "./IQ1_M"]),
+            root.path(),
+            |k| (k == "GENIE_NO_VISION").then(|| "true".to_string()),
+        )
+        .expect("attach materializes GENIE_NO_VISION");
+        assert!(attached_env_nv
+            .model_arguments
+            .iter()
+            .any(|a| a == "--no-vision"));
+
+        // 8. `launchd` plist/arg forwarding absolutizes `--mmproj` and preserves `--no-vision` & env.
+        let normalized_args = launchd::normalize_serve_args(
+            &arguments(&[
+                "--model",
+                "./IQ1_M/DeepSeek-V4.1-IQ1_M-00001-of-00002.gguf",
+                "--mmproj",
+                "./mmproj-DeepSeek-V4.1-Q8_0.gguf",
+            ]),
+            root.path(),
+        );
+        let ld_mm_idx = normalized_args
+            .iter()
+            .position(|a| a == "--mmproj")
+            .expect("launchd keeps --mmproj");
+        assert_eq!(normalized_args[ld_mm_idx + 1], canon_mmproj);
+
+        let ld_env = launchd::collect_launchd_env(
+            vec![
+                (
+                    "GENIE_MMPROJ".to_string(),
+                    "./mmproj-DeepSeek-V4.1-Q8_0.gguf".to_string(),
+                ),
+                ("GENIE_NO_VISION".to_string(), "0".to_string()),
+            ],
+            root.path(),
+            root.path(),
+        );
+        assert_eq!(
+            ld_env.get("GENIE_MMPROJ").map(String::as_str),
+            Some(canon_mmproj.as_str())
+        );
+        assert_eq!(ld_env.get("GENIE_NO_VISION").map(String::as_str), Some("0"));
+
+        let ld_paths = launchd::LaunchdPaths::from_home(
+            root.path().to_path_buf(),
+            launchd::DEFAULT_LAUNCHD_LABEL,
+        );
+        let mut prog_args = vec!["/usr/local/bin/genie".to_string(), "serve".to_string()];
+        prog_args.extend(normalized_args);
+        prog_args.push("--no-vision".to_string());
+        let plist_xml = launchd::render_launchd_plist(
+            launchd::DEFAULT_LAUNCHD_LABEL,
+            &prog_args,
+            &ld_env,
+            &ld_paths,
+        );
+        let parsed_plist = launchd::parse_plist_summary(&plist_xml);
+        assert!(parsed_plist.program_arguments.contains(&canon_mmproj));
+        assert!(parsed_plist
+            .program_arguments
+            .iter()
+            .any(|a| a == "--no-vision"));
+        assert_eq!(
+            parsed_plist
+                .environment
+                .get("GENIE_MMPROJ")
+                .map(String::as_str),
+            Some(canon_mmproj.as_str())
+        );
+        assert_eq!(
+            parsed_plist
+                .environment
+                .get("GENIE_NO_VISION")
+                .map(String::as_str),
+            Some("0")
+        );
+
+        // 9. `genie generate --image` plans cleanly on DeepSeek-V4.1-Flash, while `--frames`
+        //    and `--no-vision` are rejected with actionable errors.
+        let img_path = root.path().join("sample.png");
+        std::fs::write(&img_path, png_claiming(64, 48)).unwrap();
+
+        let lines = plan_deepseek_v4_visuals(
+            &shard1,
+            &[],
+            Some(&mmproj_bf16),
+            false,
+            &[VisualInput {
+                kind: VisualInputKind::Image,
+                source: img_path.clone(),
+            }],
+        )
+        .expect("deepseek41v --image planning succeeds");
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("source 64x48"), "line0: {}", lines[0]);
+        assert!(lines[1].contains("1 image"), "line1: {}", lines[1]);
+
+        let frames_err = plan_deepseek_v4_visuals(
+            &shard1,
+            &[],
+            Some(&mmproj_bf16),
+            false,
+            &[VisualInput {
+                kind: VisualInputKind::Frames,
+                source: build_dir.clone(),
+            }],
+        )
+        .expect_err("deepseek41v must reject --frames");
+        assert!(
+            frames_err.contains("--frames") && frames_err.contains("static --image"),
+            "got: {frames_err}"
+        );
+
+        let no_vision_err = plan_deepseek_v4_visuals(
+            &shard1,
+            &[],
+            None,
+            true,
+            &[VisualInput {
+                kind: VisualInputKind::Image,
+                source: img_path,
+            }],
+        )
+        .expect_err("deepseek41v must reject --image when --no-vision is set");
+        assert!(
+            no_vision_err.contains("--no-vision"),
+            "got: {no_vision_err}"
+        );
     }
 
     #[cfg(feature = "device-tests")]

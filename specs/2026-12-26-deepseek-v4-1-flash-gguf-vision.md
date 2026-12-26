@@ -223,7 +223,7 @@ Task DAG (T1, T2, and T3 have disjoint ownership and run in parallel):
       Acceptance: Add `mmproj_path: Option<PathBuf>` and `disable_vision: bool` on `EngineConfig` (keeping `EngineOpenOptions: Copy`). Open optional `DeepSeekV4VisionEncoder` in `DeepSeekV4FlashResident` with zero vision UMA when absent or disabled, log selected `mmproj` precision and bytes in the startup banner, and account for `mmproj` resident bytes in unified UMA budgeting (`MoeSlotPool`, `MemoryGuard`, Engram LRU). Lower single-image and multi-image `ContentPart::Visual` inputs (rejecting video frames and `> max_images`) into `<｜deepseek_image｜>` spans. Key visual prompts in RAM and ColdTier prefix caches by `SHA-256` content+geometry digests, and verify `c = 4` mixed text+image continuous batching parity plus `thinking_budget`, `reasoning_effort`, and DSML compatibility.
       Verify: `cargo test -p engine --features device-tests --lib deepseek_v4_flash`
 
-- [ ] **T6 · CLI `--mmproj` / `--no-vision`, UMA `plan`, `attach`, `hub` & docs**
+- [x] **T6 · CLI `--mmproj` / `--no-vision`, UMA `plan`, `attach`, `hub` & docs**
       Blocked by: T1, T5
       Owns: `crates/genie/src/{main.rs,planner.rs,hub.rs,launchd.rs,models.rs}`, `docs/serve.md`, `README.md`
       Acceptance: Wire `--mmproj <path>` (`GENIE_MMPROJ`) and `--no-vision` (`GENIE_NO_VISION`) across `generate`, `serve`, `start`, `attach`, `plan`, and `launchd`. Enable `--image` (and reject `--frames`) on `genie generate` for `DeepSeek-V4.1-Flash`. Include `mmproj` weight bytes in `planner::ModelProfile` and UMA planning. Update `HfDownloadError::GgufOnlyRepo` guidance to include optional `--include "mmproj-*.gguf"` and `--mmproj`, and document multimodal GGUF usage in `docs/serve.md` and `README.md`.

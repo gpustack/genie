@@ -428,7 +428,7 @@ _genie_completions() {
     local top_commands="plan generate eval-ppl transcribe serve start attach detach stop ps logs model cache completion help"
 
     local serve_flags="
-        --model --model-hf --gguf-shard --ple --served-model-name --host --port
+        --model --model-hf --gguf-shard --ple --mmproj --no-vision --served-model-name --host --port
         --control-socket --registry --idle-timeout --max-loaded-models
         --context --kv-format --activation-format --cached-state-format
         --kv-pool-bytes --concurrency --max-images --max-audio-bytes
@@ -449,7 +449,7 @@ _genie_completions() {
     "
 
     local attach_flags="
-        --served-model-name --model --model-hf --gguf-shard --ple --preload --replace
+        --served-model-name --model --model-hf --gguf-shard --ple --mmproj --no-vision --preload --replace
         --idle-timeout --control-socket
         --context --kv-format --activation-format --cached-state-format
         --kv-pool-bytes --concurrency --max-images
@@ -538,7 +538,7 @@ _genie_completions() {
             COMPREPLY=( $(compgen -d -- "$cur") )
             return 0
             ;;
-        --gguf-shard|--ple)
+        --gguf-shard|--ple|--mmproj)
             COMPREPLY=( $(compgen -f -- "$cur") )
             return 0
             ;;
@@ -593,10 +593,10 @@ _genie_completions() {
             COMPREPLY=( $(compgen -W "-h --help" -- "$cur") )
             ;;
         plan)
-            COMPREPLY=( $(compgen -W "--model --model-hf --gguf-shard --ple --context --kv-format --activation-format --cached-state-format --concurrency --speculative --speculative-hf --no-speculative --no-prefix-cache --no-expert-streaming --speculative-lookup-window --no-speculative-lookup --json -h --help" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--model --model-hf --gguf-shard --ple --mmproj --no-vision --context --kv-format --activation-format --cached-state-format --concurrency --speculative --speculative-hf --no-speculative --no-prefix-cache --no-expert-streaming --speculative-lookup-window --no-speculative-lookup --json -h --help" -- "$cur") )
             ;;
         generate)
-            COMPREPLY=( $(compgen -W "--model --model-hf --gguf-shard --ple --prompt --max-tokens --context --reasoning-effort --kv-format --activation-format --kv-pool-bytes --speculative --draft-model --speculative-hf --no-speculative --no-ane-accelerate --no-expert-streaming --no-async-schedule --mask-eos-on-ignore-eos --image --frames -h --help" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--model --model-hf --gguf-shard --ple --mmproj --no-vision --prompt --max-tokens --context --reasoning-effort --kv-format --activation-format --kv-pool-bytes --speculative --draft-model --speculative-hf --no-speculative --no-ane-accelerate --no-expert-streaming --no-async-schedule --mask-eos-on-ignore-eos --image --frames -h --help" -- "$cur") )
             ;;
         eval-ppl)
             COMPREPLY=( $(compgen -W "--model --model-hf --gguf-shard --ple --corpus --max-tokens --kv-format --activation-format -h --help" -- "$cur") )
@@ -682,6 +682,8 @@ _genie_serve_common_args() {
         '--model-hf[Hugging Face Hub repository spec]:repo:'
         '*--gguf-shard[Additional GGUF shard file (repeatable)]:file:_files'
         '*--ple[Alias for --gguf-shard (PLE/Engram GGUF shard)]:file:_files'
+        '--mmproj[Multimodal vision projector GGUF file]:file:_files'
+        '--no-vision[Disable multimodal vision projector loading and auto-discovery]'
         '--served-model-name[Model identifier exposed on API endpoints]:name:_genie_attached_models'
         '--idle-timeout[Sleep idle loaded model after duration]:duration:(5m 10m 30m 1h off)'
         '--context[Token cache capacity or auto]:tokens:(auto 16k 32k 64k 128k 256k)'
@@ -834,6 +836,8 @@ _genie() {
                         '--model-hf[Hugging Face Hub repository spec]:repo:' \
                         '*--gguf-shard[Additional GGUF shard file (repeatable)]:file:_files' \
                         '*--ple[Alias for --gguf-shard (PLE/Engram GGUF shard)]:file:_files' \
+                        '--mmproj[Multimodal vision projector GGUF file]:file:_files' \
+                        '--no-vision[Disable multimodal vision projector loading and auto-discovery]' \
                         '--context[Pin target context window]:tokens:(auto 16k 32k 64k 128k 256k)' \
                         '--kv-format[Pin KV cache precision]:format:(bf16 int8 fp32)' \
                         '--activation-format[Pin prefill activation precision]:format:(bf16 int8 auto fp32)' \
@@ -856,6 +860,8 @@ _genie() {
                         '--model-hf[Hugging Face Hub repository spec]:repo:' \
                         '*--gguf-shard[Additional GGUF shard file (repeatable)]:file:_files' \
                         '*--ple[Alias for --gguf-shard (PLE/Engram GGUF shard)]:file:_files' \
+                        '--mmproj[Multimodal vision projector GGUF file]:file:_files' \
+                        '--no-vision[Disable multimodal vision projector loading and auto-discovery]' \
                         '--prompt[Text prompt to continue]:text:' \
                         '--max-tokens[Maximum tokens to generate]:count:' \
                         '--context[Token cache capacity or auto]:tokens:(auto 16k 32k 64k 128k 256k)' \
@@ -1220,6 +1226,8 @@ mod tests {
         assert!(bash.contains("ls list pull rm remove"));
         assert!(bash.contains("--gguf-shard"));
         assert!(bash.contains("--ple"));
+        assert!(bash.contains("--mmproj"));
+        assert!(bash.contains("--no-vision"));
         assert!(bash.contains("--reasoning-effort"));
 
         let zsh = generate_completion_script(CompletionShell::Zsh);
@@ -1233,6 +1241,8 @@ mod tests {
         assert!(zsh.contains("'pull:Pre-download a Hugging Face Hub model into the local cache'"));
         assert!(zsh.contains("--gguf-shard"));
         assert!(zsh.contains("--ple"));
+        assert!(zsh.contains("--mmproj"));
+        assert!(zsh.contains("--no-vision"));
         assert!(zsh.contains("--reasoning-effort"));
     }
 }
