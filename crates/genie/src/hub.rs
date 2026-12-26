@@ -192,8 +192,14 @@ impl fmt::Display for HfDownloadError {
                     Some(ple) => format!(" --include \"{ple}\""),
                     None => String::new(),
                 };
-                let preview: Vec<&str> = gguf_files.iter().take(4).map(String::as_str).collect();
-                let more = gguf_files.len().saturating_sub(preview.len());
+                let preview_source = if gguf_files.is_empty() {
+                    ple_files
+                } else {
+                    gguf_files
+                };
+                let preview: Vec<&str> =
+                    preview_source.iter().take(4).map(String::as_str).collect();
+                let more = preview_source.len().saturating_sub(preview.len());
                 let preview_list = if more > 0 {
                     format!("{} (+{more} more)", preview.join(", "))
                 } else {
@@ -1028,7 +1034,7 @@ pub async fn download_hf_repo_with_client_options(
         .map(|subdir| vec![subdir_allow_pattern(subdir)]);
     let offline = is_hf_offline();
 
-    if !offline {
+    if !offline && resolve_cached_hf_snapshot(spec).is_none() {
         if let Ok(info) = repo
             .info()
             .maybe_revision(spec.revision().map(str::to_string))
@@ -1318,6 +1324,14 @@ pub fn resolve_cached_hf_snapshot(spec: &HfRepoSpec) -> Option<PathBuf> {
     None
 }
 
+/// Return whether a lowercased GGUF filename contains a delimiter-bounded
+/// `engram` or `ple` token (avoiding false matches like `Multiple.gguf`).
+fn is_ple_filename_hint(lower_name: &str) -> bool {
+    lower_name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| matches!(tok, "engram" | "ple"))
+}
+
 /// Detect whether a Hugging Face repository file listing represents a GGUF-only
 /// repo (contains `.gguf` files without `config.json`) and return an actionable
 /// [`HfDownloadError::GgufOnlyRepo`] guiding the user to download the GGUF shards
@@ -1344,7 +1358,7 @@ pub fn detect_gguf_only_hf_repo_error(
             .and_then(|n| n.to_str())
             .unwrap_or(path)
             .to_ascii_lowercase();
-        if lower_name.contains("engram") || lower_name.contains("ple") {
+        if is_ple_filename_hint(&lower_name) {
             ple_files.push((*path).to_string());
         } else {
             backbone_files.push((*path).to_string());
@@ -1355,14 +1369,10 @@ pub fn detect_gguf_only_hf_repo_error(
     }
     backbone_files.sort();
     ple_files.sort();
-    let mut gguf_files = backbone_files;
-    if gguf_files.is_empty() {
-        gguf_files.extend(ple_files.iter().cloned());
-    }
     Some(HfDownloadError::GgufOnlyRepo {
         spec: spec.to_string(),
         repo_id: spec.repo_id().to_string(),
-        gguf_files,
+        gguf_files: backbone_files,
         ple_files,
     })
 }
@@ -1374,8 +1384,20 @@ pub fn check_gguf_only_hf_dir(spec: &HfRepoSpec, dir: &Path) -> Result<(), HfDow
         return Ok(());
     }
     let mut rel_files = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Ok(());
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            metal::log::emit(
+                metal::log::LogLevel::Warn,
+                metal::log::LogDomain::Hub,
+                None,
+                format_args!(
+                    "cannot inspect cached HF snapshot '{}' for GGUF-only layout: {err}",
+                    dir.display()
+                ),
+            );
+            return Ok(());
+        }
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -2332,5 +2354,54 @@ mod tests {
             .expect_err("local GGUF-only HF snapshot dir must fail with actionable error");
         assert!(matches!(dir_err, HfDownloadError::GgufOnlyRepo { .. }));
         let _ = std::fs::remove_dir_all(&dir);
+
+        // Words containing "ple" as a substring (e.g. Multiple/Complete/Sample) must stay
+        // classified as backbone shards rather than PLE shards.
+        let sub_err = detect_gguf_only_hf_repo_error(
+            &spec,
+            &["Multiple-Q4_K_M.gguf", "Complete-Sample.gguf"],
+        )
+        .expect("GGUF repo with 'Multiple' filename must still be rejected");
+        match sub_err {
+            HfDownloadError::GgufOnlyRepo {
+                gguf_files,
+                ple_files,
+                ..
+            } => {
+                assert_eq!(
+                    gguf_files,
+                    vec!["Complete-Sample.gguf", "Multiple-Q4_K_M.gguf"]
+                );
+                assert!(
+                    ple_files.is_empty(),
+                    "non-PLE names must not enter ple_files"
+                );
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+
+        // PLE-only repo must not suggest the PLE shard as the `--model` backbone.
+        let ple_only = detect_gguf_only_hf_repo_error(&spec, &["Engram-PLE-IQ4_NL.gguf"])
+            .expect("PLE-only repo must return GgufOnlyRepo");
+        match &ple_only {
+            HfDownloadError::GgufOnlyRepo {
+                gguf_files,
+                ple_files,
+                ..
+            } => {
+                assert!(gguf_files.is_empty());
+                assert_eq!(ple_files, &["Engram-PLE-IQ4_NL.gguf"]);
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+        let ple_msg = ple_only.to_string();
+        assert!(
+            ple_msg.contains("<shard-00001-of-NNNNN.gguf>"),
+            "msg:\n{ple_msg}"
+        );
+        assert!(
+            ple_msg.contains("--ple ./Engram-PLE-IQ4_NL.gguf"),
+            "msg:\n{ple_msg}"
+        );
     }
 }

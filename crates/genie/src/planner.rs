@@ -3602,7 +3602,7 @@ pub(crate) fn format_gguf_discovery_error(err: &blocks::gguf::GgufError) -> Stri
                 dir.display()
             );
             for cand in candidates {
-                msg.push_str(&format!("  - {}\n", cand.display()));
+                msg.push_str(&format!("  - \"{}\"\n", cand.display()));
             }
             msg.push_str(
                 "Pass a specific backbone shard with `--model <path-to-shard-1.gguf>` \

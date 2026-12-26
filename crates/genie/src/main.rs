@@ -984,13 +984,21 @@ fn apply_generate_reasoning_effort(
             }
         }
     } else {
-        match raw.trim().to_ascii_lowercase().as_str() {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        match lower.as_str() {
             "0" | "off" | "none" | "no_think" => {
                 req.enable_thinking = Some(false);
                 req.reasoning_effort = None;
             }
+            _ if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) => {
+                return Err(format!(
+                    "--reasoning-effort: numeric level '{trimmed}' is only supported on \
+                     DeepSeek-V4.1 models; use one of: off, none, minimal, low, medium, high, xhigh, max"
+                ));
+            }
             _ => {
-                req.reasoning_effort = Some(raw.trim().to_string());
+                req.reasoning_effort = Some(trimmed.to_string());
             }
         }
     }
@@ -13475,6 +13483,22 @@ mod tests {
         apply_generate_reasoning_effort(&mut req_zero, true, Some("0")).unwrap();
         assert_eq!(req_zero.enable_thinking, Some(false));
         assert_eq!(req_zero.reasoning_effort, None);
+
+        // Non-DeepSeek models reject numeric reasoning-effort levels (`1..=100`) cleanly,
+        // while still accepting `0`/`off`/`none`/`no_think` and named effort aliases.
+        let mut req_other_num = engine::GenerationRequest::from_prompt("solve 2+2");
+        let err = apply_generate_reasoning_effort(&mut req_other_num, false, Some("50"))
+            .expect_err("non-DeepSeek model must reject numeric reasoning effort 50");
+        assert!(err.contains("DeepSeek-V4.1"), "unexpected error: {err}");
+
+        let mut req_other_zero = engine::GenerationRequest::from_prompt("solve 2+2");
+        apply_generate_reasoning_effort(&mut req_other_zero, false, Some("0")).unwrap();
+        assert_eq!(req_other_zero.enable_thinking, Some(false));
+        assert_eq!(req_other_zero.reasoning_effort, None);
+
+        let mut req_other_high = engine::GenerationRequest::from_prompt("solve 2+2");
+        apply_generate_reasoning_effort(&mut req_other_high, false, Some("high")).unwrap();
+        assert_eq!(req_other_high.reasoning_effort.as_deref(), Some("high"));
     }
 
     #[test]
