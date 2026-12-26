@@ -995,9 +995,8 @@ fn synthetic_6l_full_parity_snapshots_batching_taps_and_engram() {
             .unwrap();
         assert_eq!(out.logit_rows, tokens.len());
         let vocab = model.config().vocab_size;
-        for pos in 0..tokens.len() {
+        for (pos, expected) in ref_logits_per_pos.iter().enumerate().take(tokens.len()) {
             let got = &out.logits[pos * vocab..(pos + 1) * vocab];
-            let expected = &ref_logits_per_pos[pos];
             let cos = cosine_similarity(got, expected);
             assert!(
                 cos >= 0.9999,
