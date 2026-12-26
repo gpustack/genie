@@ -229,7 +229,7 @@ Task DAG (T1, T2, and T3 have disjoint ownership and run in parallel):
       Acceptance: Wire `--mmproj <path>` (`GENIE_MMPROJ`) and `--no-vision` (`GENIE_NO_VISION`) across `generate`, `serve`, `start`, `attach`, `plan`, and `launchd`. Enable `--image` (and reject `--frames`) on `genie generate` for `DeepSeek-V4.1-Flash`. Include `mmproj` weight bytes in `planner::ModelProfile` and UMA planning. Update `HfDownloadError::GgufOnlyRepo` guidance to include optional `--include "mmproj-*.gguf"` and `--mmproj`, and document multimodal GGUF usage in `docs/serve.md` and `README.md`.
       Verify: `cargo test -p genie --bin genie gguf && make lint`
 
-- [ ] **T7 · Benchmark harness (`tools/bench`) `mmproj` & `mmmu-pro` wiring**
+- [x] **T7 · Benchmark harness (`tools/bench`) `mmproj` & `mmmu-pro` wiring**
       Blocked by: T6
       Owns: `tools/bench/bench/{config.py,models.py,runner.py}`, `tools/bench/tests/test_deepseek_v4_bench.py`
       Acceptance: Populate `mmproj_file` on `deepseek-v4.1-flash-iq1m` and `deepseek-v4.1-flash-iq2xxs` in `MODEL_CATALOG`, wire `mmproj` download and HF cache symlinking in `models.py`, pass `--mmproj` when launching `genie` and `llama.cpp` servers in `runner.py`, and pass dry-run unit tests for `mmmu-pro` and `vision` suites.

@@ -45,11 +45,13 @@ from .config import (
     EVAL_SUITES,
     MODEL_CATALOG,
     ModelSpec,
+    VISION_EVAL_SUITES,
     VISION_SUITES,
+    suites_require_vision,
 )
 from .engines import BuiltEngine
 from .eval_suite import run_eval_suite
-from .models import find_gguf_shard1, find_ple_sibling
+from .models import find_gguf_shard1, find_mmproj_sibling, find_ple_sibling
 from .perplexity import run_genie_eval_ppl
 from .systemone_eval import (
     run_safeagents_judge_suite,
@@ -62,7 +64,6 @@ from .vision import (
     DEFAULT_VISION_FOLLOWUP_PROMPT,
     DEFAULT_VISION_PROMPT,
     detect_vision_capability,
-    find_mmproj_sibling,
     is_vision_unsupported_error,
     make_synthetic_png,
     make_vision_messages,
@@ -210,7 +211,9 @@ def plan_arms(
 
     arms: list[BenchArm] = []
     spec_mode = config.speculative_mode
-    vision_only = bool(config.suites) and all(s in VISION_SUITES for s in config.suites)
+    vision_required = bool(config.suites) and all(
+        s in VISION_SUITES or s in VISION_EVAL_SUITES for s in config.suites
+    )
     allowed_suites, rejected_suites = partition_suites_for_model(model, config.suites)
 
     for engine in config.engines:
@@ -319,10 +322,18 @@ def plan_arms(
             )
             continue
 
-        if vision_only:
+        if vision_required:
             supported, vision_skip = detect_vision_capability(
                 engine, mpath, dry_run=config.dry_run
             )
+            if (
+                not supported
+                and engine in ("genie", "llama.cpp")
+                and _is_gguf_model_path(mpath, model)
+                and find_mmproj_sibling(mpath, model, dry_run=config.dry_run) is not None
+            ):
+                supported = True
+                vision_skip = None
             if not supported:
                 arms.append(
                     BenchArm(
@@ -695,6 +706,18 @@ def resolve_decoding_policy(
     }
 
 
+def _is_gguf_model_path(model_path: Path, model: ModelSpec) -> bool:
+    """Return True when `model_path` targets a GGUF file/directory rather than an MLX/Strata bundle."""
+
+    if model_path.suffix.lower() == ".gguf":
+        return True
+    if model_path.is_dir():
+        if (model_path / "config.json").is_file():
+            return False
+        return any(model_path.glob("*.gguf")) or (not model.mlx_repo and bool(model.gguf_repo))
+    return False
+
+
 def server_command(
     engine: BuiltEngine,
     model_path: Path,
@@ -749,6 +772,15 @@ def server_command(
         if name in ("genie", "llama.cpp")
         else None
     )
+    mmproj_path = (
+        find_mmproj_sibling(
+            model_path,
+            active_model,
+            dry_run=config.dry_run and suites_require_vision(config.suites),
+        )
+        if name in ("genie", "llama.cpp") and _is_gguf_model_path(model_path, active_model)
+        else None
+    )
 
     if name == "genie":
         cmd = [
@@ -765,6 +797,8 @@ def server_command(
         ]
         if ple_path is not None:
             cmd.extend(["--ple", str(ple_path)])
+        if mmproj_path is not None:
+            cmd.extend(["--mmproj", str(mmproj_path)])
         if dflash2:
             if draft_path is not None:
                 cmd.extend(["--speculative", str(draft_path)])
@@ -891,9 +925,8 @@ def server_command(
         ]
         if config.align_concurrency:
             cmd.extend(["-np", str(max_conc)])
-        mmproj = find_mmproj_sibling(model_path)
-        if mmproj is not None:
-            cmd.extend(["--mmproj", str(mmproj)])
+        if mmproj_path is not None:
+            cmd.extend(["--mmproj", str(mmproj_path)])
         if ple_path is not None:
             cmd.extend(["--ple", str(ple_path), "--lazy-mode", "auto"])
         if dflash2:
