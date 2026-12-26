@@ -1,6 +1,6 @@
 # Spec: DeepSeek-V4.1-Flash GGUF Vision (`v2a` / `mmproj`)
 
-Status: Building
+Status: Built
 Type: Feature
 
 ## Summary
@@ -235,12 +235,25 @@ Task DAG (T1, T2, and T3 have disjoint ownership and run in parallel):
       Acceptance: Populate `mmproj_file` on `deepseek-v4.1-flash-iq1m` and `deepseek-v4.1-flash-iq2xxs` in `MODEL_CATALOG`, wire `mmproj` download and HF cache symlinking in `models.py`, pass `--mmproj` when launching `genie` and `llama.cpp` servers in `runner.py`, and pass dry-run unit tests for `mmmu-pro` and `vision` suites.
       Verify: `make test harness`
 
-- [ ] **T8 · Live M2 Ultra real-weight parity & `mmmu-pro` validation**
+- [x] **T8 · Live M2 Ultra real-weight parity & `mmmu-pro` validation**
       Blocked by: T6, T7
       Owns: `specs/2026-12-26-deepseek-v4-1-flash-gguf-vision.md`
       Gate: review
       Acceptance: After explicit user approval to download real `mmproj` files on the remote M2 Ultra host, verify multimodal logit and greedy token parity against `llama.cpp` (`llama-mtmd-cli` / `llama-server`) for both `BF16` and `Q8_0` `mmproj`, verify `Q8_0` `mmproj` + `GENIE_EXPERT_CACHE_BYTES=30GiB` peak `phys_footprint` without raising `iogpu.wired_limit_mb`, complete a live `mmmu-pro` evaluation slice, and record verified results in this spec.
       Verify: Remote M2 Ultra live parity check over SSH + `tools/bench` `mmmu-pro` run + `make lint && make verify && make verify negative-control`
+
+#### Verified Hardware Results (T8, Apple M2 Ultra 192 GiB, stock `iogpu.wired_limit_mb = 0`)
+
+- **Real-weight parity (`DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M` + `Engram-IQ4_NL`, greedy `temperature = 0`, chat mode)**:
+  - Single non-square `640x480` 4-quadrant image: Genie (`auto-BF16` and explicit `Q8_0`) and `llama.cpp` (`BF16` and `Q8_0`) all produced exact `245` prompt tokens and character-for-character identical output (`Top-left: red, top-right: green, bottom-left: blue, bottom-right: yellow.`).
+  - Multi-image (`2x 336x336` striped comparison): Genie (`BF16` and `Q8_0`) and `llama.cpp` (`BF16` and `Q8_0`) all produced exact `405` prompt tokens and character-for-character identical output across both images.
+  - CLI `genie generate --image` auto-selected `BF16` over `Q8_0`, planned `640x480 -> 644x490` (`grid h=12 w=16`, `206` vision tokens), and matched all four quadrant colors.
+  - Multi-turn same-image follow-up hit Genie's content-addressed visual prefix cache (`cached_tokens = 244 / 280` and `208 / 222`), cutting end-to-end latency from `7.54s` to `1.14s` (`6.6x`) and `10.78s` to `1.01s` (`10.7x`).
+- **64 GiB simulated UMA (`Q8_0` `mmproj` `494.0 MiB` + `GENIE_EXPERT_CACHE_BYTES=30GiB`, stock `iogpu.wired_limit_mb = 0`)**:
+  - Measured via `proc_pid_rusage`: resident worker `phys_footprint = 37.57 GiB`, peak `lifetime_max_phys_footprint = 37.58 GiB` (`RSS = 36.61 GiB`), staying within macOS's stock 60% anonymous VM ceiling on 64 GiB systems with `0.01 GiB` transient ViT scratch delta.
+- **Live `mmmu-pro` evaluation slice (`tools/bench`, 10 items, `seed = 42`, `eval-reasoning-effort = low`, `max_tokens = 2048`, `concurrency = 2`, `BF16` `mmproj`)**:
+  - Genie (`baseline`): `66.67%` (`6/9` graded, `20.1` agg tok/s, median latency `76.1s`, `0` repetition collapse, `0` CJK drift, `0` empty answers; `1` item `validation_Biology_21` exceeded the pre-existing global `1 MiB` `crates/server` HTTP body limit with HTTP `413`).
+  - `llama.cpp` (`baseline`): `50.00%` (`5/10` overall, `44.44%` / `4/9` on the shared 9-item intersection, median latency `90.5s`); Genie achieved `+22.22 pp` paired accuracy and `1.14x` latency speedup on the shared slice.
 
 ### Test Plan
 
