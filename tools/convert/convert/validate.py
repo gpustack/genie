@@ -31,7 +31,7 @@ from .models import (
 )
 from .models.qwen4 import is_qwen4_compat_override_alias
 from .quantize import PACKED_DTYPE, SCALES_DTYPE, SUPPORTED_BITS, SUPPORTED_GROUP_SIZE
-from .reader import read_header
+from .reader import iter_payload_chunks, read_header
 from .reconcile import (
     BIASES_SUFFIX,
     PACKED_SUFFIX,
@@ -429,33 +429,51 @@ def _check_quantization(
     mode = quant.get("mode")
     default_bits = quant.get("bits")
     default_group = quant.get("group_size")
-    if mode != "affine":
+    if mode not in ("affine", "mxfp4"):
         findings.append(
             Finding(
                 INDEX_NAME,
                 "quantization.mode",
-                f"unsupported quantization mode {mode!r}; expected 'affine'",
+                f"unsupported quantization mode {mode!r}; expected 'affine' or 'mxfp4'",
             )
         )
-    if isinstance(default_bits, bool) or default_bits not in SUPPORTED_BITS:
-        findings.append(
-            Finding(
-                INDEX_NAME,
-                "quantization.bits",
-                f"unsupported bit width {default_bits!r}; expected one of {SUPPORTED_BITS}",
+    if mode == "mxfp4":
+        if isinstance(default_bits, bool) or default_bits != 4:
+            findings.append(
+                Finding(
+                    INDEX_NAME,
+                    "quantization.bits",
+                    f"unsupported mxfp4 bit width {default_bits!r}; expected 4",
+                )
             )
-        )
-    if isinstance(default_group, bool) or default_group != SUPPORTED_GROUP_SIZE:
-        findings.append(
-            Finding(
-                INDEX_NAME,
-                "quantization.group_size",
-                f"unsupported group_size {default_group!r}; expected {SUPPORTED_GROUP_SIZE}",
+        if isinstance(default_group, bool) or default_group != 32:
+            findings.append(
+                Finding(
+                    INDEX_NAME,
+                    "quantization.group_size",
+                    f"unsupported mxfp4 group_size {default_group!r}; expected 32",
+                )
             )
-        )
+    else:
+        if isinstance(default_bits, bool) or default_bits not in SUPPORTED_BITS:
+            findings.append(
+                Finding(
+                    INDEX_NAME,
+                    "quantization.bits",
+                    f"unsupported bit width {default_bits!r}; expected one of {SUPPORTED_BITS}",
+                )
+            )
+        if isinstance(default_group, bool) or default_group != SUPPORTED_GROUP_SIZE:
+            findings.append(
+                Finding(
+                    INDEX_NAME,
+                    "quantization.group_size",
+                    f"unsupported group_size {default_group!r}; expected {SUPPORTED_GROUP_SIZE}",
+                )
+            )
 
     raw_overrides = quant.get("overrides", {})
-    overrides: dict[str, dict[str, int] | bool] = {}
+    overrides: dict[str, dict[str, int | str] | bool] = {}
     if not isinstance(raw_overrides, dict):
         findings.append(
             Finding(
@@ -478,8 +496,39 @@ def _check_quantization(
                     )
                 )
                 continue
+            ov_mode = spec.get("mode", mode)
             ov_bits = spec.get("bits")
-            ov_group = spec.get("group_size", default_group)
+            ov_group = spec.get("group_size", 32 if ov_mode == "mxfp4" else default_group)
+            if ov_mode == "mxfp4":
+                if isinstance(ov_bits, bool) or ov_bits != 4:
+                    findings.append(
+                        Finding(
+                            INDEX_NAME,
+                            f"quantization.overrides.{module_base}",
+                            f"unsupported mxfp4 override bits {ov_bits!r}; expected 4",
+                        )
+                    )
+                    continue
+                if isinstance(ov_group, bool) or ov_group != 32:
+                    findings.append(
+                        Finding(
+                            INDEX_NAME,
+                            f"quantization.overrides.{module_base}",
+                            f"unsupported mxfp4 override group_size {ov_group!r}; expected 32",
+                        )
+                    )
+                    continue
+                overrides[module_base] = {"mode": "mxfp4", "bits": 4, "group_size": 32}
+                continue
+            if ov_mode != "affine":
+                findings.append(
+                    Finding(
+                        INDEX_NAME,
+                        f"quantization.overrides.{module_base}",
+                        f"unsupported override mode {ov_mode!r}; expected 'affine' or 'mxfp4'",
+                    )
+                )
+                continue
             if isinstance(ov_bits, bool) or ov_bits not in SUPPORTED_BITS:
                 findings.append(
                     Finding(
@@ -498,7 +547,10 @@ def _check_quantization(
                     )
                 )
                 continue
-            overrides[module_base] = {"bits": ov_bits, "group_size": ov_group}
+            ov_entry: dict[str, int | str] = {"bits": ov_bits, "group_size": ov_group}
+            if "mode" in spec:
+                ov_entry["mode"] = "affine"
+            overrides[module_base] = ov_entry
 
     # Flatten all real tensors across shards for shape checks.
     all_tensors: dict[str, tuple[str, str, int, tuple[int, ...]]] = {}
@@ -548,7 +600,7 @@ def _check_quantization(
                 f"{base}{UNDERSCORE_SCALES_SUFFIX}",
                 f"{base}{UNDERSCORE_BIASES_SUFFIX}",
             )
-        elif name.endswith(UNDERSCORE_BIASES_SUFFIX):
+        elif name.endswith(UNDERSCORE_BIASES_SUFFIX) and not name.endswith(".router_biases"):
             base = name[: -len(UNDERSCORE_BIASES_SUFFIX)]
             quant_modules[base] = (
                 f"{base}{UNDERSCORE_PACKED_SUFFIX}",
@@ -556,7 +608,12 @@ def _check_quantization(
                 f"{base}{UNDERSCORE_BIASES_SUFFIX}",
             )
 
-    if default_bits in SUPPORTED_BITS and default_group == SUPPORTED_GROUP_SIZE:
+    default_valid = (
+        (mode == "affine" and default_bits in SUPPORTED_BITS and default_group == SUPPORTED_GROUP_SIZE)
+        or (mode == "mxfp4" and default_bits == 4 and default_group == 32)
+    )
+    shard_headers_cache: dict[str, object] = {}
+    if default_valid:
         for base in sorted(quant_modules):
             w_key, s_key, b_key = quant_modules[base]
             w_info = all_tensors.get(w_key)
@@ -574,6 +631,89 @@ def _check_quantization(
                     )
                 )
                 continue
+            eff_mode = ov.get("mode", mode) if isinstance(ov, dict) else mode
+            if eff_mode == "mxfp4":
+                if b_info is not None:
+                    findings.append(
+                        Finding(
+                            b_info[0],
+                            b_key,
+                            "mxfp4 quantized module must not carry a .biases tensor",
+                        )
+                    )
+                if w_info is None or s_info is None:
+                    findings.append(
+                        Finding(
+                            INDEX_NAME,
+                            base,
+                            "mxfp4 quantized module is missing .weight or .scales",
+                        )
+                    )
+                    continue
+                w_file, w_dtype, _, w_shape = w_info
+                s_file, s_dtype, _, s_shape = s_info
+                if w_dtype not in (PACKED_DTYPE, "U8"):
+                    findings.append(
+                        Finding(
+                            w_file,
+                            w_key,
+                            f"mxfp4 weight has dtype '{w_dtype}', expected 'U32' or 'U8'",
+                        )
+                    )
+                    continue
+                if s_dtype != "U8":
+                    findings.append(
+                        Finding(
+                            s_file,
+                            s_key,
+                            f"mxfp4 scales has dtype '{s_dtype}', expected 'U8'",
+                        )
+                    )
+                    continue
+                if len(w_shape) not in (2, 3) or len(s_shape) != len(w_shape) or w_shape[:-1] != s_shape[:-1]:
+                    findings.append(
+                        Finding(
+                            s_file,
+                            s_key,
+                            f"mxfp4 scales shape {list(s_shape)} does not match weight shape {list(w_shape)}",
+                        )
+                    )
+                    continue
+                in_features = w_shape[-1] * (8 if w_dtype == PACKED_DTYPE else 2)
+                if in_features % 32 != 0 or s_shape[-1] != in_features // 32:
+                    findings.append(
+                        Finding(
+                            s_file,
+                            s_key,
+                            f"mxfp4 scales shape {list(s_shape)} does not match "
+                            f"expected trailing dim {in_features // 32} for weight shape {list(w_shape)}",
+                        )
+                    )
+                    continue
+                s_path = out / s_file
+                if s_path.is_file():
+                    if s_file not in shard_headers_cache:
+                        try:
+                            shard_headers_cache[s_file] = read_header(s_path)
+                        except Exception:  # noqa: BLE001
+                            shard_headers_cache[s_file] = None
+                    s_hdr = shard_headers_cache[s_file]
+                    if s_hdr is not None:
+                        s_entry = s_hdr.entry(s_key)
+                        for chunk in iter_payload_chunks(
+                            s_path, s_hdr, s_entry, chunk_bytes=4 * 1024 * 1024
+                        ):
+                            if 0xFF in chunk:
+                                findings.append(
+                                    Finding(
+                                        s_file,
+                                        s_key,
+                                        "mxfp4 UE8M0 scales contain forbidden NaN byte 0xFF",
+                                    )
+                                )
+                                break
+                continue
+
             if w_info is None or s_info is None or b_info is None:
                 findings.append(
                     Finding(
@@ -961,7 +1101,7 @@ def _check_runtime_files(out: Path) -> list[Finding]:
         adapter = resolve_model_adapter(cfg)
     except ConfigError:
         return []
-    if adapter.name not in ("qwen3_5", "qwen4", "cohere_asr_v2", "muse_glimmer"):
+    if adapter.name not in ("qwen3_5", "qwen4", "cohere_asr_v2", "muse_glimmer", "mistral_large5"):
         return []
 
     findings: list[Finding] = []

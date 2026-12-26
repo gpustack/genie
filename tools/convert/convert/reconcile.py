@@ -136,6 +136,7 @@ def reconcile(
     *,
     classification: Classification,
     promoted_preserved: dict[str, tuple[str, int]] | None = None,
+    mxfp4_modules: set[str] | frozenset[str] | None = None,
 ) -> Reconciliation:
     """Decompose the source total against the emitted byte lengths.
 
@@ -183,7 +184,12 @@ def reconcile(
     preserved_emitted_names = tuple(
         promoted[key][0] if key in promoted else key for key in preserved
     )
-    emitted_for = _emitted_by_module(emitted, quantized, preserved_emitted_names)
+    emitted_for = _emitted_by_module(
+        emitted,
+        quantized,
+        preserved_emitted_names,
+        mxfp4_modules=mxfp4_modules or frozenset(),
+    )
 
     excluded_bytes = sum(source[key] for key in excluded)
     preserved_source_bytes = sum(source[key] for key in preserved)
@@ -269,10 +275,17 @@ def _reject_emitted_for_excluded(
 
 
 def _emitted_by_module(
-    emitted: dict[str, int], quantized: tuple[str, ...], preserved: tuple[str, ...]
+    emitted: dict[str, int],
+    quantized: tuple[str, ...],
+    preserved: tuple[str, ...],
+    *,
+    mxfp4_modules: set[str] | frozenset[str] = frozenset(),
 ) -> dict[str, tuple[str, ...]]:
-    """Map each quantized module to the three emitted keys it must hold."""
-    wanted = {key: quantized_module_keys(key) for key in quantized}
+    """Map each quantized module to the emitted keys it must hold (3 for affine, 2 for mxfp4)."""
+    wanted: dict[str, tuple[str, ...]] = {}
+    for key in quantized:
+        w_key, s_key, b_key = quantized_module_keys(key)
+        wanted[key] = (w_key, s_key) if key in mxfp4_modules else (w_key, s_key, b_key)
     accounted: set[str] = set()
     by_module: dict[str, tuple[str, ...]] = {}
 

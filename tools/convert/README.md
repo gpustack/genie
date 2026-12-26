@@ -41,9 +41,10 @@ Source companion scale tensors (`*_scale_inv`, `*_scale`, `*_scales`, `*_amax`, 
 | :--- | :--- | :--- |
 | **Quantized bit widths** | `Q4`, `Q5`, `Q6`, `Q8` (affine `group_size=64`) | Emits MLX-compatible `U32` packed weights + `BF16` `.scales`/`.biases` (or `_scales`/`_biases` for 3D MoE) |
 | **Unquantized / promoted** | `BF16` | Preserved tensors + `--rule <pattern>:bf16` overrides (recorded as `false` in `config.json`) |
-| **Presets** | `q4`, `q5`, `q6`, `q8`, `q4-dynamic`, `q5-dynamic`, `q6-dynamic`, `q8-dynamic` | Uniform or sensitivity-tiered mixed precision (`qwen3_5`, `inkling2_loop`, `minicpm5`, `qwen4_moe`, `clover_moe`, `cohere_asr_v2`, and `muse_glimmer`) |
+| **Presets** | `q4`, `q5`, `q6`, `q8`, `q4-dynamic`, `q5-dynamic`, `q6-dynamic`, `q8-dynamic` | Uniform or sensitivity-tiered mixed precision (`qwen3_5`, `inkling2_loop`, `minicpm5`, `qwen4_moe`, `clover_moe`, `cohere_asr_v2`, `muse_glimmer`, and `mistral_large5`) |
 | **Sensitive-layer preservation** | `--preserve-sensitive <gates\|sensitive\|trunk\|non-expert>` | Proactively keeps sensitive layers in native `BF16` (`false` override in `config.json`) to prevent quantization collapse (`non-expert` is refused on dense models) |
 | **Quantization methods** | `--method rtn`, `--method awq`, `--hadamard` | RTN (stdlib-only), offline AWQ calibration + norm folding, offline R1 block-Hadamard pre-rotation (`clover_moe` supports `--method rtn` only) |
+| **Mistral Large 5 Megatron & MXFP4** | Automatic (`mistral_large5` / `MistralLarge5ForConditionalGeneration` / `params.json`) | Folds Megatron `72`-sublayer `hybrid_layer_pattern` into `40` canonical layers, passes native OCP `MXFP4` experts (`U32` + `U8` `UE8M0`, `group_size=32`, no `.biases`, zero `0xFF`) through losslessly across `q4-dynamic` (`Q6G64` trunk / `Q8G64` boundary), `q5-dynamic`/`q6-dynamic` (`Q8G64` trunk+boundary), and `q8-dynamic` (`Q8G64` trunk / `BF16` boundary), applies optional block-32 `qscale_weight` FP8 rounding, permutes Megatron Pixtral `wq`/`wk` to NeoX RoPE, and synthesizes `tokenizer.json` (`1,000` Tekken slots + `+1000` BPE offset) & `chat_template.jinja` from `tekken.json` |
 | **Cohere ASR v2 packaging** | Automatic (`cohere_asr_v2` / `CohereAsrV2ForConditionalGeneration`) | Squeezes 3D `[out, in, 1]` `pointwise_conv{1,2}.weight` to 2D via `VirtualTensorSpec` with coexisting 1D `.bias` + 2D `.biases`, protects CTC-stem `0..=word_timestamp_layer` (`Q5G64`) + final encoder FFN (`Q6G64`) on compact `D <= 1024` encoders in `q4-dynamic`, preserves acoustic frontends/norms/`aux_ctc.*`/tied embeddings/`encoder_bridge` in `BF16`, excludes `fp8_scales.safetensors`, and packages/validates `alignment_tokenizer/{tokenizer,tokenizer_config}.json` |
 | **Clover MLX sanitization** | Automatic (`clover_moe` / `CloverMoeModelLM`) | Streaming split-halves of `experts.gate_up_proj` into `switch_mlp.{gate_proj,up_proj}`, zero-centered RMSNorm `+1.0` fold (strictly excluding `linear_attn.norm.weight`), `[C, 1, K] -> [C, K, 1]` `conv1d` transpose, and BF16/FP32 preservation of `conv_right_weight`, `bd_softmax_*`, `in_proj_{a,b}`, and router/shared gates |
 | **Speculative drafters & MTP** | `--speculator`, `--bundle-drafter`, `--no-mtp` | Bundles DFlash2 drafters into `<out>/speculator/` or `<out>/dflash2/`; auto-retains native `mtp.*` heads when no drafter is bundled (`--no-mtp` drops them) |
@@ -63,12 +64,13 @@ tools/convert/
 ├── manifest_cohere_asr_v2.toml # committed Cohere Transcribe 2.0 ASR quantization manifest
 ├── manifest_inkling2.toml    # committed Inkling-2-Mini quantization manifest
 ├── manifest_minicpm5.toml    # committed MiniCPM5 quantization manifest
+├── manifest_mistral_large5.toml # committed Mistral Large 5 quantization manifest
 ├── manifest_muse_glimmer.toml # committed Muse-Glimmer-1.5-30B quantization manifest
 ├── manifest_qwen4.toml       # committed Qwen4 MoE quantization manifest
 ├── cli.py                    # command entry: convert, validate, upload, profile, dwq
 ├── convert/                  # the converter package
 │   ├── __init__.py
-│   ├── models/               # per-architecture adapters (qwen3_5, inkling2, minicpm5, qwen4, clover, cohere_asr_v2, muse_glimmer)
+│   ├── models/               # per-architecture adapters (qwen3_5, inkling2, minicpm5, qwen4, clover, cohere_asr_v2, muse_glimmer, mistral_large5)
 │   ├── manifest.py           # parse, digest, pattern semantics, presets, preserve-sensitive & rules
 │   ├── classify.py           # exclusion first, then one class per key
 │   ├── reader.py             # header-only and per-tensor source reads
@@ -85,7 +87,7 @@ tools/convert/
 │   ├── index.py              # CF-4 shard mapping and output index (with overrides)
 │   ├── reconcile.py          # measured byte decomposition
 │   ├── drive.py              # source-to-output conversion drive
-│   ├── profile.py            # architecture gate (Qwen3.5, Inkling-2, MiniCPM5, Qwen4, Clover) and CF-13 profile
+│   ├── profile.py            # architecture gate (Qwen3.5, Inkling-2, MiniCPM5, Qwen4, Clover, Cohere ASR v2, Muse-Glimmer, Mistral Large 5) and CF-13 profile
 │   └── validate.py           # CF-6/CF-7 layout, mixed-precision, tokenizer, and speculator validator
 ├── fixtures/
 │   └── keys-1199.json        # source tensor keys, as strings

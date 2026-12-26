@@ -47,6 +47,15 @@ from .models.minicpm5 import (
     MINICPM5_REQUIRED_TEXT_FIELDS,
     is_minicpm5_config,
 )
+from .models.mistral_large5 import (
+    MISTRAL_LARGE5_ARCHITECTURE,
+    MISTRAL_LARGE5_CRATE_PATH,
+    MISTRAL_LARGE5_MODEL_TYPE,
+    MISTRAL_LARGE5_REQUIRED_TEXT_FIELDS,
+    is_mistral_large5_config,
+    is_mistral_large5_params,
+    synthesize_config_from_params,
+)
 from .models.qwen3_5 import (
     ARCHITECTURE,
     CONV_TRANSPOSE_TARGETS,
@@ -85,12 +94,16 @@ from .reconcile import (
 
 
 def load_config(path: Path | str) -> dict:
-    """Read and gate the model configuration.
+    """Read and gate the model configuration (`config.json` or Megatron `params.json`).
 
     Every refusal names the field and the value it found, so an unknown
     architecture is reported as itself and never silently converted.
     """
     target = Path(path)
+    if not target.is_file() and target.name == "config.json":
+        params_fallback = target.parent / "params.json"
+        if params_fallback.is_file():
+            target = params_fallback
     try:
         document = json.loads(target.read_text(encoding="utf-8"))
     except OSError as exc:
@@ -99,6 +112,9 @@ def load_config(path: Path | str) -> dict:
         raise ConfigError(f"{target.name} is not valid JSON: {exc}") from None
     if not isinstance(document, dict):
         raise ConfigError(f"{target.name} is not a JSON object")
+
+    if is_mistral_large5_params(document):
+        document = synthesize_config_from_params(document)
 
     adapter = resolve_model_adapter_by_architecture(document.get("architectures"))
     adapter.validate_config(document)
@@ -161,6 +177,8 @@ def classification_from_index(index: dict) -> Classification:
     emitted = set(weight_map)
     modules: set[str] = set()
     for name in sorted(emitted):
+        if name.endswith(".router_biases"):
+            continue
         for suffix, packed_suffix in (
             (SCALES_SUFFIX, PACKED_SUFFIX),
             (BIASES_SUFFIX, PACKED_SUFFIX),
@@ -171,17 +189,35 @@ def classification_from_index(index: dict) -> Classification:
                 modules.add(name[: -len(suffix)] + packed_suffix)
                 break
 
+    quant_meta = metadata.get("quantization") if isinstance(metadata.get("quantization"), dict) else {}
+    default_mode = quant_meta.get("mode", "affine")
+    raw_overrides = quant_meta.get("overrides") if isinstance(quant_meta.get("overrides"), dict) else {}
+
+    def _module_mode(mod_key: str) -> str:
+        for suf in (PACKED_SUFFIX, UNDERSCORE_PACKED_SUFFIX):
+            if mod_key.endswith(suf):
+                base = mod_key[: -len(suf)]
+                ov = raw_overrides.get(base)
+                if isinstance(ov, dict) and isinstance(ov.get("mode"), str):
+                    return ov["mode"]
+                break
+        return str(default_mode)
+
+    module_emitted: set[str] = set()
     for module in sorted(modules):
-        missing = sorted(set(quantized_module_keys(module)) - emitted)
+        w_key, s_key, b_key = quantized_module_keys(module)
+        if _module_mode(module) == "mxfp4":
+            expected_keys = (w_key, s_key)
+        else:
+            expected_keys = (w_key, s_key, b_key)
+        missing = sorted(set(expected_keys) - emitted)
         if missing:
             raise ProfileError(
                 f"emitted index holds the companions of quantized module "
                 f"'{module}' but not '{missing[0]}'"
             )
+        module_emitted.update(expected_keys)
 
-    module_emitted = {
-        name for module in modules for name in quantized_module_keys(module)
-    }
     return Classification(
         excluded=tuple(sorted(excluded)),
         quantized=tuple(sorted(modules)),

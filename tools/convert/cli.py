@@ -143,11 +143,18 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="OWNER/NAME",
         help="optional upstream Hugging Face repo ID for the bundled speculator/drafter recorded in README.md and profile.json",
     )
-    convert.add_argument(
+    mtp_group = convert.add_mutually_exclusive_group()
+    mtp_group.add_argument(
         "--no-mtp",
         action="store_true",
         default=False,
         help="drop native mtp.* multi-token prediction weights even when no drafter is bundled",
+    )
+    mtp_group.add_argument(
+        "--keep-mtp",
+        action="store_true",
+        default=False,
+        help="retain native mtp.* multi-token prediction weights alongside a bundled --speculator/--bundle-drafter",
     )
     convert.add_argument(
         "--upload-repo",
@@ -282,6 +289,8 @@ def _convert(args) -> int:
         print(f"drafter  : {args.bundle_drafter}", flush=True)
     if args.no_mtp:
         print("mtp      : disabled (--no-mtp)", flush=True)
+    elif args.keep_mtp:
+        print("mtp      : retained (--keep-mtp)", flush=True)
     if args.upload_repo is not None:
         print(f"upload   : {args.upload_repo}", flush=True)
     if args.upload_collection is not None:
@@ -309,7 +318,7 @@ def _convert(args) -> int:
             bundle_drafter=args.bundle_drafter,
             source_repo=args.source_repo,
             speculator_source_repo=args.speculator_source_repo,
-            keep_mtp=False if args.no_mtp else None,
+            keep_mtp=True if args.keep_mtp else (False if args.no_mtp else None),
             upload_repo=args.upload_repo,
             hf_token=args.hf_token,
             upload_private=args.upload_private,

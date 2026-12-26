@@ -196,12 +196,41 @@ class MtpConversionTests(unittest.TestCase):
             self.assertIn("--no-mtp", summary_no_mtp["mtp"]["reason"])
             self.assertEqual(summary_no_mtp["excluded_tensors"], 15)
 
-    def test_cli_parses_no_mtp_opt_out(self) -> None:
+            # 3. Explicit --keep-mtp (keep_mtp=True) retains mtp.* alongside a bundled
+            #    speculator so a dual-speculator checkpoint ships both.
+            out_dual = root / "out_dual"
+            summary_dual = convert_model(
+                src,
+                out_dual,
+                preset="q4",
+                speculator=spec,
+                keep_mtp=True,
+                quantize_backend="stdlib",
+            )
+            self.assertEqual(validate_output(out_dual), ())
+            self.assertTrue(summary_dual["mtp"]["retained"])
+            self.assertIn("--keep-mtp", summary_dual["mtp"]["reason"])
+            self.assertEqual(summary_dual["excluded_tensors"], 0)
+            self.assertTrue((out_dual / "speculator" / "config.json").is_file())
+            wm_dual = json.loads((out_dual / "index.json").read_text(encoding="utf-8"))["weight_map"]
+            self.assertTrue(any(k.startswith("mtp.") for k in wm_dual))
+            profile_dual = json.loads((out_dual / "profile.json").read_text(encoding="utf-8"))
+            self.assertTrue(profile_dual["mtp"]["retained"])
+            self.assertEqual(profile_dual["speculator"]["path"], "speculator")
+
+    def test_cli_parses_no_mtp_and_keep_mtp_flags(self) -> None:
         parser = build_parser()
         default_args = parser.parse_args(["convert", "--source", "a", "--out", "b"])
         self.assertFalse(default_args.no_mtp)
+        self.assertFalse(default_args.keep_mtp)
         opt_out_args = parser.parse_args(["convert", "--source", "a", "--out", "b", "--no-mtp"])
         self.assertTrue(opt_out_args.no_mtp)
+        self.assertFalse(opt_out_args.keep_mtp)
+        keep_args = parser.parse_args(["convert", "--source", "a", "--out", "b", "--keep-mtp"])
+        self.assertFalse(keep_args.no_mtp)
+        self.assertTrue(keep_args.keep_mtp)
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["convert", "--source", "a", "--out", "b", "--no-mtp", "--keep-mtp"])
 
 
 if __name__ == "__main__":
