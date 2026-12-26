@@ -164,7 +164,7 @@ Task DAG (sequential across shared `metallib.rs`/`nn.rs`/`attribution.rs` regist
       Acceptance: Implement all 10 Apple10 Metal 4 grouped MoE `matmul2d` kernels (`gate_up` with fused `PreClampedSwiGlu` `act_kind == 3` and `down` across `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`) using `4 KiB` `w_tile` TG SRAM, `constant`-space 2-bit codebooks (`0 B` TG SRAM), and exact `dextents` activation DMA over `valid_rows <= 64`. Register manifests, `Device/Encoder::supports_ggml_moe_tensor()`, `is_tensor_kernel_name`, and `attribution.rs`. Wire both `encode_ggml_moe_grouped_hmma` (full-resident) and `encode_ggml_moe_grouped_hmma_wave` (`MoeSlotPool` `RawSplit` streamed waves) cleanly with Apple7–Apple9 fallback unchanged. Pass FP64/FP16 parity, `0x7E00` NaN-poisoned tail immunity, `% 4 == 2` row strides (`K = 2304`), `> 4 GiB` offsets, `maxTotalThreadsPerThreadgroup >= 256`, and `static_threadgroup_memory_length <= 4,608 B` under `MTL_DEBUG_LAYER=1`.
       Verify: `make build metallib && MTL_DEBUG_LAYER=1 cargo test -p metal --test test_ggml_moe && cargo test -p metal --lib metallib::tests`
 
-- [ ] **T3 · `tools/verify` Apple10 Metal 4 GGML gates and negative controls**
+- [x] **T3 · `tools/verify` Apple10 Metal 4 GGML gates and negative controls**
       Blocked by: T1, T2
       Owns: `tools/verify/src/kernels/ggml_suites.rs`, `tools/verify/src/kernels.rs`
       Acceptance: Extend `ggml_dense_linear` and `ggml_moe_iq_and_router` to verify Apple10 Metal 4 `matmul2d` kernels alongside Metal 3.1, asserting `maxTotalThreadsPerThreadgroup >= 256`, `static_threadgroup_memory_length <= 4,608 B`, `0x7E00` NaN-tail isolation, `% 4 == 2` strides, `> 4 GiB` offsets, `FullResident` + `RawSplit` wave parity, and negative-control rejection of perturbed outputs.
