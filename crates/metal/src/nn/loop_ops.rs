@@ -296,11 +296,6 @@ pub fn required_loop_ops_kernels() -> Vec<&'static str> {
             names.push(extra);
         }
     }
-    for &extra in crate::metallib::GGML_MOE_KERNELS {
-        if !names.contains(&extra) {
-            names.push(extra);
-        }
-    }
     names
 }
 

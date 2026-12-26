@@ -1299,7 +1299,7 @@ fn test_sqrtsoftplus_noaux_tc_router_384e_0ulp_parity_and_regression() {
     let scratch =
         MoeTensorPrefillScratch::allocate(&device, max_tokens, num_experts, top_k).unwrap();
 
-    // Case A: normal + biased + near-tie logits + tiny (`-50`) + near-zero (`-100`) rows.
+    // Case A: normal + biased + near-tie logits + tiny (`-15.5`) + near-zero (`-100`) rows.
     let num_tokens = 8usize;
     let mut rng = 0x1234_5678_9abc_def0u64;
     let mut logits = vec![0.0f32; num_tokens * num_experts];
@@ -2075,4 +2075,59 @@ fn test_ggml_moe_384e_end_to_end_and_negative_controls() {
         MoeCombineEpilogue::PlainOut(&logits_buf),
     )
     .is_err());
+}
+
+#[test]
+fn test_iq_2bit_grid_tables_match_metal_kernel_source() {
+    let msl = include_str!("../kernels/nn_ggml_moe.metal");
+    let extract_u16_table = |decl_prefix: &str| -> Vec<u16> {
+        let start = msl
+            .find(decl_prefix)
+            .unwrap_or_else(|| panic!("missing Metal table declaration `{decl_prefix}`"));
+        let after_brace = msl[start..]
+            .find('{')
+            .map(|i| start + i + 1)
+            .expect("opening brace for Metal grid table");
+        let end_brace = msl[after_brace..]
+            .find("};")
+            .map(|i| after_brace + i)
+            .expect("closing brace for Metal grid table");
+        msl[after_brace..end_brace]
+            .split(',')
+            .map(str::trim)
+            .filter(|tok| !tok.is_empty())
+            .map(|tok| {
+                let hex = tok
+                    .strip_prefix("0x")
+                    .or_else(|| tok.strip_prefix("0X"))
+                    .unwrap_or_else(|| {
+                        panic!("expected hex u16 literal in `{decl_prefix}`, got `{tok}`")
+                    });
+                u16::from_str_radix(hex, 16).unwrap_or_else(|e| {
+                    panic!("invalid hex literal `{tok}` in `{decl_prefix}`: {e}")
+                })
+            })
+            .collect()
+    };
+
+    assert_eq!(
+        extract_u16_table("static constant ushort GGML_IQ1S_GRID_2BIT[2048]"),
+        IQ1S_GRID_2BIT.as_slice(),
+        "test IQ1S_GRID_2BIT drifted from crates/metal/kernels/nn_ggml_moe.metal"
+    );
+    assert_eq!(
+        extract_u16_table("static constant ushort GGML_IQ2XXS_GRID_2BIT[256]"),
+        IQ2XXS_GRID_2BIT.as_slice(),
+        "test IQ2XXS_GRID_2BIT drifted from crates/metal/kernels/nn_ggml_moe.metal"
+    );
+    assert_eq!(
+        extract_u16_table("static constant ushort GGML_IQ2XS_GRID_2BIT[512]"),
+        IQ2XS_GRID_2BIT.as_slice(),
+        "test IQ2XS_GRID_2BIT drifted from crates/metal/kernels/nn_ggml_moe.metal"
+    );
+    assert_eq!(
+        extract_u16_table("static constant ushort GGML_IQ2S_GRID_2BIT[1024]"),
+        IQ2S_GRID_2BIT.as_slice(),
+        "test IQ2S_GRID_2BIT drifted from crates/metal/kernels/nn_ggml_moe.metal"
+    );
 }
