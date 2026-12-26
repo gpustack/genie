@@ -41,11 +41,18 @@ npm install -g @gpustack/genie
 Boot empty with `0 B` GPU memory and attach models for on-demand wake (or run `genie serve --model-hf <repo>` directly):
 
 ```sh
-genie start --port 8000                                                  # background LaunchAgent (or `genie serve` in foreground)
-genie plan --model-hf gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic            # preview optimal context & UMA fit before downloading
+# Start empty in the background (or run `genie serve` in the foreground)
+genie start --port 8000
+
+# Preview optimal context & UMA fit before downloading
+genie plan --model-hf gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic
+
+# Attach models for on-demand wake
 genie attach --served-model-name qwen4 --model-hf gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic
 genie attach --served-model-name inkling2 --model-hf gpustack/Inkling-2-Mini-MLX-4bit-dynamic
-genie ps -w                                                              # live CPU / GPU / UMA / SSD dashboard
+
+# Watch live CPU / GPU / UMA / SSD status
+genie ps -w
 ```
 
 One-shot generation and pure-Rust speech transcription (`WAV`, `FLAC`, `MP3`, `M4A`, `OGG` — no `ffmpeg`):
