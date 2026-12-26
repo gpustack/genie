@@ -1,6 +1,6 @@
 # Spec: DeepSeek-V4.1-Flash GGUF Vision (`v2a` / `mmproj`)
 
-Status: Built
+Status: Shipped
 Type: Feature
 
 ## Summary
