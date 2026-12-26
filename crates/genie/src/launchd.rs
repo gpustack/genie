@@ -39,6 +39,7 @@ const PATH_CLI_FLAGS: &[&str] = &[
     "--model",
     "--gguf-shard",
     "--ple",
+    "--mmproj",
     "--speculative",
     "--draft-model",
     "--prefix-cache-cold-dir",
@@ -51,6 +52,7 @@ const PATH_CLI_FLAGS: &[&str] = &[
 const PATH_ENV_VARS: &[&str] = &[
     "GENIE_MODEL",
     "GENIE_PLE",
+    "GENIE_MMPROJ",
     "GENIE_SPECULATIVE",
     "GENIE_PREFIX_CACHE_COLD_DIR",
     "GENIE_CACHE_DIR",
@@ -261,8 +263,9 @@ pub fn absolutize_path(raw: &str, cwd: &Path) -> String {
 }
 
 /// Normalize `genie serve` CLI arguments for a LaunchAgent by absolutizing
-/// path-valued flags (`--model`, `--speculative`, `--draft-model`,
-/// `--prefix-cache-cold-dir`, `--control-socket`, `--registry`).
+/// path-valued flags (`--model`, `--gguf-shard`, `--ple`, `--mmproj`,
+/// `--speculative`, `--draft-model`, `--prefix-cache-cold-dir`,
+/// `--control-socket`, `--registry`).
 pub fn normalize_serve_args(args: &[String], cwd: &Path) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
     let mut i = 0usize;
@@ -1125,6 +1128,9 @@ mod tests {
         let raw = vec![
             "--model".to_string(),
             "models/hy4".to_string(),
+            "--mmproj".to_string(),
+            "models/mmproj-BF16.gguf".to_string(),
+            "--no-vision".to_string(),
             "--speculative".to_string(),
             "drafts/dfly".to_string(),
             "--prefix-cache-cold-dir".to_string(),
@@ -1136,10 +1142,12 @@ mod tests {
         ];
         let normalized = normalize_serve_args(&raw, cwd);
         assert_eq!(normalized[1], "/tmp/workspace/models/hy4");
-        assert_eq!(normalized[3], "/tmp/workspace/drafts/dfly");
-        assert_eq!(normalized[5], "/tmp/workspace/cache/cold");
-        assert_eq!(normalized[7], "127.0.0.1");
-        assert_eq!(normalized[9], "8080");
+        assert_eq!(normalized[3], "/tmp/workspace/models/mmproj-BF16.gguf");
+        assert_eq!(normalized[4], "--no-vision");
+        assert_eq!(normalized[6], "/tmp/workspace/drafts/dfly");
+        assert_eq!(normalized[8], "/tmp/workspace/cache/cold");
+        assert_eq!(normalized[10], "127.0.0.1");
+        assert_eq!(normalized[12], "8080");
     }
 
     #[test]
@@ -1149,6 +1157,11 @@ mod tests {
         let env = collect_launchd_env(
             vec![
                 ("GENIE_MODEL".to_string(), "rel/model".to_string()),
+                (
+                    "GENIE_MMPROJ".to_string(),
+                    "rel/mmproj-Q8_0.gguf".to_string(),
+                ),
+                ("GENIE_NO_VISION".to_string(), "1".to_string()),
                 ("GENIE_EXPERT_CACHE_BYTES".to_string(), "32G".to_string()),
                 ("HF_TOKEN".to_string(), "hf_secret".to_string()),
                 (
@@ -1164,6 +1177,11 @@ mod tests {
             env.get("GENIE_MODEL").map(String::as_str),
             Some("/tmp/work/rel/model")
         );
+        assert_eq!(
+            env.get("GENIE_MMPROJ").map(String::as_str),
+            Some("/tmp/work/rel/mmproj-Q8_0.gguf")
+        );
+        assert_eq!(env.get("GENIE_NO_VISION").map(String::as_str), Some("1"));
         assert_eq!(
             env.get("GENIE_EXPERT_CACHE_BYTES").map(String::as_str),
             Some("32G")

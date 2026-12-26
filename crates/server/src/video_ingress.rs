@@ -32,9 +32,15 @@ pub const DEFAULT_MAX_VIDEOS: usize = 8;
 pub const REQUEST_VIDEO_RESOLUTION_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(120);
 
+/// Route-scoped maximum HTTP request body size for image-bearing generation
+/// requests (`32 MiB`, symmetric with `SYSTEMONE_MAX_BODY_BYTES`), leaving
+/// headroom for multi-MiB base64 PNG/JPEG/WebP payloads while pure-text
+/// requests remain capped at `max_body_bytes` (`1 MiB` default).
+pub const DEFAULT_IMAGE_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+
 /// Route-scoped maximum HTTP request body size for video-bearing generation
 /// requests (`96 MiB`), leaving ~10.67 MiB JSON headroom above a `64 MiB`
-/// base64-encoded MP4/QuickTime clip (~85.33 MiB) while non-video requests
+/// base64-encoded MP4/QuickTime clip (~85.33 MiB) while non-media requests
 /// remain capped at `max_body_bytes` (`1 MiB` default).
 pub const DEFAULT_VIDEO_MAX_BODY_BYTES: usize = 96 * 1024 * 1024;
 
@@ -311,64 +317,181 @@ pub(crate) fn decoded_video_to_visual_part(
     })
 }
 
-/// Check whether an HTTP request body contains a video-bearing JSON marker
-/// (`"video_url"`, `"input_video"`, `"video"`, `video/mp4`, or `video/quicktime`,
-/// matched ASCII case-insensitively).
-fn prefix_indicates_video_payload(buf: &[u8]) -> bool {
-    const MARKERS: &[&[u8]] = &[
-        b"\"video_url\"",
-        b"\"input_video\"",
-        b"\"video\"",
-        b"video/mp4",
-        b"video/quicktime",
-    ];
+/// Media markers found during a single fast pass over a `> max_body_bytes`
+/// generation request body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MediaPayloadMarkers {
+    has_video: bool,
+    has_image: bool,
+}
+
+/// Scan a generation HTTP request body once for video or image JSON/MIME
+/// markers (ASCII case-insensitive), anchoring on JSON quote (`"`), data-URI
+/// colon (`:`), or MIME slash (`/`).
+///
+/// Base64 payloads contain none of `"` or `:` and only rare `e/` / `o/` pairs,
+/// keeping multi-MiB inline image/video scans effectively O(N) single-byte
+/// inspection with near-zero marker comparisons.
+///
+/// Deliberately includes the Anthropic block marker `"image"` so unsupported
+/// image MIME types still reach Phase 3/parser validation (HTTP 415 instead of
+/// 413); Phase 3 (`enforce_parsed_generation_body_limit`) strictly enforces
+/// `max_body_bytes` for any parsed request lacking actual image/video parts,
+/// while `large_body_slots` bounds concurrent in-memory buffering.
+fn scan_media_payload_markers(buf: &[u8]) -> MediaPayloadMarkers {
+    const QUOTED_VIDEO_MARKERS: &[&[u8]] = &[b"\"video_url\"", b"\"input_video\"", b"\"video\""];
+    const QUOTED_IMAGE_MARKERS: &[&[u8]] = &[b"\"image_url\"", b"\"input_image\"", b"\"image\""];
+    const VIDEO_MIME_SUFFIXES: &[&[u8]] = &[b"/mp4", b"/quicktime"];
+    const IMAGE_MIME_SUFFIXES: &[&[u8]] = &[b"/png", b"/jpeg", b"/webp", b"/gif"];
+
+    let mut found = MediaPayloadMarkers {
+        has_video: false,
+        has_image: false,
+    };
+
     for (idx, &byte) in buf.iter().enumerate() {
-        if !matches!(byte, b'"' | b'v' | b'V') {
-            continue;
-        }
-        let tail = &buf[idx..];
-        if MARKERS.iter().any(|marker| {
-            tail.len() >= marker.len() && tail[..marker.len()].eq_ignore_ascii_case(marker)
-        }) {
-            return true;
+        match byte {
+            b'"' => {
+                let tail = &buf[idx..];
+                if !found.has_video
+                    && tail.len() >= 7
+                    && matches!(tail[1], b'v' | b'V' | b'i' | b'I')
+                    && QUOTED_VIDEO_MARKERS
+                        .iter()
+                        .any(|m| tail.len() >= m.len() && tail[..m.len()].eq_ignore_ascii_case(m))
+                {
+                    found.has_video = true;
+                    // Video cap is the widest tier, so scanning can stop immediately.
+                    return found;
+                }
+                if !found.has_image
+                    && tail.len() >= 7
+                    && matches!(tail[1], b'i' | b'I')
+                    && QUOTED_IMAGE_MARKERS
+                        .iter()
+                        .any(|m| tail.len() >= m.len() && tail[..m.len()].eq_ignore_ascii_case(m))
+                {
+                    found.has_image = true;
+                }
+            }
+            b':' => {
+                if !found.has_image
+                    && idx >= 4
+                    && buf[idx - 4..idx].eq_ignore_ascii_case(b"data")
+                    && buf.len() >= idx + 7
+                    && buf[idx + 1..idx + 7].eq_ignore_ascii_case(b"image/")
+                {
+                    found.has_image = true;
+                }
+            }
+            b'/' => {
+                let tail = &buf[idx..];
+                if !found.has_video
+                    && idx >= 5
+                    && matches!(buf[idx - 1], b'o' | b'O')
+                    && buf[idx - 5..idx].eq_ignore_ascii_case(b"video")
+                    && VIDEO_MIME_SUFFIXES
+                        .iter()
+                        .any(|s| tail.len() >= s.len() && tail[..s.len()].eq_ignore_ascii_case(s))
+                {
+                    found.has_video = true;
+                    return found;
+                }
+                if !found.has_image
+                    && idx >= 5
+                    && matches!(buf[idx - 1], b'e' | b'E')
+                    && buf[idx - 5..idx].eq_ignore_ascii_case(b"image")
+                    && IMAGE_MIME_SUFFIXES
+                        .iter()
+                        .any(|s| tail.len() >= s.len() && tail[..s.len()].eq_ignore_ascii_case(s))
+                {
+                    found.has_image = true;
+                }
+            }
+            _ => {}
         }
     }
-    false
+
+    found
+}
+
+/// Fail-closed Phase 3 post-parse structural body-size verification shared by
+/// generation endpoints (`/v1/chat/completions`, `/v1/responses`,
+/// `/v1/messages`, `/v1/messages/count_tokens`).
+///
+/// - Requests `<= max_body_bytes` (`1 MiB` default) always pass.
+/// - Requests carrying parsed videos pass up to `max(max_body_bytes, max_video_body_bytes)`.
+/// - Requests carrying parsed images pass up to `max(max_body_bytes, max_image_body_bytes)`.
+/// - Pure-text requests `> max_body_bytes` (including smuggled prose containing
+///   `"image_url"` or `"video_url"`) fail with HTTP `413` naming `max_body_bytes`.
+pub(crate) fn enforce_parsed_generation_body_limit(
+    body_len: usize,
+    max_body_bytes: usize,
+    max_image_body_bytes: usize,
+    max_video_body_bytes: usize,
+    has_videos: bool,
+    has_images: bool,
+) -> Result<(), ApiError> {
+    if body_len <= max_body_bytes {
+        return Ok(());
+    }
+    if has_videos {
+        let cap = max_body_bytes.max(max_video_body_bytes);
+        return if body_len <= cap {
+            Ok(())
+        } else {
+            Err(ApiError::body_too_large(cap))
+        };
+    }
+    if has_images {
+        let cap = max_body_bytes.max(max_image_body_bytes);
+        return if body_len <= cap {
+            Ok(())
+        } else {
+            Err(ApiError::body_too_large(cap))
+        };
+    }
+    Err(ApiError::body_too_large(max_body_bytes))
 }
 
 /// Short bounded wait when all concurrent large-body slots are occupied,
 /// avoiding spurious 503s under brief bursts while preserving the memory cap.
 const LARGE_BODY_SLOT_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Stream a generation endpoint request body with a route-scoped two-tier cap:
+/// Stream a generation endpoint request body with a route-scoped tiered cap:
 ///
-/// 1. Fast `Content-Length` check against `max_video_body_bytes` (`96 MiB`).
-/// 2. Stream up to `max_video_body_bytes` (`96 MiB`) on generation routes so
+/// 1. Fast `Content-Length` check against the maximum admitted generation cap
+///    (`max(max_body_bytes, max_image_body_bytes, max_video_body_bytes)`).
+/// 2. Stream up to that cap behind `large_body_slots` concurrency bounding so
 ///    multi-turn or multi-image requests with `> max_body_bytes` (`1 MiB`) of
-///    leading content before a trailing `video_url` / `input_video` / Anthropic
-///    `video` block are admitted cleanly.
-/// 3. If the completed body exceeds `max_body_bytes` (`1 MiB`), reject
-///    immediately with `413` naming `max_body_bytes` whenever no video-bearing
-///    marker appears anywhere in the payload.
-/// 4. Callers perform fail-closed Phase 3 post-parse structural verification
-///    (`body.len() > max_body_bytes && pending_videos.is_empty()` -> `413`),
-///    while non-generation routes remain capped strictly at `max_body_bytes`.
+///    inline base64 images (`<= 32 MiB`) or trailing videos (`<= 96 MiB`) are
+///    admitted cleanly without memory-amplification DoS.
+/// 3. If the completed body exceeds `max_body_bytes` (`1 MiB`), enforce:
+///    - `max_video_body_bytes` when a video marker is present,
+///    - `max_image_body_bytes` when an image marker is present,
+///    - `max_body_bytes` (HTTP `413`) otherwise.
+/// 4. Callers perform fail-closed Phase 3 post-parse structural verification via
+///    [`enforce_parsed_generation_body_limit`], while non-generation routes
+///    remain capped strictly at `max_body_bytes`.
 pub(crate) async fn read_bounded_generation_body(
     headers: &HeaderMap,
     body: Body,
     max_body_bytes: usize,
+    max_image_body_bytes: usize,
     max_video_body_bytes: usize,
     large_body_slots: &tokio::sync::Semaphore,
 ) -> Result<Bytes, ApiError> {
+    let effective_image_cap = max_body_bytes.max(max_image_body_bytes);
     let effective_video_cap = max_body_bytes.max(max_video_body_bytes);
+    let effective_stream_cap = effective_image_cap.max(effective_video_cap);
 
     if let Some(content_length) = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|text| text.trim().parse::<u64>().ok())
     {
-        if content_length > effective_video_cap as u64 {
-            return Err(ApiError::body_too_large(effective_video_cap));
+        if content_length > effective_stream_cap as u64 {
+            return Err(ApiError::body_too_large(effective_stream_cap));
         }
     }
 
@@ -384,8 +507,8 @@ pub(crate) async fn read_bounded_generation_body(
             continue;
         }
         let next_len = buf.len().saturating_add(chunk.len());
-        if next_len > effective_video_cap {
-            return Err(ApiError::body_too_large(effective_video_cap));
+        if next_len > effective_stream_cap {
+            return Err(ApiError::body_too_large(effective_stream_cap));
         }
         if next_len > max_body_bytes && large_body_permit.is_none() {
             // Bound concurrent > max_body_bytes in-memory buffering so crafted
@@ -395,12 +518,14 @@ pub(crate) async fn read_bounded_generation_body(
                     .await
                     .map_err(|_| {
                         ApiError::overloaded_with_detail(
-                            "too many concurrent large video request bodies in flight".to_string(),
+                            "too many concurrent large multimodal request bodies in flight"
+                                .to_string(),
                         )
                     })?
                     .map_err(|_| {
                         ApiError::overloaded_with_detail(
-                            "too many concurrent large video request bodies in flight".to_string(),
+                            "too many concurrent large multimodal request bodies in flight"
+                                .to_string(),
                         )
                     })?;
             large_body_permit = Some(permit);
@@ -408,8 +533,19 @@ pub(crate) async fn read_bounded_generation_body(
         buf.extend_from_slice(&chunk);
     }
 
-    if buf.len() > max_body_bytes && !prefix_indicates_video_payload(&buf) {
-        return Err(ApiError::body_too_large(max_body_bytes));
+    if buf.len() > max_body_bytes {
+        let markers = scan_media_payload_markers(&buf);
+        if markers.has_video {
+            if buf.len() > effective_video_cap {
+                return Err(ApiError::body_too_large(effective_video_cap));
+            }
+        } else if markers.has_image {
+            if buf.len() > effective_image_cap {
+                return Err(ApiError::body_too_large(effective_image_cap));
+            }
+        } else {
+            return Err(ApiError::body_too_large(max_body_bytes));
+        }
     }
 
     drop(large_body_permit);
@@ -744,11 +880,13 @@ mod tests {
         }))
         .unwrap();
         assert!(trailing_video_url.len() > max_body);
+        let max_image = DEFAULT_IMAGE_MAX_BODY_BYTES;
         let slots = tokio::sync::Semaphore::new(MAX_CONCURRENT_LARGE_VIDEO_BODIES);
         let ok_url = read_bounded_generation_body(
             &HeaderMap::new(),
             Body::from(trailing_video_url.clone()),
             max_body,
+            max_image,
             max_video,
             &slots,
         )
@@ -774,6 +912,7 @@ mod tests {
             &HeaderMap::new(),
             Body::from(trailing_anthropic_video.clone()),
             max_body,
+            max_image,
             max_video,
             &slots,
         )
@@ -781,7 +920,7 @@ mod tests {
         .expect("trailing Anthropic video block past 1 MiB must pass");
         assert_eq!(ok_anthropic.len(), trailing_anthropic_video.len());
 
-        // 3. > 1 MiB non-video payload is rejected with 413 naming max_body_bytes.
+        // 3. > 1 MiB non-media payload is rejected with 413 naming max_body_bytes.
         let non_video = serde_json::to_vec(&json!({
             "model": "m",
             "messages": [{"role": "user", "content": leading_text}]
@@ -792,6 +931,7 @@ mod tests {
             &HeaderMap::new(),
             Body::from(non_video),
             max_body,
+            max_image,
             max_video,
             &slots,
         )
@@ -808,6 +948,7 @@ mod tests {
             &HeaderMap::new(),
             Body::from(trailing_video_url),
             max_body,
+            max_image,
             max_video,
             &zero_slots,
         )
@@ -815,5 +956,43 @@ mod tests {
         .unwrap_err();
         assert_eq!(overloaded.status, 503);
         assert_eq!(overloaded.code, "overloaded");
+
+        // 5. > 1 MiB image payload passes up to max_image_body_bytes and rejects above it.
+        let big_image_payload = serde_json::to_vec(&json!({
+            "model": "m",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}", "A".repeat(1_200_000))}}
+                ]
+            }]
+        }))
+        .unwrap();
+        assert!(big_image_payload.len() > max_body);
+        let ok_img = read_bounded_generation_body(
+            &HeaderMap::new(),
+            Body::from(big_image_payload.clone()),
+            max_body,
+            max_image,
+            max_video,
+            &slots,
+        )
+        .await
+        .expect(">1 MiB image_url body within max_image_body_bytes must pass");
+        assert_eq!(ok_img.len(), big_image_payload.len());
+
+        let tight_image_cap = 1_100_000;
+        let err_img = read_bounded_generation_body(
+            &HeaderMap::new(),
+            Body::from(big_image_payload),
+            max_body,
+            tight_image_cap,
+            max_video,
+            &slots,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_img.status, 413);
+        assert!(err_img.message.contains(&tight_image_cap.to_string()));
     }
 }

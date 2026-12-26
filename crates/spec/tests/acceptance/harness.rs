@@ -209,6 +209,8 @@ impl Resident {
             gpu_keepalive: false,
             max_images: engine::DEFAULT_MAX_IMAGES,
             extra_gguf_shards: Vec::new(),
+            mmproj_path: None,
+            disable_vision: false,
         };
         if let Some(enablement) = mode.enablement() {
             let mut speculative = SpeculativeConfig::new(paths.drafter.clone());

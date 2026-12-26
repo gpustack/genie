@@ -9,12 +9,13 @@ import unittest
 from unittest import mock
 
 from bench.agentx import build_agentx_command, resolve_agentx_tokenizer
-from bench.config import BenchConfig, BenchPaths, MODEL_CATALOG
+from bench.config import BenchConfig, BenchPaths, MODEL_CATALOG, suites_require_vision
 from bench.engines import BuiltEngine
 from bench.models import (
     ensure_genie,
     ensure_gguf,
     find_gguf_shard1,
+    find_mmproj_sibling,
     find_ple_sibling,
     prepare_models,
 )
@@ -57,6 +58,7 @@ class DeepSeekV4BenchTests(unittest.TestCase):
         self.assertEqual(iq1m.gguf_repo, "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF")
         self.assertEqual(iq1m.gguf_include, "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-*.gguf")
         self.assertEqual(iq1m.ple_file, "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf")
+        self.assertEqual(iq1m.mmproj_file, "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf")
         self.assertEqual(iq1m.mlx_repo, "")
         self.assertEqual(iq1m.base_repo, "deepseek-ai/DeepSeek-V4.1-Flash-1214")
         self.assertTrue(iq1m.is_sparse_moe)
@@ -71,7 +73,11 @@ class DeepSeekV4BenchTests(unittest.TestCase):
         self.assertEqual(iq2xxs.gguf_repo, "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF")
         self.assertEqual(iq2xxs.gguf_include, "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-*.gguf")
         self.assertEqual(iq2xxs.ple_file, "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf")
+        self.assertEqual(iq2xxs.mmproj_file, "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf")
         self.assertEqual(iq2xxs.mlx_repo, "")
+        self.assertTrue(suites_require_vision(("mmmu-pro",)))
+        self.assertTrue(suites_require_vision(("vision",)))
+        self.assertFalse(suites_require_vision(("prefill", "decode", "agentx")))
         self.assertIsNone(iq2xxs.unsupported_engine_reason("genie"))
         self.assertIsNone(iq2xxs.unsupported_engine_reason("llama.cpp"))
 
@@ -483,6 +489,380 @@ class DeepSeekV4BenchTests(unittest.TestCase):
                 "--eval-reasoning-effort",
                 "50.5",
             ])
+
+    def test_find_gguf_shard1_ignores_mmproj_and_ranks_bf16_over_q8_0(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shard1, _ = _create_split_gguf_repo(
+                root,
+                "",
+                "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M",
+                num_shards=5,
+            )
+            mmproj_q8 = root / "mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"
+            mmproj_q8.write_bytes(b"MMPROJ-Q8")
+            mmproj_bf16 = root / "mmproj-DeepSeek-V4.1-Flash-1214-bf16.gguf"
+            mmproj_bf16.write_bytes(b"MMPROJ-BF16")
+            # Even a deceptive split-numbered mmproj file must be ignored by shard1 discovery.
+            deceptive_mmproj = root / "mmproj-DeepSeek-V4.1-Flash-1214-00001-of-00001.gguf"
+            deceptive_mmproj.write_bytes(b"MMPROJ-DECEPTIVE")
+
+            self.assertEqual(
+                find_gguf_shard1(root, "*.gguf", ple_file="DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf"),
+                shard1,
+            )
+            # BF16 ranks ahead of Q8_0 even when lowercase 'bf16' sorts after uppercase 'Q8_0',
+            # both with ModelSpec and without ModelSpec.
+            iq1m = MODEL_CATALOG["deepseek-v4.1-flash-iq1m"]
+            self.assertEqual(find_mmproj_sibling(shard1, iq1m), mmproj_bf16)
+            self.assertEqual(find_mmproj_sibling(shard1, None), mmproj_bf16)
+
+            # Removing BF16 falls back cleanly to Q8_0.
+            mmproj_bf16.unlink()
+            self.assertEqual(find_mmproj_sibling(shard1, iq1m), mmproj_q8)
+
+            # Single-file backbone alongside mmproj picks backbone, never mmproj.
+            single_dir = root / "single"
+            single_dir.mkdir()
+            backbone = single_dir / "model.gguf"
+            backbone.write_bytes(b"BACKBONE")
+            (single_dir / "mmproj-BF16.gguf").write_bytes(b"MMPROJ")
+            self.assertEqual(find_gguf_shard1(single_dir, "*.gguf"), backbone)
+
+            # Directory containing only mmproj files returns None for find_gguf_shard1.
+            mmproj_only = root / "mmproj-only"
+            mmproj_only.mkdir()
+            (mmproj_only / "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf").write_bytes(b"MMPROJ")
+            (mmproj_only / "mmproj-DeepSeek-V4.1-Flash-1214-00001-of-00001.gguf").write_bytes(b"MMPROJ")
+            self.assertIsNone(find_gguf_shard1(mmproj_only, "*.gguf"))
+
+    def test_ensure_gguf_and_ensure_genie_mmproj_hf_cache_and_download(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            iq1m = MODEL_CATALOG["deepseek-v4.1-flash-iq1m"]
+            iq2xxs = MODEL_CATALOG["deepseek-v4.1-flash-iq2xxs"]
+
+            # 1. Dry-run download for vision and mmmu-pro includes mmproj_file alongside shards + PLE.
+            for suite in ("vision", "mmmu-pro"):
+                dry_cmds: list[list[str]] = []
+                paths = BenchPaths(home=root / f"bench-{suite}", repo_root=root)
+                hf_hub = root / f"hf-empty-{suite}"
+                with (
+                    mock.patch.dict(os.environ, {"HF_HUB_CACHE": str(hf_hub)}, clear=False),
+                    mock.patch("bench.models._run", side_effect=lambda cmd, env=None, dry_run=False: dry_cmds.append(cmd)),
+                ):
+                    cfg_dry = BenchConfig(
+                        paths=paths,
+                        model=iq1m,
+                        engines=("genie", "llama.cpp"),
+                        suites=(suite,),
+                        dry_run=True,
+                    )
+                    resolved_dry = prepare_models(cfg_dry)
+                self.assertEqual(len(dry_cmds), 1)
+                self.assertIn(iq1m.gguf_include, dry_cmds[0])
+                self.assertIn(iq1m.ple_file, dry_cmds[0])
+                self.assertIn(iq1m.mmproj_file, dry_cmds[0])
+                self.assertEqual(resolved_dry["genie"], resolved_dry["llama.cpp"])
+
+            # 2. Cached HF Hub snapshot with Q8_0 mmproj (no BF16) links Q8_0 into BENCH_HOME without downloading BF16.
+            hf_q8 = root / "hf-q8"
+            repo_slug = f"models--{iq1m.gguf_repo.replace('/', '--')}"
+            snap_q8 = hf_q8 / repo_slug / "snapshots" / "rev_q8"
+            refs_q8 = hf_q8 / repo_slug / "refs"
+            refs_q8.mkdir(parents=True)
+            (refs_q8 / "main").write_text("rev_q8\n", encoding="utf-8")
+            snap_shard1, _ = _create_split_gguf_repo(
+                snap_q8,
+                "",
+                "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M",
+                num_shards=5,
+            )
+            snap_mmproj_q8 = snap_q8 / "mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"
+            snap_mmproj_q8.write_bytes(b"MMPROJ-Q8")
+
+            paths_q8 = BenchPaths(home=root / "bench-q8", repo_root=root)
+            with (
+                mock.patch.dict(os.environ, {"HF_HUB_CACHE": str(hf_q8)}, clear=False),
+                mock.patch("bench.models._run", side_effect=AssertionError("unexpected download")),
+            ):
+                cfg_q8 = BenchConfig(
+                    paths=paths_q8,
+                    model=iq1m,
+                    engines=("genie", "llama.cpp"),
+                    suites=("mmmu-pro",),
+                )
+                resolved_q8 = prepare_models(cfg_q8)
+
+            self.assertEqual(resolved_q8["genie"], snap_shard1)
+            link_q8 = paths_q8.model_format_dir("gguf", iq1m.key) / snap_mmproj_q8.name
+            self.assertTrue(link_q8.is_symlink())
+            self.assertEqual(link_q8.resolve(), snap_mmproj_q8)
+
+            # 3. Cached text-only dest (no mmproj) running mmmu-pro fetches missing mmproj without re-downloading shards.
+            paths_upgrade = BenchPaths(home=root / "bench-upgrade", repo_root=root)
+            dest_up = paths_upgrade.model_format_dir("gguf", iq2xxs.key)
+            _create_split_gguf_repo(
+                dest_up,
+                "",
+                "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS",
+                num_shards=5,
+            )
+            dl_cmds: list[list[str]] = []
+
+            def _fake_mmproj_download(cmd: list[str], env=None, dry_run: bool = False) -> None:
+                dl_cmds.append(cmd)
+                local_dir = Path(cmd[cmd.index("--local-dir") + 1])
+                (local_dir / iq2xxs.mmproj_file).write_bytes(b"MMPROJ-BF16")
+
+            with (
+                mock.patch.dict(os.environ, {"HF_HUB_CACHE": str(root / "hf-none")}, clear=False),
+                mock.patch("bench.models._hf_cli", return_value=["hf", "download"]),
+                mock.patch("bench.models._run", side_effect=_fake_mmproj_download),
+            ):
+                cfg_up = BenchConfig(
+                    paths=paths_upgrade,
+                    model=iq2xxs,
+                    engines=("genie",),
+                    suites=("mmmu-pro",),
+                )
+                shard1_up = ensure_genie(cfg_up, iq2xxs)
+            self.assertEqual(len(dl_cmds), 1)
+            self.assertIn(iq2xxs.mmproj_file, dl_cmds[0])
+            self.assertNotIn(iq2xxs.gguf_include, dl_cmds[0])
+            self.assertEqual(find_mmproj_sibling(shard1_up, iq2xxs), dest_up / iq2xxs.mmproj_file)
+
+            # 4. Simulated full download for vision raises RuntimeError if mmproj is missing after download.
+            paths_missing = BenchPaths(home=root / "bench-missing-mmproj", repo_root=root)
+
+            def _fake_missing_mmproj_dl(cmd: list[str], env=None, dry_run: bool = False) -> None:
+                local_dir = Path(cmd[cmd.index("--local-dir") + 1])
+                _create_split_gguf_repo(
+                    local_dir,
+                    "",
+                    "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS",
+                    num_shards=5,
+                )
+
+            with (
+                mock.patch.dict(os.environ, {"HF_HUB_CACHE": str(root / "hf-none")}, clear=False),
+                mock.patch("bench.models._hf_cli", return_value=["hf", "download"]),
+                mock.patch("bench.models._run", side_effect=_fake_missing_mmproj_dl),
+            ):
+                cfg_fail = BenchConfig(
+                    paths=paths_missing,
+                    model=iq2xxs,
+                    engines=("genie",),
+                    suites=("vision",),
+                )
+                with self.assertRaises(RuntimeError):
+                    ensure_gguf(cfg_fail, iq2xxs)
+
+    def test_genie_and_llama_server_commands_with_mmproj_present_and_absent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            paths = BenchPaths(home=root / "bench", repo_root=root)
+
+            def eng(name: str, exe: str) -> BuiltEngine:
+                return BuiltEngine(name, Path(exe), root, "deadbeef", "1.0")
+
+            for model_key, quant_subdir, prefix in (
+                ("deepseek-v4.1-flash-iq1m", "IQ1_M", "DeepSeek-V4.1-Flash-1214-IQ1_M"),
+                ("deepseek-v4.1-flash-iq2xxs", "IQ2_XXS", "DeepSeek-V4.1-Flash-1214-IQ2_XXS"),
+            ):
+                with self.subTest(model_key=model_key):
+                    spec = MODEL_CATALOG[model_key]
+                    repo_dir = root / model_key
+                    shard1, ple_path = _create_split_gguf_repo(
+                        repo_dir,
+                        quant_subdir,
+                        prefix,
+                        num_shards=5,
+                    )
+                    cfg = BenchConfig(
+                        paths=paths,
+                        model=spec,
+                        engines=("genie", "llama.cpp"),
+                        suites=("vision", "mmmu-pro"),
+                        speculative_mode="off",
+                    )
+
+                    # Without mmproj on disk, both genie and llama.cpp omit --mmproj.
+                    cmd_g_no, _, _ = server_command(
+                        eng("genie", "/bin/genie"), shard1, 8010, cfg, model=spec
+                    )
+                    cmd_l_no, _, _ = server_command(
+                        eng("llama.cpp", "/bin/llama-server"), shard1, 8011, cfg, model=spec
+                    )
+                    self.assertNotIn("--mmproj", cmd_g_no)
+                    self.assertNotIn("--mmproj", cmd_l_no)
+
+                    # Add Q8_0 first, then BF16 in repo_dir (parent of quant_subdir); BF16 wins.
+                    mmproj_q8 = repo_dir / "mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"
+                    mmproj_q8.write_bytes(b"MMPROJ-Q8")
+                    cmd_g_q8, _, _ = server_command(
+                        eng("genie", "/bin/genie"), shard1, 8010, cfg, model=spec
+                    )
+                    self.assertEqual(cmd_g_q8[cmd_g_q8.index("--mmproj") + 1], str(mmproj_q8))
+
+                    mmproj_bf16 = repo_dir / spec.mmproj_file
+                    mmproj_bf16.write_bytes(b"MMPROJ-BF16")
+                    cmd_g_bf16, _, _ = server_command(
+                        eng("genie", "/bin/genie"), shard1, 8010, cfg, model=spec
+                    )
+                    cmd_l_bf16, _, _ = server_command(
+                        eng("llama.cpp", "/bin/llama-server"), shard1, 8011, cfg, model=spec
+                    )
+                    self.assertIn("--mmproj", cmd_g_bf16)
+                    self.assertEqual(cmd_g_bf16[cmd_g_bf16.index("--mmproj") + 1], str(mmproj_bf16))
+                    self.assertIn("--ple", cmd_g_bf16)
+                    self.assertEqual(cmd_g_bf16[cmd_g_bf16.index("--ple") + 1], str(ple_path))
+
+                    self.assertIn("--mmproj", cmd_l_bf16)
+                    self.assertEqual(cmd_l_bf16[cmd_l_bf16.index("--mmproj") + 1], str(mmproj_bf16))
+                    self.assertIn("--ple", cmd_l_bf16)
+                    self.assertEqual(cmd_l_bf16[cmd_l_bf16.index("--ple") + 1], str(ple_path))
+
+                    # Alignment summary omits raw --mmproj path.
+                    align_g = describe_arm_alignment("genie", spec.key, cmd_g_bf16, cfg, True)
+                    self.assertNotIn(str(mmproj_bf16), align_g["flags"])
+
+                    # Directory input also resolves shard1 + --ple + --mmproj.
+                    cmd_g_dir, _, _ = server_command(
+                        eng("genie", "/bin/genie"), shard1.parent, 8010, cfg, model=spec
+                    )
+                    self.assertEqual(cmd_g_dir[cmd_g_dir.index("--model") + 1], str(shard1))
+                    self.assertEqual(cmd_g_dir[cmd_g_dir.index("--mmproj") + 1], str(mmproj_bf16))
+
+    def test_vision_and_mmmu_pro_cli_dry_run_and_arm_planning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            hf_hub = root / "hf-empty"
+
+            def eng(name: str, exe: str) -> BuiltEngine:
+                return BuiltEngine(name, Path(exe), root, "deadbeef", "1.0")
+
+            for model_key in ("deepseek-v4.1-flash-iq1m", "deepseek-v4.1-flash-iq2xxs"):
+                for suite_arg, expected_suites in (
+                    ("mmmu-pro", ("mmmu-pro",)),
+                    ("vision", ("vision",)),
+                ):
+                    with self.subTest(model_key=model_key, suite=suite_arg):
+                        bench_home = root / f"home-{model_key}-{suite_arg}"
+                        cfg = parse_config([
+                            "--home",
+                            str(bench_home),
+                            "--model",
+                            model_key,
+                            "--engines",
+                            "genie,llama.cpp",
+                            "--suites",
+                            suite_arg,
+                            "--speculative-mode",
+                            "off",
+                            "--dry-run",
+                        ])
+                        self.assertEqual(cfg.model.key, model_key)
+                        self.assertEqual(cfg.engines, ("genie", "llama.cpp"))
+                        self.assertEqual(cfg.suites, expected_suites)
+                        self.assertTrue(cfg.dry_run)
+
+                        with (
+                            mock.patch.dict(os.environ, {"HF_HUB_CACHE": str(hf_hub)}, clear=False),
+                            mock.patch("bench.models._run", return_value=None),
+                        ):
+                            model_paths = prepare_models(cfg, model=cfg.model)
+
+                        arms = plan_arms(
+                            cfg,
+                            cfg.model,
+                            model_paths,
+                            {"genie": None, "llama.cpp": None},
+                        )
+                        self.assertEqual(
+                            [(a.engine, a.skip_reason) for a in arms],
+                            [("genie", None), ("llama.cpp", None)],
+                        )
+
+                        for engine_name, exe_path in (
+                            ("genie", "/bin/genie"),
+                            ("llama.cpp", "/bin/llama-server"),
+                        ):
+                            row = benchmark_engine(
+                                eng(engine_name, exe_path),
+                                model_paths[engine_name],
+                                cfg,
+                                root / "logs",
+                                model=cfg.model,
+                                arm=arms[0] if engine_name == "genie" else arms[1],
+                            )
+                            self.assertEqual(row["status"], "dry-run")
+                            self.assertIn("--ple", row["server_cmd"])
+                            self.assertIn("--mmproj", row["server_cmd"])
+                            mm_arg = row["server_cmd"][row["server_cmd"].index("--mmproj") + 1]
+                            self.assertTrue(mm_arg.endswith(cfg.model.mmproj_file))
+
+            # Negative control: non-dry-run with missing mmproj skips both genie and llama.cpp for vision/mmmu-pro.
+            spec = MODEL_CATALOG["deepseek-v4.1-flash-iq1m"]
+            no_mmproj_dir = root / "no-mmproj-repo"
+            shard1_no_mm, _ = _create_split_gguf_repo(
+                no_mmproj_dir,
+                "IQ1_M",
+                "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M",
+                num_shards=5,
+            )
+            for suite in ("vision", "mmmu-pro"):
+                cfg_no_mm = BenchConfig(
+                    paths=BenchPaths(home=root / f"bench-no-mm-{suite}", repo_root=root),
+                    model=spec,
+                    engines=("genie", "llama.cpp"),
+                    suites=(suite,),
+                    speculative_mode="off",
+                    dry_run=False,
+                )
+                arms_no_mm = plan_arms(
+                    cfg_no_mm,
+                    spec,
+                    {"genie": shard1_no_mm, "llama.cpp": shard1_no_mm},
+                    {"genie": None, "llama.cpp": None},
+                )
+                for arm in arms_no_mm:
+                    self.assertIsNotNone(
+                        arm.skip_reason,
+                        f"expected {arm.engine} without mmproj to be skipped for {suite}",
+                    )
+
+    def test_find_mmproj_sibling_prefers_exact_match_across_dirs_and_mmmu_pro_splash_mlx(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            spec = MODEL_CATALOG["deepseek-v4.1-flash-iq1m"]
+            subdir = root / "IQ1_M"
+            subdir.mkdir()
+            shard1 = subdir / "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00001-of-00005.gguf"
+            shard1.write_bytes(b"GGUF-stub")
+            # Lower-precision sibling directly in subdir must NOT beat exact model.mmproj_file in parent dir.
+            q8_local = subdir / "mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"
+            q8_local.write_bytes(b"q8-local")
+            bf16_parent = root / spec.mmproj_file
+            bf16_parent.write_bytes(b"bf16-parent")
+
+            found = find_mmproj_sibling(shard1, spec)
+            self.assertEqual(found, bf16_parent)
+
+            # mmmu-pro-only suite must treat splash as vision-only (selecting MLX rather than GGUF).
+            qwen_spec = MODEL_CATALOG["qwen4-35b-a3b"]
+            paths = BenchPaths(home=root / "bench-splash-mmmu", repo_root=root)
+            cfg_mmmu = BenchConfig(
+                paths=paths,
+                model=qwen_spec,
+                engines=("splash",),
+                suites=("mmmu-pro",),
+                dry_run=True,
+            )
+            with mock.patch("bench.models.ensure_mlx", return_value=root / "mlx-dir") as mock_mlx:
+                resolved = prepare_models(cfg_mmmu, model=qwen_spec)
+            mock_mlx.assert_called_once()
+            self.assertEqual(resolved["splash"], root / "mlx-dir")
 
 
 if __name__ == "__main__":

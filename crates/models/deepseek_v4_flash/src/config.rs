@@ -5,12 +5,23 @@
 
 use std::fmt;
 
-use blocks::gguf::{GgufFile, GgufMetadataArray, GgufMetadataValue, GgufShardSet, PLE_TENSOR_NAME};
+use blocks::gguf::{
+    GgufFile, GgufMetadataArray, GgufMetadataValue, GgufShardSet, MmprojHeaderMetadata,
+    MmprojPrecision, PLE_TENSOR_NAME,
+};
 use blocks::moe_cache::LayerExpertSpec;
 use metal::nn::mla::{yarn_cancel_mscale_attn_factor, YarnRopeConfig};
 
+use crate::vision_preprocess::{DeepSeekV4VisionPreprocessConfig, DEFAULT_VISION_MAX_IMAGE_TOKENS};
+
 /// Canonical GGUF `general.architecture` identifier for DeepSeek-V4.1-Flash.
 pub const ARCHITECTURE: &str = "deepseek41";
+
+/// Canonical `clip.projector_type` for `DeepSeek-V4.1-Flash` `mmproj` GGUF files.
+pub const VISION_PROJECTOR_TYPE: &str = "deepseek41v";
+
+/// Fixed 2D Vision RoPE frequency base (`10000.0`) for `deepseek41v`.
+pub const DEFAULT_VISION_ROPE_THETA: f32 = 10_000.0;
 
 /// Default RMSNorm epsilon (`1e-20`) across all norms, unweighted mHC, and Engram.
 pub const DEFAULT_RMS_EPS: f32 = 1.0e-20;
@@ -193,6 +204,196 @@ impl DeepSeekV4EngramConfig {
             .map(|(&off, &sz)| off.saturating_add(sz))
             .max()
             .unwrap_or(0)
+    }
+}
+
+/// Validated `deepseek41v` visual encoder & aligner configuration parsed from
+/// an `mmproj` GGUF header ([`MmprojHeaderMetadata`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeepSeekV4VisionConfig {
+    /// ViT hidden width (`clip.vision.embedding_length`, canonical `1024`).
+    pub embedding_length: usize,
+    /// Number of ViT transformer blocks (`clip.vision.block_count`, canonical `32`).
+    pub block_count: usize,
+    /// Number of ViT attention heads (`clip.vision.attention.head_count`, canonical `16`).
+    pub num_heads: usize,
+    /// Per-head attention width (`embedding_length / num_heads`, canonical `64`).
+    pub head_dim: usize,
+    /// ViT SwiGLU FFN intermediate width (`clip.vision.feed_forward_length`, canonical `2816`).
+    pub feed_forward_length: usize,
+    /// Patch edge in pixels (`clip.vision.patch_size`, canonical `14`).
+    pub patch_size: usize,
+    /// Nominal image edge (`clip.vision.image_size`, canonical `672`).
+    pub image_size: usize,
+    /// Minimum pixel area threshold for upscaling small images (`clip.vision.image_min_pixels`).
+    pub image_min_pixels: usize,
+    /// Per-channel RGB normalization mean (`clip.vision.image_mean`).
+    pub image_mean: [f32; 3],
+    /// Per-channel RGB normalization std (`clip.vision.image_std`).
+    pub image_std: [f32; 3],
+    /// ViT RMSNorm epsilon (`clip.vision.attention.layer_norm_epsilon`, canonical `1e-6`).
+    pub layer_norm_epsilon: f32,
+    /// Spatial unfold factor per axis (`clip.vision.projector.scale_factor`, canonical `3`).
+    pub projector_scale_factor: usize,
+    /// Aligner output / LLM embedding width (`clip.vision.projection_dim`, canonical `5120`).
+    pub projection_dim: usize,
+    /// 2D Vision RoPE base frequency (`10000.0`).
+    pub rope_theta: f32,
+    /// Inferred 2D matrix weight precision (`Bf16` or `Q8_0`).
+    pub precision: MmprojPrecision,
+}
+
+impl DeepSeekV4VisionConfig {
+    /// Construct and validate a [`DeepSeekV4VisionConfig`] from parsed `mmproj`
+    /// GGUF header metadata and the backbone's expected hidden size.
+    pub fn from_mmproj_metadata(
+        metadata: &MmprojHeaderMetadata,
+        expected_projection_dim: usize,
+    ) -> Result<Self, DeepSeekV4ConfigError> {
+        if metadata.projector_type != VISION_PROJECTOR_TYPE {
+            return Err(DeepSeekV4ConfigError::InvalidKey {
+                key: "clip.projector_type",
+                reason: format!(
+                    "unsupported mmproj projector_type '{}', expected '{VISION_PROJECTOR_TYPE}'",
+                    metadata.projector_type
+                ),
+            });
+        }
+        if !metadata.has_vision_encoder {
+            return Err(DeepSeekV4ConfigError::InvalidKey {
+                key: "clip.has_vision_encoder",
+                reason: "mmproj does not enable a vision encoder".to_owned(),
+            });
+        }
+        if expected_projection_dim == 0 {
+            return Err(DeepSeekV4ConfigError::InvalidGeometry(
+                "expected_projection_dim must be non-zero".to_owned(),
+            ));
+        }
+        if metadata.projection_dim != expected_projection_dim {
+            return Err(DeepSeekV4ConfigError::InvalidGeometry(format!(
+                "mmproj projection_dim ({}) does not match backbone hidden_size ({expected_projection_dim})",
+                metadata.projection_dim
+            )));
+        }
+        if metadata.embedding_length == 0
+            || metadata.block_count == 0
+            || metadata.head_count == 0
+            || metadata.feed_forward_length == 0
+            || metadata.patch_size == 0
+            || metadata.projector_scale_factor == 0
+        {
+            return Err(DeepSeekV4ConfigError::InvalidGeometry(
+                "vision dimensions must all be non-zero".to_owned(),
+            ));
+        }
+        if !metadata
+            .embedding_length
+            .is_multiple_of(metadata.head_count)
+        {
+            return Err(DeepSeekV4ConfigError::InvalidGeometry(format!(
+                "vision embedding_length ({}) must be divisible by head_count ({})",
+                metadata.embedding_length, metadata.head_count
+            )));
+        }
+        let head_dim = metadata.embedding_length / metadata.head_count;
+        if head_dim == 0 || !head_dim.is_multiple_of(4) {
+            return Err(DeepSeekV4ConfigError::InvalidGeometry(format!(
+                "vision head_dim ({head_dim}) must be non-zero and divisible by 4 for 2D Vision RoPE"
+            )));
+        }
+        if !metadata.layer_norm_epsilon.is_finite() || metadata.layer_norm_epsilon <= 0.0 {
+            return Err(DeepSeekV4ConfigError::InvalidKey {
+                key: "clip.vision.attention.layer_norm_epsilon",
+                reason: format!(
+                    "must be finite and positive, got {}",
+                    metadata.layer_norm_epsilon
+                ),
+            });
+        }
+        for (channel, (&mean, &std)) in metadata
+            .image_mean
+            .iter()
+            .zip(metadata.image_std.iter())
+            .enumerate()
+        {
+            if !mean.is_finite() {
+                return Err(DeepSeekV4ConfigError::InvalidKey {
+                    key: "clip.vision.image_mean",
+                    reason: format!("channel {channel} mean must be finite"),
+                });
+            }
+            if !std.is_finite() || std <= 0.0 {
+                return Err(DeepSeekV4ConfigError::InvalidKey {
+                    key: "clip.vision.image_std",
+                    reason: format!("channel {channel} std must be finite and positive, got {std}"),
+                });
+            }
+        }
+
+        // Guard derived feature dimensions against checked overflow.
+        let _patch_in = metadata
+            .patch_size
+            .checked_mul(metadata.patch_size)
+            .and_then(|area| area.checked_mul(3))
+            .ok_or_else(|| {
+                DeepSeekV4ConfigError::InvalidGeometry("3 * patch_size^2 overflow".to_owned())
+            })?;
+        let _aligner_in = metadata
+            .projector_scale_factor
+            .checked_mul(metadata.projector_scale_factor)
+            .and_then(|area| area.checked_mul(metadata.embedding_length))
+            .ok_or_else(|| {
+                DeepSeekV4ConfigError::InvalidGeometry(
+                    "embedding_length * scale_factor^2 overflow".to_owned(),
+                )
+            })?;
+
+        Ok(Self {
+            embedding_length: metadata.embedding_length,
+            block_count: metadata.block_count,
+            num_heads: metadata.head_count,
+            head_dim,
+            feed_forward_length: metadata.feed_forward_length,
+            patch_size: metadata.patch_size,
+            image_size: metadata.image_size,
+            image_min_pixels: metadata.image_min_pixels,
+            image_mean: metadata.image_mean,
+            image_std: metadata.image_std,
+            layer_norm_epsilon: metadata.layer_norm_epsilon,
+            projector_scale_factor: metadata.projector_scale_factor,
+            projection_dim: metadata.projection_dim,
+            rope_theta: DEFAULT_VISION_ROPE_THETA,
+            precision: metadata.precision,
+        })
+    }
+
+    /// Flattened patch-conv input width (`3 * patch_size * patch_size`, canonical `588`).
+    pub const fn patch_in_features(&self) -> usize {
+        3 * self.patch_size * self.patch_size
+    }
+
+    /// Flattened spatial-unfold aligner input width
+    /// (`embedding_length * projector_scale_factor^2`, canonical `9216`).
+    pub const fn aligner_in_features(&self) -> usize {
+        self.embedding_length * self.projector_scale_factor * self.projector_scale_factor
+    }
+
+    /// Build the matching [`DeepSeekV4VisionPreprocessConfig`] from this `mmproj` metadata.
+    pub const fn preprocess_config(&self) -> DeepSeekV4VisionPreprocessConfig {
+        DeepSeekV4VisionPreprocessConfig {
+            patch_size: self.patch_size,
+            merge_size: self.projector_scale_factor,
+            image_min_pixels: self.image_min_pixels,
+            max_image_tokens: DEFAULT_VISION_MAX_IMAGE_TOKENS,
+            image_mean: self.image_mean,
+            image_std: self.image_std,
+        }
+    }
+
+    /// Exact tensor payload byte footprint of an `mmproj` GGUF file for UMA budgeting.
+    pub fn mmproj_resident_bytes(file: &GgufFile) -> u64 {
+        file.tensor_bytes()
     }
 }
 
@@ -1365,5 +1566,56 @@ mod tests {
             matches!(err_zero, DeepSeekV4ConfigError::InvalidGeometry(ref msg) if msg.contains("indexer.key_length")),
             "unexpected error: {err_zero:?}"
         );
+    }
+
+    #[test]
+    fn vision_config_validates_deepseek41v_metadata_and_maps_preprocess_config() {
+        let meta = MmprojHeaderMetadata {
+            general_architecture: "clip".to_owned(),
+            general_type: "mmproj".to_owned(),
+            projector_type: VISION_PROJECTOR_TYPE.to_owned(),
+            has_vision_encoder: true,
+            embedding_length: 1024,
+            block_count: 32,
+            head_count: 16,
+            feed_forward_length: 2816,
+            patch_size: 14,
+            image_size: 672,
+            image_min_pixels: 295_936,
+            image_mean: [0.5, 0.5, 0.5],
+            image_std: [0.5, 0.5, 0.5],
+            layer_norm_epsilon: 1e-6,
+            projector_scale_factor: 3,
+            projection_dim: 5120,
+            use_silu: true,
+            precision: MmprojPrecision::Bf16,
+            file_size_bytes: 972_000_000,
+            tensor_count: 298,
+        };
+
+        let vc = DeepSeekV4VisionConfig::from_mmproj_metadata(&meta, 5120).expect("valid config");
+        assert_eq!(vc.head_dim, 64);
+        assert_eq!(vc.patch_in_features(), 588);
+        assert_eq!(vc.aligner_in_features(), 9216);
+        assert_eq!(vc.rope_theta, DEFAULT_VISION_ROPE_THETA);
+        let pre = vc.preprocess_config();
+        assert_eq!(pre.patch_size, 14);
+        assert_eq!(pre.merge_size, 3);
+        assert_eq!(pre.image_min_pixels, 295_936);
+        assert_eq!(pre.max_image_tokens, DEFAULT_VISION_MAX_IMAGE_TOKENS);
+
+        // Wrong projector_type fails.
+        let mut wrong_proj = meta.clone();
+        wrong_proj.projector_type = "deepseek4v".to_owned();
+        assert!(DeepSeekV4VisionConfig::from_mmproj_metadata(&wrong_proj, 5120).is_err());
+
+        // Mismatched backbone projection_dim fails.
+        assert!(DeepSeekV4VisionConfig::from_mmproj_metadata(&meta, 4096).is_err());
+
+        // head_dim not divisible by 4 fails.
+        let mut odd_head = meta;
+        odd_head.embedding_length = 96;
+        odd_head.head_count = 16; // head_dim = 6
+        assert!(DeepSeekV4VisionConfig::from_mmproj_metadata(&odd_head, 5120).is_err());
     }
 }

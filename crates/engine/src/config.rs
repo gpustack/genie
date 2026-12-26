@@ -250,6 +250,15 @@ pub struct EngineConfig {
     /// Placed additively on [`EngineConfig`] rather than [`EngineOpenOptions`]
     /// so [`EngineOpenOptions`] stays strictly `Copy`.
     pub extra_gguf_shards: Vec<std::path::PathBuf>,
+    /// Optional explicit local `mmproj` GGUF path (`--mmproj <path>` /
+    /// `GENIE_MMPROJ`) for vision-capable GGUF models.
+    ///
+    /// Placed additively on [`EngineConfig`] rather than [`EngineOpenOptions`]
+    /// so [`EngineOpenOptions`] stays strictly `Copy`.
+    pub mmproj_path: Option<std::path::PathBuf>,
+    /// Disable vision auto-discovery and encoder loading (`--no-vision` /
+    /// `GENIE_NO_VISION`), preserving zero vision UMA allocation.
+    pub disable_vision: bool,
 }
 
 /// How one engine's speculative decoding is configured.
@@ -356,6 +365,18 @@ impl EngineConfig {
         self
     }
 
+    /// Return a copy configured with an explicit local `mmproj` GGUF path.
+    pub fn with_mmproj_path(mut self, path: Option<std::path::PathBuf>) -> Self {
+        self.mmproj_path = path;
+        self
+    }
+
+    /// Return a copy configured with `disable_vision`.
+    pub fn with_disable_vision(mut self, disable: bool) -> Self {
+        self.disable_vision = disable;
+        self
+    }
+
     /// Reject a configuration the engine cannot honour. Reported at open
     /// time, because a bad startup value is a server fault rather than a bad
     /// request.
@@ -429,9 +450,27 @@ impl EngineConfig {
                 )));
             }
         }
+        self.validate_vision_config()?;
         self.overrides
             .validate("EngineConfig.overrides")
             .map_err(|error: GenerationError| EngineError::InvalidConfig(error.to_string()))
+    }
+
+    /// Validate `--mmproj` / `--no-vision` mutual exclusion and non-empty path.
+    pub(crate) fn validate_vision_config(&self) -> Result<(), EngineError> {
+        if self.disable_vision && self.mmproj_path.is_some() {
+            return Err(EngineError::InvalidConfig(
+                "cannot specify both --mmproj and --no-vision".to_string(),
+            ));
+        }
+        if let Some(mmproj) = &self.mmproj_path {
+            if mmproj.as_os_str().is_empty() {
+                return Err(EngineError::InvalidConfig(
+                    "EngineConfig.mmproj_path must not be empty".to_string(),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -455,7 +494,39 @@ mod tests {
             gpu_keepalive: false,
             max_images: DEFAULT_MAX_IMAGES,
             extra_gguf_shards: Vec::new(),
+            mmproj_path: None,
+            disable_vision: false,
         }
+    }
+
+    #[test]
+    fn mmproj_path_and_disable_vision_validation_rejects_conflicts_and_empty_path() {
+        let valid_mmproj =
+            config().with_mmproj_path(Some(std::path::PathBuf::from("mmproj-bf16.gguf")));
+        assert!(valid_mmproj.validate().is_ok());
+
+        let valid_disabled = config().with_disable_vision(true);
+        assert!(valid_disabled.validate().is_ok());
+
+        let conflict = config()
+            .with_mmproj_path(Some(std::path::PathBuf::from("mmproj-bf16.gguf")))
+            .with_disable_vision(true);
+        let err = conflict
+            .validate()
+            .expect_err("mmproj_path + disable_vision must fail validation");
+        assert!(
+            err.to_string().contains("--mmproj") && err.to_string().contains("--no-vision"),
+            "got {err}"
+        );
+
+        let empty_mmproj = config().with_mmproj_path(Some(std::path::PathBuf::new()));
+        let err = empty_mmproj
+            .validate()
+            .expect_err("empty mmproj_path must fail validation");
+        assert!(
+            err.to_string().contains("EngineConfig.mmproj_path"),
+            "got {err}"
+        );
     }
 
     #[test]

@@ -10,8 +10,14 @@ import shutil
 import subprocess
 import time
 
-from .config import BenchConfig, ENGINE_REPOS, ModelSpec, VISION_SUITES
-from .vision import find_mmproj_sibling
+from .config import (
+    BenchConfig,
+    ENGINE_REPOS,
+    ModelSpec,
+    VISION_EVAL_SUITES,
+    VISION_SUITES,
+    suites_require_vision,
+)
 
 
 MARKER_NAME = ".bench-model-ready.json"
@@ -215,6 +221,95 @@ def find_ple_sibling(
     return None
 
 
+def _mmproj_precision_rank(path: Path) -> tuple[int, int, str]:
+    """Filename-based heuristic ranking mmproj candidates (`BF16 > F16 > Q8_0`).
+
+    Note: this inspects only filenames and byte sizes; Genie's Rust
+    `discover_compatible_mmproj` verifies actual GGUF header metadata and
+    tensor dtypes (`BF16` / `Q8_0`) at load time.
+    """
+
+    name_low = path.name.lower()
+    if "bf16" in name_low:
+        prec_rank = 0
+    elif "f16" in name_low or "fp16" in name_low:
+        prec_rank = 1
+    elif "q8_0" in name_low:
+        prec_rank = 2
+    else:
+        prec_rank = 3
+    try:
+        size = path.stat().st_size
+    except OSError:
+        size = 0
+    return (prec_rank, -size, name_low)
+
+
+def find_mmproj_sibling(
+    model_path: Path,
+    model: ModelSpec | None = None,
+    *,
+    dry_run: bool = False,
+) -> Path | None:
+    """Locate a GGUF multimodal projector (`mmproj*.gguf`) beside or one dir above `model_path`."""
+
+    is_file_like = model_path.is_file() or model_path.suffix.lower() == ".gguf"
+    candidate_dirs = (
+        [model_path.parent, model_path.parent.parent]
+        if is_file_like
+        else [model_path, model_path.parent]
+    )
+
+    mmproj_name = model.mmproj_file if model is not None else ""
+    mmproj_name_low = mmproj_name.lower()
+    all_candidates: list[tuple[int, Path]] = []
+    seen: set[Path] = set()
+    for dir_idx, d in enumerate(candidate_dirs):
+        if not d.is_dir():
+            continue
+        for p in d.glob("*.gguf"):
+            if not (p.is_file() and p.stat().st_size > 0 and "mmproj" in p.name.lower()):
+                continue
+            resolved = p.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            all_candidates.append((dir_idx, p))
+    if all_candidates:
+        return min(
+            all_candidates,
+            key=lambda item: (
+                0 if mmproj_name_low and item[1].name.lower() == mmproj_name_low else 1,
+                *_mmproj_precision_rank(item[1]),
+                item[0],
+            ),
+        )[1]
+
+    if dry_run and mmproj_name:
+        include = model.gguf_include if model is not None else ""
+        if "/" in include:
+            subdir = include.split("/", 1)[0]
+            if is_file_like and model_path.parent.name == subdir:
+                return model_path.parent.parent / mmproj_name
+            if not is_file_like and model_path.name == subdir:
+                return model_path.parent / mmproj_name
+        base_dir = model_path.parent if is_file_like else model_path
+        return base_dir / mmproj_name
+    return None
+
+
+def _link_hf_mmproj_files(dest: Path, snap: Path, *, dry_run: bool = False) -> list[Path]:
+    """Symlink any cached `*mmproj*.gguf` files from HF Hub snapshot `snap` into `dest`."""
+
+    if not snap.is_dir():
+        return []
+    linked: list[Path] = []
+    for cand in sorted(snap.glob("*.gguf")):
+        if cand.is_file() and cand.stat().st_size > 0 and "mmproj" in cand.name.lower():
+            linked.append(_link_hf_snapshot(dest / cand.name, cand, dry_run=dry_run))
+    return linked
+
+
 def _dry_run_gguf_target(dest: Path, model: ModelSpec) -> Path:
     if model.gguf_file:
         return dest / model.gguf_file
@@ -265,6 +360,7 @@ def ensure_gguf(config: BenchConfig, model: ModelSpec) -> Path | None:
         print(f"[models] no upstream GGUF configured for {model.key}; GGUF engine arm will be skipped")
         return None
     dest = config.paths.model_format_dir("gguf", model.key)
+    need_mmproj = suites_require_vision(config.suites) and bool(model.mmproj_file)
 
     def _ple_ready(directory: Path) -> bool:
         return not model.ple_file or is_gguf_ready(directory, model.ple_file)
@@ -273,6 +369,8 @@ def ensure_gguf(config: BenchConfig, model: ModelSpec) -> Path | None:
         cached_shard1 = find_gguf_shard1(dest, model.gguf_include, ple_file=model.ple_file)
         if cached_shard1 is not None and _ple_ready(dest):
             print(f"[models] reuse cached multi-shard GGUF: {cached_shard1}")
+            if need_mmproj and find_mmproj_sibling(dest, model) is None:
+                ensure_mmproj(config, model)
             return cached_shard1
 
         for snap in _hf_snapshot_candidates(model.gguf_repo):
@@ -291,6 +389,10 @@ def ensure_gguf(config: BenchConfig, model: ModelSpec) -> Path | None:
                         snap / model.ple_file,
                         dry_run=config.dry_run,
                     )
+                _link_hf_mmproj_files(dest, snap, dry_run=config.dry_run)
+                snap_has_mmproj = find_mmproj_sibling(snap_shard1, model) is not None
+                if need_mmproj and not snap_has_mmproj and find_mmproj_sibling(dest, model) is None:
+                    ensure_mmproj(config, model)
                 if not config.dry_run:
                     linked_ready = find_gguf_shard1(dest, model.gguf_include, ple_file=model.ple_file)
                     if linked_ready is None or not _ple_ready(dest):
@@ -298,6 +400,9 @@ def ensure_gguf(config: BenchConfig, model: ModelSpec) -> Path | None:
                             f"[models] warning: could not materialize all HF cache links under {dest}; "
                             f"using snapshot path directly: {snap_shard1}"
                         )
+                    elif need_mmproj and not snap_has_mmproj and find_mmproj_sibling(linked_ready, model) is not None:
+                        print(f"[models] reuse cached multi-shard GGUF from HF Hub cache: {linked_ready}")
+                        return linked_ready
                 print(f"[models] reuse cached multi-shard GGUF from HF Hub cache: {linked_shard1}")
                 return linked_shard1
 
@@ -313,15 +418,18 @@ def ensure_gguf(config: BenchConfig, model: ModelSpec) -> Path | None:
         cmd = [*cli, model.gguf_repo, "--include", model.gguf_include]
         if model.ple_file:
             cmd.extend(["--include", model.ple_file])
+        if need_mmproj:
+            cmd.extend(["--include", model.mmproj_file])
         cmd.extend(["--local-dir", str(dest)])
         _run(cmd, dry_run=config.dry_run)
         if config.dry_run:
             return _dry_run_gguf_target(dest, model)
         resolved_shard1 = find_gguf_shard1(dest, model.gguf_include, ple_file=model.ple_file)
-        if resolved_shard1 is None or not _ple_ready(dest):
+        if resolved_shard1 is None or not _ple_ready(dest) or (need_mmproj and find_mmproj_sibling(dest, model) is None):
+            mmproj_detail = f", mmproj={model.mmproj_file!r}" if need_mmproj else ""
             raise RuntimeError(
                 f"multi-shard GGUF download completed but required files matching "
-                f"{model.gguf_include!r} (and ple={model.ple_file!r}) are missing in {dest}"
+                f"{model.gguf_include!r} (ple={model.ple_file!r}{mmproj_detail}) are missing in {dest}"
             )
         _write_marker(
             dest,
@@ -331,6 +439,7 @@ def ensure_gguf(config: BenchConfig, model: ModelSpec) -> Path | None:
                 "include": model.gguf_include,
                 "file": str(resolved_shard1.relative_to(dest)),
                 "ple_file": model.ple_file,
+                "mmproj_file": model.mmproj_file if need_mmproj else "",
             },
         )
         return resolved_shard1
@@ -338,6 +447,8 @@ def ensure_gguf(config: BenchConfig, model: ModelSpec) -> Path | None:
     target = dest / model.gguf_file
     if is_gguf_ready(dest, model.gguf_file) and _ple_ready(dest):
         print(f"[models] reuse cached GGUF: {target}")
+        if need_mmproj and find_mmproj_sibling(dest, model) is None:
+            ensure_mmproj(config, model)
         return target
 
     for snap in _hf_snapshot_candidates(model.gguf_repo):
@@ -345,6 +456,13 @@ def ensure_gguf(config: BenchConfig, model: ModelSpec) -> Path | None:
             linked = _link_hf_snapshot(target, snap / model.gguf_file, dry_run=config.dry_run)
             if model.ple_file:
                 _link_hf_snapshot(dest / model.ple_file, snap / model.ple_file, dry_run=config.dry_run)
+            _link_hf_mmproj_files(dest, snap, dry_run=config.dry_run)
+            snap_has_mmproj = find_mmproj_sibling(snap, model) is not None
+            if need_mmproj and not snap_has_mmproj and find_mmproj_sibling(dest, model) is None:
+                ensure_mmproj(config, model)
+            if not config.dry_run and need_mmproj and not snap_has_mmproj and find_mmproj_sibling(dest, model) is not None and is_gguf_ready(dest, model.gguf_file):
+                print(f"[models] reuse cached GGUF from HF Hub cache: {target}")
+                return target
             print(f"[models] reuse cached GGUF from HF Hub cache: {linked}")
             return linked
 
@@ -360,13 +478,15 @@ def ensure_gguf(config: BenchConfig, model: ModelSpec) -> Path | None:
     files_to_fetch = [model.gguf_file]
     if model.ple_file:
         files_to_fetch.append(model.ple_file)
+    if need_mmproj:
+        files_to_fetch.append(model.mmproj_file)
     _run(
         [*cli, model.gguf_repo, *files_to_fetch, "--local-dir", str(dest)],
         dry_run=config.dry_run,
     )
     if not config.dry_run:
-        if not is_gguf_ready(dest, model.gguf_file) or not _ple_ready(dest):
-            raise RuntimeError(f"GGUF download completed but {target} is missing or empty")
+        if not is_gguf_ready(dest, model.gguf_file) or not _ple_ready(dest) or (need_mmproj and find_mmproj_sibling(dest, model) is None):
+            raise RuntimeError(f"GGUF download completed but {target} (or auxiliary files) is missing or empty")
         _write_marker(
             dest,
             {
@@ -374,21 +494,33 @@ def ensure_gguf(config: BenchConfig, model: ModelSpec) -> Path | None:
                 "repo": model.gguf_repo,
                 "file": model.gguf_file,
                 "ple_file": model.ple_file,
+                "mmproj_file": model.mmproj_file if need_mmproj else "",
             },
         )
     return target
 
 
 def ensure_mmproj(config: BenchConfig, model: ModelSpec) -> Path | None:
-    """Download the model's optional GGUF `mmproj` sibling when vision suites run."""
+    """Download or link from HF Hub cache the model's optional GGUF `mmproj` sibling."""
 
     if not model.mmproj_file or not model.gguf_repo:
         return None
     dest = config.paths.model_format_dir("gguf", model.key)
-    existing = find_mmproj_sibling(dest)
+    existing = find_mmproj_sibling(dest, model)
     if existing is not None:
         print(f"[models] reuse cached mmproj GGUF: {existing}")
         return existing
+
+    for snap in _hf_snapshot_candidates(model.gguf_repo):
+        snap_mmproj = find_mmproj_sibling(snap, model)
+        if snap_mmproj is not None:
+            _link_hf_snapshot(dest / snap_mmproj.name, snap_mmproj, dry_run=config.dry_run)
+            linked = dest / snap_mmproj.name
+            if config.dry_run or linked.is_file() or linked.is_symlink():
+                print(f"[models] reuse cached mmproj GGUF from HF Hub cache: {linked}")
+                return linked
+            print(f"[models] reuse cached mmproj GGUF from HF Hub cache: {snap_mmproj}")
+            return snap_mmproj
 
     target = dest / model.mmproj_file
     cli = _hf_cli(dry_run=config.dry_run)
@@ -860,8 +992,10 @@ def prepare_models(
     memo_by_fmt: dict[str, Path | None] = {}
     built_bins = built_bins or {}
 
-    vision_requested = any(s in VISION_SUITES for s in config.suites)
-    vision_only = bool(config.suites) and all(s in VISION_SUITES for s in config.suites)
+    vision_requested = suites_require_vision(config.suites)
+    vision_only = bool(config.suites) and all(
+        s in VISION_SUITES or s in VISION_EVAL_SUITES for s in config.suites
+    )
 
     for engine in config.engines:
         if engine in config.model_overrides:
@@ -901,8 +1035,6 @@ def prepare_models(
 
         if fmt == "gguf":
             path: Path | None = ensure_gguf(config, active_model)
-            if vision_requested and path is not None:
-                ensure_mmproj(config, active_model)
         elif fmt == "mlx":
             path = ensure_mlx(config, active_model)
         elif fmt == "genie":

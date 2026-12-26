@@ -275,6 +275,24 @@ impl ExpertResidencySummary {
     }
 }
 
+/// Optional visual encoder (`mmproj`) residency summary for startup reporting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VisionSummary {
+    /// Vision encoder loaded and resident in GPU UMA.
+    Active {
+        /// Weight precision label (e.g. `"bf16"` or `"q8_0"`).
+        precision: String,
+        /// Exact resident `mmproj` weight bytes in GPU UMA.
+        resident_bytes: u64,
+    },
+    /// Vision explicitly disabled or no compatible `mmproj` found.
+    Off {
+        /// Explicit reason why vision is inactive (e.g. `"disabled (--no-vision)"`
+        /// or `"no compatible mmproj"`).
+        reason: String,
+    },
+}
+
 /// Complete structured startup entry block emitted once on `serve` / `generate`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StartupEntryLog {
@@ -300,6 +318,12 @@ pub struct StartupEntryLog {
 impl StartupEntryLog {
     /// Render the single-line startup entry summary.
     pub fn format(&self) -> String {
+        self.format_with_vision(None)
+    }
+
+    /// Render the single-line startup entry summary with optional visual
+    /// encoder (`mmproj`) residency details.
+    pub fn format_with_vision(&self, vision: Option<&VisionSummary>) -> String {
         let prefill_line = match &self.prefill_acceleration {
             PrefillAccelerationSummary::Ane {
                 share_units,
@@ -340,6 +364,20 @@ impl StartupEntryLog {
         let ple_part = match &self.ple {
             None => String::new(),
             Some(ple) => format!(" | ple={ple}"),
+        };
+
+        let vision_part = match vision {
+            None => String::new(),
+            Some(VisionSummary::Active {
+                precision,
+                resident_bytes,
+            }) => format!(
+                " | vision=mmproj-{precision} ({})",
+                format_bytes(*resident_bytes)
+            ),
+            Some(VisionSummary::Off { reason }) => {
+                format!(" | vision=off (reason={reason})")
+            }
         };
 
         let speculative_line = match &self.speculative {
@@ -390,7 +428,7 @@ impl StartupEntryLog {
              device={} ({}, {}, tier={}) | \
              model={} ({}, context={}, concurrency={}) | \
              precision=weights={}, kv={}, activation={} | \
-             prefill={prefill_line}{experts_part}{ple_part} | \
+             prefill={prefill_line}{experts_part}{ple_part}{vision_part} | \
              speculative={speculative_line} | \
              prefix_cache={prefix_cache_line}",
             self.device.chip_name,
@@ -409,7 +447,13 @@ impl StartupEntryLog {
 
     /// Emit the formatted startup entry summary to structured stderr logging.
     pub fn emit(&self) {
-        let formatted = self.format();
+        self.emit_with_vision(None);
+    }
+
+    /// Emit the formatted startup entry summary with optional visual encoder
+    /// (`mmproj`) residency details to structured stderr logging.
+    pub fn emit_with_vision(&self, vision: Option<&VisionSummary>) {
+        let formatted = self.format_with_vision(vision);
         let body = formatted.strip_prefix("genie: ").unwrap_or(&formatted);
         metal::log_info!(
             metal::log::LogDomain::Engine,
@@ -1050,6 +1094,37 @@ mod tests {
                 "ple=nvme-iq4_nl (backbone_uma=42.0 GiB, engram_nvme=18.0 GiB, lru_cache=256.0 MiB)"
             ),
             "{rendered}"
+        );
+        assert!(
+            !rendered.contains("vision="),
+            "None vision summary must omit vision field: {rendered}"
+        );
+
+        let bf16_rendered = log.format_with_vision(Some(&VisionSummary::Active {
+            precision: "bf16".to_string(),
+            resident_bytes: 927 * MIB,
+        }));
+        assert!(!bf16_rendered.contains('\n'), "{bf16_rendered}");
+        assert!(
+            bf16_rendered.contains(" | vision=mmproj-bf16 (927.0 MiB) | "),
+            "missing active BF16 vision summary: {bf16_rendered}"
+        );
+
+        let q8_rendered = log.format_with_vision(Some(&VisionSummary::Active {
+            precision: "q8_0".to_string(),
+            resident_bytes: 494 * MIB,
+        }));
+        assert!(
+            q8_rendered.contains(" | vision=mmproj-q8_0 (494.0 MiB) | "),
+            "missing active Q8_0 vision summary: {q8_rendered}"
+        );
+
+        let off_rendered = log.format_with_vision(Some(&VisionSummary::Off {
+            reason: "disabled (--no-vision)".to_string(),
+        }));
+        assert!(
+            off_rendered.contains(" | vision=off (reason=disabled (--no-vision)) | "),
+            "missing disabled vision summary: {off_rendered}"
         );
     }
 }

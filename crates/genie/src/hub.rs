@@ -208,6 +208,7 @@ pub enum HfDownloadError {
         repo_id: String,
         gguf_files: Vec<String>,
         ple_files: Vec<String>,
+        mmproj_files: Vec<String>,
     },
 }
 
@@ -254,6 +255,7 @@ impl fmt::Display for HfDownloadError {
                 repo_id,
                 gguf_files,
                 ple_files,
+                mmproj_files,
             } => {
                 let sample_backbone = gguf_files
                     .first()
@@ -267,10 +269,26 @@ impl fmt::Display for HfDownloadError {
                     Some(ple) => format!(" --include \"{ple}\""),
                     None => String::new(),
                 };
-                let preview_source = if gguf_files.is_empty() {
+                let mmproj_flag = match mmproj_files.first() {
+                    Some(mmproj) => format!(" [--mmproj ./{mmproj}]"),
+                    None => String::new(),
+                };
+                let mmproj_include = if mmproj_files.is_empty() {
+                    String::new()
+                } else {
+                    " [--include \"mmproj-*.gguf\"]".to_string()
+                };
+                let aux_desc = if mmproj_files.is_empty() {
+                    "PLE/Engram shard"
+                } else {
+                    "PLE/Engram and vision mmproj files"
+                };
+                let preview_source = if !gguf_files.is_empty() {
+                    gguf_files
+                } else if !ple_files.is_empty() {
                     ple_files
                 } else {
-                    gguf_files
+                    mmproj_files
                 };
                 let preview: Vec<&str> =
                     preview_source.iter().take(4).map(String::as_str).collect();
@@ -284,10 +302,10 @@ impl fmt::Display for HfDownloadError {
                     f,
                     "Hugging Face repo '{spec}' is a GGUF-only repository (no config.json; found: {preview_list}).\n\
                      `--model-hf` expects a safetensors/config.json checkpoint and will not auto-download multi-quant GGUF repos.\n\
-                     Download the desired GGUF backbone shards and optional PLE/Engram shard locally, e.g.:\n\
-                       hf download {repo_id} --include \"<quant-dir>/*.gguf\"{ple_include} --local-dir ./model\n\
+                     Download the desired GGUF backbone shards and optional {aux_desc} locally, e.g.:\n\
+                       hf download {repo_id} --include \"<quant-dir>/*.gguf\"{ple_include}{mmproj_include} --local-dir ./model\n\
                      Then run Genie with:\n\
-                       --model ./model/{sample_backbone}{ple_flag} (or `--gguf-shard <engram.gguf>`)"
+                       --model ./model/{sample_backbone}{ple_flag}{mmproj_flag} (or `--gguf-shard <engram.gguf>`)"
                 )
             }
         }
@@ -3732,7 +3750,7 @@ fn is_ple_filename_hint(lower_name: &str) -> bool {
 /// Detect whether a Hugging Face repository file listing represents a GGUF-only
 /// repo (contains `.gguf` files without `config.json`) and return an actionable
 /// [`HfDownloadError::GgufOnlyRepo`] guiding the user to download the GGUF shards
-/// and pass `--model <shard-1.gguf> [--ple <engram.gguf>]`.
+/// and pass `--model <shard-1.gguf> [--ple <engram.gguf>] [--mmproj <mmproj.gguf>]`.
 pub fn detect_gguf_only_hf_repo_error(
     spec: &HfRepoSpec,
     repo_files: &[&str],
@@ -3742,6 +3760,7 @@ pub fn detect_gguf_only_hf_repo_error(
     }
     let mut backbone_files = Vec::new();
     let mut ple_files = Vec::new();
+    let mut mmproj_files = Vec::new();
     for path in repo_files {
         let is_gguf = Path::new(path)
             .extension()
@@ -3750,27 +3769,30 @@ pub fn detect_gguf_only_hf_repo_error(
         if !is_gguf {
             continue;
         }
-        let lower_name = Path::new(path)
+        let file_name = Path::new(path)
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or(path)
-            .to_ascii_lowercase();
-        if is_ple_filename_hint(&lower_name) {
+            .unwrap_or(path);
+        if blocks::gguf::is_mmproj_filename_hint(file_name) {
+            mmproj_files.push((*path).to_string());
+        } else if is_ple_filename_hint(&file_name.to_ascii_lowercase()) {
             ple_files.push((*path).to_string());
         } else {
             backbone_files.push((*path).to_string());
         }
     }
-    if backbone_files.is_empty() && ple_files.is_empty() {
+    if backbone_files.is_empty() && ple_files.is_empty() && mmproj_files.is_empty() {
         return None;
     }
     backbone_files.sort();
     ple_files.sort();
+    mmproj_files.sort();
     Some(HfDownloadError::GgufOnlyRepo {
         spec: spec.to_string(),
         repo_id: spec.repo_id().to_string(),
         gguf_files: backbone_files,
         ple_files,
+        mmproj_files,
     })
 }
 
@@ -4859,6 +4881,101 @@ mod tests {
         assert!(
             ple_msg.contains("--ple ./Engram-PLE-IQ4_NL.gguf"),
             "msg:\n{ple_msg}"
+        );
+        assert!(
+            !ple_msg.contains("--mmproj"),
+            "repos without mmproj files must not include --mmproj hint:\n{ple_msg}"
+        );
+    }
+
+    #[test]
+    fn gguf_only_hf_repo_classifies_mmproj_files_and_shows_mmproj_guidance() {
+        let spec = parse_hf_repo_spec("ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF").unwrap();
+
+        let err = detect_gguf_only_hf_repo_error(
+            &spec,
+            &[
+                "README.md",
+                "IQ1_M/DeepSeek-V4.1-Flash-1214-IQ1_M-00001-of-00005.gguf",
+                "IQ1_M/DeepSeek-V4.1-Flash-1214-IQ1_M-00002-of-00005.gguf",
+                "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf",
+                "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf",
+                "mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf",
+            ],
+        )
+        .expect("GGUF repo with mmproj must return GgufOnlyRepo");
+
+        match &err {
+            HfDownloadError::GgufOnlyRepo {
+                gguf_files,
+                ple_files,
+                mmproj_files,
+                ..
+            } => {
+                assert_eq!(
+                    gguf_files,
+                    &[
+                        "IQ1_M/DeepSeek-V4.1-Flash-1214-IQ1_M-00001-of-00005.gguf",
+                        "IQ1_M/DeepSeek-V4.1-Flash-1214-IQ1_M-00002-of-00005.gguf",
+                    ]
+                );
+                assert_eq!(ple_files, &["DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf"]);
+                assert_eq!(
+                    mmproj_files,
+                    &[
+                        "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf",
+                        "mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf",
+                    ]
+                );
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("--include \"mmproj-*.gguf\""),
+            "guidance must show mmproj include glob:\n{msg}"
+        );
+        assert!(
+            msg.contains("--mmproj ./mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf"),
+            "guidance must show sample --mmproj flag:\n{msg}"
+        );
+        assert!(
+            msg.contains(
+                "--model ./model/IQ1_M/DeepSeek-V4.1-Flash-1214-IQ1_M-00001-of-00005.gguf"
+            ),
+            "guidance must preserve backbone --model flag:\n{msg}"
+        );
+        assert!(
+            msg.contains("--ple ./DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf"),
+            "guidance must preserve --ple flag:\n{msg}"
+        );
+
+        // mmproj-only repo must NEVER classify mmproj as a backbone shard.
+        let mmproj_only =
+            detect_gguf_only_hf_repo_error(&spec, &["mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"])
+                .expect("mmproj-only repo must return GgufOnlyRepo");
+        match &mmproj_only {
+            HfDownloadError::GgufOnlyRepo {
+                gguf_files,
+                ple_files,
+                mmproj_files,
+                ..
+            } => {
+                assert!(gguf_files.is_empty());
+                assert!(ple_files.is_empty());
+                assert_eq!(mmproj_files, &["mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"]);
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+        let only_msg = mmproj_only.to_string();
+        assert!(
+            only_msg.contains("<shard-00001-of-NNNNN.gguf>"),
+            "mmproj-only repo must not suggest mmproj as --model:\n{only_msg}"
+        );
+        assert!(
+            only_msg.contains("--mmproj ./mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"),
+            "mmproj-only repo must suggest --mmproj:\n{only_msg}"
         );
     }
 

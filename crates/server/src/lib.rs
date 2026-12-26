@@ -29,7 +29,9 @@ pub mod timing;
 pub(crate) mod video_ingress;
 
 pub use audio::DEFAULT_AUDIO_MAX_BODY_BYTES;
-pub use video_ingress::{VideoDecodeFn, DEFAULT_VIDEO_MAX_BODY_BYTES};
+pub use video_ingress::{
+    VideoDecodeFn, DEFAULT_IMAGE_MAX_BODY_BYTES, DEFAULT_VIDEO_MAX_BODY_BYTES,
+};
 
 /// Default maximum number of images accepted per request.
 pub const DEFAULT_MAX_IMAGES: usize = 16;

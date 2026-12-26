@@ -50,8 +50,8 @@ use crate::responses::{self, ResponsesSseState};
 use crate::systemone::{self, SystemOneError, SYSTEMONE_MAX_BODY_BYTES};
 use crate::timing::{RequestTimer, TimedJob, Timings};
 use crate::video_ingress::{
-    self, PendingVideo, VideoDecodeFn, VideoPayloadSource, DEFAULT_VIDEO_MAX_BODY_BYTES,
-    DEFAULT_VIDEO_MAX_INPUT_BYTES,
+    self, PendingVideo, VideoDecodeFn, VideoPayloadSource, DEFAULT_IMAGE_MAX_BODY_BYTES,
+    DEFAULT_VIDEO_MAX_BODY_BYTES, DEFAULT_VIDEO_MAX_INPUT_BYTES,
 };
 use crate::Limits;
 
@@ -68,8 +68,11 @@ const STREAM_BUFFER_EVENTS: usize = 16;
 pub struct Shared {
     /// Dynamic or static model catalog and wake router.
     pub router: Arc<dyn ModelRouter>,
-    /// Maximum accepted HTTP request body size in bytes.
+    /// Maximum accepted HTTP request body size in bytes for plain-text requests.
     pub max_body_bytes: usize,
+    /// Maximum accepted HTTP request body size in bytes for image-bearing
+    /// generation requests (`32 MiB` default).
+    pub max_image_body_bytes: usize,
     /// Maximum accepted HTTP request body size in bytes for video-bearing
     /// generation requests (`96 MiB` default).
     pub max_video_body_bytes: usize,
@@ -147,6 +150,7 @@ impl Shared {
         Self {
             router,
             max_body_bytes,
+            max_image_body_bytes: DEFAULT_IMAGE_MAX_BODY_BYTES,
             max_video_body_bytes: DEFAULT_VIDEO_MAX_BODY_BYTES,
             max_audio_body_bytes: DEFAULT_AUDIO_MAX_BODY_BYTES,
             output_format_override: None,
@@ -160,6 +164,12 @@ impl Shared {
             active: Mutex::new(Vec::new()),
             keep_alive_us: AtomicU64::new(DEFAULT_KEEP_ALIVE_INTERVAL.as_micros() as u64),
         }
+    }
+
+    /// Override the maximum accepted body size for image-bearing generation requests.
+    pub fn with_max_image_body_bytes(mut self, max_image_body_bytes: usize) -> Self {
+        self.max_image_body_bytes = max_image_body_bytes;
+        self
     }
 
     /// Override the maximum accepted body size for video-bearing generation requests.
@@ -744,6 +754,30 @@ fn request_starts_in_thinking(
         .request_starts_in_thinking(params.enable_thinking, params.reasoning_effort.as_deref())
 }
 
+fn enforce_generation_body_limit<'a>(
+    shared: &Shared,
+    body_len: usize,
+    contents: impl IntoIterator<Item = &'a crate::engine::Content>,
+    pending_videos: &[video_ingress::PendingVideo],
+) -> Result<(), ApiError> {
+    let has_images = contents.into_iter().any(|content| {
+        content.parts().iter().any(|part| {
+            matches!(
+                part,
+                crate::engine::ContentPart::Visual(v) if v.kind == crate::engine::VisualKind::Image
+            )
+        })
+    });
+    video_ingress::enforce_parsed_generation_body_limit(
+        body_len,
+        shared.max_body_bytes,
+        shared.max_image_body_bytes,
+        shared.max_video_body_bytes,
+        !pending_videos.is_empty(),
+        has_images,
+    )
+}
+
 async fn chat(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Body) -> Response {
     if shared.shutdown.load(Ordering::SeqCst) {
         return error_response(&ApiError::shutting_down());
@@ -752,6 +786,7 @@ async fn chat(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Body)
         &headers,
         body,
         shared.max_body_bytes,
+        shared.max_image_body_bytes,
         shared.max_video_body_bytes,
         &shared.large_video_body_slots,
     )
@@ -793,8 +828,13 @@ async fn chat(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Body)
         Ok(request) => request,
         Err(error) => return error_response(&error),
     };
-    if body.len() > shared.max_body_bytes && request.pending_videos.is_empty() {
-        return error_response(&ApiError::body_too_large(shared.max_body_bytes));
+    if let Err(error) = enforce_generation_body_limit(
+        &shared,
+        body.len(),
+        request.messages.iter().map(|msg| &msg.content),
+        &request.pending_videos,
+    ) {
+        return error_response(&error);
     }
     let pending_videos = std::mem::take(&mut request.pending_videos);
     let wants_stream = request.stream;
@@ -863,6 +903,7 @@ async fn messages(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: B
         &headers,
         body,
         shared.max_body_bytes,
+        shared.max_image_body_bytes,
         shared.max_video_body_bytes,
         &shared.large_video_body_slots,
     )
@@ -907,9 +948,13 @@ async fn messages(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: B
         Ok(request) => request,
         Err(error) => return error.into_response(),
     };
-    if body.len() > shared.max_body_bytes && request.pending_videos.is_empty() {
-        return AnthropicError::from_api_error(&ApiError::body_too_large(shared.max_body_bytes))
-            .into_response();
+    if let Err(error) = enforce_generation_body_limit(
+        &shared,
+        body.len(),
+        request.messages.iter().map(|msg| &msg.content),
+        &request.pending_videos,
+    ) {
+        return AnthropicError::from_api_error(&error).into_response();
     }
     let pending_videos = std::mem::take(&mut request.pending_videos);
     let wants_stream = request.stream;
@@ -989,6 +1034,7 @@ async fn count_tokens(
         &headers,
         body,
         shared.max_body_bytes,
+        shared.max_image_body_bytes,
         shared.max_video_body_bytes,
         &shared.large_video_body_slots,
     )
@@ -1036,9 +1082,13 @@ async fn count_tokens(
         Ok(request) => request,
         Err(error) => return error.into_response(),
     };
-    if body.len() > shared.max_body_bytes && request.pending_videos.is_empty() {
-        return AnthropicError::from_api_error(&ApiError::body_too_large(shared.max_body_bytes))
-            .into_response();
+    if let Err(error) = enforce_generation_body_limit(
+        &shared,
+        body.len(),
+        request.messages.iter().map(|msg| &msg.content),
+        &request.pending_videos,
+    ) {
+        return AnthropicError::from_api_error(&error).into_response();
     }
     json_response(
         StatusCode::OK,
@@ -1058,6 +1108,7 @@ async fn responses_handler(
         &headers,
         body,
         shared.max_body_bytes,
+        shared.max_image_body_bytes,
         shared.max_video_body_bytes,
         &shared.large_video_body_slots,
     )
@@ -1099,8 +1150,13 @@ async fn responses_handler(
         Ok(request) => request,
         Err(error) => return error_response(&error),
     };
-    if body.len() > shared.max_body_bytes && request.pending_videos.is_empty() {
-        return error_response(&ApiError::body_too_large(shared.max_body_bytes));
+    if let Err(error) = enforce_generation_body_limit(
+        &shared,
+        body.len(),
+        request.messages.iter().map(|msg| &msg.content),
+        &request.pending_videos,
+    ) {
+        return error_response(&error);
     }
     let pending_videos = std::mem::take(&mut request.pending_videos);
     let wants_stream = request.stream;
@@ -3298,6 +3354,7 @@ mod tests {
 
     struct ScriptedDeepSeekEngine {
         next_events: Mutex<VecDeque<Vec<crate::engine::StreamEvent>>>,
+        next_errors: Mutex<VecDeque<EngineError>>,
         last_params: Mutex<Option<GenerateParams>>,
     }
 
@@ -3305,8 +3362,13 @@ mod tests {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 next_events: Mutex::new(VecDeque::new()),
+                next_errors: Mutex::new(VecDeque::new()),
                 last_params: Mutex::new(None),
             })
+        }
+
+        fn push_error(&self, err: EngineError) {
+            self.next_errors.lock().unwrap().push_back(err);
         }
 
         fn push_stream(&self, deltas: Vec<&str>, reason: crate::engine::FinishReason) {
@@ -3329,10 +3391,14 @@ mod tests {
 
     struct ScriptedJob {
         events: VecDeque<crate::engine::StreamEvent>,
+        error: Option<EngineError>,
     }
 
     impl crate::engine::Job for ScriptedJob {
         fn next_event(&mut self) -> Result<Option<crate::engine::StreamEvent>, EngineError> {
+            if let Some(err) = self.error.take() {
+                return Err(err);
+            }
             Ok(self.events.pop_front())
         }
     }
@@ -3344,6 +3410,12 @@ mod tests {
             _cancel: CancelToken,
         ) -> Result<Box<dyn crate::engine::Job + Send>, Overloaded> {
             *self.last_params.lock().unwrap() = Some(params);
+            if let Some(err) = self.next_errors.lock().unwrap().pop_front() {
+                return Ok(Box::new(ScriptedJob {
+                    events: VecDeque::new(),
+                    error: Some(err),
+                }));
+            }
             let events = self
                 .next_events
                 .lock()
@@ -3351,7 +3423,10 @@ mod tests {
                 .pop_front()
                 .unwrap_or_default()
                 .into();
-            Ok(Box::new(ScriptedJob { events }))
+            Ok(Box::new(ScriptedJob {
+                events,
+                error: None,
+            }))
         }
 
         fn sampling_defaults(&self) -> crate::engine::SamplingDefaults {
@@ -3742,5 +3817,236 @@ mod tests {
             .await;
             assert_eq!(s_ant, StatusCode::BAD_REQUEST, "anthropic bad={bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn http_deepseek_v4_multimodal_routing_and_vision_disabled_400_across_all_three_apis() {
+        let engine = ScriptedDeepSeekEngine::new();
+        let shared = Arc::new(Shared::new(
+            engine.clone(),
+            "ds-v4".to_string(),
+            Limits::default(),
+        ));
+        let app = router(shared);
+        // Valid 1x1 RGB PNG encoded as base64.
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let data_url = format!("data:image/png;base64,{png_b64}");
+
+        let chat_payload = serde_json::json!({
+            "model": "ds-v4",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image_url", "image_url": {"url": data_url}}
+                ]
+            }]
+        });
+        let responses_payload = serde_json::json!({
+            "model": "ds-v4",
+            "input": [{
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "describe"},
+                    {"type": "input_image", "image_url": data_url}
+                ]
+            }]
+        });
+        let anthropic_payload = serde_json::json!({
+            "model": "ds-v4",
+            "max_tokens": 32,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image", "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": png_b64
+                    }}
+                ]
+            }]
+        });
+
+        // 1. Vision-enabled: all three APIs forward inline image parts cleanly under DeepSeekV4 parser.
+        for (path, payload, label) in [
+            ("/v1/chat/completions", &chat_payload, "chat"),
+            ("/v1/responses", &responses_payload, "responses"),
+            ("/v1/messages", &anthropic_payload, "anthropic"),
+        ] {
+            engine.push_stream(
+                vec!["Looking at image.</think>A single pixel."],
+                crate::engine::FinishReason::Stop,
+            );
+            let (status, raw) = post_json(&app, path, payload.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{label} raw={raw}");
+            let params = engine.take_last_params().expect("captured params");
+            let visual_count = params
+                .messages
+                .iter()
+                .flat_map(|m| m.content.parts().iter())
+                .filter(|p| matches!(p, crate::engine::ContentPart::Visual(_)))
+                .count();
+            assert_eq!(visual_count, 1, "{label} must forward 1 visual part");
+        }
+
+        // 2. Vision-disabled: engine InvalidRequest maps to HTTP 400 across all three APIs.
+        let disabled_msg = "DeepSeek-V4.1-Flash vision is unavailable: no compatible deepseek41v mmproj loaded (or --no-vision is set)";
+        for (path, payload, label) in [
+            ("/v1/chat/completions", &chat_payload, "chat"),
+            ("/v1/responses", &responses_payload, "responses"),
+            ("/v1/messages", &anthropic_payload, "anthropic"),
+        ] {
+            engine.push_error(EngineError {
+                kind: crate::engine::EngineErrorKind::InvalidRequest,
+                message: disabled_msg.to_string(),
+            });
+            let (status, raw) = post_json(&app, path, payload.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{label} raw={raw}");
+            assert!(
+                raw.contains("vision is unavailable"),
+                "{label} error must surface vision refusal: {raw}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_large_inline_image_passes_up_to_32_mib_while_smuggled_text_fails_at_1_mib() {
+        let engine = ScriptedDeepSeekEngine::new();
+        let shared = Arc::new(Shared::new(
+            engine.clone(),
+            "ds-v4".to_string(),
+            Limits::default(),
+        ));
+        let app = router(shared);
+
+        // Build a valid base64 payload > 1 MiB (1.2 MiB decoded -> ~1.6 MiB base64)
+        // mirroring multi-MiB MMMU-Pro inline PNGs.
+        let raw_png_like = {
+            let mut v = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+            v.resize(1_200_000, 0x42);
+            v
+        };
+        let b64 = {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::with_capacity(raw_png_like.len().div_ceil(3) * 4);
+            for chunk in raw_png_like.chunks(3) {
+                let b0 = u32::from(chunk[0]);
+                let b1 = chunk.get(1).copied().map(u32::from).unwrap_or(0);
+                let b2 = chunk.get(2).copied().map(u32::from).unwrap_or(0);
+                let n = (b0 << 16) | (b1 << 8) | b2;
+                out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+                out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+                out.push(if chunk.len() > 1 {
+                    TABLE[((n >> 6) & 0x3f) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if chunk.len() > 2 {
+                    TABLE[(n & 0x3f) as usize] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        };
+        assert!(b64.len() > Limits::default().max_body_bytes);
+        let data_url = format!("data:image/png;base64,{b64}");
+
+        let chat_payload = serde_json::json!({
+            "model": "ds-v4",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image_url", "image_url": {"url": data_url}}
+                ]
+            }]
+        });
+        let responses_payload = serde_json::json!({
+            "model": "ds-v4",
+            "input": [{
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "describe"},
+                    {"type": "input_image", "image_url": data_url}
+                ]
+            }]
+        });
+        let anthropic_payload = serde_json::json!({
+            "model": "ds-v4",
+            "max_tokens": 32,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image", "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": b64
+                    }}
+                ]
+            }]
+        });
+
+        // 1. >1 MiB inline image passes across Chat, Responses, Anthropic Messages, and count_tokens.
+        for (path, payload, label) in [
+            ("/v1/chat/completions", &chat_payload, "chat"),
+            ("/v1/responses", &responses_payload, "responses"),
+            ("/v1/messages", &anthropic_payload, "anthropic"),
+        ] {
+            engine.push_stream(vec!["OK"], crate::engine::FinishReason::Stop);
+            let (status, raw) = post_json(&app, path, payload.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{label} raw={raw}");
+        }
+        let (ct_status, ct_raw) =
+            post_json(&app, "/v1/messages/count_tokens", anthropic_payload.clone()).await;
+        assert_eq!(ct_status, StatusCode::OK, "count_tokens raw={ct_raw}");
+
+        // 2. Smuggled >1 MiB plain-text containing `"image_url"` / `data:image/png` in prose
+        //    is caught by Phase 3 post-parse verification and rejected at 1 MiB (413).
+        let smuggled = format!(
+            "prose mentioning \"image_url\" and data:image/png {}",
+            "a".repeat(1_200_000)
+        );
+        for (path, payload, label) in [
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"model": "ds-v4", "messages": [{"role": "user", "content": smuggled}]}),
+                "chat",
+            ),
+            (
+                "/v1/responses",
+                serde_json::json!({"model": "ds-v4", "input": smuggled}),
+                "responses",
+            ),
+            (
+                "/v1/messages",
+                serde_json::json!({"model": "ds-v4", "max_tokens": 32, "messages": [{"role": "user", "content": smuggled}]}),
+                "anthropic",
+            ),
+        ] {
+            let (status, raw) = post_json(&app, path, payload).await;
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{label} raw={raw}");
+            assert!(
+                raw.contains("1048576"),
+                "{label} must report 1 MiB text limit: {raw}"
+            );
+        }
+
+        // 3. Inline image exceeding configured max_image_body_bytes fails with 413 naming that limit.
+        let tight_cap = 1_400_000usize;
+        let tight_shared = Arc::new(
+            Shared::new(engine, "ds-v4".to_string(), Limits::default())
+                .with_max_image_body_bytes(tight_cap),
+        );
+        let tight_app = router(tight_shared);
+        let (status, raw) = post_json(&tight_app, "/v1/chat/completions", chat_payload).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "tight raw={raw}");
+        assert!(
+            raw.contains(&tight_cap.to_string()),
+            "tight cap error must name {tight_cap}: {raw}"
+        );
     }
 }

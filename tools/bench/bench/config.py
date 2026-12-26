@@ -24,6 +24,7 @@ CLOVER_VERIFY_EXPERTS_CHOICES = (6, 8)
 CLOVER_PENALTY_MODES = ("on", "off")
 DEFAULT_TEXT_SUITES = ("prefill", "decode", "cached", "concurrent", "multiturn")
 VISION_SUITES = ("vision", "vision_concurrent")
+VISION_EVAL_SUITES = ("mmmu-pro",)
 AGENTX_SUITES = ("agentx",)
 PPL_SUITES = ("ppl",)
 SPLASH_MODEL_FORMATS = ("gguf", "mlx")
@@ -42,6 +43,12 @@ DEFAULT_AGENTX_CONCURRENCY = 2
 DEFAULT_AGENTX_CONTEXT_LENGTH = 131072
 EVAL_REASONING_EFFORTS = ("off", "none", "low", "medium", "high", "xhigh", "max")
 HIGH_REASONING_EFFORTS = ("high", "xhigh", "max")
+
+
+def suites_require_vision(suites: tuple[str, ...]) -> bool:
+    """Return True when any selected suite sends multimodal image inputs."""
+
+    return any(s in VISION_SUITES or s in VISION_EVAL_SUITES for s in suites)
 
 
 def is_valid_eval_reasoning_effort(value: str | None) -> bool:
@@ -776,6 +783,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         gguf_file="",
         gguf_include="DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-*.gguf",
         ple_file="DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf",
+        mmproj_file="mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf",
         mlx_repo="",
         base_repo="deepseek-ai/DeepSeek-V4.1-Flash-1214",
         is_sparse_moe=True,
@@ -797,6 +805,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         gguf_file="",
         gguf_include="DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-*.gguf",
         ple_file="DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf",
+        mmproj_file="mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf",
         mlx_repo="",
         base_repo="deepseek-ai/DeepSeek-V4.1-Flash-1214",
         is_sparse_moe=True,

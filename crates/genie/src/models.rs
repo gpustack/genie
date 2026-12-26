@@ -254,11 +254,27 @@ fn parse_gguf_dir_metadata(model_dir: &Path) -> Option<(String, String, String)>
         Ok(discovered) => {
             let shards =
                 blocks::gguf::GgufShardSet::open_explicit(&discovered.backbone_shards, &[]).ok()?;
-            let arch = shards
+            let base_arch = shards
                 .primary()
                 .metadata_str("general.architecture")
-                .unwrap_or("gguf")
-                .to_string();
+                .unwrap_or("gguf");
+            let has_vision = base_arch == deepseek_v4_flash::ARCHITECTURE
+                && deepseek_v4_flash::DeepSeekV4FlashConfig::from_shard_set(&shards)
+                    .ok()
+                    .and_then(|cfg| {
+                        blocks::gguf::discover_compatible_mmproj(
+                            model_dir,
+                            deepseek_v4_flash::VISION_PROJECTOR_TYPE,
+                            cfg.hidden_size,
+                        )
+                        .ok()
+                    })
+                    .is_some_and(|d| matches!(d, blocks::gguf::MmprojDiscovery::Selected { .. }));
+            let arch = if has_vision {
+                format!("{base_arch}+vision")
+            } else {
+                base_arch.to_string()
+            };
             let quant = crate::planner::detect_gguf_quant_label(&shards);
             Some((arch, quant, "-".to_string()))
         }

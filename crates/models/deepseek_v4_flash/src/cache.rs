@@ -19,6 +19,7 @@ use metal::kv_pool::PagedArenaBuffer;
 use metal::nn::{Buffer, Device, GpuError};
 
 use crate::config::DeepSeekV4FlashConfig;
+use crate::engram::ENGRAM_DEAD_TOKEN;
 
 /// Default extra SWA ring slots beyond `sliding_window` so in-flight chunked
 /// prefill up to `DEFAULT_SWA_CHUNK_HEADROOM` tokens never aliases live SWA slots.
@@ -255,22 +256,34 @@ impl DeepSeekV4FlashState {
         }
     }
 
-    /// Commit `tokens` into sequence counters, compressed lengths, carry flags,
-    /// and Engram history after a GPU step completes.
-    pub(crate) fn commit_tokens(&mut self, tokens: &[u32]) {
-        let new_seq = self.seq_len + tokens.len();
+    fn advance_seq_len(&mut self, delta: usize) {
+        let new_seq = self.seq_len + delta;
         self.seq_len = new_seq;
         for src in self.comp_sources.iter_mut().flatten() {
             src.comp_len = new_seq / src.ratio;
             src.has_carry = src.ratio > 1 && !new_seq.is_multiple_of(src.ratio);
         }
-        if self.engram_history_cap > 0 {
-            for &tok in tokens {
-                if self.engram_history.len() == self.engram_history_cap {
-                    self.engram_history.remove(0);
-                }
-                self.engram_history.push(i32::try_from(tok).unwrap_or(-1));
-            }
+    }
+
+    /// Commit `tokens` into sequence counters, compressed lengths, carry flags,
+    /// and Engram history after a GPU step completes.
+    pub(crate) fn commit_tokens(&mut self, tokens: &[u32]) {
+        self.advance_seq_len(tokens.len());
+        if self.engram_history_cap > 0 && !tokens.is_empty() {
+            push_engram_history_u32(&mut self.engram_history, self.engram_history_cap, tokens);
+        }
+    }
+
+    /// Commit `token_count` image/embedding positions into sequence counters,
+    /// compressed lengths, carry flags, and Engram rolling history (`ENGRAM_DEAD_TOKEN = -1`).
+    pub(crate) fn commit_dead_tokens(&mut self, token_count: usize) {
+        self.advance_seq_len(token_count);
+        if self.engram_history_cap > 0 && token_count > 0 {
+            push_engram_history_dead(
+                &mut self.engram_history,
+                self.engram_history_cap,
+                token_count,
+            );
         }
     }
 
@@ -682,6 +695,43 @@ impl DeepSeekV4PrefixSnapshot {
     }
 }
 
+fn push_engram_history_u32(history: &mut Vec<i32>, cap: usize, tokens: &[u32]) {
+    if cap == 0 || tokens.is_empty() {
+        return;
+    }
+    if tokens.len() >= cap {
+        history.clear();
+        let start = tokens.len() - cap;
+        history.extend(
+            tokens[start..]
+                .iter()
+                .map(|&tok| i32::try_from(tok).unwrap_or(ENGRAM_DEAD_TOKEN)),
+        );
+    } else {
+        let total = history.len() + tokens.len();
+        if total > cap {
+            history.drain(..total - cap);
+        }
+        history.extend(
+            tokens
+                .iter()
+                .map(|&tok| i32::try_from(tok).unwrap_or(ENGRAM_DEAD_TOKEN)),
+        );
+    }
+}
+
+fn push_engram_history_dead(history: &mut Vec<i32>, cap: usize, token_count: usize) {
+    if cap == 0 || token_count == 0 {
+        return;
+    }
+    let push_count = token_count.min(cap);
+    let total = history.len() + push_count;
+    if total > cap {
+        history.drain(..total - cap);
+    }
+    history.extend(std::iter::repeat_n(ENGRAM_DEAD_TOKEN, push_count));
+}
+
 fn write_u64(out: &mut Vec<u8>, v: u64) {
     out.extend_from_slice(&v.to_le_bytes());
 }
@@ -811,5 +861,47 @@ mod tests {
         let mut trailing = bytes.clone();
         trailing.push(0);
         assert!(DeepSeekV4PrefixSnapshot::from_bytes(&trailing).is_err());
+    }
+
+    #[test]
+    fn dead_engram_history_rolling_updates_and_snapshot_roundtrip() {
+        let mut hist = Vec::new();
+        push_engram_history_u32(&mut hist, 3, &[10, 20]);
+        assert_eq!(hist, vec![10, 20]);
+
+        // Single image position appends DEAD while retaining prior tokens up to cap=3.
+        push_engram_history_dead(&mut hist, 3, 1);
+        assert_eq!(hist, vec![10, 20, ENGRAM_DEAD_TOKEN]);
+
+        // Post-image text token shifts oldest out while keeping DEAD in the rolling window.
+        push_engram_history_u32(&mut hist, 3, &[30]);
+        assert_eq!(hist, vec![20, ENGRAM_DEAD_TOKEN, 30]);
+
+        // Multi-token image block (>= cap) saturates history with DEAD in O(cap).
+        push_engram_history_dead(&mut hist, 3, 256);
+        assert_eq!(hist, vec![ENGRAM_DEAD_TOKEN; 3]);
+
+        // Snapshot codec preserves negative ENGRAM_DEAD_TOKEN entries across serialization.
+        for dead_hist in [
+            vec![20, ENGRAM_DEAD_TOKEN, 30],
+            vec![ENGRAM_DEAD_TOKEN, ENGRAM_DEAD_TOKEN, ENGRAM_DEAD_TOKEN],
+            vec![ENGRAM_DEAD_TOKEN],
+        ] {
+            let snap = DeepSeekV4PrefixSnapshot {
+                seq_len: 17,
+                num_layers: 1,
+                head_dim: 8,
+                idx_key_len: 4,
+                sliding_window: 16,
+                swa_ring_capacity: 32,
+                swa_kv_bytes: vec![vec![1u8; 32 * 8 * 2]],
+                comp_sources: Vec::new(),
+                engram_history: dead_hist.clone(),
+            };
+            let encoded = snap.to_bytes();
+            let decoded = DeepSeekV4PrefixSnapshot::from_bytes(&encoded).expect("decode snapshot");
+            assert_eq!(decoded.engram_history, dead_hist);
+            assert_eq!(decoded, snap);
+        }
     }
 }

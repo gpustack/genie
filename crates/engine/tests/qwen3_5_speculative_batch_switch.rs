@@ -432,6 +432,8 @@ fn single_stream_dflash2_uncapped_prefill_and_deferred_gdn_match_plain_engine() 
         gpu_keepalive: false,
         max_images: engine::DEFAULT_MAX_IMAGES,
         extra_gguf_shards: Vec::new(),
+        mmproj_path: None,
+        disable_vision: false,
     };
 
     let mut spec_cfg = base_cfg.clone();
@@ -513,6 +515,8 @@ fn dynamic_switch_between_dflash2_and_continuous_batching_preserves_parity_and_r
         gpu_keepalive: false,
         max_images: engine::DEFAULT_MAX_IMAGES,
         extra_gguf_shards: Vec::new(),
+        mmproj_path: None,
+        disable_vision: false,
     };
 
     let prompt_a = "AlphaStreamSwitchToBat";

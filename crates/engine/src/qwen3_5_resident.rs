@@ -26400,6 +26400,8 @@ mod vision_tests {
             gpu_keepalive: false,
             max_images: crate::config::DEFAULT_MAX_IMAGES,
             extra_gguf_shards: Vec::new(),
+            mmproj_path: None,
+            disable_vision: false,
         };
 
         let mut resident = load_qwen_resident_with_options(
@@ -27344,6 +27346,8 @@ mod vision_tests {
             gpu_keepalive: false,
             max_images: crate::config::DEFAULT_MAX_IMAGES,
             extra_gguf_shards: Vec::new(),
+            mmproj_path: None,
+            disable_vision: false,
         };
 
         let mut resident = load_qwen_resident_with_options(
@@ -28431,6 +28435,8 @@ mod vision_tests {
             gpu_keepalive: false,
             max_images: crate::config::DEFAULT_MAX_IMAGES,
             extra_gguf_shards: Vec::new(),
+            mmproj_path: None,
+            disable_vision: false,
         };
 
         // Pin `max_proposals = Some(7)` (`W = 8`) so 1-sync GPU-tree and 2-sync CPU-tree

@@ -484,6 +484,8 @@ fn engine_genie_decode_batch_1_matches_serial_with_prefix_cache_and_penalties() 
             gpu_keepalive: false,
             max_images: engine::DEFAULT_MAX_IMAGES,
             extra_gguf_shards: Vec::new(),
+            mmproj_path: None,
+            disable_vision: false,
         },
     )
     .expect("open engine");
@@ -1027,6 +1029,8 @@ fn dynamic_mid_run_join_finishes_before_inflight_peer_and_reclaims_kv_pages() {
         gpu_keepalive: false,
         max_images: engine::DEFAULT_MAX_IMAGES,
         extra_gguf_shards: Vec::new(),
+        mmproj_path: None,
+        disable_vision: false,
     };
 
     // 1. Serial single-request greedy baselines.
@@ -1165,6 +1169,8 @@ fn chunked_prefill_interleaves_with_active_decode_and_preserves_t4_checkpoints()
         gpu_keepalive: false,
         max_images: engine::DEFAULT_MAX_IMAGES,
         extra_gguf_shards: Vec::new(),
+        mmproj_path: None,
+        disable_vision: false,
     };
 
     // 1. Uncached single-request serial greedy baselines for A, B, and diverging C.
@@ -1353,6 +1359,8 @@ fn mid_prefill_and_mid_decode_cancellation_preserve_survivor_parity_and_reclaim_
         gpu_keepalive: false,
         max_images: engine::DEFAULT_MAX_IMAGES,
         extra_gguf_shards: Vec::new(),
+        mmproj_path: None,
+        disable_vision: false,
     };
 
     // Baseline serial output for Survivor S1 and follow-up wave requests.
