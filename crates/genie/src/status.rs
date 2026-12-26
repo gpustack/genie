@@ -1805,7 +1805,7 @@ pub fn format_status_report(
     let footer_hint = watch_footer.unwrap_or("Tip: `genie ps -w` for live refresh");
     let footer = truncate_ellipsis(
         &format!(
-            "  Cold cache: {}  •  {footer_hint}",
+            "  Prefix cache: {}  •  {footer_hint}",
             display_path_tilde(&snap.cold_cache.dir)
         ),
         cols,
@@ -2430,6 +2430,7 @@ mod tests {
         assert!(rendered_wide.contains("96950"));
         assert!(rendered_wide.contains("gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic"));
         assert!(rendered_wide.contains("2 entries, 8 chunks"));
+        assert!(rendered_wide.contains("Prefix cache: /tmp/prefix-cache  •  Tip:"));
         for line in rendered_wide.lines() {
             assert!(
                 line.chars().count() <= 120,

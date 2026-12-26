@@ -914,7 +914,7 @@ pub fn format_models_report(
         "{} model{}, {}",
         entries.len(),
         if entries.len() == 1 { "" } else { "s" },
-        format_bytes(total_bytes),
+        format_bytes_compact(total_bytes),
     );
     let clock = current_hms_local();
     let banner = truncate_ellipsis(&format!("Genie Models  •  {count_label}  [{clock}]"), cols);
@@ -985,11 +985,11 @@ pub fn format_models_report(
     }
     let footer = truncate_ellipsis(
         &format!(
-            "  Caches: {}  •  Tip: `genie model rm <name>` to remove",
+            "  Model cache: {}  •  Tip: `genie model rm <name>` to remove",
             if cache_labels.is_empty() {
                 "-".to_string()
             } else {
-                cache_labels.join("  •  ")
+                cache_labels.join(", ")
             }
         ),
         cols,
@@ -1576,6 +1576,41 @@ fn format_relative_age(modified_at: Option<SystemTime>, now: SystemTime) -> Stri
     }
 }
 
+const CACHE_TABLE_GAP: usize = 2;
+const MIN_CACHE_ID_WIDTH: usize = 12;
+const MIN_CACHE_MODEL_WIDTH: usize = 8;
+const CACHE_ENTRIES_COL_WIDTH: usize = 7;
+const CACHE_CHUNKS_COL_WIDTH: usize = 6;
+const CACHE_SIZE_COL_WIDTH: usize = 7;
+const CACHE_UPDATED_COL_WIDTH: usize = 8;
+
+fn natural_caches_table_width(entries: &[LocalCacheEntry]) -> usize {
+    let id_w = entries
+        .iter()
+        .map(|e| e.short_id.len())
+        .max()
+        .unwrap_or(MIN_CACHE_ID_WIDTH)
+        .max(MIN_CACHE_ID_WIDTH);
+    let model_w = entries
+        .iter()
+        .map(|e| e.model.chars().count())
+        .max()
+        .unwrap_or(MIN_CACHE_MODEL_WIDTH)
+        .max("MODEL".len());
+    CACHE_TABLE_GAP
+        + id_w
+        + CACHE_TABLE_GAP
+        + model_w
+        + CACHE_TABLE_GAP
+        + CACHE_ENTRIES_COL_WIDTH
+        + CACHE_TABLE_GAP
+        + CACHE_CHUNKS_COL_WIDTH
+        + CACHE_TABLE_GAP
+        + CACHE_SIZE_COL_WIDTH
+        + CACHE_TABLE_GAP
+        + CACHE_UPDATED_COL_WIDTH
+}
+
 /// Format the terminal-width-adaptive `genie cache ls` inventory report.
 pub fn format_caches_report(
     entries: &[LocalCacheEntry],
@@ -1585,13 +1620,13 @@ pub fn format_caches_report(
     use_color: bool,
     watch_footer: Option<&str>,
 ) -> String {
-    let cols = cols.max(48);
+    let cols = cols.max(60);
     let total_bytes: u64 = entries.iter().map(|e| e.size_bytes).sum();
     let count_label = format!(
         "{} cache{}, {}",
         entries.len(),
         if entries.len() == 1 { "" } else { "s" },
-        format_bytes(total_bytes),
+        format_bytes_compact(total_bytes),
     );
     let clock = current_hms_local();
     let banner = truncate_ellipsis(
@@ -1642,28 +1677,31 @@ pub fn format_caches_report(
         .iter()
         .map(|e| e.short_id.len())
         .max()
-        .unwrap_or(12)
-        .max(12);
+        .unwrap_or(MIN_CACHE_ID_WIDTH)
+        .max(MIN_CACHE_ID_WIDTH);
     let show_updated = cols >= 72;
-    let show_chunks = cols >= 60;
-    let fixed = 2
+    let fixed = CACHE_TABLE_GAP
         + id_w
-        + 2
-        + 2
-        + 7
-        + 2
-        + 7
-        + if show_chunks { 2 + 6 } else { 0 }
-        + if show_updated { 2 + 8 } else { 0 };
-    let model_w = cols.saturating_sub(fixed).max(8);
+        + CACHE_TABLE_GAP
+        + CACHE_TABLE_GAP
+        + CACHE_ENTRIES_COL_WIDTH
+        + CACHE_TABLE_GAP
+        + CACHE_CHUNKS_COL_WIDTH
+        + CACHE_TABLE_GAP
+        + CACHE_SIZE_COL_WIDTH
+        + if show_updated {
+            CACHE_TABLE_GAP + CACHE_UPDATED_COL_WIDTH
+        } else {
+            0
+        };
+    let model_w = cols.saturating_sub(fixed).max(MIN_CACHE_MODEL_WIDTH);
 
-    let mut header = format!("  {:<id_w$}  {:<model_w$}  {:>7}", "ID", "MODEL", "ENTRIES");
-    if show_chunks {
-        header.push_str(&format!("  {:>6}", "CHUNKS"));
-    }
-    header.push_str(&format!("  {:>7}", "SIZE"));
+    let mut header = format!(
+        "  {:<id_w$}  {:<model_w$}  {:>CACHE_ENTRIES_COL_WIDTH$}  {:>CACHE_CHUNKS_COL_WIDTH$}  {:>CACHE_SIZE_COL_WIDTH$}",
+        "ID", "MODEL", "ENTRIES", "CHUNKS", "SIZE"
+    );
     if show_updated {
-        header.push_str(&format!("  {:>8}", "UPDATED"));
+        header.push_str(&format!("  {:>CACHE_UPDATED_COL_WIDTH$}", "UPDATED"));
     }
     let header = truncate_ellipsis(&header, cols);
     if use_color {
@@ -1687,16 +1725,16 @@ pub fn format_caches_report(
         for entry in entries {
             let model_cell = truncate_ellipsis(&entry.model, model_w);
             let mut row = format!(
-                "  {:<id_w$}  {:<model_w$}  {:>7}",
-                entry.short_id, model_cell, entry.entries
+                "  {:<id_w$}  {:<model_w$}  {:>CACHE_ENTRIES_COL_WIDTH$}  {:>CACHE_CHUNKS_COL_WIDTH$}  {:>CACHE_SIZE_COL_WIDTH$}",
+                entry.short_id,
+                model_cell,
+                entry.entries,
+                entry.chunks,
+                format_bytes_compact(entry.size_bytes),
             );
-            if show_chunks {
-                row.push_str(&format!("  {:>6}", entry.chunks));
-            }
-            row.push_str(&format!("  {:>7}", format_bytes_compact(entry.size_bytes)));
             if show_updated {
                 row.push_str(&format!(
-                    "  {:>8}",
+                    "  {:>CACHE_UPDATED_COL_WIDTH$}",
                     format_relative_age(entry.modified_at, now)
                 ));
             }
@@ -1708,7 +1746,7 @@ pub fn format_caches_report(
     let footer_hint = watch_footer.unwrap_or("Tip: `genie cache ls -w` for live refresh");
     let footer = truncate_ellipsis(
         &format!(
-            "  Root: {}  •  {footer_hint}",
+            "  Prefix cache: {}  •  {footer_hint}",
             display_path_tilde(cold_root)
         ),
         cols,
@@ -1729,7 +1767,8 @@ pub fn run_cache_list(cold_root: &Path, watch: bool, interval: Duration) -> Resu
     if !watch {
         let entries = list_prefix_caches_in(cold_root);
         let disk_space = query_disk_space(cold_root);
-        let cols = terminal_width_opt().unwrap_or(DEFAULT_TERMINAL_COLS);
+        let cols = terminal_width_opt()
+            .unwrap_or_else(|| natural_caches_table_width(&entries).max(DEFAULT_TERMINAL_COLS));
         let use_color = should_use_color(std::io::stdout().is_terminal());
         println!(
             "{}",
@@ -1741,7 +1780,8 @@ pub fn run_cache_list(cold_root: &Path, watch: bool, interval: Duration) -> Resu
     run_watch_loop(interval, |use_color, footer| {
         let entries = list_prefix_caches_in(cold_root);
         let disk_space = query_disk_space(cold_root);
-        let cols = terminal_width_opt().unwrap_or(DEFAULT_TERMINAL_COLS);
+        let cols = terminal_width_opt()
+            .unwrap_or_else(|| natural_caches_table_width(&entries).max(DEFAULT_TERMINAL_COLS));
         Ok(format_caches_report(
             &entries,
             cold_root,
@@ -2274,6 +2314,14 @@ Filesystem   1024-blocks Used Available Capacity Mounted on
             models_meter.contains("models 50.00G, 200.00G free"),
             "meter: {models_meter}"
         );
+        assert!(
+            models_out.contains("Genie Models  •  1 model, 50.00G"),
+            "models banner should use compact bytes:\n{models_out}"
+        );
+        assert!(
+            models_out.contains("Model cache: /tmp/hf, /tmp/genie-models  •  Tip:"),
+            "models footer should align label and path separator:\n{models_out}"
+        );
 
         let empty_caches_out =
             format_caches_report(&[], Path::new("/tmp/prefix-cache"), disk, 120, false, None);
@@ -2290,6 +2338,30 @@ Filesystem   1024-blocks Used Available Capacity Mounted on
             caches_meter.contains("cache empty, 200.00G free"),
             "meter: {caches_meter}"
         );
+        assert!(
+            empty_caches_out.contains("Genie Prefix Cache  •  0 caches, 0B"),
+            "caches banner should use compact bytes:\n{empty_caches_out}"
+        );
+        assert!(
+            empty_caches_out.contains("Prefix cache: /tmp/prefix-cache  •  Tip:"),
+            "caches footer should use Prefix cache label:\n{empty_caches_out}"
+        );
+        for line in empty_caches_out.lines() {
+            assert!(
+                line.chars().count() <= 120,
+                "caches line exceeded 120 cols ({}): {line:?}",
+                line.chars().count()
+            );
+        }
+        let narrow_caches_out =
+            format_caches_report(&[], Path::new("/tmp/prefix-cache"), disk, 80, false, None);
+        for line in narrow_caches_out.lines() {
+            assert!(
+                line.chars().count() <= 80,
+                "narrow caches line exceeded 80 cols ({}): {line:?}",
+                line.chars().count()
+            );
+        }
 
         // Unavailable disk space degrades to `n/a` while preserving the local breakdown.
         let no_disk_out = format_models_report(&[], None, None, None, 100, false);
