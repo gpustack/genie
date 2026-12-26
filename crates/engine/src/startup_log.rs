@@ -512,10 +512,11 @@ pub fn detect_weight_format(directory: &Path) -> String {
         && std::fs::read_dir(directory).is_ok_and(|mut entries| {
             entries.any(|entry| {
                 entry.ok().is_some_and(|e| {
-                    e.path()
-                        .extension()
-                        .and_then(|ext| ext.to_str())
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+                    e.file_type().is_ok_and(|ft| ft.is_file())
+                        && e.path()
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
                 })
             })
         })

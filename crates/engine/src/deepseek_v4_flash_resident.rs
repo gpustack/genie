@@ -1349,6 +1349,7 @@ impl DeepSeekV4PrefixCache {
         query_tokens: &[u32],
         min_useful_depth: usize,
         now: Instant,
+        allow_blocking_wait: bool,
     ) -> Option<(usize, Arc<DeepSeekV4PrefixSnapshot>)> {
         let min_tokens = self.cold.as_ref()?.min_tokens;
         if query_tokens.len() < min_tokens {
@@ -1439,6 +1440,27 @@ impl DeepSeekV4PrefixCache {
             issued_for_current = true;
         }
 
+        if !allow_blocking_wait {
+            // Active decode lanes are running: never stall the continuous loop with
+            // `std::thread::sleep`. The async restore (if enqueued above) will complete
+            // in the background and be picked up by the next `poll_cold` / ready check.
+            self.poll_cold(cold_unix_ms());
+            if let Some(ready) = self
+                .cold
+                .as_mut()
+                .and_then(|state| state.ready_restore.take())
+            {
+                return self.decode_and_promote_cold(
+                    ready,
+                    &cold_ns,
+                    query_tokens,
+                    min_useful_depth,
+                    now,
+                );
+            }
+            return None;
+        }
+
         loop {
             self.poll_cold(cold_unix_ms());
             if let Some(ready) = self
@@ -1480,9 +1502,23 @@ impl DeepSeekV4PrefixCache {
     }
 
     /// Match the longest valid cached prefix strictly shorter than `prompt_tokens.len()`.
+    #[cfg(test)]
     fn match_longest(
         &mut self,
         prompt_tokens: &[u32],
+    ) -> Option<(usize, Arc<DeepSeekV4PrefixSnapshot>)> {
+        self.match_longest_with_cold_wait(prompt_tokens, true)
+    }
+
+    /// Match the longest valid cached prefix strictly shorter than `prompt_tokens.len()`.
+    ///
+    /// When `allow_blocking_cold_wait` is `false` (for example while active decode lanes
+    /// are streaming in `run_continuous`), cold-tier restores are polled/enqueued
+    /// asynchronously without sleeping on the inference thread.
+    fn match_longest_with_cold_wait(
+        &mut self,
+        prompt_tokens: &[u32],
+        allow_blocking_cold_wait: bool,
     ) -> Option<(usize, Arc<DeepSeekV4PrefixSnapshot>)> {
         self.poll_cold(cold_unix_ms());
         if prompt_tokens.len() < 2 {
@@ -1509,9 +1545,12 @@ impl DeepSeekV4PrefixCache {
 
         if let Some(min_cold_tokens) = self.cold.as_ref().map(|s| s.min_tokens) {
             if max_reusable >= min_cold_tokens && best_len < max_reusable {
-                if let Some(cold_hit) =
-                    self.adopt_from_cold(&prompt_tokens[..max_reusable], best_len, now)
-                {
+                if let Some(cold_hit) = self.adopt_from_cold(
+                    &prompt_tokens[..max_reusable],
+                    best_len,
+                    now,
+                    allow_blocking_cold_wait,
+                ) {
                     return Some(cold_hit);
                 }
             }
@@ -2608,7 +2647,7 @@ impl DeepSeekV4FlashResident {
         self.free_samplers.push(sampler);
     }
 
-    fn admit_job(&mut self, job: Job) -> Option<PrefillingJob> {
+    fn admit_job(&mut self, job: Job, allow_blocking_cold_wait: bool) -> Option<PrefillingJob> {
         job.mark_started();
         if job.is_cancelled() {
             job.finish(Outcome::new(FinishReason::Cancelled, 0, 0, None));
@@ -2678,7 +2717,9 @@ impl DeepSeekV4FlashResident {
         if let Some(cache_mtx) = &self.prefix_cache {
             let mut cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
             let page_size = cache.page_size;
-            if let Some((depth, snap)) = cache.match_longest(&prompt_tokens) {
+            if let Some((depth, snap)) =
+                cache.match_longest_with_cold_wait(&prompt_tokens, allow_blocking_cold_wait)
+            {
                 if self
                     .model
                     .restore_prefix_snapshot(&mut state, &snap)
@@ -2867,11 +2908,10 @@ impl DeepSeekV4FlashResident {
                     self.recycle(pre.state, pre.sampler);
                     return None;
                 }
-                for &tok in &immediate_inject {
-                    pre.sampler.push_history(tok);
-                }
-                // Run prompt slice first, then capture any final prompt checkpoint,
-                // then feed injected close tokens.
+                // Run prompt slice first, then feed injected close tokens.
+                // `immediate_inject` tokens are pushed to sampler history once inside
+                // `finalize_prefill_to_lane` via `emit_generated_token` before sampling
+                // `first_out.logits`.
                 let mut lanes = [(&mut pre.state, slice)];
                 let r1 = self
                     .model
@@ -2979,16 +3019,6 @@ impl DeepSeekV4FlashResident {
             }
         };
         let first_out = outputs.remove(0);
-        let first_tok = match pre.sampler.sample(&first_out.logits, 0) {
-            Ok(tok) => tok,
-            Err(err) => {
-                let events = Arc::clone(&pre.job.events);
-                pre.job.fail(err);
-                intake.forget_job(&events);
-                self.recycle(pre.state, pre.sampler);
-                return None;
-            }
-        };
 
         let mut lane = ActiveLane {
             job: pre.job,
@@ -3015,6 +3045,17 @@ impl DeepSeekV4FlashResident {
                 return None;
             }
         }
+
+        let first_tok = match lane.sampler.sample(&first_out.logits, 0) {
+            Ok(tok) => tok,
+            Err(err) => {
+                let events = Arc::clone(&lane.job.events);
+                lane.job.fail(err);
+                intake.forget_job(&events);
+                self.recycle(lane.state, lane.sampler);
+                return None;
+            }
+        };
 
         if let Some(done) = self.emit_generated_token(&mut lane, first_tok, true, true) {
             self.finish_lane(lane, done, intake);
@@ -3401,7 +3442,7 @@ impl Resident for DeepSeekV4FlashResident {
 
         for job in first_batch {
             let events = Arc::clone(&job.events);
-            match self.admit_job(job) {
+            match self.admit_job(job, true) {
                 Some(pre) => prefill_queue.push(pre),
                 None => intake.forget_job(&events),
             }
@@ -3413,9 +3454,10 @@ impl Resident for DeepSeekV4FlashResident {
             let occupied = prefill_queue.len() + active_lanes.len();
             if occupied < max_concurrency {
                 let newly_admitted = intake.try_admit(self, max_concurrency - occupied);
+                let allow_blocking_cold = active_lanes.is_empty();
                 for job in newly_admitted {
                     let events = Arc::clone(&job.events);
-                    match self.admit_job(job) {
+                    match self.admit_job(job, allow_blocking_cold) {
                         Some(pre) => prefill_queue.push(pre),
                         None => intake.forget_job(&events),
                     }
@@ -5120,9 +5162,20 @@ mod tests {
                 )
                 .unwrap();
                 assert!(reopened.entries.is_empty());
-                let (restart_depth, restart_snap) = reopened
-                    .match_longest(full_toks)
-                    .expect("process restart must recover from ColdTier");
+                // Non-blocking mode (`allow_blocking_cold_wait = false`) must enqueue cold
+                // adoption without sleeping/stalling active decode lanes.
+                let non_blocking_t0 = Instant::now();
+                let nb_hit = reopened.match_longest_with_cold_wait(full_toks, false);
+                assert!(
+                    non_blocking_t0.elapsed() < Duration::from_millis(50),
+                    "non-blocking cold match must not sleep on inference thread"
+                );
+                let (restart_depth, restart_snap) = match nb_hit {
+                    Some(hit) => hit,
+                    None => reopened
+                        .match_longest(full_toks)
+                        .expect("process restart must recover from ColdTier"),
+                };
                 assert_eq!(restart_depth, split);
                 verify_restored("process restart", &restart_snap);
             }
@@ -5451,5 +5504,65 @@ mod tests {
             Err(EngineError::Overloaded(_))
         ));
         eng.shutdown();
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn thinking_budget_zero_immediate_inject_pushes_sampler_history_once() {
+        let model_dir = TempDir::new("thinking-budget-zero-history");
+        let _paths = build_synthetic_6l_fixture(&model_dir.path, None);
+        let cfg = base_greedy_config(1, None, Vec::new());
+        let pressure = Arc::new(MockPressureSource::new(MemoryPressureLevel::Normal));
+        let mut resident = load_deepseek_v4_flash_resident(
+            &model_dir.path,
+            &cfg,
+            None,
+            pressure as Arc<dyn MemoryPressureSource>,
+            EngineOpenOptions::default(),
+        )
+        .expect("open synthetic DeepSeekV4FlashResident");
+        let boundary = resident
+            .thinking_boundary
+            .as_ref()
+            .expect("synthetic fixture must have thinking boundary");
+        let close_toks = ThinkingBudgetState::new(boundary.clone(), 0, true).take_pending_close();
+        assert!(!close_toks.is_empty());
+
+        let mut req = GenerationRequest::from_user("hello");
+        req.thinking_budget = Some(0);
+        req.max_tokens = Some(close_toks.len() as u32);
+        req.ignore_eos = true;
+        req.sampling.suffix_repetition_length = Some(SUFFIX_REPETITION_ALL);
+        let rendered_prompt = render_deepseek_v4_prompt(
+            &resident.model,
+            &req,
+            req.validate_for_deepseek_v4_flash().unwrap(),
+        )
+        .unwrap();
+        let cancel = crate::stream::Cancel::new();
+        let events = Arc::new(crate::stream::EventQueue::new(64, cancel.clone()));
+        let stream = Stream::new(Arc::clone(&events), cancel.clone());
+        resident.run(Job {
+            request: req,
+            events,
+            cancel,
+        });
+        let (_text, outcome) = collect_stream(stream).expect("thinking_budget=0 job must succeed");
+        assert_eq!(outcome.generated_tokens, close_toks.len());
+
+        let sampler = resident
+            .free_samplers
+            .last()
+            .expect("recycled sampler must remain in pool");
+        for &tok in &close_toks {
+            let prompt_hits = rendered_prompt.tokens.iter().filter(|&&t| t == tok).count() as u32;
+            let inject_hits = close_toks.iter().filter(|&&t| t == tok).count() as u32;
+            let expected = prompt_hits + inject_hits;
+            let count = sampler.counts[tok as usize];
+            assert_eq!(
+                count, expected,
+                "immediate_inject close token {tok} must be pushed to sampler history once per occurrence (expected {expected}, got {count})"
+            );
+        }
     }
 }
