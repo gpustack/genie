@@ -1056,31 +1056,43 @@ impl EngramNgramHasher {
         } else {
             cids[0].unwrap_or(self.pad_cid)
         };
-        for s in 1..self.ngram_size {
-            let c = cids[s];
+        for (tok_slot, &c) in toks[..self.ngram_size]
+            .iter_mut()
+            .zip(cids[..self.ngram_size].iter())
+            .skip(1)
+        {
             match self.history_policy {
                 EngramHistoryPolicy::CascadeBlocked => {
                     blocked = blocked || c.is_none();
-                    toks[s] = if blocked {
+                    *tok_slot = if blocked {
                         self.pad_cid
                     } else {
                         c.unwrap_or(self.pad_cid)
                     };
                 }
                 EngramHistoryPolicy::Independent => {
-                    toks[s] = c.unwrap_or(self.pad_cid);
+                    *tok_slot = c.unwrap_or(self.pad_cid);
                 }
             }
         }
 
         let mut rolling = toks[0].wrapping_mul(spec.multipliers[0]);
-        for o in 1..self.ngram_size {
-            rolling ^= toks[o].wrapping_mul(spec.multipliers[o]);
-            let base_col = (o - 1) * self.heads_per_ngram;
-            for h in 0..self.heads_per_ngram {
-                let col = base_col + h;
-                row_ids[col] =
-                    (rolling % spec.head_primes[col]).wrapping_add(spec.head_offsets[col]);
+        for (o_idx, (&tok, &mult)) in toks[1..self.ngram_size]
+            .iter()
+            .zip(spec.multipliers[1..self.ngram_size].iter())
+            .enumerate()
+        {
+            rolling ^= tok.wrapping_mul(mult);
+            let base_col = o_idx * self.heads_per_ngram;
+            for (dst, (&prime, &offset)) in row_ids[base_col..base_col + self.heads_per_ngram]
+                .iter_mut()
+                .zip(
+                    spec.head_primes[base_col..base_col + self.heads_per_ngram]
+                        .iter()
+                        .zip(spec.head_offsets[base_col..base_col + self.heads_per_ngram].iter()),
+                )
+            {
+                *dst = (rolling % prime).wrapping_add(offset);
             }
         }
         valid.fill(u8::from(!dead));
