@@ -3009,9 +3009,8 @@ fn run_reader(
                 }
 
                 locks.wait_for_immediate_writes(NamespaceDigest::of(&namespace), tokens.len());
-                let now = clock.load(Ordering::Acquire);
-                let (mut restore, freed) = adopt(
-                    &store, &account, &locks, namespace, &tokens, page_size, grid, now,
+                let (mut restore, freed, completed_ms) = adopt(
+                    &store, &account, &locks, namespace, &tokens, page_size, grid, &clock,
                 );
                 if let Some(point) = mem_hit.filter(|p| p.depth() > restore.depth()) {
                     restore = restore_from_in_flight(
@@ -3024,7 +3023,7 @@ fn run_reader(
                     event: ColdEvent::Adopted {
                         request,
                         restore: Box::new(restore),
-                        at_ms: now,
+                        at_ms: completed_ms,
                         freed_bytes: freed,
                     },
                     note: WorkerNote::None,
@@ -3234,12 +3233,18 @@ fn adopt(
     tokens: &[u32],
     page_size: usize,
     grid: usize,
-    now_ms: u64,
-) -> (ColdRestore, u64) {
+    clock: &AtomicU64,
+) -> (ColdRestore, u64, u64) {
     let digest = NamespaceDigest::of(&namespace);
     let records = match store.records() {
         Ok((records, _skipped)) => records,
-        Err(error) => return (ColdRestore::empty(namespace, Some(error), 0, Vec::new()), 0),
+        Err(error) => {
+            return (
+                ColdRestore::empty(namespace, Some(error), 0, Vec::new()),
+                0,
+                clock.load(Ordering::Acquire),
+            );
+        }
     };
 
     let mut candidates: Vec<(NamespaceDigest, usize)> = records
@@ -3285,8 +3290,12 @@ fn adopt(
                     });
                     continue;
                 }
+                // Sample the worker clock after `read_payload` finishes so a slow
+                // read whose clock advanced past expiry refreshes `last_used_ms` to
+                // completion time instead of immediately expiring on the next tick.
+                let completed_ms = clock.load(Ordering::Acquire);
                 let mut refreshed = record.clone();
-                refreshed.set_last_used_ms(record.last_used_ms.max(now_ms));
+                refreshed.set_last_used_ms(record.last_used_ms.max(completed_ms));
                 let _ = store.publish_record(&refreshed);
                 let pages = expand(&payload);
                 return (
@@ -3301,6 +3310,7 @@ fn adopt(
                         invalidated_depths,
                     },
                     freed,
+                    completed_ms,
                 );
             }
             Err(error) => {
@@ -3319,6 +3329,7 @@ fn adopt(
     (
         ColdRestore::empty(namespace, refusal, invalidated, invalidated_depths),
         freed,
+        clock.load(Ordering::Acquire),
     )
 }
 
