@@ -23,9 +23,13 @@
 //!      `O_RDONLY` `fd`s across `QD = 16` reader threads, reports `rows/s` and `p50`/`p95`/`p99`
 //!      latency, and asserts process physical footprint growth stays `<= 64 MiB`.
 
+#[cfg(target_os = "macos")]
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_os = "macos")]
 use std::sync::{Arc, Barrier};
+#[cfg(target_os = "macos")]
 use std::time::Instant;
 
 /// Apple8 (`M2` / `M2 Ultra`) per-core threadgroup SRAM budget (`32 KiB`).
@@ -816,7 +820,9 @@ fn run_nocache_pread_bench(
     use std::fs::File;
     use std::os::unix::fs::FileExt;
 
-    let before_footprint = metal::os::process_phys_footprint_bytes().unwrap_or(0);
+    let before_footprint = metal::os::process_phys_footprint_bytes().ok_or_else(|| {
+        std::io::Error::other("process_phys_footprint_bytes() returned None before benchmark")
+    })?;
     let shared_file = if per_worker_fds {
         None
     } else {
@@ -871,13 +877,20 @@ fn run_nocache_pread_bench(
 
     barrier.wait();
     let wall_start = Instant::now();
+    // Always join every worker thread before propagating any error so no detached
+    // reader thread can outlive `TempNocacheFile::drop`.
+    let worker_results: Vec<std::io::Result<Vec<u64>>> = handles
+        .into_iter()
+        .map(|handle| handle.join().expect("pread worker thread panicked"))
+        .collect();
     let mut all_latencies_ns = Vec::with_capacity(queue_depth * reads_per_worker);
-    for handle in handles {
-        let worker_lats = handle.join().expect("pread worker thread panicked")?;
-        all_latencies_ns.extend(worker_lats);
+    for worker_res in worker_results {
+        all_latencies_ns.extend(worker_res?);
     }
     let wall_secs = wall_start.elapsed().as_secs_f64();
-    let after_footprint = metal::os::process_phys_footprint_bytes().unwrap_or(before_footprint);
+    let after_footprint = metal::os::process_phys_footprint_bytes().ok_or_else(|| {
+        std::io::Error::other("process_phys_footprint_bytes() returned None after benchmark")
+    })?;
 
     all_latencies_ns.sort_unstable();
     let total_reads = all_latencies_ns.len();
@@ -1299,6 +1312,10 @@ mod gpu_spike {
         _pad: u32,
     }
 
+    /// Frozen Wave-0 microbenchmark spike MSL source retained for standalone
+    /// Apple8 TG-SRAM / Sinkhorn-20 / `IQ1_M`/`IQ2_XXS`/`IQ2_S` ablation benchmarks.
+    /// Production GGML MoE kernels live in `crates/metal/kernels/nn_ggml_moe.metal`
+    /// and are verified by `crates/metal/tests/test_ggml_moe.rs` and `make verify`.
     const SPIKE_MSL_SOURCE: &str = r#"
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
