@@ -569,6 +569,14 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
         ),
         (
             GgmlWeightFormat::Q8_0,
+            31,
+            130,
+            288,
+            1026,
+            GgmlLinearBackend::Q8_0MatmulM64,
+        ),
+        (
+            GgmlWeightFormat::Q8_0,
             320,
             288,
             288,
@@ -610,6 +618,14 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
         (
             GgmlWeightFormat::Q5K,
             16,
+            130,
+            512,
+            514,
+            GgmlLinearBackend::Q5KMatmulM64,
+        ),
+        (
+            GgmlWeightFormat::Q5K,
+            31,
             130,
             512,
             514,
