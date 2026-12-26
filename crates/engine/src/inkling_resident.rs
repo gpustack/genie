@@ -16314,6 +16314,8 @@ mod tests {
                 gpu_keepalive: false,
                 max_images: crate::config::DEFAULT_MAX_IMAGES,
                 extra_gguf_shards: Vec::new(),
+                mmproj_path: None,
+                disable_vision: false,
             },
         )
         .expect("Engine opens Inkling2 checkpoint via auto-detection");
@@ -16377,6 +16379,8 @@ mod tests {
                 gpu_keepalive: false,
                 max_images: crate::config::DEFAULT_MAX_IMAGES,
                 extra_gguf_shards: Vec::new(),
+                mmproj_path: None,
+                disable_vision: false,
             },
         )
         .expect("Engine opens Inkling2 + DFlash2 drafter");
@@ -16465,6 +16469,8 @@ mod tests {
             gpu_keepalive: false,
             max_images: crate::config::DEFAULT_MAX_IMAGES,
             extra_gguf_shards: Vec::new(),
+            mmproj_path: None,
+            disable_vision: false,
         };
 
         // 1. Serial 1x greedy oracle across all 8 prompts (`max_tokens = 12`).
@@ -16680,6 +16686,8 @@ mod tests {
                 gpu_keepalive: false,
                 max_images: crate::config::DEFAULT_MAX_IMAGES,
                 extra_gguf_shards: Vec::new(),
+                mmproj_path: None,
+                disable_vision: false,
             },
         )
         .expect("opens 1x baseline oracle");
@@ -16733,6 +16741,8 @@ mod tests {
                     gpu_keepalive: false,
                     max_images: crate::config::DEFAULT_MAX_IMAGES,
                     extra_gguf_shards: Vec::new(),
+                    mmproj_path: None,
+                    disable_vision: false,
                 },
             )
             .expect("opens 8x +DFlash2 engine");
@@ -17111,6 +17121,8 @@ mod tests {
                 gpu_keepalive: false,
                 max_images: crate::config::DEFAULT_MAX_IMAGES,
                 extra_gguf_shards: Vec::new(),
+                mmproj_path: None,
+                disable_vision: false,
             }
         };
 
@@ -17233,6 +17245,8 @@ mod tests {
                 gpu_keepalive: false,
                 max_images: crate::config::DEFAULT_MAX_IMAGES,
                 extra_gguf_shards: Vec::new(),
+                mmproj_path: None,
+                disable_vision: false,
             },
         )
         .expect("open text-only Inkling2 engine");
@@ -17714,6 +17728,8 @@ mod tests {
             gpu_keepalive: false,
             max_images: crate::config::DEFAULT_MAX_IMAGES,
             extra_gguf_shards: Vec::new(),
+            mmproj_path: None,
+            disable_vision: false,
         };
 
         // 1. ForceResident + cold_dir=Some(...) must keep expert_hotset=None and NEVER create expert-hotset.json.
@@ -17947,6 +17963,8 @@ mod tests {
                 gpu_keepalive: false,
                 max_images: crate::config::DEFAULT_MAX_IMAGES,
                 extra_gguf_shards: Vec::new(),
+                mmproj_path: None,
+                disable_vision: false,
             },
             Arc::new(NormalPressure),
         )
@@ -18108,6 +18126,8 @@ mod tests {
                 gpu_keepalive: false,
                 max_images: crate::config::DEFAULT_MAX_IMAGES,
                 extra_gguf_shards: Vec::new(),
+                mmproj_path: None,
+                disable_vision: false,
             },
         )
         .expect("Engine opens Inkling2 with KvFormat::Int8 + ActivationFormat::Int8");
@@ -18144,6 +18164,8 @@ mod tests {
                 gpu_keepalive: false,
                 max_images: crate::config::DEFAULT_MAX_IMAGES,
                 extra_gguf_shards: Vec::new(),
+                mmproj_path: None,
+                disable_vision: false,
             },
         )
         .expect("Engine opens Inkling2+DFlash2 with KvFormat::Int8 + ActivationFormat::Int8");
@@ -18251,6 +18273,8 @@ mod tests {
             gpu_keepalive: false,
             max_images: crate::config::DEFAULT_MAX_IMAGES,
             extra_gguf_shards: Vec::new(),
+            mmproj_path: None,
+            disable_vision: false,
         };
         let mut plain_res = super::load_inkling_resident(
             &model_dir,
@@ -21233,6 +21257,8 @@ mod tests {
                 gpu_keepalive: false,
                 max_images: crate::config::DEFAULT_MAX_IMAGES,
                 extra_gguf_shards: Vec::new(),
+                mmproj_path: None,
+                disable_vision: false,
             }
         };
 

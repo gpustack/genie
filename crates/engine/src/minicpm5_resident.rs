@@ -5549,6 +5549,8 @@ mod tests {
                 gpu_keepalive: false,
                 max_images: crate::config::DEFAULT_MAX_IMAGES,
                 extra_gguf_shards: Vec::new(),
+                mmproj_path: None,
+                disable_vision: false,
             };
 
             let engine = Engine::open(&dir, cfg).expect("open minicpm5 engine");
@@ -5635,6 +5637,8 @@ mod tests {
                 gpu_keepalive: false,
                 max_images: crate::config::DEFAULT_MAX_IMAGES,
                 extra_gguf_shards: Vec::new(),
+                mmproj_path: None,
+                disable_vision: false,
             };
 
             // 1. Run a >= 2048-token prompt so full pages reach ColdTier MIN_RESTORE_TOKENS (2048).
@@ -5772,6 +5776,8 @@ mod tests {
                 gpu_keepalive: false,
                 max_images: crate::config::DEFAULT_MAX_IMAGES,
                 extra_gguf_shards: Vec::new(),
+                mmproj_path: None,
+                disable_vision: false,
             };
 
             let run_one =

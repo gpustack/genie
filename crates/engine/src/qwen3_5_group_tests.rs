@@ -127,6 +127,8 @@ fn config() -> EngineConfig {
         gpu_keepalive: false,
         max_images: crate::config::DEFAULT_MAX_IMAGES,
         extra_gguf_shards: Vec::new(),
+        mmproj_path: None,
+        disable_vision: false,
     }
 }
 

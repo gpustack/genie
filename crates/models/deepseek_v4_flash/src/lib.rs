@@ -16,7 +16,10 @@ pub mod vision;
 pub mod vision_preprocess;
 pub mod weights;
 
-pub use blocks::gguf::{MmprojDiscovery, MmprojHeaderMetadata, MmprojPrecision};
+pub use blocks::gguf::{
+    discover_compatible_mmproj, inspect_mmproj_gguf, MmprojDiscovery, MmprojHeaderMetadata,
+    MmprojPrecision,
+};
 pub use blocks::moe_cache::{
     ExpertHotsetProfile, ExpertResidencyMode, ExpertResidencyPolicy, LayerExpertSpec,
     UmaResidencyPlan,

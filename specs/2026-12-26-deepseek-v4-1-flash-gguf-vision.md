@@ -216,7 +216,7 @@ Task DAG (T1, T2, and T3 have disjoint ownership and run in parallel):
       Acceptance: Load all 298 tensors for both `BF16` and `Q8_0` `mmproj` GGUF files via `blocks::gguf` with load-time shape and dtype validation. Execute patch embedding, 32 native-resolution ViT blocks (`vision_axial_rope`, `vision_seg_attention*`, `rmsnorm`, `swiglu`), `post_ln`, zero-padded `3x3` spatial unfold, 2-layer `vision_gelu_exact` MLP, and reading-order sentinel assembly (`img_start`, `img_end`, `image_newline`). Match an independent FP64 CPU reference on synthetic `BF16` (`cos_sim >= 0.999`) and `Q8_0` (`cos_sim >= 0.995`) fixtures under `MTL_DEBUG_LAYER=1`, with bounded or releasable transient scratch.
       Verify: `MTL_DEBUG_LAYER=1 cargo test -p deepseek_v4_flash --test vision_parity`
 
-- [ ] **T5 · Engine multimodal admission, content-addressed prefix cache & UMA accounting**
+- [x] **T5 · Engine multimodal admission, content-addressed prefix cache & UMA accounting**
       Blocked by: T3, T4
       Owns: `crates/engine/src/{config.rs,deepseek_v4_flash_resident.rs,startup_log.rs}`
       Gate: review

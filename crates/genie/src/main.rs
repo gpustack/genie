@@ -1919,6 +1919,8 @@ fn generate_via_engine(
             .count()
             .max(engine::DEFAULT_MAX_IMAGES),
         extra_gguf_shards: options.extra_gguf_shards.clone(),
+        mmproj_path: None,
+        disable_vision: false,
     };
     let eng = engine::Engine::open_with_options(
         model_dir,
@@ -7416,6 +7418,8 @@ impl registry::ModelLoader for RealModelLoader {
             gpu_keepalive: options.gpu_keepalive,
             max_images,
             extra_gguf_shards: options.extra_gguf_shards.clone(),
+            mmproj_path: None,
+            disable_vision: false,
         };
         let open_options = engine::EngineOpenOptions::default()
             .with_cached_state_format(options.cached_state_format)

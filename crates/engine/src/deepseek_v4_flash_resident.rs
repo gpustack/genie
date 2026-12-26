@@ -26,13 +26,17 @@ use cache::cold::{
 use cache::page::{Page, PageRef};
 use cache::Namespace;
 use deepseek_v4_flash::{
-    encode_chat_prompt, ChatMessage, ChatRole, ChatToolCall, ChatToolFunction,
-    DeepSeekV4FlashConfig, DeepSeekV4FlashModel, DeepSeekV4FlashState, DeepSeekV4FlashWeights,
-    DeepSeekV4LogitMode, DeepSeekV4ModelError, DeepSeekV4OpenOptions, DeepSeekV4PrefixSnapshot,
+    discover_compatible_mmproj, encode_case_json, encode_chat_prompt, inspect_mmproj_gguf,
+    preprocess_encoded_image, required_deepseek_v4_vision_kernels, ChatMessage, ChatRole,
+    ChatToolCall, ChatToolFunction, DeepSeekV4FlashConfig, DeepSeekV4FlashModel,
+    DeepSeekV4FlashState, DeepSeekV4FlashWeights, DeepSeekV4InputSegment, DeepSeekV4LogitMode,
+    DeepSeekV4ModelError, DeepSeekV4OpenOptions, DeepSeekV4PrefixSnapshot, DeepSeekV4VisionConfig,
+    DeepSeekV4VisionEncoder, DeepSeekV4VisionError, DeepSeekV4VisionPreprocessConfig,
     EncodePromptOptions, EngramPrefetchTicket, ExpertResidencyMode, ExpertResidencyPolicy,
-    ReasoningEffort, ToolDefinition, ARCHITECTURE, ASSISTANT_TOKEN, DEFAULT_ENGRAM_CACHE_BYTES,
-    DEFAULT_ENGRAM_PREAD_THREADS, DEFAULT_SWA_CHUNK_HEADROOM, EOS_TOKEN, THINK_END_TOKEN,
-    THINK_START_TOKEN,
+    MmprojDiscovery, MmprojPrecision, PreprocessedDeepSeekV4Image, ReasoningEffort, ToolDefinition,
+    ARCHITECTURE, ASSISTANT_TOKEN, DEFAULT_ENGRAM_CACHE_BYTES, DEFAULT_ENGRAM_PREAD_THREADS,
+    DEFAULT_SWA_CHUNK_HEADROOM, ENGRAM_DEAD_TOKEN, EOS_TOKEN, IMAGE_PLACEHOLDER, THINK_END_TOKEN,
+    THINK_START_TOKEN, VISION_PROJECTOR_TYPE,
 };
 use serde_json::Value as JsonValue;
 
@@ -49,7 +53,9 @@ use crate::prefix_cache::{
     cold_record_namespace, cold_refusal_is_ordinary, cold_unix_ms, write_cold_scope_metadata,
     ColdCacheConfig, ColdCheckpointFingerprint, PrefixCacheConfig, COLD_ADOPT_POLL_INTERVAL,
 };
-use crate::request::{ContentPart, GenerationRequest, Message, Role, ToolChoice};
+use crate::request::{
+    ContentPart, GenerationRequest, Message, Role, ToolChoice, VisualKind, VisualSource,
+};
 use crate::sampling::{
     resolve_sampling_seed, SamplingOverrides, SamplingParams, SamplingResolution,
     SUFFIX_REPETITION_ALL,
@@ -61,7 +67,7 @@ use crate::scheduler_policy::{
 use crate::startup_log::{
     detect_weight_format, format_gguf_engram_summary, DeviceSummary, ExpertResidencySummary,
     ModelSummary, ModelTopology, PrecisionSummary, PrefillAccelerationSummary, PrefixCacheSummary,
-    SpeculativeSummary, StartupEntryLog,
+    SpeculativeSummary, StartupEntryLog, VisionSummary,
 };
 use crate::stream::{FinishReason, Outcome};
 use crate::thinking::{ThinkingBoundary, ThinkingBudgetState, ThinkingStepOutcome};
@@ -120,6 +126,66 @@ const MIN_AUTO_HOT_PREFIX_CACHE_BYTES: usize = 32 * 1024 * 1024;
 /// Minimum host `IQ4_NL` Engram Clock-LRU cache budget (`4 MiB`) when an
 /// external NVMe Engram table is present and UMA allows.
 const MIN_AUTO_ENGRAM_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
+/// High-bit tag reserving `[0x8000_0000, u32::MAX]` exclusively for
+/// content-addressed visual prefix keys so real text token IDs (`< vocab_size`)
+/// and image token positions never collide in RAM or ColdTier prefix caches.
+const VISUAL_PREFIX_KEY_TAG: u32 = 0x8000_0000;
+
+/// Domain separation tag mixed into synthetic visual prefix keys.
+const VISUAL_PREFIX_KEY_DOMAIN: &[u8] = b"genie.dsv41.viskey.v1";
+
+/// Derive a deterministic synthetic prefix-cache key outside valid vocabulary
+/// token IDs for position `position` inside an image with `content_digest`.
+fn synthetic_visual_prefix_key(content_digest: &[u8; 32], position: usize) -> u32 {
+    let mut crc = Crc32c::new();
+    crc.update(VISUAL_PREFIX_KEY_DOMAIN);
+    crc.update(content_digest);
+    crc.update(&(position as u64).to_le_bytes());
+    VISUAL_PREFIX_KEY_TAG | (crc.finish() & 0x7FFF_FFFF)
+}
+
+/// Derive a fast deterministic fingerprint for a loaded `mmproj` GGUF file so
+/// ColdTier prefix checkpoints from `BF16` vs `Q8_0` (or different `mmproj`
+/// weights) never collide in the same namespace.
+fn derive_mmproj_fingerprint(mmproj_path: &Path, precision: MmprojPrecision) -> String {
+    let mut states = [Crc32c::new(), Crc32c::new(), Crc32c::new(), Crc32c::new()];
+    for (idx, state) in states.iter_mut().enumerate() {
+        state.update(&[b'm', b'm', b'p', b'r', idx as u8]);
+        state.update(precision.name().as_bytes());
+    }
+    let feed = |states: &mut [Crc32c; 4], bytes: &[u8]| {
+        let len_le = (bytes.len() as u64).to_le_bytes();
+        for state in states.iter_mut() {
+            state.update(&len_le);
+            state.update(bytes);
+        }
+    };
+    if let Some(name) = mmproj_path.file_name().and_then(|n| n.to_str()) {
+        feed(&mut states, name.as_bytes());
+    }
+    if let Ok(mut file) = File::open(mmproj_path) {
+        let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        feed(&mut states, &file_len.to_le_bytes());
+        let header_cap = usize::try_from(file_len)
+            .unwrap_or(MAX_GGUF_HEADER_FINGERPRINT_BYTES)
+            .min(MAX_GGUF_HEADER_FINGERPRINT_BYTES);
+        let mut header = vec![0u8; header_cap];
+        let n = file.read(&mut header).unwrap_or(0);
+        feed(&mut states, &header[..n]);
+        let mut sample = [0u8; MAX_GGUF_SAMPLE_BYTES];
+        let sn = file.read(&mut sample).unwrap_or(0);
+        feed(&mut states, &sample[..sn]);
+    }
+    let mut hex = String::with_capacity(40);
+    hex.push_str("mmproj-");
+    for state in states {
+        for byte in state.finish().to_le_bytes() {
+            let _ = write!(hex, "{byte:02x}");
+        }
+    }
+    hex
+}
 
 // ---------------------------------------------------------------------------
 // Architecture Detection (File or Directory, No `config.json` Required)
@@ -295,6 +361,23 @@ fn deepseek_v4_layout_tag(cfg: &DeepSeekV4FlashConfig) -> String {
         cfg.indexer.key_length,
         cfg.indexer.top_k,
     )
+}
+
+fn deepseek_v4_layout_tag_with_vision(
+    cfg: &DeepSeekV4FlashConfig,
+    vision: Option<(&DeepSeekV4VisionConfig, &str)>,
+) -> String {
+    let base = deepseek_v4_layout_tag(cfg);
+    match vision {
+        None => base,
+        Some((vcfg, mmproj_fp)) => format!(
+            "{base}/mmproj={}/{mmproj_fp}/vd={}x{}x{}",
+            vcfg.precision.name(),
+            vcfg.embedding_length,
+            vcfg.block_count,
+            vcfg.projection_dim,
+        ),
+    }
 }
 
 /// Derive a deterministic shard fingerprint from GGUF file names, sizes,
@@ -2141,11 +2224,45 @@ impl DeepSeekV4TextStreamer {
 // Prompt Encoding (`encoding.py` + `GgufTokenizer`)
 // ---------------------------------------------------------------------------
 
-struct RenderedDeepSeekV4Prompt {
-    tokens: Vec<u32>,
+enum OwnedPromptSegment {
+    Text(Vec<u32>),
+    Image {
+        preprocessed: PreprocessedDeepSeekV4Image,
+        /// Populated lazily via [`DeepSeekV4VisionEncoder::encode_preprocessed`]
+        /// only when this image is not fully covered by a restored prefix cache hit.
+        embeddings_f32: Option<Vec<f32>>,
+    },
+}
+
+impl OwnedPromptSegment {
+    fn token_count(&self) -> usize {
+        match self {
+            Self::Text(tokens) => tokens.len(),
+            Self::Image { preprocessed, .. } => preprocessed.grid.token_count,
+        }
+    }
+
+    fn is_image(&self) -> bool {
+        matches!(self, Self::Image { .. })
+    }
+}
+
+struct PreparedDeepSeekV4Prompt {
+    segments: Vec<OwnedPromptSegment>,
+    prefix_keys: Vec<u32>,
     is_chat: bool,
     reasoning_effort: ReasoningEffort,
     request_starts_in_thinking: bool,
+    has_visuals: bool,
+}
+
+fn request_has_visuals(request: &GenerationRequest) -> bool {
+    request.messages.iter().any(|msg| {
+        msg.content
+            .parts()
+            .iter()
+            .any(|part| matches!(part, ContentPart::Visual(_)))
+    })
 }
 
 fn lower_chat_message(msg: &Message) -> Result<ChatMessage, GenerationError> {
@@ -2154,9 +2271,8 @@ fn lower_chat_message(msg: &Message) -> Result<ChatMessage, GenerationError> {
         match part {
             ContentPart::Text(t) => text.push_str(t.as_str()),
             ContentPart::Visual(_) => {
-                return Err(GenerationError::Unsupported(
-                    "DeepSeek-V4.1-Flash GGUF text runtime does not yet accept visual inputs"
-                        .to_string(),
+                return Err(invalid(
+                    "DeepSeek-V4.1-Flash vision is unavailable: no compatible deepseek41v mmproj loaded (or --no-vision is set)",
                 ));
             }
         }
@@ -2188,11 +2304,259 @@ fn lower_chat_message(msg: &Message) -> Result<ChatMessage, GenerationError> {
     })
 }
 
-fn render_deepseek_v4_prompt(
+fn validate_and_count_request_visuals(
+    messages: &[Message],
+    vision_available: bool,
+    max_images: usize,
+) -> Result<usize, GenerationError> {
+    let mut image_count = 0usize;
+    for (msg_idx, msg) in messages.iter().enumerate() {
+        for (part_idx, part) in msg.content.parts().iter().enumerate() {
+            let ContentPart::Visual(visual) = part else {
+                continue;
+            };
+            if !vision_available {
+                return Err(invalid(
+                    "DeepSeek-V4.1-Flash vision is unavailable: no compatible deepseek41v mmproj loaded (or --no-vision is set)",
+                ));
+            }
+            if visual.kind == VisualKind::FrameSequence {
+                return Err(invalid(
+                    "DeepSeek-V4.1-Flash vision supports static images only; video/frame sequences are unsupported",
+                ));
+            }
+            if !matches!(msg.role, Role::User | Role::Tool) {
+                return Err(invalid(format!(
+                    "GenerationRequest.messages[{msg_idx}].content[{part_idx}]: DeepSeek-V4.1-Flash vision supports images in user and tool messages only"
+                )));
+            }
+            if visual.frames.len() != 1 {
+                return Err(invalid(format!(
+                    "GenerationRequest.messages[{msg_idx}].content[{part_idx}] image must hold exactly 1 frame, got {}",
+                    visual.frames.len()
+                )));
+            }
+            match &visual.frames[0].source {
+                VisualSource::Inline(bytes) if !bytes.is_empty() => {}
+                VisualSource::Inline(_) => {
+                    return Err(invalid(format!(
+                        "GenerationRequest.messages[{msg_idx}].content[{part_idx}] carries empty image bytes"
+                    )));
+                }
+                VisualSource::Reference(reference) => {
+                    return Err(invalid(format!(
+                        "GenerationRequest.messages[{msg_idx}].content[{part_idx}] carries unresolved visual reference '{reference}'; inline image bytes are required"
+                    )));
+                }
+            }
+            image_count += 1;
+            if image_count > max_images {
+                return Err(invalid(format!(
+                    "too many images in request ({image_count}); at most {max_images} allowed"
+                )));
+            }
+        }
+    }
+    Ok(image_count)
+}
+
+fn json_contains_placeholder(val: &JsonValue) -> bool {
+    match val {
+        JsonValue::String(s) => s.contains(IMAGE_PLACEHOLDER),
+        JsonValue::Array(items) => items.iter().any(json_contains_placeholder),
+        JsonValue::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.contains(IMAGE_PLACEHOLDER) || json_contains_placeholder(v)),
+        _ => false,
+    }
+}
+
+fn json_contains_str(val: &JsonValue, needle: &str) -> bool {
+    match val {
+        JsonValue::String(s) => s.contains(needle),
+        JsonValue::Array(items) => items.iter().any(|v| json_contains_str(v, needle)),
+        JsonValue::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.contains(needle) || json_contains_str(v, needle)),
+        _ => false,
+    }
+}
+
+fn escape_json_placeholder(val: &mut JsonValue, escape: &str) {
+    match val {
+        JsonValue::String(s) => {
+            if s.contains(IMAGE_PLACEHOLDER) {
+                *s = s.replace(IMAGE_PLACEHOLDER, escape);
+            }
+        }
+        JsonValue::Array(items) => {
+            for item in items {
+                escape_json_placeholder(item, escape);
+            }
+        }
+        JsonValue::Object(map) => {
+            for v in map.values_mut() {
+                escape_json_placeholder(v, escape);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn message_contains_str(msg: &Message, needle: &str) -> bool {
+    msg.content.parts().iter().any(|part| match part {
+        ContentPart::Text(t) => t.as_str().contains(needle),
+        ContentPart::Visual(_) => false,
+    }) || msg
+        .reasoning_content
+        .as_deref()
+        .is_some_and(|rc| rc.contains(needle))
+        || msg
+            .tool_calls
+            .iter()
+            .any(|tc| tc.name.contains(needle) || json_contains_str(&tc.arguments, needle))
+}
+
+fn choose_placeholder_escape(messages: &[&Message], tools_json: &[JsonValue]) -> Option<String> {
+    let has_literal = messages
+        .iter()
+        .any(|m| message_contains_str(m, IMAGE_PLACEHOLDER))
+        || tools_json.iter().any(json_contains_placeholder);
+    if !has_literal {
+        return None;
+    }
+    let mut counter = 0u64;
+    loop {
+        let candidate = format!("\u{E000}GENIE_IMG_LITERAL_{counter}\u{E000}");
+        let collides = messages.iter().any(|m| message_contains_str(m, &candidate))
+            || tools_json.iter().any(|t| json_contains_str(t, &candidate));
+        if !collides {
+            return Some(candidate);
+        }
+        counter += 1;
+    }
+}
+
+fn escape_literal_placeholder(text: &str, escape: Option<&str>) -> String {
+    match escape {
+        Some(esc) if text.contains(IMAGE_PLACEHOLDER) => text.replace(IMAGE_PLACEHOLDER, esc),
+        _ => text.to_string(),
+    }
+}
+
+fn message_to_case_json<'a>(
+    msg: &'a Message,
+    placeholder_escape: Option<&str>,
+) -> Result<(JsonValue, Vec<&'a [u8]>), GenerationError> {
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "role".to_string(),
+        JsonValue::String(msg.role.as_str().to_string()),
+    );
+
+    let has_visual = msg
+        .content
+        .parts()
+        .iter()
+        .any(|part| matches!(part, ContentPart::Visual(_)));
+    let mut images: Vec<&'a [u8]> = Vec::new();
+
+    if has_visual {
+        let mut blocks = Vec::with_capacity(msg.content.parts().len());
+        for part in msg.content.parts() {
+            match part {
+                ContentPart::Text(t) => {
+                    if !t.as_str().is_empty() {
+                        let mut text_block = serde_json::Map::new();
+                        text_block
+                            .insert("type".to_string(), JsonValue::String("text".to_string()));
+                        text_block.insert(
+                            "text".to_string(),
+                            JsonValue::String(escape_literal_placeholder(
+                                t.as_str(),
+                                placeholder_escape,
+                            )),
+                        );
+                        blocks.push(JsonValue::Object(text_block));
+                    }
+                }
+                ContentPart::Visual(visual) => {
+                    let VisualSource::Inline(bytes) = &visual.frames[0].source else {
+                        return Err(invalid(
+                            "unresolved visual reference reached multimodal lowering",
+                        ));
+                    };
+                    images.push(bytes.as_slice());
+                    let mut img_block = serde_json::Map::new();
+                    img_block.insert("type".to_string(), JsonValue::String("image".to_string()));
+                    img_block.insert(
+                        "source".to_string(),
+                        JsonValue::String("inline".to_string()),
+                    );
+                    blocks.push(JsonValue::Object(img_block));
+                }
+            }
+        }
+        obj.insert("content".to_string(), JsonValue::Array(blocks));
+    } else {
+        let mut text = String::new();
+        for part in msg.content.parts() {
+            if let ContentPart::Text(t) = part {
+                text.push_str(t.as_str());
+            }
+        }
+        obj.insert(
+            "content".to_string(),
+            JsonValue::String(escape_literal_placeholder(&text, placeholder_escape)),
+        );
+    }
+
+    if let Some(rc) = &msg.reasoning_content {
+        obj.insert(
+            "reasoning_content".to_string(),
+            JsonValue::String(escape_literal_placeholder(rc, placeholder_escape)),
+        );
+    }
+    if !msg.tool_calls.is_empty() {
+        let calls: Vec<JsonValue> = msg
+            .tool_calls
+            .iter()
+            .map(|tc| {
+                let mut args = tc.arguments.clone();
+                if let Some(esc) = placeholder_escape {
+                    escape_json_placeholder(&mut args, esc);
+                }
+                let mut func = serde_json::Map::new();
+                func.insert(
+                    "name".to_string(),
+                    JsonValue::String(escape_literal_placeholder(&tc.name, placeholder_escape)),
+                );
+                func.insert("arguments".to_string(), args);
+                let mut call = serde_json::Map::new();
+                call.insert("id".to_string(), JsonValue::String(tc.id.clone()));
+                call.insert("function".to_string(), JsonValue::Object(func));
+                JsonValue::Object(call)
+            })
+            .collect();
+        obj.insert("tool_calls".to_string(), JsonValue::Array(calls));
+    }
+    if let Some(tool_call_id) = &msg.tool_call_id {
+        obj.insert(
+            "tool_call_id".to_string(),
+            JsonValue::String(tool_call_id.clone()),
+        );
+    }
+
+    Ok((JsonValue::Object(obj), images))
+}
+
+fn prepare_deepseek_v4_prompt(
     model: &DeepSeekV4FlashModel,
+    vision_preprocess_cfg: Option<&DeepSeekV4VisionPreprocessConfig>,
+    max_images: usize,
     request: &GenerationRequest,
     reasoning_effort: ReasoningEffort,
-) -> Result<RenderedDeepSeekV4Prompt, GenerationError> {
+) -> Result<PreparedDeepSeekV4Prompt, GenerationError> {
     if let Some(raw_prompt) = &request.prompt {
         let tokens = model
             .tokenizer()
@@ -2201,63 +2565,403 @@ fn render_deepseek_v4_prompt(
         if tokens.is_empty() {
             return Err(invalid("tokenized prompt is empty"));
         }
-        return Ok(RenderedDeepSeekV4Prompt {
-            tokens,
+        return Ok(PreparedDeepSeekV4Prompt {
+            prefix_keys: tokens.clone(),
+            segments: vec![OwnedPromptSegment::Text(tokens)],
             is_chat: false,
             reasoning_effort,
             request_starts_in_thinking: false,
+            has_visuals: false,
         });
     }
 
-    let mut lowered = Vec::with_capacity(request.messages.len());
-    for msg in &request.messages {
-        lowered.push(lower_chat_message(msg)?);
+    let image_count = validate_and_count_request_visuals(
+        &request.messages,
+        vision_preprocess_cfg.is_some(),
+        max_images,
+    )?;
+
+    if image_count == 0 {
+        let mut lowered = Vec::with_capacity(request.messages.len());
+        for msg in &request.messages {
+            lowered.push(lower_chat_message(msg)?);
+        }
+
+        let tools: Vec<ToolDefinition> = if matches!(request.tool_choice, Some(ToolChoice::None)) {
+            Vec::new()
+        } else {
+            request
+                .tools
+                .iter()
+                .map(|t| {
+                    let wire = t.to_wire_json();
+                    let function = wire
+                        .get("function")
+                        .cloned()
+                        .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new()));
+                    ToolDefinition {
+                        tool_type: "function".to_string(),
+                        function,
+                    }
+                })
+                .collect()
+        };
+
+        let encode_opts = EncodePromptOptions {
+            reasoning_effort,
+            add_generation_prompt: true,
+            add_bos: true,
+            drop_thinking: true,
+            tools,
+            response_format: None,
+        };
+        let encoded = encode_chat_prompt(&lowered, &encode_opts)
+            .map_err(|err| invalid(format!("DeepSeek-V4.1 prompt encoding failed: {err}")))?;
+        let tokens = model
+            .tokenizer()
+            .encode(&encoded.prompt, false)
+            .map_err(|err| GenerationError::Tokenizer(err.to_string()))?;
+        if tokens.is_empty() {
+            return Err(invalid("rendered chat prompt produced zero tokens"));
+        }
+
+        return Ok(PreparedDeepSeekV4Prompt {
+            prefix_keys: tokens.clone(),
+            segments: vec![OwnedPromptSegment::Text(tokens)],
+            is_chat: true,
+            reasoning_effort: encoded.reasoning_effort,
+            request_starts_in_thinking: encoded.request_starts_in_thinking,
+            has_visuals: false,
+        });
     }
 
-    let tools: Vec<ToolDefinition> = if matches!(request.tool_choice, Some(ToolChoice::None)) {
+    if model.config().vocab_size >= VISUAL_PREFIX_KEY_TAG as usize {
+        return Err(GenerationError::Device(format!(
+            "vocab_size ({}) overlaps synthetic visual prefix key tag",
+            model.config().vocab_size
+        )));
+    }
+
+    let preprocess_cfg = vision_preprocess_cfg.ok_or_else(|| {
+        invalid(
+            "DeepSeek-V4.1-Flash vision is unavailable: no compatible deepseek41v mmproj loaded",
+        )
+    })?;
+
+    // Build message list in exact `encoding.py` order, mirroring `sort_wire_tool_results`
+    // on consecutive `Role::Tool` messages so images inside reordered tool results
+    // remain 1:1 aligned with their `<｜deepseek_image｜>` placeholders.
+    let mut ordered_msgs: Vec<&Message> = Vec::with_capacity(request.messages.len());
+    let mut last_tool_call_order: HashMap<&str, usize> = HashMap::new();
+    let mut idx = 0usize;
+    while idx < request.messages.len() {
+        let msg = &request.messages[idx];
+        if msg.role == Role::Assistant && !msg.tool_calls.is_empty() {
+            last_tool_call_order.clear();
+            for (tc_idx, tc) in msg.tool_calls.iter().enumerate() {
+                if !tc.id.is_empty() {
+                    last_tool_call_order.insert(tc.id.as_str(), tc_idx);
+                }
+            }
+            ordered_msgs.push(msg);
+            idx += 1;
+        } else if msg.role == Role::Tool {
+            let run_start = idx;
+            while idx < request.messages.len() && request.messages[idx].role == Role::Tool {
+                idx += 1;
+            }
+            let mut tool_run: Vec<&Message> = request.messages[run_start..idx].iter().collect();
+            if tool_run.len() > 1 && !last_tool_call_order.is_empty() {
+                tool_run.sort_by_key(|m| {
+                    m.tool_call_id
+                        .as_deref()
+                        .and_then(|id| last_tool_call_order.get(id).copied())
+                        .unwrap_or(0)
+                });
+            }
+            ordered_msgs.extend(tool_run);
+        } else {
+            ordered_msgs.push(msg);
+            idx += 1;
+        }
+    }
+
+    let mut tools_json: Vec<JsonValue> = if matches!(request.tool_choice, Some(ToolChoice::None)) {
         Vec::new()
     } else {
         request
             .tools
             .iter()
-            .map(|t| {
-                let wire = t.to_wire_json();
-                let function = wire
-                    .get("function")
-                    .cloned()
-                    .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new()));
-                ToolDefinition {
-                    tool_type: "function".to_string(),
-                    function,
-                }
-            })
+            .map(crate::request::Tool::to_wire_json)
             .collect()
     };
 
-    let encode_opts = EncodePromptOptions {
-        reasoning_effort,
-        add_generation_prompt: true,
-        add_bos: true,
-        drop_thinking: true,
-        tools,
-        response_format: None,
-    };
-    let encoded = encode_chat_prompt(&lowered, &encode_opts)
-        .map_err(|err| invalid(format!("DeepSeek-V4.1 prompt encoding failed: {err}")))?;
-    let tokens = model
-        .tokenizer()
-        .encode(&encoded.prompt, false)
-        .map_err(|err| GenerationError::Tokenizer(err.to_string()))?;
-    if tokens.is_empty() {
-        return Err(invalid("rendered chat prompt produced zero tokens"));
+    let placeholder_escape = choose_placeholder_escape(&ordered_msgs, &tools_json);
+    if let Some(esc) = placeholder_escape.as_deref() {
+        for tool in &mut tools_json {
+            escape_json_placeholder(tool, esc);
+        }
     }
 
-    Ok(RenderedDeepSeekV4Prompt {
-        tokens,
+    let mut json_messages =
+        Vec::with_capacity(ordered_msgs.len() + usize::from(!tools_json.is_empty()));
+    if !tools_json.is_empty() && ordered_msgs.first().is_none_or(|m| m.role != Role::System) {
+        let mut sys = serde_json::Map::new();
+        sys.insert("role".to_string(), JsonValue::String("system".to_string()));
+        sys.insert("content".to_string(), JsonValue::String(String::new()));
+        json_messages.push(JsonValue::Object(sys));
+    }
+
+    let mut raw_images: Vec<&[u8]> = Vec::with_capacity(image_count);
+    for msg in ordered_msgs {
+        let (json_msg, msg_images) = message_to_case_json(msg, placeholder_escape.as_deref())?;
+        json_messages.push(json_msg);
+        raw_images.extend(msg_images);
+    }
+
+    let mut case_obj = serde_json::Map::new();
+    case_obj.insert("messages".to_string(), JsonValue::Array(json_messages));
+    match reasoning_effort {
+        ReasoningEffort::Disabled => {
+            case_obj.insert(
+                "thinking_mode".to_string(),
+                JsonValue::String("chat".to_string()),
+            );
+        }
+        ReasoningEffort::Numeric(level) => {
+            case_obj.insert(
+                "thinking_mode".to_string(),
+                JsonValue::String("thinking".to_string()),
+            );
+            case_obj.insert(
+                "reasoning_effort".to_string(),
+                JsonValue::Number(level.into()),
+            );
+        }
+    }
+    if !tools_json.is_empty() {
+        case_obj.insert("tools".to_string(), JsonValue::Array(tools_json));
+    }
+
+    let encoded = encode_case_json(&JsonValue::Object(case_obj), true).map_err(|err| {
+        invalid(format!(
+            "DeepSeek-V4.1 multimodal prompt encoding failed: {err}"
+        ))
+    })?;
+
+    let text_chunks: Vec<&str> = encoded.prompt.split(IMAGE_PLACEHOLDER).collect();
+    if text_chunks.len() != raw_images.len() + 1 {
+        return Err(invalid(format!(
+            "multimodal placeholder mismatch: prompt contained {} placeholders for {} images",
+            text_chunks.len().saturating_sub(1),
+            raw_images.len()
+        )));
+    }
+
+    // Preprocess all images on CPU (validating headers, pixel limits, and exact
+    // token counts + SHA-256 content digests) before running Metal ViT encoding.
+    let max_decoded_bytes =
+        usize::try_from(vision::decode::MAX_DECODED_BYTES).unwrap_or(usize::MAX);
+    let mut preprocessed_images = Vec::with_capacity(raw_images.len());
+    for (img_idx, raw_bytes) in raw_images.iter().enumerate() {
+        let prepared = preprocess_encoded_image(raw_bytes, max_decoded_bytes, preprocess_cfg)
+            .map_err(|err| {
+                invalid(format!(
+                    "image {img_idx} failed deepseek41v preprocessing: {err}"
+                ))
+            })?;
+        preprocessed_images.push(prepared);
+    }
+
+    let mut segments = Vec::with_capacity(text_chunks.len() + preprocessed_images.len());
+    let mut prefix_keys = Vec::new();
+    let esc_opt = placeholder_escape.as_deref();
+    for (chunk_text, prepared_img) in text_chunks.iter().zip(preprocessed_images) {
+        if !chunk_text.is_empty() {
+            let restored = match esc_opt {
+                Some(esc) if chunk_text.contains(esc) => {
+                    std::borrow::Cow::Owned(chunk_text.replace(esc, IMAGE_PLACEHOLDER))
+                }
+                _ => std::borrow::Cow::Borrowed(*chunk_text),
+            };
+            let toks = model
+                .tokenizer()
+                .encode(restored.as_ref(), false)
+                .map_err(|err| GenerationError::Tokenizer(err.to_string()))?;
+            if !toks.is_empty() {
+                prefix_keys.extend_from_slice(&toks);
+                segments.push(OwnedPromptSegment::Text(toks));
+            }
+        }
+        let img_tokens = prepared_img.grid.token_count;
+        for pos in 0..img_tokens {
+            prefix_keys.push(synthetic_visual_prefix_key(
+                &prepared_img.content_digest,
+                pos,
+            ));
+        }
+        segments.push(OwnedPromptSegment::Image {
+            preprocessed: prepared_img,
+            embeddings_f32: None,
+        });
+    }
+    if let Some(&trailing) = text_chunks.last() {
+        if !trailing.is_empty() {
+            let restored = match esc_opt {
+                Some(esc) if trailing.contains(esc) => {
+                    std::borrow::Cow::Owned(trailing.replace(esc, IMAGE_PLACEHOLDER))
+                }
+                _ => std::borrow::Cow::Borrowed(trailing),
+            };
+            let toks = model
+                .tokenizer()
+                .encode(restored.as_ref(), false)
+                .map_err(|err| GenerationError::Tokenizer(err.to_string()))?;
+            if !toks.is_empty() {
+                prefix_keys.extend_from_slice(&toks);
+                segments.push(OwnedPromptSegment::Text(toks));
+            }
+        }
+    }
+
+    if prefix_keys.is_empty() {
+        return Err(invalid("rendered multimodal prompt produced zero tokens"));
+    }
+
+    Ok(PreparedDeepSeekV4Prompt {
+        segments,
+        prefix_keys,
         is_chat: true,
         reasoning_effort: encoded.reasoning_effort,
         request_starts_in_thinking: encoded.request_starts_in_thinking,
+        has_visuals: true,
     })
+}
+
+fn add_visual_checkpoint_depths(
+    depths: &mut Vec<usize>,
+    segments: &[OwnedPromptSegment],
+    restored: usize,
+    final_depth: usize,
+) {
+    let mut cursor = 0usize;
+    let mut added = false;
+    for seg in segments {
+        let seg_end = cursor + seg.token_count();
+        if seg.is_image() && seg_end > restored && seg_end < final_depth {
+            depths.push(seg_end);
+            added = true;
+        }
+        cursor = seg_end;
+    }
+    if added {
+        depths.sort_unstable();
+        depths.dedup();
+    }
+}
+
+fn slice_prompt_segment(
+    segments: &[OwnedPromptSegment],
+    hidden_size: usize,
+    cursor: usize,
+    max_end: usize,
+) -> Result<(usize, DeepSeekV4InputSegment<'_>), GenerationError> {
+    let mut seg_start = 0usize;
+    for seg in segments {
+        let seg_len = seg.token_count();
+        let seg_end = seg_start + seg_len;
+        if cursor < seg_end {
+            let chunk_end = max_end.min(seg_end);
+            let rel_start = cursor - seg_start;
+            let rel_end = chunk_end - seg_start;
+            return match seg {
+                OwnedPromptSegment::Text(tokens) => Ok((
+                    chunk_end,
+                    DeepSeekV4InputSegment::Text(&tokens[rel_start..rel_end]),
+                )),
+                OwnedPromptSegment::Image {
+                    embeddings_f32: Some(emb),
+                    ..
+                } => Ok((
+                    chunk_end,
+                    DeepSeekV4InputSegment::ImageEmbeddings {
+                        embeddings_f32: &emb[rel_start * hidden_size..rel_end * hidden_size],
+                        token_count: rel_end - rel_start,
+                    },
+                )),
+                OwnedPromptSegment::Image {
+                    embeddings_f32: None,
+                    ..
+                } => Err(GenerationError::Device(
+                    "missing encoded vision embeddings for uncached image segment".to_string(),
+                )),
+            };
+        }
+        seg_start = seg_end;
+    }
+    Err(GenerationError::Device(format!(
+        "prefill cursor {cursor} out of bounds for prompt segments"
+    )))
+}
+
+fn next_text_prefetch_slice(
+    segments: &[OwnedPromptSegment],
+    cursor: usize,
+    max_chunk: usize,
+) -> Option<&[u32]> {
+    let mut seg_start = 0usize;
+    for seg in segments {
+        let seg_end = seg_start + seg.token_count();
+        if cursor < seg_end {
+            return match seg {
+                OwnedPromptSegment::Text(tokens) => {
+                    let rel_start = cursor - seg_start;
+                    let rel_end = tokens.len().min(rel_start + max_chunk);
+                    Some(&tokens[rel_start..rel_end])
+                }
+                OwnedPromptSegment::Image { .. } => None,
+            };
+        }
+        seg_start = seg_end;
+    }
+    None
+}
+
+fn build_next_engram_history_for_segment(
+    state_history: &[i32],
+    seg: DeepSeekV4InputSegment<'_>,
+) -> Vec<i32> {
+    const CAP: usize = 3;
+    let mut next_hist = Vec::with_capacity(CAP);
+    match seg {
+        DeepSeekV4InputSegment::Text(tokens) => {
+            if tokens.len() < CAP {
+                let need = (CAP - tokens.len()).min(state_history.len());
+                next_hist.extend_from_slice(&state_history[state_history.len() - need..]);
+            }
+            let start = tokens.len().saturating_sub(CAP);
+            for &tk in &tokens[start..] {
+                next_hist.push(i32::try_from(tk).unwrap_or(ENGRAM_DEAD_TOKEN));
+            }
+        }
+        DeepSeekV4InputSegment::ImageEmbeddings { token_count, .. } => {
+            let push_dead = token_count.min(CAP);
+            if push_dead < CAP {
+                let need = (CAP - push_dead).min(state_history.len());
+                next_hist.extend_from_slice(&state_history[state_history.len() - need..]);
+            }
+            next_hist.extend(std::iter::repeat_n(ENGRAM_DEAD_TOKEN, push_dead));
+        }
+    }
+    next_hist
+}
+
+fn map_vision_error(err: DeepSeekV4VisionError) -> GenerationError {
+    match err {
+        DeepSeekV4VisionError::Preprocess(e) => invalid(e.to_string()),
+        DeepSeekV4VisionError::InvalidInput(msg) => invalid(msg),
+        other => GenerationError::Device(other.to_string()),
+    }
 }
 
 fn map_model_error_ref(err: &DeepSeekV4ModelError) -> GenerationError {
@@ -2280,7 +2984,8 @@ struct PrefillingJob {
     job: Job,
     state: DeepSeekV4FlashState,
     sampler: DeepSeekV4Sampler,
-    prompt_tokens: Vec<u32>,
+    segments: Vec<OwnedPromptSegment>,
+    prefix_keys: Vec<u32>,
     cursor: usize,
     cached_tokens: usize,
     cache_creation_tokens: usize,
@@ -2316,6 +3021,8 @@ struct ActiveLane {
 
 pub(crate) struct DeepSeekV4FlashResident {
     model: DeepSeekV4FlashModel,
+    vision_encoder: Option<DeepSeekV4VisionEncoder>,
+    max_images: usize,
     swa_chunk_headroom: usize,
     free_states: Vec<DeepSeekV4FlashState>,
     free_samplers: Vec<DeepSeekV4Sampler>,
@@ -2336,6 +3043,8 @@ pub(crate) struct DeepSeekV4FlashResident {
     info: EngineInfo,
     #[cfg(test)]
     decode_forward_count: usize,
+    #[cfg(test)]
+    vision_encode_count: usize,
 }
 
 pub(crate) fn load_deepseek_v4_flash_with_pressure_and_options(
@@ -2356,6 +3065,19 @@ pub(crate) fn load_deepseek_v4_flash_resident(
     pressure: Arc<dyn MemoryPressureSource>,
     options: EngineOpenOptions,
 ) -> Result<DeepSeekV4FlashResident, EngineError> {
+    if config.disable_vision && config.mmproj_path.is_some() {
+        return Err(EngineError::InvalidConfig(
+            "cannot specify both --mmproj and --no-vision".to_string(),
+        ));
+    }
+    if let Some(mmproj) = &config.mmproj_path {
+        if mmproj.as_os_str().is_empty() {
+            return Err(EngineError::InvalidConfig(
+                "EngineConfig.mmproj_path must not be empty".to_string(),
+            ));
+        }
+    }
+
     // Inspect GGUF metadata + exact UMA/NVMe sizes before allocating GPU resources.
     let shards = DeepSeekV4FlashWeights::open_shard_set(path, &config.extra_gguf_shards)
         .map_err(|err| EngineError::Model(err.to_string()))?;
@@ -2367,6 +3089,71 @@ pub(crate) fn load_deepseek_v4_flash_resident(
         .overrides
         .validate_banned("EngineConfig.overrides", vocab_size)
         .map_err(|err| EngineError::InvalidConfig(err.to_string()))?;
+
+    // Resolve optional `deepseek41v` `mmproj` before opening Metal so invalid
+    // explicit `--mmproj` paths fail fast, vision kernels are precompiled only
+    // when needed, and text-only mode pays zero vision UMA overhead.
+    enum ResolvedMmproj {
+        Disabled(&'static str),
+        Selected { path: PathBuf },
+    }
+
+    let resolved_mmproj = if config.disable_vision {
+        ResolvedMmproj::Disabled("disabled (--no-vision)")
+    } else if let Some(explicit) = &config.mmproj_path {
+        let meta = inspect_mmproj_gguf(explicit).map_err(|err| {
+            EngineError::Model(format!("invalid --mmproj '{}': {err}", explicit.display()))
+        })?;
+        DeepSeekV4VisionConfig::from_mmproj_metadata(&meta, ds_cfg.hidden_size).map_err(|err| {
+            EngineError::Model(format!(
+                "incompatible --mmproj '{}': {err}",
+                explicit.display()
+            ))
+        })?;
+        metal::log_info!(
+            metal::log::LogDomain::Engine,
+            model = ARCHITECTURE,
+            "loading explicit deepseek41v mmproj '{}' (precision={})",
+            explicit.display(),
+            meta.precision
+        );
+        ResolvedMmproj::Selected {
+            path: explicit.clone(),
+        }
+    } else {
+        match discover_compatible_mmproj(path, VISION_PROJECTOR_TYPE, ds_cfg.hidden_size)
+            .map_err(|err| EngineError::Model(format!("mmproj auto-discovery failed: {err}")))?
+        {
+            MmprojDiscovery::Disabled => ResolvedMmproj::Disabled("no compatible mmproj"),
+            MmprojDiscovery::Selected {
+                path: discovered_path,
+                precision,
+                auto_selected_from,
+            } => {
+                if auto_selected_from > 1 {
+                    metal::log_info!(
+                        metal::log::LogDomain::Engine,
+                        model = ARCHITECTURE,
+                        "auto-selected deepseek41v mmproj '{}' (precision={}, from {} compatible candidates; override with --mmproj <path>)",
+                        discovered_path.display(),
+                        precision,
+                        auto_selected_from
+                    );
+                } else {
+                    metal::log_info!(
+                        metal::log::LogDomain::Engine,
+                        model = ARCHITECTURE,
+                        "discovered deepseek41v mmproj '{}' (precision={})",
+                        discovered_path.display(),
+                        precision
+                    );
+                }
+                ResolvedMmproj::Selected {
+                    path: discovered_path,
+                }
+            }
+        }
+    };
 
     let max_lanes = config.max_concurrency.clamp(1, GROUP_LIMIT);
     let effective_context = config.context.min(ds_cfg.max_context_length).max(1);
@@ -2382,13 +3169,55 @@ pub(crate) fn load_deepseek_v4_flash_resident(
     let active_sessions_bytes =
         usize::try_from(session_bytes.saturating_mul(max_lanes as u64)).unwrap_or(usize::MAX);
 
-    // Open device once with all DeepSeek-V4.1-Flash Metal kernels so we can read
-    // exact `recommended_max_working_set_bytes` before sizing the Engram LRU & MoeSlotPool.
-    let kernels = deepseek_v4_flash::required_deepseek_v4_flash_kernels();
+    // Open device once with all DeepSeek-V4.1-Flash Metal kernels (plus vision
+    // kernels only when an `mmproj` is selected) so we can read exact
+    // `recommended_max_working_set_bytes` before sizing the Engram LRU & MoeSlotPool.
+    let mut kernels = deepseek_v4_flash::required_deepseek_v4_flash_kernels();
+    if matches!(resolved_mmproj, ResolvedMmproj::Selected { .. }) {
+        let mut seen: HashSet<&'static str> = kernels.iter().copied().collect();
+        for k in required_deepseek_v4_vision_kernels() {
+            if seen.insert(k) {
+                kernels.push(k);
+            }
+        }
+    }
     let device = Arc::new(
         metal::nn::Device::open(&kernels).map_err(|err| EngineError::Device(err.to_string()))?,
     );
     let working_set_bytes = device.recommended_max_working_set_bytes();
+
+    // Open the optional `deepseek41v` vision encoder before planning MoE slot pool
+    // residency so its exact resident bytes are reserved out of UMA headroom.
+    let (vision_encoder, mmproj_weight_bytes, vision_fingerprint, vision_summary) =
+        match resolved_mmproj {
+            ResolvedMmproj::Disabled(reason) => (
+                None,
+                0u64,
+                None,
+                VisionSummary::Off {
+                    reason: reason.to_string(),
+                },
+            ),
+            ResolvedMmproj::Selected { path: mmproj_path } => {
+                let encoder =
+                    DeepSeekV4VisionEncoder::open(&device, &mmproj_path, ds_cfg.hidden_size)
+                        .map_err(|err| match err {
+                            DeepSeekV4VisionError::Gpu(g) => EngineError::Device(g.to_string()),
+                            other => EngineError::Model(format!(
+                                "failed to open deepseek41v mmproj '{}': {other}",
+                                mmproj_path.display()
+                            )),
+                        })?;
+                let bytes = encoder.resident_weight_bytes();
+                let fp = derive_mmproj_fingerprint(&mmproj_path, encoder.precision());
+                let summary = VisionSummary::Active {
+                    precision: encoder.precision().name().to_string(),
+                    resident_bytes: bytes,
+                };
+                (Some(encoder), bytes, Some(fp), summary)
+            }
+        };
+    let mmproj_reserve_bytes = usize::try_from(mmproj_weight_bytes).unwrap_or(usize::MAX);
 
     let weights_key = derive_deepseek_v4_weights_key(path, &config.extra_gguf_shards);
     let cold_dir_path = cold.as_ref().map(|c| c.root.as_path()).or_else(|| {
@@ -2414,7 +3243,8 @@ pub(crate) fn load_deepseek_v4_flash_resident(
                 .min(backbone_weight_bytes)
         }
         _ => backbone_weight_bytes.min(working_set_bytes.saturating_mul(3) / 4),
-    };
+    }
+    .saturating_add(mmproj_weight_bytes);
     let pre_open_budgets = compute_unified_uma_budgets(
         working_set_bytes,
         initial_weight_estimate,
@@ -2431,7 +3261,7 @@ pub(crate) fn load_deepseek_v4_flash_resident(
         tap_layers: Vec::new(),
         max_batch_tokens: swa_chunk_headroom.max(max_lanes),
         expert_residency: options.expert_residency,
-        fixed_non_expert_reserve_bytes: active_sessions_bytes,
+        fixed_non_expert_reserve_bytes: active_sessions_bytes.saturating_add(mmproj_reserve_bytes),
         hotset_profile: startup_hotset.clone(),
         ..DeepSeekV4OpenOptions::default()
     };
@@ -2445,10 +3275,14 @@ pub(crate) fn load_deepseek_v4_flash_resident(
         )?;
 
     // Recompute final budgets against actual GPU-resident weights (dense trunk +
-    // `MoeSlotPool` when streamed, or full zero-copy backbone when resident).
+    // `MoeSlotPool` when streamed, or full zero-copy backbone when resident, plus
+    // resident `mmproj` weight bytes when vision is loaded).
+    let total_resident_weight_bytes = model
+        .resident_weight_bytes()
+        .saturating_add(mmproj_weight_bytes);
     let budgets = compute_unified_uma_budgets(
         working_set_bytes,
-        model.resident_weight_bytes(),
+        total_resident_weight_bytes,
         session_bytes,
         max_lanes,
         engram_nvme_bytes,
@@ -2494,7 +3328,13 @@ pub(crate) fn load_deepseek_v4_flash_resident(
         ThinkingBoundary::from_deepseek_v4_flash(open_think_id, close_think_id, close_inject);
 
     let model_key = format!("{ARCHITECTURE}/{}", ds_cfg.num_layers);
-    let layout_key = deepseek_v4_layout_tag(&ds_cfg);
+    let layout_key = deepseek_v4_layout_tag_with_vision(
+        &ds_cfg,
+        vision_encoder
+            .as_ref()
+            .zip(vision_fingerprint.as_deref())
+            .map(|(enc, fp)| (enc.config(), fp)),
+    );
 
     let prefix_cache = match &config.prefix_cache {
         Some(pcfg) => {
@@ -2571,8 +3411,7 @@ pub(crate) fn load_deepseek_v4_flash_resident(
         device_name: model.device().name(),
     };
 
-    let planned_uma_bytes = model
-        .resident_weight_bytes()
+    let planned_uma_bytes = total_resident_weight_bytes
         .saturating_add(session_bytes.saturating_mul(max_lanes as u64))
         .saturating_add(budgets.engram_cache_bytes as u64)
         .saturating_add(budgets.hot_prefix_bytes as u64);
@@ -2655,13 +3494,15 @@ pub(crate) fn load_deepseek_v4_flash_resident(
         },
         prefix_cache: prefix_cache_summary,
     }
-    .emit();
+    .emit_with_vision(Some(&vision_summary));
 
     let latency_tracker = PrefillLatencyTracker::new(DSV4_CONTENDED_DECODE_GAP_MS)
         .with_min_contended_rows(DSV4_MIN_CONTENDED_CHUNK_ROWS);
 
     Ok(DeepSeekV4FlashResident {
         model,
+        vision_encoder,
+        max_images: config.max_images,
         swa_chunk_headroom,
         free_states: vec![initial_state],
         free_samplers: vec![initial_sampler],
@@ -2682,6 +3523,8 @@ pub(crate) fn load_deepseek_v4_flash_resident(
         info,
         #[cfg(test)]
         decode_forward_count: 0,
+        #[cfg(test)]
+        vision_encode_count: 0,
     })
 }
 
@@ -2739,18 +3582,27 @@ impl DeepSeekV4FlashResident {
             return None;
         }
 
-        let rendered = match render_deepseek_v4_prompt(&self.model, &job.request, reasoning_effort)
-        {
-            Ok(r) => r,
+        let vision_preprocess_cfg = self
+            .vision_encoder
+            .as_ref()
+            .map(DeepSeekV4VisionEncoder::preprocess_config);
+        let mut prepared = match prepare_deepseek_v4_prompt(
+            &self.model,
+            vision_preprocess_cfg.as_ref(),
+            self.max_images,
+            &job.request,
+            reasoning_effort,
+        ) {
+            Ok(p) => p,
             Err(err) => {
                 job.fail(err);
                 return None;
             }
         };
-        let prompt_tokens = rendered.tokens;
-        if prompt_tokens.len() >= self.info.context {
+        let prompt_len = prepared.prefix_keys.len();
+        if prompt_len >= self.info.context {
             job.fail(GenerationError::PromptTooLong {
-                prompt_tokens: prompt_tokens.len(),
+                prompt_tokens: prompt_len,
                 context: self.info.context,
             });
             return None;
@@ -2778,8 +3630,12 @@ impl DeepSeekV4FlashResident {
             banned_set.extend(self.eos.iter().copied());
         }
         sampler.reset(sampler_params, banned_set, seed);
-        for &tok in &prompt_tokens {
-            sampler.push_history(tok);
+        for seg in &prepared.segments {
+            if let OwnedPromptSegment::Text(toks) = seg {
+                for &tok in toks {
+                    sampler.push_history(tok);
+                }
+            }
         }
 
         let mut cached_tokens = 0usize;
@@ -2788,7 +3644,7 @@ impl DeepSeekV4FlashResident {
             let mut cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
             let page_size = cache.page_size;
             if let Some((depth, snap)) =
-                cache.match_longest_with_cold_wait(&prompt_tokens, allow_blocking_cold_wait)
+                cache.match_longest_with_cold_wait(&prepared.prefix_keys, allow_blocking_cold_wait)
             {
                 if self
                     .model
@@ -2801,25 +3657,81 @@ impl DeepSeekV4FlashResident {
                 }
             }
             checkpoint_depths = plan_deepseek_v4_checkpoint_depths(
-                &prompt_tokens,
+                &prepared.prefix_keys,
                 self.turn_end_id,
                 self.assistant_turn_id,
                 cached_tokens,
                 page_size,
             );
+            if prepared.has_visuals && prompt_len >= 2 {
+                add_visual_checkpoint_depths(
+                    &mut checkpoint_depths,
+                    &prepared.segments,
+                    cached_tokens,
+                    prompt_len - 1,
+                );
+            }
         }
 
-        // Launch non-blocking Engram prefetch for the first uncached prefill chunk immediately!
-        let first_end = prompt_tokens
-            .len()
-            .min(cached_tokens + state.swa_max_chunk_tokens());
-        let pending_prefetch = self.model.prefetch_engram_tokens(
-            &prompt_tokens[cached_tokens..first_end],
-            state.engram_history(),
-        );
+        // Encode only images that are NOT fully covered by the restored prefix
+        // cache snapshot, skipping Metal ViT execution completely on cache hits.
+        if prepared.has_visuals {
+            let mut seg_start = 0usize;
+            for seg in &mut prepared.segments {
+                let seg_end = seg_start + seg.token_count();
+                if let OwnedPromptSegment::Image {
+                    preprocessed,
+                    embeddings_f32,
+                } = seg
+                {
+                    if seg_end > cached_tokens {
+                        let encoder = match &self.vision_encoder {
+                            Some(enc) => enc,
+                            None => {
+                                job.fail(invalid(
+                                    "DeepSeek-V4.1-Flash vision is unavailable: no compatible deepseek41v mmproj loaded",
+                                ));
+                                self.recycle(state, sampler);
+                                return None;
+                            }
+                        };
+                        let fg_guard = self.begin_foreground_io();
+                        let encoded =
+                            encoder.encode_preprocessed(self.model.device(), preprocessed);
+                        drop(fg_guard);
+                        match encoded {
+                            Ok(emb) => {
+                                *embeddings_f32 = Some(emb);
+                                #[cfg(test)]
+                                {
+                                    self.vision_encode_count += 1;
+                                }
+                            }
+                            Err(err) => {
+                                job.fail(map_vision_error(err));
+                                self.recycle(state, sampler);
+                                return None;
+                            }
+                        }
+                    }
+                }
+                seg_start = seg_end;
+            }
+        }
+
+        // Launch non-blocking Engram prefetch ONLY when the first uncached chunk is text.
+        let pending_prefetch = next_text_prefetch_slice(
+            &prepared.segments,
+            cached_tokens,
+            state.swa_max_chunk_tokens(),
+        )
+        .and_then(|slice| {
+            self.model
+                .prefetch_engram_tokens(slice, state.engram_history())
+        });
 
         let thinking_budget = self.thinking_boundary.as_ref().and_then(|boundary| {
-            let effective_enable = match rendered.reasoning_effort {
+            let effective_enable = match prepared.reasoning_effort {
                 ReasoningEffort::Disabled => Some(false),
                 ReasoningEffort::Numeric(_) => job.request.enable_thinking,
             };
@@ -2827,14 +3739,14 @@ impl DeepSeekV4FlashResident {
                 Some(ThinkingBudgetState::new(
                     boundary.clone(),
                     budget,
-                    rendered.request_starts_in_thinking,
+                    prepared.request_starts_in_thinking,
                 ))
             } else {
                 boundary.build_budget_state(
-                    rendered.is_chat,
+                    prepared.is_chat,
                     effective_enable,
                     None,
-                    &prompt_tokens,
+                    &prepared.prefix_keys,
                 )
             }
         });
@@ -2847,8 +3759,9 @@ impl DeepSeekV4FlashResident {
             job,
             state,
             sampler,
+            segments: prepared.segments,
+            prefix_keys: prepared.prefix_keys,
             cursor: cached_tokens,
-            prompt_tokens,
             cached_tokens,
             cache_creation_tokens: 0,
             checkpoint_depths,
@@ -2864,23 +3777,6 @@ impl DeepSeekV4FlashResident {
         })
     }
 
-    fn build_next_engram_history(
-        state_history: &[i32],
-        prompt_tokens: &[u32],
-        end: usize,
-    ) -> Vec<i32> {
-        let mut next_hist = Vec::with_capacity(3);
-        if end < 3 {
-            let need = (3 - end).min(state_history.len());
-            next_hist.extend_from_slice(&state_history[state_history.len() - need..]);
-        }
-        let start = end.saturating_sub(3);
-        for &tk in &prompt_tokens[start..end] {
-            next_hist.push(i32::try_from(tk).unwrap_or(-1));
-        }
-        next_hist
-    }
-
     /// Execute one chunked prefill step for `pre` using EWMA chunk sizing and
     /// cross-chunk Engram prefetch overlap. Promotes to `ActiveLane` when done.
     fn step_prefill(
@@ -2889,7 +3785,7 @@ impl DeepSeekV4FlashResident {
         has_active_decode: bool,
         intake: &ContinuousIntake<'_>,
     ) -> Option<Result<ActiveLane, PrefillingJob>> {
-        let prompt_len = pre.prompt_tokens.len();
+        let prompt_len = pre.prefix_keys.len();
         if pre.job.is_cancelled() {
             if let Some(ticket) = pre.pending_prefetch.take() {
                 let _ = ticket.wait();
@@ -2929,24 +3825,38 @@ impl DeepSeekV4FlashResident {
                 target_end = next_ckpt_depth;
             }
         }
-        let is_final_chunk = target_end == prompt_len;
-        let slice = &pre.prompt_tokens[pre.cursor..target_end];
 
-        // Await any in-flight Engram prefetch for THIS chunk, then overlap
-        // prefetch for the NEXT chunk while the GPU runs this chunk!
+        // Await any in-flight Engram prefetch for THIS chunk before slicing/launching next.
         if let Some(ticket) = pre.pending_prefetch.take() {
             let _ = ticket.wait();
         }
+
+        let hidden_size = self.info.hidden_size;
+        let (seg_chunk_end, seg_slice) =
+            match slice_prompt_segment(&pre.segments, hidden_size, pre.cursor, target_end) {
+                Ok(v) => v,
+                Err(err) => {
+                    let events = Arc::clone(&pre.job.events);
+                    pre.job.fail(err);
+                    intake.forget_job(&events);
+                    self.recycle(pre.state, pre.sampler);
+                    return None;
+                }
+            };
+        let slice_len = seg_slice.token_count();
+        let is_final_chunk = seg_chunk_end == prompt_len;
+
+        // Overlap non-blocking Engram prefetch for the NEXT chunk while GPU runs
+        // this chunk, strictly skipping image segments and propagating `ENGRAM_DEAD_TOKEN`
+        // across image boundaries.
         if !is_final_chunk {
-            let next_end = prompt_len.min(target_end + swa_cap);
-            let next_hist = Self::build_next_engram_history(
-                pre.state.engram_history(),
-                &pre.prompt_tokens,
-                target_end,
-            );
-            pre.pending_prefetch = self
-                .model
-                .prefetch_engram_tokens(&pre.prompt_tokens[target_end..next_end], &next_hist);
+            if let Some(next_slice) =
+                next_text_prefetch_slice(&pre.segments, seg_chunk_end, swa_cap)
+            {
+                let next_hist =
+                    build_next_engram_history_for_segment(pre.state.engram_history(), seg_slice);
+                pre.pending_prefetch = self.model.prefetch_engram_tokens(next_slice, &next_hist);
+            }
         }
 
         let kv_start = pre.state.seq_len();
@@ -2954,9 +3864,9 @@ impl DeepSeekV4FlashResident {
         let fg_guard = self.begin_foreground_io();
 
         let step_res = if !is_final_chunk {
-            let mut lanes = [(&mut pre.state, slice)];
+            let mut lanes = [(&mut pre.state, seg_slice)];
             self.model
-                .forward_batch(&mut lanes, DeepSeekV4LogitMode::LastTokenPerLane)
+                .forward_batch_with_embeddings(&mut lanes, DeepSeekV4LogitMode::None)
         } else {
             // Final prefill chunk: check immediate budget==0 closure injection.
             let immediate_inject = pre
@@ -2967,7 +3877,7 @@ impl DeepSeekV4FlashResident {
                 .unwrap_or_default();
 
             if !immediate_inject.is_empty() {
-                if pre.cursor + slice.len() + immediate_inject.len() > self.info.context {
+                if pre.cursor + slice_len + immediate_inject.len() > self.info.context {
                     drop(fg_guard);
                     let events = Arc::clone(&pre.job.events);
                     pre.job.finish(
@@ -2982,21 +3892,24 @@ impl DeepSeekV4FlashResident {
                 // `immediate_inject` tokens are pushed to sampler history once inside
                 // `finalize_prefill_to_lane` via `emit_generated_token` before sampling
                 // `first_out.logits`.
-                let mut lanes = [(&mut pre.state, slice)];
+                let mut lanes = [(&mut pre.state, seg_slice)];
                 let r1 = self
                     .model
-                    .forward_batch(&mut lanes, DeepSeekV4LogitMode::LastTokenPerLane);
+                    .forward_batch_with_embeddings(&mut lanes, DeepSeekV4LogitMode::None);
                 match r1 {
                     Ok(_) => {
-                        let mut inject_lanes = [(&mut pre.state, immediate_inject.as_slice())];
-                        let r2 = self.model.forward_batch(
+                        let mut inject_lanes = [(
+                            &mut pre.state,
+                            DeepSeekV4InputSegment::Text(immediate_inject.as_slice()),
+                        )];
+                        let r2 = self.model.forward_batch_with_embeddings(
                             &mut inject_lanes,
                             DeepSeekV4LogitMode::LastTokenPerLane,
                         );
                         drop(fg_guard);
                         let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
                         self.latency_tracker.observe_at_kv(
-                            slice.len() + immediate_inject.len(),
+                            slice_len + immediate_inject.len(),
                             kv_start,
                             elapsed_ms,
                         );
@@ -3008,16 +3921,18 @@ impl DeepSeekV4FlashResident {
                     Err(err) => Err(err),
                 }
             } else {
-                let mut lanes = [(&mut pre.state, slice)];
-                self.model
-                    .forward_batch(&mut lanes, DeepSeekV4LogitMode::LastTokenPerLane)
+                let mut lanes = [(&mut pre.state, seg_slice)];
+                self.model.forward_batch_with_embeddings(
+                    &mut lanes,
+                    DeepSeekV4LogitMode::LastTokenPerLane,
+                )
             }
         };
         drop(fg_guard);
 
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
         self.latency_tracker
-            .observe_at_kv(slice.len(), kv_start, elapsed_ms);
+            .observe_at_kv(slice_len, kv_start, elapsed_ms);
         if has_active_decode {
             self.time_debt.record_contended_prefill(elapsed_ms);
         }
@@ -3033,7 +3948,7 @@ impl DeepSeekV4FlashResident {
                 self.recycle(pre.state, pre.sampler);
                 return None;
             }
-            pre.cursor = target_end;
+            pre.cursor = seg_chunk_end;
             self.capture_reached_checkpoints(&mut pre);
             // If only the final 1 token remains after capturing `final_depth = prompt_len - 1`,
             // complete it immediately rather than returning to `prefill_queue` where `time_debt`
@@ -3061,7 +3976,7 @@ impl DeepSeekV4FlashResident {
             }
             if let Ok(snap) = self.model.capture_prefix_snapshot(&pre.state) {
                 let mut cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
-                if cache.insert(pre.prompt_tokens[..depth].to_vec(), Arc::new(snap)) {
+                if cache.insert(pre.prefix_keys[..depth].to_vec(), Arc::new(snap)) {
                     pre.cache_creation_tokens = depth.saturating_sub(pre.cached_tokens);
                 }
             }
@@ -3097,7 +4012,7 @@ impl DeepSeekV4FlashResident {
             next_token: None,
             pending_prefetch: None,
             step: 1,
-            prompt_tokens_len: pre.prompt_tokens.len(),
+            prompt_tokens_len: pre.prefix_keys.len(),
             generated_tokens: 0,
             cached_tokens: pre.cached_tokens,
             cache_creation_tokens: pre.cache_creation_tokens,
@@ -3461,14 +4376,19 @@ impl Resident for DeepSeekV4FlashResident {
         let Some(cache_mtx) = &self.prefix_cache else {
             return PrefixAffinity::default();
         };
+        if request_has_visuals(request) {
+            return PrefixAffinity::default();
+        }
         let Ok(effort) = request.resolve_deepseek_v4_reasoning_effort() else {
             return PrefixAffinity::default();
         };
-        let Ok(rendered) = render_deepseek_v4_prompt(&self.model, request, effort) else {
+        let Ok(prepared) =
+            prepare_deepseek_v4_prompt(&self.model, None, self.max_images, request, effort)
+        else {
             return PrefixAffinity::default();
         };
         let cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
-        cache.probe_affinity(&rendered.tokens)
+        cache.probe_affinity(&prepared.prefix_keys)
     }
 
     fn on_memory_pressure(&mut self) {
@@ -3543,7 +4463,7 @@ impl Resident for DeepSeekV4FlashResident {
                     .enumerate()
                     .map(|(slot_index, p)| PrefillCandidate {
                         slot_index,
-                        remaining_rows: p.prompt_tokens.len().saturating_sub(p.cursor),
+                        remaining_rows: p.prefix_keys.len().saturating_sub(p.cursor),
                         enqueue_seq: p.enqueue_seq,
                         overtaken_count: p.overtaken_completions,
                         is_visual_leader: false,
@@ -3654,6 +4574,164 @@ mod tests {
         let b_no_engram =
             compute_unified_uma_budgets(64 * gib, 40 * gib, 256 * 1024 * 1024, 4, 0, Some(&pcfg));
         assert_eq!(b_no_engram.engram_cache_bytes, 0);
+
+        // Accounting for resident `mmproj` weight bytes (~927 MiB BF16 / ~494 MiB Q8_0)
+        // reduces remaining UMA headroom cleanly, while `0` bytes leaves text-only budgets identical.
+        let bf16_mmproj_bytes = 927 * 1024 * 1024;
+        let q8_mmproj_bytes = 494 * 1024 * 1024;
+        let b_text_only = compute_unified_uma_budgets(
+            64 * gib,
+            40 * gib,
+            256 * 1024 * 1024,
+            8,
+            18 * gib,
+            Some(&pcfg),
+        );
+        let zero_mmproj_bytes = 0u64;
+        let b_zero_mmproj = compute_unified_uma_budgets(
+            64 * gib,
+            40 * gib + zero_mmproj_bytes,
+            256 * 1024 * 1024,
+            8,
+            18 * gib,
+            Some(&pcfg),
+        );
+        assert_eq!(b_text_only, b_zero_mmproj);
+
+        let b_bf16 = compute_unified_uma_budgets(
+            64 * gib,
+            40 * gib + bf16_mmproj_bytes,
+            256 * 1024 * 1024,
+            8,
+            18 * gib,
+            Some(&pcfg),
+        );
+        let b_q8 = compute_unified_uma_budgets(
+            64 * gib,
+            40 * gib + q8_mmproj_bytes,
+            256 * 1024 * 1024,
+            8,
+            18 * gib,
+            Some(&pcfg),
+        );
+        assert_eq!(
+            b_text_only.uma_remaining_bytes - b_bf16.uma_remaining_bytes,
+            bf16_mmproj_bytes as usize
+        );
+        assert_eq!(
+            b_text_only.uma_remaining_bytes - b_q8.uma_remaining_bytes,
+            q8_mmproj_bytes as usize
+        );
+        assert!(b_q8.uma_remaining_bytes > b_bf16.uma_remaining_bytes);
+    }
+
+    #[test]
+    fn synthetic_visual_prefix_keys_are_disjoint_from_vocab_and_content_addressed() {
+        let digest_a = [0x11u8; 32];
+        let digest_b = [0x22u8; 32];
+        for pos in 0..16 {
+            let ka = synthetic_visual_prefix_key(&digest_a, pos);
+            let kb = synthetic_visual_prefix_key(&digest_b, pos);
+            assert!(
+                ka >= VISUAL_PREFIX_KEY_TAG,
+                "visual key {ka:#x} must have high tag bit set"
+            );
+            assert!(
+                kb >= VISUAL_PREFIX_KEY_TAG,
+                "visual key {kb:#x} must have high tag bit set"
+            );
+            assert_eq!(ka, synthetic_visual_prefix_key(&digest_a, pos));
+            assert_ne!(ka, kb, "distinct image digests must produce distinct keys");
+            if pos > 0 {
+                assert_ne!(
+                    ka,
+                    synthetic_visual_prefix_key(&digest_a, pos - 1),
+                    "adjacent image positions must produce distinct keys"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validate_and_count_request_visuals_enforces_availability_kind_role_and_max_images() {
+        use crate::request::{Content, RawFrame, VisualPart};
+
+        let make_img_part = || {
+            ContentPart::Visual(VisualPart {
+                kind: VisualKind::Image,
+                frames: vec![RawFrame {
+                    seconds: 0.0,
+                    source: VisualSource::Inline(vec![1, 2, 3]),
+                }],
+            })
+        };
+        let msg_one = vec![Message::with_content(
+            Role::User,
+            Content::from_parts(vec![make_img_part()]),
+        )];
+
+        // Vision unavailable -> InvalidRequest.
+        let err = validate_and_count_request_visuals(&msg_one, false, 16)
+            .expect_err("must reject image when vision unavailable");
+        assert!(matches!(err, GenerationError::InvalidRequest(_)));
+
+        // Vision available -> admitted.
+        assert_eq!(
+            validate_and_count_request_visuals(&msg_one, true, 16).unwrap(),
+            1
+        );
+
+        // Video FrameSequence -> InvalidRequest.
+        let msg_video = vec![Message::with_content(
+            Role::User,
+            Content::from_parts(vec![ContentPart::Visual(VisualPart {
+                kind: VisualKind::FrameSequence,
+                frames: vec![RawFrame {
+                    seconds: 0.0,
+                    source: VisualSource::Inline(vec![1, 2, 3]),
+                }],
+            })]),
+        )];
+        let err = validate_and_count_request_visuals(&msg_video, true, 16)
+            .expect_err("must reject video frame sequence");
+        assert!(matches!(err, GenerationError::InvalidRequest(_)));
+        assert!(err.to_string().contains("static images only"), "got {err}");
+
+        // Exceeds max_images -> InvalidRequest.
+        let msg_three = vec![Message::with_content(
+            Role::User,
+            Content::from_parts(vec![make_img_part(), make_img_part(), make_img_part()]),
+        )];
+        let err = validate_and_count_request_visuals(&msg_three, true, 2)
+            .expect_err("must reject > max_images");
+        assert!(matches!(err, GenerationError::InvalidRequest(_)));
+        assert!(err.to_string().contains("too many images"), "got {err}");
+
+        // System message with image -> InvalidRequest.
+        let msg_sys = vec![Message::with_content(
+            Role::System,
+            Content::from_parts(vec![make_img_part()]),
+        )];
+        assert!(matches!(
+            validate_and_count_request_visuals(&msg_sys, true, 16),
+            Err(GenerationError::InvalidRequest(_))
+        ));
+
+        // Unresolved reference -> InvalidRequest.
+        let msg_ref = vec![Message::with_content(
+            Role::User,
+            Content::from_parts(vec![ContentPart::Visual(VisualPart {
+                kind: VisualKind::Image,
+                frames: vec![RawFrame {
+                    seconds: 0.0,
+                    source: VisualSource::Reference("https://example.com/a.png".to_string()),
+                }],
+            })]),
+        )];
+        assert!(matches!(
+            validate_and_count_request_visuals(&msg_ref, true, 16),
+            Err(GenerationError::InvalidRequest(_))
+        ));
     }
 
     #[test]
@@ -4014,6 +5092,8 @@ mod tests {
         ArrU32(Vec<u32>),
         ArrI32(Vec<i32>),
         ArrU64(Vec<u64>),
+        #[cfg(feature = "device-tests")]
+        ArrF32(Vec<f32>),
         ArrStr(Vec<String>),
     }
 
@@ -4073,6 +5153,15 @@ mod tests {
                     buf.extend_from_slice(&x.to_le_bytes());
                 }
             }
+            #[cfg(feature = "device-tests")]
+            KvVal::ArrF32(v) => {
+                buf.extend_from_slice(&9u32.to_le_bytes());
+                buf.extend_from_slice(&6u32.to_le_bytes());
+                buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                for x in v {
+                    buf.extend_from_slice(&x.to_le_bytes());
+                }
+            }
             KvVal::ArrStr(v) => {
                 buf.extend_from_slice(&9u32.to_le_bytes());
                 buf.extend_from_slice(&8u32.to_le_bytes());
@@ -4090,6 +5179,8 @@ mod tests {
     const GGML_TYPE_IQ2_XXS: u32 = 16;
     const GGML_TYPE_IQ4_NL: u32 = 20;
     const GGML_TYPE_IQ1_M: u32 = 29;
+    #[cfg(feature = "device-tests")]
+    const GGML_TYPE_BF16: u32 = 30;
     const PLE_TENSOR_NAME: &str = "per_layer_token_embd.weight";
 
     struct TensorEntry {
@@ -4244,6 +5335,14 @@ mod tests {
     /// under a custom filename so sibling auto-discovery cannot find it and
     /// `EngineConfig.extra_gguf_shards` must supply it explicitly.
     fn build_synthetic_6l_fixture(dir: &Path, ple_out_dir: Option<&Path>) -> SynthFixturePaths {
+        build_synthetic_6l_fixture_with_context(dir, ple_out_dir, 512)
+    }
+
+    fn build_synthetic_6l_fixture_with_context(
+        dir: &Path,
+        ple_out_dir: Option<&Path>,
+        context_length: u32,
+    ) -> SynthFixturePaths {
         let mut rng = Rng::new(0xD504_8888);
 
         // 6 special control tokens + 256 byte-fallback tokens = 262 vocab tokens
@@ -4519,6 +5618,12 @@ mod tests {
                 ggml_type: GGML_TYPE_F32,
                 data: gen_f32(&mut rng, n_exp, 0.05, 0.0),
             });
+            dst.push(TensorEntry {
+                name: format!("blk.{i}.exp_probs_b_vl.bias"),
+                dims: vec![n_exp as u64],
+                ggml_type: GGML_TYPE_F32,
+                data: gen_f32(&mut rng, n_exp, 0.15, 0.02),
+            });
 
             if i % 2 == 0 {
                 dst.push(TensorEntry {
@@ -4587,7 +5692,7 @@ mod tests {
             ("split.no", KvVal::U16(0)),
             ("split.count", KvVal::U16(2)),
             ("split.tensors.count", KvVal::I32(total_backbone_tensors)),
-            ("deepseek41.context_length", KvVal::U32(512)),
+            ("deepseek41.context_length", KvVal::U32(context_length)),
             ("deepseek41.embedding_length", KvVal::U32(hidden as u32)),
             ("deepseek41.block_count", KvVal::U32(num_layers as u32)),
             ("deepseek41.feed_forward_length", KvVal::U32(0)),
@@ -4797,6 +5902,8 @@ mod tests {
             gpu_keepalive: false,
             max_images: crate::config::DEFAULT_MAX_IMAGES,
             extra_gguf_shards,
+            mmproj_path: None,
+            disable_vision: false,
         }
     }
 
@@ -5607,8 +6714,10 @@ mod tests {
         req.max_tokens = Some(close_toks.len() as u32);
         req.ignore_eos = true;
         req.sampling.suffix_repetition_length = Some(SUFFIX_REPETITION_ALL);
-        let rendered_prompt = render_deepseek_v4_prompt(
+        let rendered_prompt = prepare_deepseek_v4_prompt(
             &resident.model,
+            None,
+            resident.max_images,
             &req,
             req.validate_for_deepseek_v4_flash().unwrap(),
         )
@@ -5629,7 +6738,11 @@ mod tests {
             .last()
             .expect("recycled sampler must remain in pool");
         for &tok in &close_toks {
-            let prompt_hits = rendered_prompt.tokens.iter().filter(|&&t| t == tok).count() as u32;
+            let prompt_hits = rendered_prompt
+                .prefix_keys
+                .iter()
+                .filter(|&&t| t == tok)
+                .count() as u32;
             let inject_hits = close_toks.iter().filter(|&&t| t == tok).count() as u32;
             let expected = prompt_hits + inject_hits;
             let count = sampler.counts[tok as usize];
@@ -5638,5 +6751,1111 @@ mod tests {
                 "immediate_inject close token {tok} must be pushed to sampler history once per occurrence (expected {expected}, got {count})"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Synthetic `deepseek41v` `mmproj` Builder, Pure-Rust PNG Generator &
+    // Multimodal Engine Integration Tests (`--features device-tests`)
+    // -----------------------------------------------------------------------
+
+    #[cfg(feature = "device-tests")]
+    fn gen_bf16(rng: &mut Rng, count: usize, scale: f32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(count * 2);
+        for _ in 0..count {
+            let v = deepseek_v4_flash::round_f32_to_bf16_rne(rng.next_f32(scale));
+            let bits = (v.to_bits() >> 16) as u16;
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+        out
+    }
+
+    #[cfg(feature = "device-tests")]
+    fn write_synthetic_mmproj_gguf(
+        path: &Path,
+        precision: MmprojPrecision,
+        projector_type: &str,
+        projection_dim: usize,
+        seed: u64,
+    ) {
+        let mut rng = Rng::new(seed);
+        let d = 128usize;
+        let block_count = 2usize;
+        let num_heads = 2usize; // head_dim = 64
+        let ff = 256usize;
+        let p = 14usize;
+        let scale_factor = 3usize;
+        let aligner_in = d * scale_factor * scale_factor; // 1152 (multiple of 32)
+        let proj = projection_dim;
+
+        let make_mat = |rng: &mut Rng, rows: usize, cols: usize, scale: f32| -> (u32, Vec<u8>) {
+            match precision {
+                MmprojPrecision::Bf16 => (GGML_TYPE_BF16, gen_bf16(rng, rows * cols, scale)),
+                MmprojPrecision::Q8_0 => (GGML_TYPE_Q8_0, gen_q8_0(rng, rows, cols, scale)),
+            }
+        };
+
+        let mut tensors = Vec::new();
+        tensors.push(TensorEntry {
+            name: "v.patch_embd.weight".to_owned(),
+            dims: vec![p as u64, p as u64, 3, d as u64],
+            ggml_type: GGML_TYPE_F32,
+            data: gen_f32(&mut rng, d * 3 * p * p, 0.08, 0.0),
+        });
+        tensors.push(TensorEntry {
+            name: "v.patch_embd.bias".to_owned(),
+            dims: vec![d as u64],
+            ggml_type: GGML_TYPE_F32,
+            data: gen_f32(&mut rng, d, 0.05, 0.0),
+        });
+
+        for blk in 0..block_count {
+            tensors.push(TensorEntry {
+                name: format!("v.blk.{blk}.ln1.weight"),
+                dims: vec![d as u64],
+                ggml_type: GGML_TYPE_F32,
+                data: gen_f32(&mut rng, d, 0.05, 1.0),
+            });
+            let (ty, data) = make_mat(&mut rng, 3 * d, d, 0.12);
+            tensors.push(TensorEntry {
+                name: format!("v.blk.{blk}.attn_qkv.weight"),
+                dims: vec![d as u64, (3 * d) as u64],
+                ggml_type: ty,
+                data,
+            });
+            tensors.push(TensorEntry {
+                name: format!("v.blk.{blk}.attn_qkv.bias"),
+                dims: vec![(3 * d) as u64],
+                ggml_type: GGML_TYPE_F32,
+                data: gen_f32(&mut rng, 3 * d, 0.05, 0.0),
+            });
+            let (ty, data) = make_mat(&mut rng, d, d, 0.12);
+            tensors.push(TensorEntry {
+                name: format!("v.blk.{blk}.attn_out.weight"),
+                dims: vec![d as u64, d as u64],
+                ggml_type: ty,
+                data,
+            });
+            tensors.push(TensorEntry {
+                name: format!("v.blk.{blk}.attn_out.bias"),
+                dims: vec![d as u64],
+                ggml_type: GGML_TYPE_F32,
+                data: gen_f32(&mut rng, d, 0.05, 0.0),
+            });
+            tensors.push(TensorEntry {
+                name: format!("v.blk.{blk}.ln2.weight"),
+                dims: vec![d as u64],
+                ggml_type: GGML_TYPE_F32,
+                data: gen_f32(&mut rng, d, 0.05, 1.0),
+            });
+            let (ty, data) = make_mat(&mut rng, ff, d, 0.12);
+            tensors.push(TensorEntry {
+                name: format!("v.blk.{blk}.ffn_gate.weight"),
+                dims: vec![d as u64, ff as u64],
+                ggml_type: ty,
+                data,
+            });
+            let (ty, data) = make_mat(&mut rng, ff, d, 0.12);
+            tensors.push(TensorEntry {
+                name: format!("v.blk.{blk}.ffn_up.weight"),
+                dims: vec![d as u64, ff as u64],
+                ggml_type: ty,
+                data,
+            });
+            let (ty, data) = make_mat(&mut rng, d, ff, 0.12);
+            tensors.push(TensorEntry {
+                name: format!("v.blk.{blk}.ffn_down.weight"),
+                dims: vec![ff as u64, d as u64],
+                ggml_type: ty,
+                data,
+            });
+        }
+
+        tensors.push(TensorEntry {
+            name: "v.post_ln.weight".to_owned(),
+            dims: vec![d as u64],
+            ggml_type: GGML_TYPE_F32,
+            data: gen_f32(&mut rng, d, 0.05, 1.0),
+        });
+        let (ty, data) = make_mat(&mut rng, proj, aligner_in, 0.08);
+        tensors.push(TensorEntry {
+            name: "mm.1.weight".to_owned(),
+            dims: vec![aligner_in as u64, proj as u64],
+            ggml_type: ty,
+            data,
+        });
+        tensors.push(TensorEntry {
+            name: "mm.1.bias".to_owned(),
+            dims: vec![proj as u64],
+            ggml_type: GGML_TYPE_F32,
+            data: gen_f32(&mut rng, proj, 0.05, 0.0),
+        });
+        let (ty, data) = make_mat(&mut rng, proj, proj, 0.08);
+        tensors.push(TensorEntry {
+            name: "mm.2.weight".to_owned(),
+            dims: vec![proj as u64, proj as u64],
+            ggml_type: ty,
+            data,
+        });
+        tensors.push(TensorEntry {
+            name: "mm.2.bias".to_owned(),
+            dims: vec![proj as u64],
+            ggml_type: GGML_TYPE_F32,
+            data: gen_f32(&mut rng, proj, 0.05, 0.0),
+        });
+        tensors.push(TensorEntry {
+            name: "v.token_embd.img_start".to_owned(),
+            dims: vec![proj as u64],
+            ggml_type: GGML_TYPE_F32,
+            data: gen_f32(&mut rng, proj, 0.25, 0.0),
+        });
+        tensors.push(TensorEntry {
+            name: "v.token_embd.img_end".to_owned(),
+            dims: vec![proj as u64],
+            ggml_type: GGML_TYPE_F32,
+            data: gen_f32(&mut rng, proj, 0.25, 0.0),
+        });
+        tensors.push(TensorEntry {
+            name: "v.image_newline".to_owned(),
+            dims: vec![proj as u64],
+            ggml_type: GGML_TYPE_F32,
+            data: gen_f32(&mut rng, proj, 0.25, 0.0),
+        });
+
+        let kvs = vec![
+            ("general.architecture", KvVal::Str("clip".to_owned())),
+            ("general.type", KvVal::Str("mmproj".to_owned())),
+            ("general.alignment", KvVal::U32(32)),
+            ("clip.projector_type", KvVal::Str(projector_type.to_owned())),
+            ("clip.has_vision_encoder", KvVal::Bool(true)),
+            ("clip.vision.embedding_length", KvVal::U32(d as u32)),
+            ("clip.vision.block_count", KvVal::U32(block_count as u32)),
+            (
+                "clip.vision.attention.head_count",
+                KvVal::U32(num_heads as u32),
+            ),
+            ("clip.vision.feed_forward_length", KvVal::U32(ff as u32)),
+            ("clip.vision.patch_size", KvVal::U32(p as u32)),
+            ("clip.vision.image_size", KvVal::U32(28)),
+            // `0` disables upscaling to 295,936 px so synthetic 28x28..56x56 test
+            // images stay compact (`4..8` visual tokens) inside our 512-token fixture.
+            ("clip.vision.image_min_pixels", KvVal::U32(0)),
+            ("clip.vision.image_mean", KvVal::ArrF32(vec![0.5, 0.5, 0.5])),
+            ("clip.vision.image_std", KvVal::ArrF32(vec![0.5, 0.5, 0.5])),
+            ("clip.vision.attention.layer_norm_epsilon", KvVal::F32(1e-6)),
+            (
+                "clip.vision.projector.scale_factor",
+                KvVal::U32(scale_factor as u32),
+            ),
+            ("clip.vision.projection_dim", KvVal::U32(proj as u32)),
+            ("clip.use_silu", KvVal::Bool(false)),
+        ];
+        write_gguf_file(path, &kvs, &tensors);
+    }
+
+    #[cfg(feature = "device-tests")]
+    fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in chunk_type.iter().chain(data.iter()) {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    }
+
+    #[cfg(feature = "device-tests")]
+    fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(chunk_type);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&png_crc32(chunk_type, data).to_be_bytes());
+    }
+
+    /// Encode a deterministic uncompressed RGB PNG of exact dimensions `(width, height)`.
+    #[cfg(feature = "device-tests")]
+    fn encode_test_rgb_png(
+        width: u32,
+        height: u32,
+        pixel_fn: impl Fn(u32, u32) -> [u8; 3],
+    ) -> Vec<u8> {
+        let row_bytes = 1 + (width as usize) * 3;
+        let mut raw = Vec::with_capacity(row_bytes * (height as usize));
+        for y in 0..height {
+            raw.push(0u8); // filter type 0 (None)
+            for x in 0..width {
+                let [r, g, b] = pixel_fn(x, y);
+                raw.push(r);
+                raw.push(g);
+                raw.push(b);
+            }
+        }
+        assert!(raw.len() <= u16::MAX as usize);
+
+        // RFC 1950 zlib stream wrapping a single RFC 1951 uncompressed stored block.
+        let mut zlib = Vec::with_capacity(2 + 5 + raw.len() + 4);
+        zlib.push(0x78);
+        zlib.push(0x01);
+        zlib.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+        let len_u16 = raw.len() as u16;
+        zlib.extend_from_slice(&len_u16.to_le_bytes());
+        zlib.extend_from_slice(&(!len_u16).to_le_bytes());
+        zlib.extend_from_slice(&raw);
+
+        let mut s1 = 1u32;
+        let mut s2 = 0u32;
+        for &b in &raw {
+            s1 = (s1 + u32::from(b)) % 65_521;
+            s2 = (s2 + s1) % 65_521;
+        }
+        let adler = (s2 << 16) | s1;
+        zlib.extend_from_slice(&adler.to_be_bytes());
+
+        let mut png = Vec::new();
+        png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.push(8); // bit depth
+        ihdr.push(2); // RGB color type
+        ihdr.push(0); // compression
+        ihdr.push(0); // filter
+        ihdr.push(0); // interlace
+        push_png_chunk(&mut png, b"IHDR", &ihdr);
+        push_png_chunk(&mut png, b"IDAT", &zlib);
+        push_png_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    #[cfg(feature = "device-tests")]
+    fn image_part(png: Vec<u8>) -> ContentPart {
+        use crate::request::{RawFrame, VisualPart};
+        ContentPart::Visual(VisualPart {
+            kind: VisualKind::Image,
+            frames: vec![RawFrame {
+                seconds: 0.0,
+                source: VisualSource::Inline(png),
+            }],
+        })
+    }
+
+    #[cfg(feature = "device-tests")]
+    fn request_from_messages(messages: Vec<Message>) -> GenerationRequest {
+        let mut req = GenerationRequest::from_user("");
+        req.messages = messages;
+        req
+    }
+
+    #[cfg(feature = "device-tests")]
+    fn multimodal_user_request(parts: Vec<ContentPart>, max_tokens: u32) -> GenerationRequest {
+        use crate::request::Content;
+        let mut req = request_from_messages(vec![Message::with_content(
+            Role::User,
+            Content::from_parts(parts),
+        )]);
+        req.max_tokens = Some(max_tokens);
+        req.ignore_eos = true;
+        req
+    }
+
+    #[cfg(feature = "device-tests")]
+    fn run_resident_req(
+        resident: &mut DeepSeekV4FlashResident,
+        req: GenerationRequest,
+    ) -> Result<(String, Outcome), GenerationError> {
+        let cancel = crate::stream::Cancel::new();
+        let events = Arc::new(crate::stream::EventQueue::new(64, cancel.clone()));
+        let stream = Stream::new(Arc::clone(&events), cancel.clone());
+        resident.run(Job {
+            request: req,
+            events,
+            cancel,
+        });
+        collect_stream(stream)
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn deepseek_v4_flash_text_only_and_no_vision_incur_zero_uma_and_reject_images() {
+        let dir = TempDir::new("vision-disabled");
+        let _paths = build_synthetic_6l_fixture(&dir.path, None);
+        let png = encode_test_rgb_png(28, 28, |_, _| [220, 40, 30]);
+
+        // 1. No mmproj present -> text-only boot, zero vision UMA, images fail fast.
+        let pressure = Arc::new(MockPressureSource::new(MemoryPressureLevel::Normal));
+        let mut res_no_mmproj = load_deepseek_v4_flash_resident(
+            &dir.path,
+            &base_greedy_config(2, None, Vec::new()),
+            None,
+            Arc::clone(&pressure) as Arc<dyn MemoryPressureSource>,
+            EngineOpenOptions::default(),
+        )
+        .expect("text-only resident must open cleanly without mmproj");
+        assert!(res_no_mmproj.vision_encoder.is_none());
+        let text_only_uma = res_no_mmproj.planned_uma_bytes;
+
+        let mut text_req = GenerationRequest::from_user("plain text turn");
+        text_req.max_tokens = Some(3);
+        text_req.ignore_eos = true;
+        let (_, text_out) = run_resident_req(&mut res_no_mmproj, text_req).unwrap();
+        assert_eq!(text_out.generated_tokens, 3);
+
+        let img_req = multimodal_user_request(
+            vec![
+                ContentPart::Text("describe: ".into()),
+                image_part(png.clone()),
+            ],
+            3,
+        );
+        let err = run_resident_req(&mut res_no_mmproj, img_req)
+            .expect_err("image request must fail when no mmproj loaded");
+        assert!(
+            matches!(err, GenerationError::InvalidRequest(_)),
+            "expected InvalidRequest, got {err:?}"
+        );
+        drop(res_no_mmproj);
+
+        // 2. Place a compatible BF16 mmproj adjacent, but pass `disable_vision: true` (`--no-vision`):
+        // must NOT load vision encoder, must keep exact text-only UMA, and must reject images.
+        let mmproj_path = dir.path.join("mmproj-DeepSeek-V4.1-Flash-BF16.gguf");
+        write_synthetic_mmproj_gguf(
+            &mmproj_path,
+            MmprojPrecision::Bf16,
+            VISION_PROJECTOR_TYPE,
+            256,
+            0xB001,
+        );
+        let cfg_disabled = base_greedy_config(2, None, Vec::new()).with_disable_vision(true);
+        let mut res_disabled = load_deepseek_v4_flash_resident(
+            &dir.path,
+            &cfg_disabled,
+            None,
+            pressure as Arc<dyn MemoryPressureSource>,
+            EngineOpenOptions::default(),
+        )
+        .expect("--no-vision resident must open cleanly even when mmproj exists");
+        assert!(res_disabled.vision_encoder.is_none());
+        assert_eq!(
+            res_disabled.planned_uma_bytes, text_only_uma,
+            "--no-vision must incur exact 0 B vision UMA overhead"
+        );
+        let img_req = multimodal_user_request(vec![image_part(png)], 3);
+        let err = run_resident_req(&mut res_disabled, img_req)
+            .expect_err("image request must fail under --no-vision");
+        assert!(matches!(err, GenerationError::InvalidRequest(_)));
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn deepseek_v4_flash_explicit_invalid_mmproj_fails_fast_at_open() {
+        let dir = TempDir::new("invalid-mmproj");
+        let _paths = build_synthetic_6l_fixture(&dir.path, None);
+
+        // 1. Missing file.
+        let missing = dir.path.join("does-not-exist-mmproj.gguf");
+        let Err(err) = Engine::open(
+            &dir.path,
+            base_greedy_config(1, None, Vec::new()).with_mmproj_path(Some(missing)),
+        ) else {
+            panic!("missing explicit --mmproj must fail fast");
+        };
+        assert!(matches!(err, EngineError::Model(_)), "got {err:?}");
+
+        // 2. Wrong clip.projector_type.
+        let wrong_proj = dir.path.join("other-projector.gguf");
+        write_synthetic_mmproj_gguf(&wrong_proj, MmprojPrecision::Bf16, "qwen3vl", 256, 0xB002);
+        let Err(err) = Engine::open(
+            &dir.path,
+            base_greedy_config(1, None, Vec::new()).with_mmproj_path(Some(wrong_proj)),
+        ) else {
+            panic!("wrong projector_type must fail fast");
+        };
+        assert!(matches!(err, EngineError::Model(_)), "got {err:?}");
+        assert!(
+            err.to_string().contains("projector_type"),
+            "error must explain projector_type mismatch: {err}"
+        );
+
+        // 3. Wrong clip.vision.projection_dim (512 != 256).
+        let wrong_dim = dir.path.join("wrong-dim.gguf");
+        write_synthetic_mmproj_gguf(
+            &wrong_dim,
+            MmprojPrecision::Bf16,
+            VISION_PROJECTOR_TYPE,
+            512,
+            0xB003,
+        );
+        let Err(err) = Engine::open(
+            &dir.path,
+            base_greedy_config(1, None, Vec::new()).with_mmproj_path(Some(wrong_dim)),
+        ) else {
+            panic!("wrong projection_dim must fail fast");
+        };
+        assert!(matches!(err, EngineError::Model(_)), "got {err:?}");
+        assert!(
+            err.to_string().contains("projection_dim"),
+            "error must explain projection_dim mismatch: {err}"
+        );
+
+        // 4. Corrupt bytes.
+        let corrupt = dir.path.join("corrupt-mmproj.gguf");
+        fs::write(&corrupt, b"NOT_A_GGUF_FILE").unwrap();
+        let Err(err) = Engine::open(
+            &dir.path,
+            base_greedy_config(1, None, Vec::new()).with_mmproj_path(Some(corrupt)),
+        ) else {
+            panic!("corrupt explicit --mmproj must fail fast");
+        };
+        assert!(matches!(err, EngineError::Model(_)), "got {err:?}");
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn deepseek_v4_flash_auto_discovers_bf16_over_q8_and_honors_explicit_override_and_uma() {
+        let dir = TempDir::new("autodiscover-mmproj");
+        let _paths = build_synthetic_6l_fixture(&dir.path, None);
+
+        let bf16_path = dir.path.join("mmproj-DeepSeek-V4.1-Flash-BF16.gguf");
+        let q8_path = dir.path.join("mmproj-DeepSeek-V4.1-Flash-Q8_0.gguf");
+        write_synthetic_mmproj_gguf(
+            &bf16_path,
+            MmprojPrecision::Bf16,
+            VISION_PROJECTOR_TYPE,
+            256,
+            0xC001,
+        );
+        write_synthetic_mmproj_gguf(
+            &q8_path,
+            MmprojPrecision::Q8_0,
+            VISION_PROJECTOR_TYPE,
+            256,
+            0xC002,
+        );
+
+        let pressure = Arc::new(MockPressureSource::new(MemoryPressureLevel::Normal));
+
+        // Text-only baseline UMA (`disable_vision: true`).
+        let res_off = load_deepseek_v4_flash_resident(
+            &dir.path,
+            &base_greedy_config(2, None, Vec::new()).with_disable_vision(true),
+            None,
+            Arc::clone(&pressure) as Arc<dyn MemoryPressureSource>,
+            EngineOpenOptions::default(),
+        )
+        .unwrap();
+        let off_uma = res_off.planned_uma_bytes;
+        drop(res_off);
+
+        // Default config auto-discovers BF16 over Q8_0.
+        let mut res_auto = load_deepseek_v4_flash_resident(
+            &dir.path,
+            &base_greedy_config(2, None, Vec::new()),
+            None,
+            Arc::clone(&pressure) as Arc<dyn MemoryPressureSource>,
+            EngineOpenOptions::default(),
+        )
+        .expect("auto-discovery must open BF16 mmproj");
+        let enc_auto = res_auto
+            .vision_encoder
+            .as_ref()
+            .expect("vision encoder must be loaded");
+        assert_eq!(enc_auto.precision(), MmprojPrecision::Bf16);
+        let bf16_bytes = enc_auto.resident_weight_bytes();
+        assert!(bf16_bytes > 0);
+        assert!(
+            res_auto.planned_uma_bytes >= off_uma.saturating_add(bf16_bytes / 2),
+            "planned UMA must account for resident BF16 mmproj bytes (off={off_uma}, auto={}, bf16={bf16_bytes})",
+            res_auto.planned_uma_bytes
+        );
+
+        // Explicit `--mmproj <q8_0>` overrides BF16 auto-discovery and runs end-to-end.
+        let mut res_q8 = load_deepseek_v4_flash_resident(
+            &dir.path,
+            &base_greedy_config(2, None, Vec::new()).with_mmproj_path(Some(q8_path)),
+            None,
+            pressure as Arc<dyn MemoryPressureSource>,
+            EngineOpenOptions::default(),
+        )
+        .expect("explicit Q8_0 mmproj must override auto-discovery");
+        let enc_q8 = res_q8
+            .vision_encoder
+            .as_ref()
+            .expect("Q8_0 vision encoder must be loaded");
+        assert_eq!(enc_q8.precision(), MmprojPrecision::Q8_0);
+        assert!(enc_q8.resident_weight_bytes() < bf16_bytes);
+
+        let png = encode_test_rgb_png(28, 28, |x, y| {
+            [(x * 9) as u8, (y * 9) as u8, ((x + y) * 4) as u8]
+        });
+        let req = multimodal_user_request(
+            vec![
+                ContentPart::Text("describe image: ".into()),
+                image_part(png),
+            ],
+            4,
+        );
+        let (text_bf16, out_bf16) = run_resident_req(&mut res_auto, req.clone()).unwrap();
+        let (text_q8, out_q8) = run_resident_req(&mut res_q8, req).unwrap();
+        assert_eq!(out_bf16.generated_tokens, 4);
+        assert_eq!(out_q8.generated_tokens, 4);
+        assert_eq!(out_bf16.prompt_tokens, out_q8.prompt_tokens);
+        assert!(!text_bf16.is_empty());
+        assert!(!text_q8.is_empty());
+        assert_eq!(res_auto.vision_encode_count, 1);
+        assert_eq!(res_q8.vision_encode_count, 1);
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn deepseek_v4_flash_admission_guards_reject_video_max_images_and_literal_placeholder_before_vit(
+    ) {
+        use crate::request::{RawFrame, VisualPart};
+
+        let dir = TempDir::new("admission-guards");
+        let _paths = build_synthetic_6l_fixture(&dir.path, None);
+        let mmproj_path = dir.path.join("mmproj-DeepSeek-V4.1-Flash-BF16.gguf");
+        write_synthetic_mmproj_gguf(
+            &mmproj_path,
+            MmprojPrecision::Bf16,
+            VISION_PROJECTOR_TYPE,
+            256,
+            0xD001,
+        );
+
+        let mut cfg = base_greedy_config(2, None, Vec::new());
+        cfg.max_images = 2;
+        let pressure = Arc::new(MockPressureSource::new(MemoryPressureLevel::Normal));
+        let mut resident = load_deepseek_v4_flash_resident(
+            &dir.path,
+            &cfg,
+            None,
+            pressure as Arc<dyn MemoryPressureSource>,
+            EngineOpenOptions::default(),
+        )
+        .unwrap();
+
+        let png = encode_test_rgb_png(28, 28, |_, _| [10, 200, 30]);
+
+        // 1. Video FrameSequence rejected before ViT.
+        let video_req = multimodal_user_request(
+            vec![ContentPart::Visual(VisualPart {
+                kind: VisualKind::FrameSequence,
+                frames: vec![
+                    RawFrame {
+                        seconds: 0.0,
+                        source: VisualSource::Inline(png.clone()),
+                    },
+                    RawFrame {
+                        seconds: 1.0,
+                        source: VisualSource::Inline(png.clone()),
+                    },
+                ],
+            })],
+            3,
+        );
+        let err = run_resident_req(&mut resident, video_req)
+            .expect_err("video FrameSequence must be rejected");
+        assert!(matches!(err, GenerationError::InvalidRequest(_)));
+        assert_eq!(resident.vision_encode_count, 0);
+
+        // 2. Exceeding max_images (3 > 2) rejected before ViT decoding/encoding.
+        let too_many_req = multimodal_user_request(
+            vec![
+                image_part(png.clone()),
+                image_part(png.clone()),
+                image_part(png.clone()),
+            ],
+            3,
+        );
+        let err = run_resident_req(&mut resident, too_many_req)
+            .expect_err("requests exceeding max_images must fail fast");
+        assert!(matches!(err, GenerationError::InvalidRequest(_)));
+        assert_eq!(resident.vision_encode_count, 0);
+
+        // 3. Literal `<｜deepseek_image｜>` typed in user text alongside a real image
+        // must be preserved as literal text and NEVER mistaken for a second image.
+        let literal_req = multimodal_user_request(
+            vec![
+                ContentPart::Text(format!("explain {IMAGE_PLACEHOLDER} token").into()),
+                image_part(png),
+            ],
+            3,
+        );
+        let prepared = prepare_deepseek_v4_prompt(
+            &resident.model,
+            resident
+                .vision_encoder
+                .as_ref()
+                .map(|enc| enc.preprocess_config())
+                .as_ref(),
+            resident.max_images,
+            &literal_req,
+            ReasoningEffort::Disabled,
+        )
+        .expect("literal IMAGE_PLACEHOLDER in user prose must lower cleanly");
+        let image_segments = prepared
+            .segments
+            .iter()
+            .filter(|seg| seg.is_image())
+            .count();
+        assert_eq!(
+            image_segments, 1,
+            "literal placeholder in user prose must not create an extra image segment"
+        );
+        let (_text, outcome) = run_resident_req(&mut resident, literal_req)
+            .expect("multimodal prompt with literal placeholder in prose must succeed");
+        assert!(outcome.generated_tokens > 0);
+        assert_eq!(resident.vision_encode_count, 1);
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn deepseek_v4_flash_multimodal_c4_mixed_batching_greedy_parity_vs_c1() {
+        let dir = TempDir::new("mm-batch-c4");
+        let _paths = build_synthetic_6l_fixture(&dir.path, None);
+        let mmproj_path = dir.path.join("mmproj-DeepSeek-V4.1-Flash-BF16.gguf");
+        write_synthetic_mmproj_gguf(
+            &mmproj_path,
+            MmprojPrecision::Bf16,
+            VISION_PROJECTOR_TYPE,
+            256,
+            0xE001,
+        );
+
+        let img_red = encode_test_rgb_png(28, 28, |_, _| [240, 20, 20]);
+        let img_green = encode_test_rgb_png(42, 28, |x, _| [(x * 5) as u8, 220, 40]);
+        let img_blue = encode_test_rgb_png(28, 42, |_, y| [30, (y * 5) as u8, 235]);
+
+        let requests = vec![
+            // Lane 0: single-image multimodal chat request.
+            multimodal_user_request(
+                vec![
+                    ContentPart::Text("first image: ".into()),
+                    image_part(img_red),
+                    ContentPart::Text(" what color?".into()),
+                ],
+                6,
+            ),
+            // Lane 1: text-only chat request.
+            {
+                let mut r = GenerationRequest::from_user("alpha beta gamma delta");
+                r.max_tokens = Some(6);
+                r.ignore_eos = true;
+                r
+            },
+            // Lane 2: multi-image (2 images) multimodal chat request.
+            multimodal_user_request(
+                vec![
+                    ContentPart::Text("compare ".into()),
+                    image_part(img_green),
+                    ContentPart::Text(" with ".into()),
+                    image_part(img_blue),
+                    ContentPart::Text(" carefully.".into()),
+                ],
+                6,
+            ),
+            // Lane 3: text-only raw prompt request.
+            {
+                let mut r = GenerationRequest::from_prompt("deepseek v4 flash mixed batch");
+                r.max_tokens = Some(6);
+                r.ignore_eos = true;
+                r
+            },
+        ];
+
+        // Baseline: sequential uncached `c = 1`.
+        let eng_c1 = Engine::open(&dir.path, base_greedy_config(1, None, Vec::new()))
+            .expect("open c=1 multimodal engine");
+        let mut baseline = Vec::with_capacity(requests.len());
+        for req in &requests {
+            let (text, out) = collect_stream(eng_c1.submit(req.clone()).unwrap()).unwrap();
+            assert_eq!(out.generated_tokens, 6);
+            baseline.push((text, out.prompt_tokens));
+        }
+        eng_c1.shutdown();
+
+        // Concurrent `c = 4` mixed (2 multimodal + 2 text-only) batch.
+        let eng_c4 = Engine::open(&dir.path, base_greedy_config(4, None, Vec::new()))
+            .expect("open c=4 multimodal engine");
+        let streams: Vec<Stream> = requests
+            .iter()
+            .map(|r| eng_c4.submit(r.clone()).unwrap())
+            .collect();
+        for (idx, stream) in streams.into_iter().enumerate() {
+            let (text, out) = collect_stream(stream).unwrap();
+            assert_eq!(out.generated_tokens, 6);
+            assert_eq!(out.prompt_tokens, baseline[idx].1);
+            assert_eq!(
+                text, baseline[idx].0,
+                "c=4 mixed text+image batch lane {idx} must match uncached c=1 greedy baseline 100%"
+            );
+        }
+        eng_c4.shutdown();
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn deepseek_v4_flash_visual_prefix_cache_ram_cold_tier_skip_vit_and_negative_control() {
+        use crate::request::Content;
+
+        let model_dir = TempDir::new("vis-cache-model");
+        let cold_dir = TempDir::new("vis-cache-cold");
+        let _paths = build_synthetic_6l_fixture(&model_dir.path, None);
+        let bf16_mmproj = model_dir.path.join("mmproj-DeepSeek-V4.1-Flash-BF16.gguf");
+        let q8_mmproj = model_dir.path.join("mmproj-DeepSeek-V4.1-Flash-Q8_0.gguf");
+        write_synthetic_mmproj_gguf(
+            &bf16_mmproj,
+            MmprojPrecision::Bf16,
+            VISION_PROJECTOR_TYPE,
+            256,
+            0xF001,
+        );
+        write_synthetic_mmproj_gguf(
+            &q8_mmproj,
+            MmprojPrecision::Q8_0,
+            VISION_PROJECTOR_TYPE,
+            256,
+            0xF002,
+        );
+
+        // Two DIFFERENT images with IDENTICAL pixel dimensions (56x56 -> 8 visual tokens).
+        let img_a = encode_test_rgb_png(56, 56, |x, y| {
+            [(240u32.saturating_sub(x * 2)) as u8, 20, (y * 3) as u8]
+        });
+        let img_b = encode_test_rgb_png(56, 56, |x, y| {
+            [
+                15,
+                (230u32.saturating_sub(y * 2)) as u8,
+                (200 - x * 2) as u8,
+            ]
+        });
+        assert_eq!(img_a.len(), img_b.len());
+
+        let turn1_a = multimodal_user_request(
+            vec![
+                ContentPart::Text("Inspect this diagram carefully: ".into()),
+                image_part(img_a.clone()),
+                ContentPart::Text(" Summarize its main feature.".into()),
+            ],
+            5,
+        );
+        let turn1_b = multimodal_user_request(
+            vec![
+                ContentPart::Text("Inspect this diagram carefully: ".into()),
+                image_part(img_b.clone()),
+                ContentPart::Text(" Summarize its main feature.".into()),
+            ],
+            5,
+        );
+        let alt_q_a = multimodal_user_request(
+            vec![
+                ContentPart::Text("Inspect this diagram carefully: ".into()),
+                image_part(img_a.clone()),
+                ContentPart::Text(" What is in the top corner?".into()),
+            ],
+            5,
+        );
+
+        // Uncached baselines for turn1_a, alt_q_a, turn1_b, and a multi-turn continuation.
+        let pressure = Arc::new(MockPressureSource::new(MemoryPressureLevel::Normal));
+        let (base_a_text, base_a_out, base_alt_a_text, base_b_text, base_mt_text, mt_req) = {
+            let mut uncached = load_deepseek_v4_flash_resident(
+                &model_dir.path,
+                &base_greedy_config(1, None, Vec::new()),
+                None,
+                Arc::clone(&pressure) as Arc<dyn MemoryPressureSource>,
+                EngineOpenOptions::default(),
+            )
+            .unwrap();
+            let (ta, oa) = run_resident_req(&mut uncached, turn1_a.clone()).unwrap();
+            let (t_alt, _) = run_resident_req(&mut uncached, alt_q_a.clone()).unwrap();
+            let (tb, ob) = run_resident_req(&mut uncached, turn1_b.clone()).unwrap();
+            assert_eq!(
+                oa.prompt_tokens, ob.prompt_tokens,
+                "same-dimension images must produce identical prompt token count"
+            );
+
+            let mut mt = request_from_messages(vec![
+                Message::with_content(
+                    Role::User,
+                    Content::from_parts(vec![
+                        ContentPart::Text("Inspect this diagram carefully: ".into()),
+                        image_part(img_a.clone()),
+                        ContentPart::Text(" Summarize its main feature.".into()),
+                    ]),
+                ),
+                Message::new(Role::Assistant, "It shows a structured pattern."),
+                Message::new(Role::User, "Follow-up question about the same image."),
+            ]);
+            mt.max_tokens = Some(5);
+            mt.ignore_eos = true;
+            let (t_mt, _) = run_resident_req(&mut uncached, mt.clone()).unwrap();
+            (ta, oa, t_alt, tb, t_mt, mt)
+        };
+
+        let pcfg = PrefixCacheConfig {
+            page_size: 16,
+            gdn_chunk: 1,
+            hot_bytes: 16 * 1024 * 1024,
+            ttl_ms: 60_000,
+            admission_total_bytes: 64 * 1024 * 1024,
+            admission_session_bytes: 32 * 1024 * 1024,
+            salt: "vis-prefix-test".to_string(),
+            cold_dir: Some(cold_dir.path.clone()),
+            cold_disk_quota: Some(64 * 1024 * 1024),
+        };
+
+        // Session 1: Populate RAM + ColdTier with Image A, test RAM hits + negative control.
+        {
+            let mut cached = load_deepseek_v4_flash_resident(
+                &model_dir.path,
+                &base_greedy_config(2, Some(pcfg.clone()), Vec::new()),
+                None,
+                Arc::clone(&pressure) as Arc<dyn MemoryPressureSource>,
+                EngineOpenOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                cached.vision_encoder.as_ref().unwrap().precision(),
+                MmprojPrecision::Bf16
+            );
+
+            // 1. Cold miss on turn1_a -> encodes Image A once and caches post-image + final depth.
+            let (t1, o1) = run_resident_req(&mut cached, turn1_a.clone()).unwrap();
+            assert_eq!(o1.cached_tokens, 0);
+            assert_eq!(o1.cache_creation_tokens, base_a_out.prompt_tokens - 1);
+            assert_eq!(t1, base_a_text);
+            assert_eq!(cached.vision_encode_count, 1);
+
+            // 2. Same prompt hits RAM at `prompt_tokens - 1`, skips ViT completely, 100% parity.
+            let (t2, o2) = run_resident_req(&mut cached, turn1_a.clone()).unwrap();
+            assert_eq!(o2.cached_tokens, base_a_out.prompt_tokens - 1);
+            assert_eq!(t2, base_a_text);
+            assert_eq!(
+                cached.vision_encode_count, 1,
+                "RAM prefix hit covering image must skip ViT re-encode"
+            );
+
+            // 3. Different follow-up question on the SAME Image A hits post-image checkpoint
+            // and STILL skips ViT re-encode!
+            let (t_alt, o_alt) = run_resident_req(&mut cached, alt_q_a).unwrap();
+            assert!(
+                o_alt.cached_tokens > 0,
+                "follow-up question sharing Image A must hit post-image checkpoint"
+            );
+            assert_eq!(t_alt, base_alt_a_text);
+            assert_eq!(
+                cached.vision_encode_count, 1,
+                "post-image checkpoint hit must skip ViT re-encode for Image A"
+            );
+
+            // 4. Multi-turn continuation reusing Image A hits RAM prefix cache and skips ViT!
+            let (t_mt, o_mt) = run_resident_req(&mut cached, mt_req).unwrap();
+            assert!(o_mt.cached_tokens > 0);
+            assert_eq!(t_mt, base_mt_text);
+            assert_eq!(
+                cached.vision_encode_count, 1,
+                "multi-turn continuation reusing Image A must skip ViT re-encode"
+            );
+
+            // 5. NEGATIVE CONTROL: Image B has IDENTICAL dimensions (56x56) and identical
+            // surrounding text, so its synthetic visual keys MUST diverge at image token 0 ->
+            // zero false hit on Image A's image span, ViT encodes Image B, and 100% parity with
+            // uncached Image B baseline!
+            let prep_a = prepare_deepseek_v4_prompt(
+                &cached.model,
+                Some(&cached.vision_encoder.as_ref().unwrap().preprocess_config()),
+                cached.max_images,
+                &turn1_a,
+                ReasoningEffort::default_enabled(),
+            )
+            .unwrap();
+            let prep_b = prepare_deepseek_v4_prompt(
+                &cached.model,
+                Some(&cached.vision_encoder.as_ref().unwrap().preprocess_config()),
+                cached.max_images,
+                &turn1_b,
+                ReasoningEffort::default_enabled(),
+            )
+            .unwrap();
+            assert_eq!(prep_a.prefix_keys.len(), prep_b.prefix_keys.len());
+            assert_ne!(
+                prep_a.prefix_keys, prep_b.prefix_keys,
+                "different same-size images MUST produce distinct prefix cache keys"
+            );
+
+            let (tb, ob) = run_resident_req(&mut cached, turn1_b).unwrap();
+            assert_eq!(
+                ob.cached_tokens, 0,
+                "different same-size image must NOT false-hit Image A's cached prefix"
+            );
+            assert_eq!(
+                cached.vision_encode_count, 2,
+                "Image B must run ViT encoder instead of reusing Image A's KV state"
+            );
+            assert_eq!(tb, base_b_text);
+            // Clean Drop flushes ColdTier.
+        }
+
+        // Session 2 (simulated restart with empty RAM cache, same BF16 mmproj):
+        // Must adopt turn1_a from ColdTier with ZERO ViT encodes and 100% greedy parity!
+        {
+            let mut reopened = load_deepseek_v4_flash_resident(
+                &model_dir.path,
+                &base_greedy_config(2, Some(pcfg.clone()), Vec::new()),
+                None,
+                Arc::clone(&pressure) as Arc<dyn MemoryPressureSource>,
+                EngineOpenOptions::default(),
+            )
+            .unwrap();
+            let (t_cold, o_cold) = run_resident_req(&mut reopened, turn1_a.clone()).unwrap();
+            assert_eq!(
+                o_cold.cached_tokens,
+                base_a_out.prompt_tokens - 1,
+                "restarted engine must adopt visual prefix from ColdTier"
+            );
+            assert_eq!(
+                reopened.vision_encode_count, 0,
+                "ColdTier visual prefix hit must skip ViT re-encode completely"
+            );
+            assert_eq!(
+                t_cold, base_a_text,
+                "ColdTier visual restore must match uncached greedy baseline 100%"
+            );
+        }
+
+        // Session 3 (same cold_dir, but switched to Q8_0 mmproj):
+        // Namespace isolation MUST prevent adopting BF16 ColdTier checkpoints under Q8_0!
+        {
+            let mut reopened_q8 = load_deepseek_v4_flash_resident(
+                &model_dir.path,
+                &base_greedy_config(2, Some(pcfg), Vec::new()).with_mmproj_path(Some(q8_mmproj)),
+                None,
+                pressure as Arc<dyn MemoryPressureSource>,
+                EngineOpenOptions::default(),
+            )
+            .unwrap();
+            let (_, o_q8) = run_resident_req(&mut reopened_q8, turn1_a).unwrap();
+            assert_eq!(
+                o_q8.cached_tokens, 0,
+                "BF16 and Q8_0 mmproj ColdTier namespaces must never collide"
+            );
+            assert_eq!(reopened_q8.vision_encode_count, 1);
+        }
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn deepseek_v4_flash_multimodal_reasoning_effort_thinking_budget_and_dsml_tools() {
+        use crate::request::{Content, Tool, ToolCall};
+
+        let dir = TempDir::new("mm-effort-dsml");
+        // Byte-fallback synthetic tokenizer uses 1 token per byte, so DSML
+        // `TOOLS_HEADER` + schemas + parallel calls needs `context >= 2048`.
+        let _paths = build_synthetic_6l_fixture_with_context(&dir.path, None, 2048);
+        let mmproj_path = dir.path.join("mmproj-DeepSeek-V4.1-Flash-BF16.gguf");
+        write_synthetic_mmproj_gguf(
+            &mmproj_path,
+            MmprojPrecision::Bf16,
+            VISION_PROJECTOR_TYPE,
+            256,
+            0xA001,
+        );
+
+        let mut cfg = base_greedy_config(2, None, Vec::new());
+        cfg.context = 2048;
+        let eng = Engine::open(&dir.path, cfg).unwrap();
+        let img1 = encode_test_rgb_png(28, 28, |_, _| [200, 100, 50]);
+        let img2 = encode_test_rgb_png(28, 28, |_, _| [40, 180, 220]);
+
+        // 1. reasoning_effort numeric vs off on a multimodal turn.
+        let mut req_num = multimodal_user_request(
+            vec![
+                ContentPart::Text("analyze ".into()),
+                image_part(img1.clone()),
+            ],
+            4,
+        );
+        req_num.reasoning_effort = Some("42".to_string());
+        let (t_num, o_num) = collect_stream(eng.submit(req_num).unwrap()).unwrap();
+        assert_eq!(o_num.generated_tokens, 4);
+        assert!(!t_num.is_empty());
+
+        let mut req_off = multimodal_user_request(
+            vec![
+                ContentPart::Text("analyze ".into()),
+                image_part(img1.clone()),
+            ],
+            4,
+        );
+        req_off.reasoning_effort = Some("off".to_string());
+        let (t_off, o_off) = collect_stream(eng.submit(req_off).unwrap()).unwrap();
+        assert_eq!(o_off.generated_tokens, 4);
+        assert!(!t_off.is_empty());
+        // `reasoning_effort=42` includes the Reasoning Effort system directive, so prompt is longer.
+        assert!(o_num.prompt_tokens > o_off.prompt_tokens);
+
+        // 2. thinking_budget = 0 (immediate `</think>` closure injection) on a multimodal turn.
+        let mut req_budget = multimodal_user_request(
+            vec![ContentPart::Text("brief ".into()), image_part(img1.clone())],
+            6,
+        );
+        req_budget.thinking_budget = Some(0);
+        let (t_budget, o_budget) = collect_stream(eng.submit(req_budget).unwrap()).unwrap();
+        assert_eq!(o_budget.generated_tokens, 6);
+        assert!(
+            t_budget.contains(THINK_END_TOKEN),
+            "thinking_budget=0 on multimodal turn must inject </think>: got {t_budget:?}"
+        );
+
+        // 3. DSML parallel tool calls + reordered multimodal tool results (image inside tool_result).
+        let mut assistant_calls = Message::new(Role::Assistant, "");
+        assistant_calls.reasoning_content = Some("Fetching two visual tool outputs.".to_string());
+        assistant_calls.tool_calls = vec![
+            ToolCall::from_json_arguments("call_1", "capture_view", "{\"slot\": 1}").unwrap(),
+            ToolCall::from_json_arguments("call_2", "capture_view", "{\"slot\": 2}").unwrap(),
+        ];
+
+        // Deliberately deliver call_2 before call_1 with distinct images in tool results.
+        let mut req_dsml = request_from_messages(vec![
+            Message::with_content(
+                Role::User,
+                Content::from_parts(vec![
+                    ContentPart::Text("inspect ".into()),
+                    image_part(img1.clone()),
+                ]),
+            ),
+            assistant_calls,
+            Message::tool_result_with_content(
+                "call_2",
+                Content::from_parts(vec![ContentPart::Text("slot 2: ".into()), image_part(img2)]),
+            ),
+            Message::tool_result_with_content(
+                "call_1",
+                Content::from_parts(vec![ContentPart::Text("slot 1: ".into()), image_part(img1)]),
+            ),
+        ]);
+        req_dsml.tools = vec![Tool {
+            name: "capture_view".to_string(),
+            description: Some("Capture a visual slot".to_string()),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": { "slot": { "type": "integer" } }
+            })),
+        }];
+        req_dsml.max_tokens = Some(5);
+        req_dsml.ignore_eos = true;
+
+        let (t_dsml_1, o_dsml_1) = collect_stream(eng.submit(req_dsml.clone()).unwrap()).unwrap();
+        let (t_dsml_2, o_dsml_2) = collect_stream(eng.submit(req_dsml).unwrap()).unwrap();
+        assert_eq!(o_dsml_1.generated_tokens, 5);
+        assert_eq!(t_dsml_1, t_dsml_2);
+        assert_eq!(o_dsml_1.prompt_tokens, o_dsml_2.prompt_tokens);
+
+        eng.shutdown();
     }
 }
