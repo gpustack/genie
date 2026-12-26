@@ -418,14 +418,21 @@ Evaluated with `humaneval` (`10` items, `c = 2`, `T = 0`, `seed = 42`, paired `i
 | **`genie`** (baseline) | `humaneval` | `90.0%` | `9 / 10` | `81.7` | `0` | `0` | `0` |
 | **`genie+mtp`** (`+0.00 pp`, `1.15×` lat) | `humaneval` | **`90.0%`** | `9 / 10` | **`83.9`** | `0` | `0` | `0` |
 
-Reproduction command:
+Reproduction commands:
 
 ```sh
+# Standard Text (8K, c=1, 2)
 python3 tools/bench/run.py --model nemochonk-nano-95b --engines genie,inferrax \
   --speculative-mode both --genie-spec-method mtp --suites prefill,decode,cached,concurrent \
   --context 8192 --concurrency 2 --align-concurrency --prefix-cache on \
   --inferrax-quant mxfp4 --inferrax-kv-cache fp16 --inferrax-expert-cache-mib 20480 \
   --cooldown-s 30 --skip-build --no-update
+
+# Coding Anti-Collapse Gate (HumanEval, 10 items, c=2, T=0)
+python3 tools/bench/run.py --model nemochonk-nano-95b --engines genie \
+  --speculative-mode both --genie-spec-method mtp --suites humaneval \
+  --eval-max-items 10 --eval-concurrency 2 --eval-temperature 0.0 --eval-seed 42 \
+  --context 8192 --concurrency 2 --align-concurrency --skip-build --no-update
 ```
 
 ---

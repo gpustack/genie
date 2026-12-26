@@ -52,7 +52,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <text class="ct" x="50" y="164">NemoChonk-Nano-95B-A7B-Preview (95.2B / 6.7B Latent MoE)</text>
 <line x1="32" y1="176" x2="1168" y2="176" class="rule"/>
 <text class="col-h" x="50" y="192">Engine / Config</text>
-<text class="col-s" x="50" y="205">mtp = MoE-MTP · 300s probe</text>
+<text class="col-s" x="50" y="205">+mtp = MoE-MTP on · oQ3e = oQ3e-mtp</text>
 <text class="col-h" x="230" y="192">Per-User Speed</text>
 <text class="col-s" x="230" y="205">tok/s per stream ↑</text>
 <text class="col-h" x="362" y="192">Total Output</text>
@@ -72,7 +72,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <line x1="854" y1="180" x2="854" y2="392" class="col-sep"/>
 <line x1="994" y1="180" x2="994" y2="392" class="col-sep"/>
 <polygon points="54.0,224.2 57.8,228.0 54.0,231.8 50.2,228.0" fill="var(--indigo)"/>
-<text class="row-hi" x="66" y="232.0">genie+mtp (oQ3e-mtp)</text>
+<text class="row-hi" x="66" y="232.0">genie+mtp (oQ3e)</text>
 <rect class="track" x="230" y="222.5" width="66" height="10" rx="3"/>
 <rect x="230" y="222.5" width="66" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
 <text class="val-hi" x="346" y="232.0" text-anchor="end">47.13</text>
@@ -140,7 +140,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <text class="val" x="1150" y="288.0" text-anchor="end">9</text>
 <rect x="42" y="300" width="1116" height="25" rx="4" fill="var(--row-alt)"/>
 <polygon points="54.0,308.2 57.8,312.0 54.0,315.8 50.2,312.0" fill="var(--indigo)"/>
-<text class="row-hi" x="66" y="316.0">genie (oQ3e-mtp)</text>
+<text class="row-hi" x="66" y="316.0">genie (oQ3e)</text>
 <rect class="track" x="230" y="306.5" width="66" height="10" rx="3"/>
 <rect x="230" y="306.5" width="62" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
 <text class="val" x="346" y="316.0" text-anchor="end">44.12</text>
@@ -162,7 +162,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <rect x="1002" y="306.5" width="69" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
 <text class="val" x="1150" y="316.0" text-anchor="end">10</text>
 <polygon points="54.0,336.2 57.8,340.0 54.0,343.8 50.2,340.0" fill="var(--slate)"/>
-<text class="row" x="66" y="344.0">inferrax (oQ3e-mtp) ‡</text>
+<text class="row" x="66" y="344.0">inferrax (oQ3e) ‡</text>
 <rect class="track" x="230" y="334.5" width="66" height="10" rx="3"/>
 <rect x="230" y="334.5" width="60" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="346" y="344.0" text-anchor="end">42.49</text>
