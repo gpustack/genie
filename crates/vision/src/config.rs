@@ -11,7 +11,7 @@ use crate::limits::{
     LimitError, RequestLimits, MAX_IMAGES, MAX_MERGED_TOKENS, MAX_PLANNED_AREA, MAX_SAMPLED_FRAMES,
     SAMPLE_FPS,
 };
-use crate::resample::{PROCESSOR_MEAN, PROCESSOR_STD, RGB_CHANNELS};
+use crate::resample::{OPENCLIP_MEAN, OPENCLIP_STD, PROCESSOR_MEAN, PROCESSOR_STD, RGB_CHANNELS};
 use crate::resize::{
     ASPECT_LIMIT, MAX_FRAME_PIXELS, MAX_IMAGE_PIXELS, MIN_FRAME_PIXELS, MIN_IMAGE_PIXELS,
 };
@@ -26,6 +26,12 @@ pub const DEFAULT_PATCH_TEMPORAL: u32 = 2;
 pub const DEFAULT_VIDEO_COMPRESSION_RATIO: u32 = 1;
 /// Default per-image merged visual token cap (`1_048_576 / 32^2`).
 pub const DEFAULT_MAX_IMAGE_TOKENS: u64 = 1_024;
+/// Default Pixtral longest-edge image cap in pixels.
+pub const DEFAULT_PIXTRAL_MAX_IMAGE_SIZE: u32 = 1_540;
+/// Default Pixtral patch edge in pixels.
+pub const DEFAULT_PIXTRAL_PATCH_SIZE: u32 = 14;
+/// Default Pixtral spatial merge factor per axis.
+pub const DEFAULT_PIXTRAL_MERGE_SIZE: u32 = 2;
 
 /// Checkpoint-derived parameters controlling image and video preprocessing.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -68,6 +74,11 @@ pub struct VisionProcessorConfig {
     pub max_merged_tokens: u64,
     /// Maximum absolute aspect ratio admitted for images and frames.
     pub max_aspect_ratio: u64,
+    /// Optional longest-edge cap in pixels for downscale-only image resizing
+    /// (when `Some(edge)`, resizes only if `max(width, height) > edge` and
+    /// snaps dimensions up via `ceil` to `patch_size * merge_size` without
+    /// applying a minimum-pixel upscale floor).
+    pub max_image_size: Option<u32>,
     /// Per-channel normalization mean.
     pub mean: [f32; RGB_CHANNELS],
     /// Per-channel normalization standard deviation.
@@ -102,8 +113,72 @@ impl VisionProcessorConfig {
             max_images: MAX_IMAGES,
             max_merged_tokens: MAX_MERGED_TOKENS,
             max_aspect_ratio: ASPECT_LIMIT,
+            max_image_size: None,
             mean: PROCESSOR_MEAN,
             std: PROCESSOR_STD,
+        }
+    }
+
+    /// Build a Pixtral downscale-only longest-edge processor configuration with
+    /// OpenCLIP RGB normalization.
+    ///
+    /// Images larger than `max_image_size` on either axis are downscaled
+    /// proportionally so their longest edge fits within `max_image_size`, and
+    /// all dimensions are snapped upward (`ceil`) to multiples of
+    /// `patch_size * merge_size` without applying a minimum-pixel upscale
+    /// floor.
+    ///
+    /// # Validation contract
+    ///
+    /// Because this constructor is `const fn` and cannot return `Result`,
+    /// zero parameters are clamped only to keep arithmetic total; callers must
+    /// run [`Self::validate`] before relying on derived bounds.
+    pub const fn pixtral(max_image_size: u32, patch_size: u32, merge_size: u32) -> Self {
+        let factor = (patch_size as u64).saturating_mul(merge_size as u64);
+        let factor_safe = if factor == 0 { 1 } else { factor };
+        let max_edge_snapped = (max_image_size as u64)
+            .div_ceil(factor_safe)
+            .saturating_mul(factor_safe);
+        let max_tokens_per_side = max_edge_snapped / factor_safe;
+        let max_image_tokens = max_tokens_per_side.saturating_mul(max_tokens_per_side);
+        let max_image_tokens = if max_image_tokens == 0 {
+            1
+        } else {
+            max_image_tokens
+        };
+        let min_image_pixels = factor_safe.saturating_mul(factor_safe);
+        let max_image_pixels = max_edge_snapped.saturating_mul(max_edge_snapped);
+        let max_image_pixels = if max_image_pixels == 0 {
+            1
+        } else {
+            max_image_pixels
+        };
+        let max_merged_tokens = if MAX_MERGED_TOKENS > max_image_tokens {
+            MAX_MERGED_TOKENS
+        } else {
+            max_image_tokens
+        };
+
+        Self {
+            patch_size,
+            merge_size,
+            patch_temporal: 1,
+            video_compression_ratio: DEFAULT_VIDEO_COMPRESSION_RATIO,
+            max_image_tokens,
+            min_image_pixels,
+            max_image_pixels,
+            min_frame_pixels: min_image_pixels,
+            max_frame_pixels: max_image_pixels,
+            fps: SAMPLE_FPS,
+            max_frames: MAX_SAMPLED_FRAMES,
+            frame_tokens: None,
+            max_planned_area_pixels: max_image_pixels,
+            max_images: MAX_IMAGES,
+            max_merged_tokens,
+            max_aspect_ratio: ASPECT_LIMIT,
+            max_image_size: Some(max_image_size),
+            mean: OPENCLIP_MEAN,
+            std: OPENCLIP_STD,
         }
     }
 
@@ -167,9 +242,17 @@ impl VisionProcessorConfig {
             max_images: MAX_IMAGES,
             max_merged_tokens,
             max_aspect_ratio: ASPECT_LIMIT,
+            max_image_size: None,
             mean: PROCESSOR_MEAN,
             std: PROCESSOR_STD,
         }
+    }
+
+    /// Overrides the optional longest-edge downscale-only cap (`None` uses
+    /// pixel-budget image resizing).
+    pub const fn with_max_image_size(mut self, max_image_size: Option<u32>) -> Self {
+        self.max_image_size = max_image_size;
+        self
     }
 
     /// Overrides per-channel normalization `mean` and `std`.
@@ -200,6 +283,14 @@ impl VisionProcessorConfig {
     pub fn validate(&self) -> Result<(), LimitError> {
         let _ = self.patch_geometry()?;
         let _ = self.video_factor()?;
+        if let Some(max_image_size) = self.max_image_size {
+            if max_image_size == 0 {
+                return Err(LimitError::InvalidConfig {
+                    field: "max_image_size",
+                    reason: "must be greater than zero",
+                });
+            }
+        }
         if !self.fps.is_finite() || self.fps <= 0.0 {
             return Err(LimitError::InvalidConfig {
                 field: "fps",
@@ -415,5 +506,36 @@ mod tests {
             zero_std.validate(),
             Err(LimitError::InvalidConfig { field: "std", .. })
         ));
+    }
+
+    #[test]
+    fn pixtral_preset_configures_longest_edge_and_openclip_normalization() {
+        let cfg = VisionProcessorConfig::pixtral(1_540, 14, 2);
+        assert_eq!(cfg.patch_size, 14);
+        assert_eq!(cfg.merge_size, 2);
+        assert_eq!(cfg.patch_temporal, 1);
+        assert_eq!(cfg.video_compression_ratio, 1);
+        assert_eq!(cfg.max_image_size, Some(1_540));
+        assert_eq!(cfg.min_image_pixels, 28 * 28);
+        assert_eq!(cfg.max_image_pixels, 1_540 * 1_540);
+        assert_eq!(cfg.max_planned_area_pixels, 1_540 * 1_540);
+        assert_eq!(cfg.max_image_tokens, 55 * 55);
+        assert_eq!(cfg.mean, crate::resample::OPENCLIP_MEAN);
+        assert_eq!(cfg.std, crate::resample::OPENCLIP_STD);
+        assert!(cfg.validate().is_ok());
+
+        let custom = VisionProcessorConfig::pixtral(784, 14, 2);
+        assert_eq!(custom.max_image_size, Some(784));
+        assert_eq!(custom.max_image_tokens, 28 * 28);
+        assert!(custom.validate().is_ok());
+
+        let zero_edge = VisionProcessorConfig::pixtral(0, 14, 2);
+        assert_eq!(
+            zero_edge.validate(),
+            Err(LimitError::InvalidConfig {
+                field: "max_image_size",
+                reason: "must be greater than zero",
+            })
+        );
     }
 }

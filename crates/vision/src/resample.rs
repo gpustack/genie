@@ -39,6 +39,13 @@ pub const PROCESSOR_MEAN: [f32; RGB_CHANNELS] = [0.5, 0.5, 0.5];
 /// The processor's per-channel standard deviation.
 pub const PROCESSOR_STD: [f32; RGB_CHANNELS] = [0.5, 0.5, 0.5];
 
+/// OpenCLIP / Pixtral per-channel RGB mean.
+pub const OPENCLIP_MEAN: [f32; RGB_CHANNELS] = [0.48145466, 0.4578275, 0.40821073];
+
+/// OpenCLIP / Pixtral per-channel RGB standard deviation.
+#[allow(clippy::excessive_precision)]
+pub const OPENCLIP_STD: [f32; RGB_CHANNELS] = [0.26862954, 0.26130258, 0.27577711];
+
 /// Why a resample, rescale or normalise was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResampleError {
@@ -121,6 +128,37 @@ fn elements(width: u32, height: u32, channels: usize) -> Result<u64, ResampleErr
 /// Rescales `uint8` samples to the unit interval.
 pub fn rescale_to_unit(samples: &[u8]) -> Vec<f32> {
     samples.iter().map(|v| f32::from(*v) * RESCALE).collect()
+}
+
+/// Rescales interleaved 8-bit RGB samples by `1/255` and applies per-channel
+/// `(x - mean) / std` normalization in one pass.
+pub fn rescale_and_normalize_rgb(
+    samples: &[u8],
+    mean: &[f32; RGB_CHANNELS],
+    std: &[f32; RGB_CHANNELS],
+) -> Result<Vec<f32>, ResampleError> {
+    if !samples.len().is_multiple_of(RGB_CHANNELS) {
+        return Err(ResampleError::PartialPixel {
+            samples: samples.len(),
+            channels: RGB_CHANNELS,
+        });
+    }
+    if let Some(channel) = std.iter().position(|value| *value == 0.0) {
+        return Err(ResampleError::ZeroStd { channel });
+    }
+    let mut lut = [[0.0f32; 256]; RGB_CHANNELS];
+    for (channel, channel_lut) in lut.iter_mut().enumerate() {
+        for (sample, slot) in channel_lut.iter_mut().enumerate() {
+            *slot = (f32::from(sample as u8) * RESCALE - mean[channel]) / std[channel];
+        }
+    }
+    let mut out = Vec::with_capacity(samples.len());
+    for px in samples.as_chunks::<RGB_CHANNELS>().0 {
+        out.push(lut[0][usize::from(px[0])]);
+        out.push(lut[1][usize::from(px[1])]);
+        out.push(lut[2][usize::from(px[2])]);
+    }
+    Ok(out)
 }
 
 /// Applies `(x - mean) / std` per channel, in place.
@@ -1118,5 +1156,46 @@ mod guard_tests {
         normalize_in_place(&mut plane, 3, &[0.5, 0.5, 0.5], &[0.5, 0.5, 0.5])
             .expect("two whole pixels");
         assert_eq!(plane, vec![1.0, 3.0, 5.0, 7.0, 9.0, 11.0]);
+    }
+
+    #[test]
+    #[allow(clippy::excessive_precision)]
+    fn openclip_rgb_normalization_matches_hand_computed_reference() {
+        assert_eq!(OPENCLIP_MEAN, [0.48145466, 0.4578275, 0.40821073]);
+        assert_eq!(OPENCLIP_STD, [0.26862954, 0.26130258, 0.27577711]);
+
+        let rgb = [0u8, 128, 255, 255, 0, 128];
+        let got = rescale_and_normalize_rgb(&rgb, &OPENCLIP_MEAN, &OPENCLIP_STD)
+            .expect("openclip normalize");
+
+        // Hand-computed: (u8 * (1/255) - mean[c]) / std[c].
+        let expected = [
+            (0.0f32 * RESCALE - 0.48145466f32) / 0.26862954f32,
+            (128.0f32 * RESCALE - 0.4578275f32) / 0.26130258f32,
+            (255.0f32 * RESCALE - 0.40821073f32) / 0.27577711f32,
+            (255.0f32 * RESCALE - 0.48145466f32) / 0.26862954f32,
+            (0.0f32 * RESCALE - 0.4578275f32) / 0.26130258f32,
+            (128.0f32 * RESCALE - 0.40821073f32) / 0.27577711f32,
+        ];
+        assert_eq!(got.len(), expected.len());
+        for (idx, (&actual, &ref_val)) in got.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (actual - ref_val).abs() <= 1e-6,
+                "channel sample {idx}: got {actual}, expected {ref_val}"
+            );
+        }
+
+        // Failure paths: partial pixel and zero std are refused.
+        assert_eq!(
+            rescale_and_normalize_rgb(&[1, 2], &OPENCLIP_MEAN, &OPENCLIP_STD),
+            Err(ResampleError::PartialPixel {
+                samples: 2,
+                channels: RGB_CHANNELS,
+            })
+        );
+        assert_eq!(
+            rescale_and_normalize_rgb(&[1, 2, 3], &OPENCLIP_MEAN, &[0.25, 0.0, 0.25]),
+            Err(ResampleError::ZeroStd { channel: 1 })
+        );
     }
 }

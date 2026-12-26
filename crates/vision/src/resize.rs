@@ -124,6 +124,15 @@ pub fn image_size_with_config(
 ) -> Result<ResizedSize, LimitError> {
     config.validate()?;
     let geometry = config.patch_geometry()?;
+    if let Some(max_image_size) = config.max_image_size {
+        return image_size_longest_edge(
+            geometry,
+            width,
+            height,
+            max_image_size,
+            config.max_aspect_ratio,
+        );
+    }
     image_size_with_bounds(
         geometry,
         width,
@@ -132,6 +141,48 @@ pub fn image_size_with_config(
         config.max_image_pixels,
         config.max_aspect_ratio,
     )
+}
+
+/// Downscale-only longest-edge image resize matching `PixtralImageProcessor`:
+/// downscales with `floor(dim / ratio)` only when `max(width, height) > max_image_size`,
+/// then snaps both axes upward (`ceil`) to whole multiples of `patch_size * merge_size`
+/// without applying a minimum-pixel upscale floor.
+fn image_size_longest_edge(
+    geometry: PatchGeometry,
+    width: u32,
+    height: u32,
+    max_image_size: u32,
+    aspect_limit: u64,
+) -> Result<ResizedSize, LimitError> {
+    let factor = geometry.factor();
+    check_extent(width, height)?;
+    check_aspect_with_limit(width, height, aspect_limit)?;
+
+    let max_edge = f64::from(max_image_size);
+    let ratio = (f64::from(height) / max_edge).max(f64::from(width) / max_edge);
+    let (scaled_height, scaled_width) = if ratio > 1.0 {
+        let h = (f64::from(height) / ratio).floor() as u32;
+        let w = (f64::from(width) / ratio).floor() as u32;
+        (h.max(1), w.max(1))
+    } else {
+        (height, width)
+    };
+
+    let h_bar = scaled_height.div_ceil(factor).checked_mul(factor).ok_or(
+        LimitError::ArithmeticOverflow {
+            quantity: "planned image height",
+        },
+    )?;
+    let w_bar = scaled_width.div_ceil(factor).checked_mul(factor).ok_or(
+        LimitError::ArithmeticOverflow {
+            quantity: "planned image width",
+        },
+    )?;
+
+    Ok(ResizedSize {
+        height: h_bar,
+        width: w_bar,
+    })
 }
 
 fn image_size_with_bounds(
@@ -953,5 +1004,104 @@ mod tests {
             u64::from(up.height / factor) * u64::from(up.width / factor) <= 4,
             "upscale exceeded frame_tokens after Ceil snap: {up:?}"
         );
+    }
+
+    #[test]
+    fn pixtral_downscale_only_resize_snaps_small_images_without_upscale_floor() {
+        let cfg = crate::config::VisionProcessorConfig::pixtral(1_540, 14, 2);
+
+        // Already 28px-aligned small image stays at 56x56 (NOT upscaled to >= 65_536 px).
+        assert_eq!(
+            image_size_with_config(&cfg, 56, 56).expect("56x56"),
+            ResizedSize {
+                height: 56,
+                width: 56
+            }
+        );
+
+        // Unaligned 100x80 snaps up via ceil to 28px multiples: 112x84.
+        assert_eq!(
+            image_size_with_config(&cfg, 100, 80).expect("100x80"),
+            ResizedSize {
+                height: 84,
+                width: 112
+            }
+        );
+
+        // Tiny 10x10 snaps to a single 28x28 merge cell.
+        assert_eq!(
+            image_size_with_config(&cfg, 10, 10).expect("10x10"),
+            ResizedSize {
+                height: 28,
+                width: 28
+            }
+        );
+    }
+
+    #[test]
+    fn pixtral_downscale_only_resize_caps_longest_edge_and_snaps_to_28() {
+        let cfg = crate::config::VisionProcessorConfig::pixtral(1_540, 14, 2);
+
+        // Landscape 3000x1500 -> ratio = 3000/1540 -> floor=(1540, 770) -> snap=(1540, 784).
+        let landscape = image_size_with_config(&cfg, 3_000, 1_500).expect("3000x1500");
+        assert_eq!(
+            landscape,
+            ResizedSize {
+                height: 784,
+                width: 1_540
+            }
+        );
+        assert_eq!(landscape.width % 28, 0);
+        assert_eq!(landscape.height % 28, 0);
+        assert!(landscape.width.max(landscape.height) <= 1_540);
+
+        // Portrait 1000x2500 -> ratio = 2500/1540 -> floor=(616, 1540) -> snap=(616, 1540).
+        let portrait = image_size_with_config(&cfg, 1_000, 2_500).expect("1000x2500");
+        assert_eq!(
+            portrait,
+            ResizedSize {
+                height: 1_540,
+                width: 616
+            }
+        );
+        assert_eq!(portrait.width % 28, 0);
+        assert_eq!(portrait.height % 28, 0);
+        assert!(portrait.width.max(portrait.height) <= 1_540);
+
+        // Boundary 1540x1540 stays 1540x1540; 1541x1541 downscales to 1540x1540.
+        assert_eq!(
+            image_size_with_config(&cfg, 1_540, 1_540).expect("1540x1540"),
+            ResizedSize {
+                height: 1_540,
+                width: 1_540
+            }
+        );
+        assert_eq!(
+            image_size_with_config(&cfg, 1_541, 1_541).expect("1541x1541"),
+            ResizedSize {
+                height: 1_540,
+                width: 1_540
+            }
+        );
+
+        // Configurable max_image_size (e.g. 784 = 28*28) downscales 3000x1500 to 784x392.
+        let half_cfg = crate::config::VisionProcessorConfig::pixtral(784, 14, 2);
+        assert_eq!(
+            image_size_with_config(&half_cfg, 3_000, 1_500).expect("784 cap"),
+            ResizedSize {
+                height: 392,
+                width: 784
+            }
+        );
+
+        // Guards still fire on zero and extreme aspect ratios.
+        assert_eq!(
+            image_size_with_config(&cfg, 0, 100),
+            Err(LimitError::ZeroDimension)
+        );
+        assert!(matches!(
+            image_size_with_config(&cfg, 6_401, 32),
+            Err(LimitError::AspectRatio { .. })
+        ));
     }
 }
