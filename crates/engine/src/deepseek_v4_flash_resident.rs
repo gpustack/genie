@@ -1272,6 +1272,7 @@ impl DeepSeekV4PrefixCache {
         query_tokens: &[u32],
         min_useful_depth: usize,
         now: Instant,
+        allow_orphan_promote: bool,
     ) -> Option<(usize, Arc<DeepSeekV4PrefixSnapshot>)> {
         if !ready.is_hit() || !ready.is_verified() {
             return None;
@@ -1281,11 +1282,25 @@ impl DeepSeekV4PrefixCache {
             && ready.namespace() == expected_record_ns
             && query_tokens.starts_with(ready.tokens());
         if !serves_current {
-            // Still promote a valid, same-namespace orphaned restore (for example from a
-            // prior non-blocking admission) into hot RAM so subsequent prompts reuse it
-            // without repeating cold SSD reads, unless it is already resident in RAM.
+            if !allow_orphan_promote {
+                // Active decode lanes are running: never run synchronous chunk SSD reads
+                // or deserialization for a non-matching orphan on the inference thread.
+                // Preserve the verified restore for the next matching or idle admission.
+                if let Some(state) = self.cold.as_mut() {
+                    if state.ready_restore.is_none() {
+                        state.ready_restore = Some(ready);
+                    }
+                }
+                return None;
+            }
+            // Idle admission: promote a valid, same-namespace orphaned restore into hot
+            // RAM so subsequent prompts reuse it without repeating cold SSD reads, unless
+            // it is already resident in RAM or exceeds the hot cache budget.
             let min_tokens = self.cold.as_ref()?.min_tokens;
-            if ready.tokens().len() < min_tokens {
+            if ready.tokens().len() < min_tokens
+                || self.hot_budget_bytes == 0
+                || self.session_admission_bytes == 0
+            {
                 return None;
             }
             let own_ns = cold_record_namespace(&self.namespace, ready.tokens(), min_tokens);
@@ -1317,6 +1332,25 @@ impl DeepSeekV4PrefixCache {
                 manifest.seq_len
             );
             return None;
+        }
+        if !serves_current {
+            // Skip chunk SSD reads when the serialized snapshot clearly exceeds the hot
+            // cache / session admission budget (allowing small codec header overhead).
+            const MANIFEST_HEADER_SLACK_BYTES: usize = 4096;
+            let max_admissible = self
+                .hot_budget_bytes
+                .min(self.session_admission_bytes)
+                .saturating_add(MANIFEST_HEADER_SLACK_BYTES);
+            if manifest.total_bytes > max_admissible {
+                metal::log_warn!(
+                    metal::log::LogDomain::Cache,
+                    model = ARCHITECTURE,
+                    "skipping orphaned cold restore at depth {matched_depth}: {} B exceeds hot budget ({} B)",
+                    manifest.total_bytes,
+                    self.hot_budget_bytes.min(self.session_admission_bytes)
+                );
+                return None;
+            }
         }
         let chunk_store = self.chunk_store()?;
         let mut assembled = Vec::with_capacity(manifest.total_bytes);
@@ -1354,7 +1388,17 @@ impl DeepSeekV4PrefixCache {
             return None;
         }
         let snap_arc = Arc::new(snapshot);
-        let _ = self.insert_hot_only(ready.tokens().to_vec(), Arc::clone(&snap_arc), now);
+        let promoted = self.insert_hot_only(ready.tokens().to_vec(), Arc::clone(&snap_arc), now);
+        if !promoted && !serves_current {
+            metal::log_warn!(
+                metal::log::LogDomain::Cache,
+                model = ARCHITECTURE,
+                "dropping orphaned cold restore at depth {matched_depth}: hot insertion rejected ({} B vs hot_budget={} B, session_limit={} B)",
+                snap_arc.payload_bytes(),
+                self.hot_budget_bytes,
+                self.session_admission_bytes
+            );
+        }
         if serves_current {
             Some((matched_depth, snap_arc))
         } else {
@@ -1393,9 +1437,14 @@ impl DeepSeekV4PrefixCache {
             .as_mut()
             .and_then(|state| state.ready_restore.take())
         {
-            if let Some(hit) =
-                self.decode_and_promote_cold(ready, &cold_ns, query_tokens, min_useful_depth, now)
-            {
+            if let Some(hit) = self.decode_and_promote_cold(
+                ready,
+                &cold_ns,
+                query_tokens,
+                min_useful_depth,
+                now,
+                allow_blocking_wait,
+            ) {
                 return Some(hit);
             }
         }
@@ -1460,8 +1509,9 @@ impl DeepSeekV4PrefixCache {
 
         if !allow_blocking_wait {
             // Active decode lanes are running: never stall the continuous loop with
-            // `std::thread::sleep`. The async restore (if enqueued above) will complete
-            // in the background and be picked up by the next `poll_cold` / ready check.
+            // `std::thread::sleep` or orphan chunk SSD reads. The async restore (if
+            // enqueued above) completes in the background and is picked up on a
+            // subsequent poll/admission.
             self.poll_cold(cold_unix_ms());
             if let Some(ready) = self
                 .cold
@@ -1474,6 +1524,7 @@ impl DeepSeekV4PrefixCache {
                     query_tokens,
                     min_useful_depth,
                     now,
+                    false,
                 );
             }
             return None;
@@ -1492,6 +1543,7 @@ impl DeepSeekV4PrefixCache {
                     query_tokens,
                     min_useful_depth,
                     now,
+                    true,
                 ) {
                     return Some(hit);
                 }
@@ -5184,15 +5236,20 @@ mod tests {
                 // snapshot purely via async enqueue + non-blocking polls without ever
                 // falling back to the blocking wait path.
                 let mut nb_hit = None;
+                let mut attempts = 0usize;
                 for _ in 0..200 {
+                    attempts += 1;
                     nb_hit = reopened.match_longest_with_cold_wait(full_toks, false);
                     if nb_hit.is_some() {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                let (restart_depth, restart_snap) =
-                    nb_hit.expect("non-blocking cold match must recover from ColdTier");
+                let (restart_depth, restart_snap) = nb_hit.unwrap_or_else(|| {
+                    panic!(
+                        "non-blocking cold match must recover from ColdTier after {attempts} polls"
+                    )
+                });
                 assert_eq!(restart_depth, split);
                 verify_restored("process restart", &restart_snap);
             }

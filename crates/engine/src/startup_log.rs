@@ -513,6 +513,8 @@ pub fn detect_weight_format(directory: &Path) -> String {
             entries.any(|entry| {
                 entry.ok().is_some_and(|e| {
                     let path = e.path();
+                    // `Path::is_file()` follows symlinks (e.g. HF Hub cache links) while
+                    // rejecting directories and dangling symlinks.
                     path.is_file()
                         && path
                             .extension()
