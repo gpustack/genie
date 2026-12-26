@@ -12,6 +12,7 @@ pub mod encoding;
 pub mod engram;
 pub(crate) mod mmap;
 pub mod model;
+pub mod vision_preprocess;
 pub mod weights;
 
 pub use blocks::moe_cache::{
@@ -47,6 +48,13 @@ pub use model::{
     required_deepseek_v4_flash_kernels, DeepSeekV4FlashModel, DeepSeekV4ForwardOutput,
     DeepSeekV4LogitMode, DeepSeekV4ModelError, DeepSeekV4OpenOptions, PerplexityReport,
     DEFAULT_EVAL_PPL_CHUNK_TOKENS, DEFAULT_MAX_BATCH_TOKENS, DEFAULT_PREFILL_CHUNK_TOKENS,
+};
+pub use vision_preprocess::{
+    plan_grid, preprocess_encoded_image, preprocess_rgb, round_f32_to_bf16_rne,
+    DeepSeekV4ImageGrid, DeepSeekV4VisionPreprocessConfig, PreprocessedDeepSeekV4Image,
+    VisionPreprocessError, DEFAULT_VISION_IMAGE_MEAN, DEFAULT_VISION_IMAGE_STD,
+    DEFAULT_VISION_MAX_IMAGE_TOKENS, DEFAULT_VISION_MERGE_SIZE, DEFAULT_VISION_MIN_PIXELS,
+    DEFAULT_VISION_PATCH_SIZE, PAD_GRAY_VALUE,
 };
 pub use weights::{
     DeepSeekV4FlashWeights, DeepSeekV4LayerWeights, DeepSeekV4MoeDiskIndex,
