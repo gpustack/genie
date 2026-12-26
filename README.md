@@ -1,31 +1,21 @@
-<p align="center">
-  <img src="./docs/assets/logo.png" width="92" height="92" alt="Genie logo">
-</p>
+# Genie
 
-<h1 align="center">Genie</h1>
+[![License](https://img.shields.io/badge/License-MIT-5b4b9e)](./LICENSE)
+[![Platform](https://img.shields.io/badge/Apple_Silicon-macOS_arm64-2e7d9b)](./docs/serve.md)
+[![Documentation](https://img.shields.io/badge/Docs-Guides_&_Benchmarks-2e7d9b)](./docs/README.md)
 
-<p align="center">
-  Local AI inference engine for Apple Silicon — shipped as a single self-contained Rust binary with embedded Metal kernels.<br>
-  No Python, no external runtimes, and zero configuration required for coding agents, vision, and speech.
-</p>
+<img src="./docs/assets/logo.png" width="96" height="96" alt="Genie logo">
 
-<p align="center">
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-5b4b9e" alt="License: MIT"></a>
-  <a href="./docs/serve.md"><img src="https://img.shields.io/badge/Apple_Silicon-macOS_arm64-2e7d9b" alt="Apple Silicon macOS arm64"></a>
-  <a href="./docs/README.md"><img src="https://img.shields.io/badge/Docs-Guides_&_Benchmarks-2e7d9b" alt="Documentation"></a>
-</p>
+Local AI inference engine for Apple Silicon — shipped as a single self-contained Rust binary with embedded Metal kernels. No Python, no external runtimes, and zero configuration required for coding agents, vision, and speech.
 
 > [!NOTE]
 > Apple Silicon (`arm64`) macOS only, minimum **16 GiB UMA**. Requires **macOS 14.0+** (Metal 3.1+); **macOS 26.0+** (Metal 4.0) is recommended for Apple10+ TensorOps.
 
 ## [Don't Lie with tok/s](https://x.com/theahmadosman/status/2127291450861683018)
 
-<p align="center">
-  <a href="./docs/bench.md#dont-lie-with-toks--agentx-long-horizon-coding-replay">
-    <img src="./docs/assets/diagrams/bench-agentx.svg" alt="AgentX Long-Horizon Coding Replay">
-  </a>
-  <br><sub>AgentX long-horizon coding replay (<code>semianalysis_cc_traces_weka_062126</code>, <code>128K</code> context, <code>c = 2</code>, <code>T = 0.6</code>).</sub>
-</p>
+[![AgentX Long-Horizon Coding Replay](./docs/assets/diagrams/bench-agentx.svg)](./docs/bench.md#dont-lie-with-toks--agentx-long-horizon-coding-replay)
+
+*AgentX long-horizon coding replay (`semianalysis_cc_traces_weka_062126`, `128K` context, `c = 2`, `T = 0.6`).*
 
 Genie's cross-engine benchmark suite ([`tools/bench/`](./tools/bench/)) enforces strict fairness guardrails so numbers cannot be inflated by warm caches, thermal skew, or mismatched precision:
 
@@ -111,9 +101,7 @@ See [docs/serve.md](./docs/serve.md) for full CLI flags, environment variables, 
 
 ## Architecture
 
-<p align="center">
-  <img src="./docs/assets/diagrams/architecture.svg" alt="Genie Architecture Overview">
-</p>
+![Genie Architecture Overview](./docs/assets/diagrams/architecture.svg)
 
 - **APIs & Agents**: OpenAI Chat/Responses, Anthropic Messages, SystemOne (`POST /v1/systemone`), and OpenAI Audio (`transcriptions` / `alignments`).
 - **Runtime & Speculation**: On-demand multi-model wake (`attach` / `detach`), continuous batching, UMA + NVMe radix prefix cache, and multi-lane speculative decoding (DFlash2, DFly2, native MTP, block-diffusion dLLM).
