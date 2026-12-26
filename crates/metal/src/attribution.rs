@@ -849,6 +849,16 @@ impl KernelFamily {
             | "ggml_moe_grouped_down_iq2xxs_f16_bk32_constlut_m64"
             | "ggml_moe_grouped_down_iq2xs_f16_bk32_constlut_m64"
             | "ggml_moe_grouped_down_iq2s_f16_bk32_constlut_m64"
+            | "ggml_moe_grouped_gate_up_iq1s_f16_tensor_m64"
+            | "ggml_moe_grouped_gate_up_iq1m_f16_tensor_m64"
+            | "ggml_moe_grouped_gate_up_iq2xxs_f16_tensor_m64"
+            | "ggml_moe_grouped_gate_up_iq2xs_f16_tensor_m64"
+            | "ggml_moe_grouped_gate_up_iq2s_f16_tensor_m64"
+            | "ggml_moe_grouped_down_iq1s_f16_tensor_m64"
+            | "ggml_moe_grouped_down_iq1m_f16_tensor_m64"
+            | "ggml_moe_grouped_down_iq2xxs_f16_tensor_m64"
+            | "ggml_moe_grouped_down_iq2xs_f16_tensor_m64"
+            | "ggml_moe_grouped_down_iq2s_f16_tensor_m64"
             | "grouped_linear_f32_f32"
             | "grouped_linear_f16_f32"
             | "grouped_linear_bf16_f32"
@@ -2843,6 +2853,7 @@ mod tests {
             .chain(crate::metallib::GGML_LINEAR_KERNELS.iter())
             .chain(crate::metallib::GGML_LINEAR_TENSOR_KERNELS.iter())
             .chain(crate::metallib::GGML_MOE_KERNELS.iter())
+            .chain(crate::metallib::GGML_MOE_TENSOR_KERNELS.iter())
         {
             assert_eq!(
                 KernelFamily::classify(kernel),

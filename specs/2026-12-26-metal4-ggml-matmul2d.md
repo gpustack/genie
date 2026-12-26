@@ -157,7 +157,7 @@ Task DAG (sequential across shared `metallib.rs`/`nn.rs`/`attribution.rs` regist
       Acceptance: Implement single-pass `4 KiB` `w_tile` + `dextents` activation DMA Apple10 Metal 4 `matmul2d` kernels (`ggml_{q8_0,q5_k}_f16_matmul_tensor_m{16,32,64}`) with `Q5_K` 8-sub-block super-block header hoisting, 64-bit `u64` byte offsets, `% 4 == 2` row strides, and arbitrary `out_stride` / `start_row`. Register manifests, `Device/Encoder::supports_ggml_linear_tensor()`, `is_tensor_kernel_name`, and `attribution.rs`. Update `HardwareTier::TensorOps` cells in `GGML_LINEAR_DISPATCH_TABLE` (`SmallBlock`, `MedBlock`, `LargeBlock`, eliminating the `<= 160 MiB` two-pass `w_tiled_scratch` DRAM round-trip on Apple10+; route `Skinny` `5..=8` only if M5 Max microbenchmarks beat `_r8`). Pass FP64/FP16 parity, `0x7E00` NaN-poisoned tail immunity, `> 4 GiB` offsets, `maxTotalThreadsPerThreadgroup >= 256`, and `static_threadgroup_memory_length <= 4,608 B` under `MTL_DEBUG_LAYER=1`, plus non-Apple10 metallib isolation tests.
       Verify: `make build metallib && MTL_DEBUG_LAYER=1 cargo test -p metal --test test_ggml_linear && cargo test -p metal --lib metallib::tests`
 
-- [ ] **T2 · Apple10 Metal 4 grouped sub-2-bit GGML MoE `matmul2d` (`IQ1_S`..`IQ2_S`)**
+- [x] **T2 · Apple10 Metal 4 grouped sub-2-bit GGML MoE `matmul2d` (`IQ1_S`..`IQ2_S`)**
       Blocked by: T1
       Owns: `crates/metal/kernels/nn_ggml_moe_tensor.{metal,family,tensor}`, `crates/metal/src/nn/moe.rs`, `crates/metal/src/metallib.rs`, `crates/metal/src/nn.rs`, `crates/metal/src/attribution.rs`, `crates/metal/tests/test_ggml_moe.rs`
       Gate: review

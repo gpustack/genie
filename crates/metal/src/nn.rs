@@ -1843,6 +1843,20 @@ impl Device {
                 }
             }
         }
+        if kernels.iter().any(|k| {
+            crate::metallib::GGML_MOE_KERNELS.contains(k)
+                || crate::metallib::GGML_MOE_TENSOR_KERNELS.contains(k)
+        }) {
+            for &name in crate::metallib::GGML_MOE_KERNELS
+                .iter()
+                .chain(crate::metallib::GGML_MOE_TENSOR_KERNELS.iter())
+                .chain(std::iter::once(&relpos_prefill::MOE_GATHER_X_HALF_KERNEL))
+            {
+                if !kernels.contains(&name) && !wrapper_fallbacks.contains(&name) {
+                    wrapper_fallbacks.push(name);
+                }
+            }
+        }
         if kernels
             .iter()
             .any(|k| MXFP4_KERNELS.contains(k) || MXFP4_TENSOR_KERNELS.contains(k))
@@ -3535,6 +3549,7 @@ pub fn is_tensor_kernel_name(name: &str) -> bool {
         || MXFP4_TENSOR_KERNELS.contains(&name)
         || MOE_Q3_SINGLE_TENSOR_KERNELS.contains(&name)
         || GGML_LINEAR_TENSOR_KERNELS.contains(&name)
+        || crate::metallib::GGML_MOE_TENSOR_KERNELS.contains(&name)
 }
 
 /// The values are the committed ones, so the pipeline runs the arithmetic the

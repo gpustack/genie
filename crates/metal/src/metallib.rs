@@ -584,6 +584,16 @@ pub const TENSOR_KERNEL_FUNCTIONS: &[&str] = &[
     "ggml_q5_k_f16_matmul_tensor_m16",
     "ggml_q5_k_f16_matmul_tensor_m32",
     "ggml_q5_k_f16_matmul_tensor_m64",
+    "ggml_moe_grouped_gate_up_iq1s_f16_tensor_m64",
+    "ggml_moe_grouped_gate_up_iq1m_f16_tensor_m64",
+    "ggml_moe_grouped_gate_up_iq2xxs_f16_tensor_m64",
+    "ggml_moe_grouped_gate_up_iq2xs_f16_tensor_m64",
+    "ggml_moe_grouped_gate_up_iq2s_f16_tensor_m64",
+    "ggml_moe_grouped_down_iq1s_f16_tensor_m64",
+    "ggml_moe_grouped_down_iq1m_f16_tensor_m64",
+    "ggml_moe_grouped_down_iq2xxs_f16_tensor_m64",
+    "ggml_moe_grouped_down_iq2xs_f16_tensor_m64",
+    "ggml_moe_grouped_down_iq2s_f16_tensor_m64",
 ];
 
 /// The MSL functions committed unconditionally in `nn_linear.metal`.
@@ -1078,6 +1088,25 @@ pub const GGML_MOE_KERNELS: &[&str] = &[
     "ggml_moe_grouped_down_iq2xxs_f16_bk32_constlut_m64",
     "ggml_moe_grouped_down_iq2xs_f16_bk32_constlut_m64",
     "ggml_moe_grouped_down_iq2s_f16_bk32_constlut_m64",
+];
+
+/// The file stem whose sidecar declares Apple10+ Metal 4 grouped sub-2-bit
+/// GGML MoE `matmul2d` kernels (`nn_ggml_moe_tensor.metal`).
+pub const GGML_MOE_TENSOR_KERNEL_STEM: &str = "nn_ggml_moe_tensor";
+
+/// The Apple10+ Metal 4 MSL functions compiled into `genie-tensor.metallib`
+/// from `nn_ggml_moe_tensor.metal`.
+pub const GGML_MOE_TENSOR_KERNELS: &[&str] = &[
+    "ggml_moe_grouped_gate_up_iq1s_f16_tensor_m64",
+    "ggml_moe_grouped_gate_up_iq1m_f16_tensor_m64",
+    "ggml_moe_grouped_gate_up_iq2xxs_f16_tensor_m64",
+    "ggml_moe_grouped_gate_up_iq2xs_f16_tensor_m64",
+    "ggml_moe_grouped_gate_up_iq2s_f16_tensor_m64",
+    "ggml_moe_grouped_down_iq1s_f16_tensor_m64",
+    "ggml_moe_grouped_down_iq1m_f16_tensor_m64",
+    "ggml_moe_grouped_down_iq2xxs_f16_tensor_m64",
+    "ggml_moe_grouped_down_iq2xs_f16_tensor_m64",
+    "ggml_moe_grouped_down_iq2s_f16_tensor_m64",
 ];
 
 // ---- END T4 ADDITIVE BLOCK ----
@@ -1856,6 +1885,7 @@ mod tests {
             ),
             // ---- BEGIN T4 ADDITIVE BLOCK: GGML_MOE_KERNELS check ----
             ("GGML_MOE_KERNELS", super::GGML_MOE_KERNELS),
+            ("GGML_MOE_TENSOR_KERNELS", super::GGML_MOE_TENSOR_KERNELS),
             // ---- END T4 ADDITIVE BLOCK ----
             ("FWHT32_KERNEL_FUNCTIONS", super::FWHT32_KERNEL_FUNCTIONS),
             (
@@ -2621,6 +2651,78 @@ mod tests {
                 assert!(
                     !dev.supports_ggml_linear_tensor(),
                     "non-Apple10 Device must report supports_ggml_linear_tensor() == false"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ggml_moe_tensor_sidecar_is_strictly_apple10_metal4() {
+        use crate::nn::{is_tensor_kernel_name, Device};
+
+        assert!(kernel_serves_family(
+            super::GGML_MOE_TENSOR_KERNEL_STEM,
+            "apple10"
+        ));
+        assert!(kernel_serves_family(
+            super::GGML_MOE_TENSOR_KERNEL_STEM,
+            "apple11"
+        ));
+        assert!(kernel_serves_family(
+            super::GGML_MOE_TENSOR_KERNEL_STEM,
+            "metal4"
+        ));
+        for excluded in ["apple7", "apple8", "apple9", "mac2"] {
+            assert!(
+                !kernel_serves_family(super::GGML_MOE_TENSOR_KERNEL_STEM, excluded),
+                "Apple10+ Metal 4 GGML MoE tensor stem must exclude {excluded}"
+            );
+        }
+
+        for &kernel in super::GGML_MOE_TENSOR_KERNELS {
+            assert!(
+                super::TENSOR_KERNEL_FUNCTIONS.contains(&kernel),
+                "GGML MoE tensor kernel {kernel:?} must be listed in TENSOR_KERNEL_FUNCTIONS"
+            );
+            assert!(
+                is_tensor_kernel_name(kernel),
+                "GGML MoE tensor kernel {kernel:?} must return true from is_tensor_kernel_name"
+            );
+        }
+        for &kernel in super::GGML_MOE_KERNELS {
+            assert!(
+                !is_tensor_kernel_name(kernel),
+                "Metal 3.1 GGML MoE kernel {kernel:?} must return false from is_tensor_kernel_name"
+            );
+        }
+
+        let kernels = crate::nn::moe::required_ggml_moe_kernels();
+        if let Ok(dev) = Device::open(&kernels) {
+            if dev.routing().runs(super::TENSOR_KERNEL_STEM) {
+                assert!(
+                    dev.supports_ggml_moe_tensor(),
+                    "Apple10 Device must report supports_ggml_moe_tensor() == true"
+                );
+                for &kernel in super::GGML_MOE_TENSOR_KERNELS {
+                    let max_tg = dev
+                        .max_threads_per_threadgroup(kernel)
+                        .expect("Apple10 GGML MoE tensor PSO compiled");
+                    assert!(
+                        max_tg >= 256,
+                        "{kernel} maxTotalThreadsPerThreadgroup={max_tg} < 256"
+                    );
+                    let sram = dev
+                        .kernel_static_threadgroup_memory_length(kernel)
+                        .expect("Apple10 GGML MoE tensor PSO static TG memory");
+                    assert!(
+                        sram <= 4_608,
+                        "{kernel} static_threadgroup_memory_length={sram} > 4608"
+                    );
+                }
+            } else {
+                assert!(
+                    !dev.supports_ggml_moe_tensor(),
+                    "non-Apple10 Device must report supports_ggml_moe_tensor() == false"
                 );
             }
         }

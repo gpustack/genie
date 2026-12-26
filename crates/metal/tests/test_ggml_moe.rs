@@ -5,7 +5,8 @@ use metal::nn::loop_ops::{
     MoeGroupedWorkspace, MoeNoAuxTcConfig, MoeRouterConfig, MoeRoutingFunc, MoeScoringKind,
 };
 use metal::nn::moe::{
-    encode_ggml_moe, encode_ggml_moe_grouped_hmma, encode_ggml_moe_indirect_gemv,
+    encode_ggml_moe, encode_ggml_moe_grouped_hmma, encode_ggml_moe_grouped_hmma_metal3,
+    encode_ggml_moe_grouped_hmma_wave, encode_ggml_moe_indirect_gemv,
     encode_ggml_moe_route_and_plan_4b_small, encode_moe_indirect_gemv_w13_with_epilogue,
     encode_pre_clamped_swiglu, required_ggml_moe_kernels, GgmlMoeFormat, GgmlMoeRouterLaunch,
     GgmlMoeWeightSlice, MoeCombineEpilogue, MoeW13Weights,
@@ -2140,4 +2141,427 @@ fn test_iq_2bit_grid_tables_match_metal_kernel_source() {
         IQ2S_GRID_2BIT.as_slice(),
         "test IQ2S_GRID_2BIT drifted from crates/metal/kernels/nn_ggml_moe.metal"
     );
+
+    let tensor_msl = include_str!("../kernels/nn_ggml_moe_tensor.metal");
+    let extract_tensor_table = |decl_prefix: &str| -> Vec<u16> {
+        let start = tensor_msl
+            .find(decl_prefix)
+            .unwrap_or_else(|| panic!("missing tensor Metal table `{decl_prefix}`"));
+        let after_brace = tensor_msl[start..]
+            .find('{')
+            .map(|i| start + i + 1)
+            .unwrap();
+        let end_brace = tensor_msl[after_brace..]
+            .find("};")
+            .map(|i| after_brace + i)
+            .unwrap();
+        tensor_msl[after_brace..end_brace]
+            .split(',')
+            .map(str::trim)
+            .filter(|tok| !tok.is_empty())
+            .map(|tok| u16::from_str_radix(tok.trim_start_matches("0x"), 16).unwrap())
+            .collect()
+    };
+    assert_eq!(
+        extract_tensor_table("static constant ushort GGML_IQ1S_GRID_2BIT[2048]"),
+        IQ1S_GRID_2BIT.as_slice()
+    );
+    assert_eq!(
+        extract_tensor_table("static constant ushort GGML_IQ2XXS_GRID_2BIT[256]"),
+        IQ2XXS_GRID_2BIT.as_slice()
+    );
+    assert_eq!(
+        extract_tensor_table("static constant ushort GGML_IQ2XS_GRID_2BIT[512]"),
+        IQ2XS_GRID_2BIT.as_slice()
+    );
+    assert_eq!(
+        extract_tensor_table("static constant ushort GGML_IQ2S_GRID_2BIT[1024]"),
+        IQ2S_GRID_2BIT.as_slice()
+    );
+}
+
+#[test]
+fn test_ggml_moe_tensor_pso_occupancy_and_sram_limits() {
+    let device = Device::open(&required_ggml_moe_kernels())
+        .expect("open Metal device with required_ggml_moe_kernels()");
+    let enc = device.encode().unwrap();
+    assert_eq!(
+        device.supports_ggml_moe_tensor(),
+        enc.supports_ggml_moe_tensor(),
+        "Device and Encoder supports_ggml_moe_tensor must match symmetrically"
+    );
+    enc.finish().unwrap();
+
+    if !device.supports_ggml_moe_tensor() {
+        return;
+    }
+
+    for &kernel in metal::metallib::GGML_MOE_TENSOR_KERNELS {
+        let max_tg = device
+            .max_threads_per_threadgroup(kernel)
+            .expect("Apple10 GGML MoE tensor PSO compiled");
+        let sram = device
+            .kernel_static_threadgroup_memory_length(kernel)
+            .expect("Apple10 GGML MoE tensor PSO static TG memory");
+        println!("{kernel}: max_threads_per_threadgroup={max_tg}, static_tg_mem={sram} B");
+        assert!(
+            max_tg >= 256,
+            "{kernel} occupancy regression: maxTotalThreadsPerThreadgroup={max_tg} < 256"
+        );
+        assert!(
+            sram <= 4_608,
+            "{kernel} TG SRAM regression: static_threadgroup_memory_length={sram} > 4608"
+        );
+    }
+}
+
+#[test]
+fn test_ggml_moe_tensor_wave_rawsplit_nan_tail_mod4_eq_2_and_over_4gib() {
+    use metal::nn::moe::encode_moe_combine_canonical;
+    use metal::nn::moe_pool::MoeStreamWorkspace;
+
+    let device = Device::open(&required_ggml_moe_kernels())
+        .expect("open Metal device with required_ggml_moe_kernels()");
+    if !device.supports_ggml_moe_tensor() {
+        return;
+    }
+
+    let num_experts = 8usize;
+    let top_k = 2usize;
+    let num_tokens = 25usize; // partial tiles < 64 across 8 experts
+    let hidden_size = 2304usize;
+    let intermediate_size = 256usize;
+    let activation = MoeActivationKind::PreClampedSwiGlu { limit: 10.0 };
+    let total_assign = num_tokens * top_k;
+
+    let mut rng = 0x1122_3344_5566_7788u64;
+    let x_host: Vec<f32> = (0..num_tokens * hidden_size)
+        .map(|_| (((next_rng(&mut rng) >> 42) % 200) as i32 - 100) as f32 * 0.004)
+        .collect();
+    let mut topk_ids = vec![0u32; total_assign];
+    let mut topk_w = vec![0.0f32; total_assign];
+    for t in 0..num_tokens {
+        let e0 = (t * 3) % num_experts;
+        let e1 = (e0 + 1 + (t % 3)) % num_experts;
+        topk_ids[t * top_k] = e0 as u32;
+        topk_ids[t * top_k + 1] = e1 as u32;
+        topk_w[t * top_k] = 0.6;
+        topk_w[t * top_k + 1] = 0.4;
+    }
+
+    let x_buf = buf_from_f32(&device, &x_host);
+    let mut ws = MoeGroupedWorkspace::allocate(
+        &device,
+        num_tokens,
+        num_experts,
+        top_k,
+        hidden_size,
+        intermediate_size,
+    )
+    .unwrap();
+    let stream_ws = MoeStreamWorkspace::allocate(&device, num_tokens, top_k, hidden_size).unwrap();
+
+    // Poison `ws.expert_y` and `ws.inter_buf` completely with `0x7E00` FP16 NaN pattern
+    // before each dispatch so any DMA out-of-bounds read past `valid_rows` poisons outputs.
+    let nan_pattern_y = [0x00u8, 0x7Eu8].repeat(ws.expert_y.len() / 2);
+    let nan_pattern_inter = [0x00u8, 0x7Eu8].repeat(ws.inter_buf.len() / 2);
+
+    for (f_idx, &fmt) in ALL_FORMATS.iter().enumerate() {
+        let gate_raw = fill_random_ggml_weights(
+            fmt,
+            num_experts,
+            intermediate_size,
+            hidden_size,
+            0xA100 + f_idx as u64,
+            0.012,
+        );
+        let up_raw = fill_random_ggml_weights(
+            fmt,
+            num_experts,
+            intermediate_size,
+            hidden_size,
+            0xB100 + f_idx as u64,
+            0.012,
+        );
+        let down_raw = fill_random_ggml_weights(
+            fmt,
+            num_experts,
+            hidden_size,
+            intermediate_size,
+            0xC100 + f_idx as u64,
+            0.012,
+        );
+
+        let base_off = 1026u64; // % 4 == 2
+        let mut gate_padded = vec![0xA5u8; base_off as usize];
+        gate_padded.extend_from_slice(&gate_raw);
+        let mut up_padded = vec![0x5Au8; base_off as usize];
+        up_padded.extend_from_slice(&up_raw);
+        let mut down_padded = vec![0x3Cu8; base_off as usize];
+        down_padded.extend_from_slice(&down_raw);
+
+        let gate_buf = device.buffer_from_bytes(&gate_padded).unwrap();
+        let up_buf = device.buffer_from_bytes(&up_padded).unwrap();
+        let down_buf = device.buffer_from_bytes(&down_padded).unwrap();
+        let gate_slice = GgmlMoeWeightSlice::new(&gate_buf, fmt, intermediate_size, hidden_size)
+            .unwrap()
+            .with_offset(base_off);
+        let up_slice = GgmlMoeWeightSlice::new(&up_buf, fmt, intermediate_size, hidden_size)
+            .unwrap()
+            .with_offset(base_off);
+        let down_slice = GgmlMoeWeightSlice::new(&down_buf, fmt, hidden_size, intermediate_size)
+            .unwrap()
+            .with_offset(base_off);
+
+        ws.topk_ids.write_u32(&topk_ids).unwrap();
+        ws.topk_weights.write_f32(&topk_w).unwrap();
+        ws.expert_y.write_bytes(&nan_pattern_y).unwrap();
+        ws.inter_buf.write_bytes(&nan_pattern_inter).unwrap();
+
+        let out_m4 = device.buffer(num_tokens * hidden_size * 4).unwrap();
+        let enc = device.encode().unwrap();
+        encode_ggml_moe_grouped_hmma(
+            &enc,
+            None,
+            &x_buf,
+            gate_slice,
+            up_slice,
+            down_slice,
+            &ws,
+            num_tokens,
+            num_experts,
+            top_k,
+            hidden_size,
+            intermediate_size,
+            activation,
+            MoeCombineEpilogue::PlainOut(&out_m4),
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        let out_m3 = device.buffer(num_tokens * hidden_size * 4).unwrap();
+        let enc_m3 = device.encode().unwrap();
+        encode_ggml_moe_grouped_hmma_metal3(
+            &enc_m3,
+            None,
+            &x_buf,
+            gate_slice,
+            up_slice,
+            down_slice,
+            &ws,
+            num_tokens,
+            num_experts,
+            top_k,
+            hidden_size,
+            intermediate_size,
+            activation,
+            MoeCombineEpilogue::PlainOut(&out_m3),
+        )
+        .unwrap();
+        enc_m3.finish().unwrap();
+
+        let got_m4 = read_f32_vec(&out_m4, num_tokens * hidden_size);
+        let got_m3: Vec<f64> = read_f32_vec(&out_m3, num_tokens * hidden_size)
+            .into_iter()
+            .map(f64::from)
+            .collect();
+        assert!(
+            got_m4.iter().all(|v| v.is_finite()),
+            "0x7E00 NaN tail leaked in full-resident Metal 4 MoE for {fmt:?}"
+        );
+        assert_close(
+            &format!("M4-vs-M3 full-resident {fmt:?} K=2304"),
+            &got_m4,
+            &got_m3,
+            hidden_size,
+            5.0e-4,
+            2.0e-3,
+        );
+
+        // Streamed 2-wave RawSplit (`slot_count = 4`, wave 0 = experts 0..4, wave 1 = experts 4..8)
+        // with `0x7E00` NaN poisoning between waves.
+        let slot_count = 4usize;
+        let exp_bytes_gu = gate_slice.expert_stride_bytes;
+        let exp_bytes_dn = down_slice.expert_stride_bytes;
+        let mut wave_ids_buf = device.buffer(total_assign * 4).unwrap();
+
+        for wave in 0..2usize {
+            let e_lo = (wave * slot_count) as u32;
+            let e_hi = ((wave + 1) * slot_count) as u32;
+            let mut remapped = vec![u32::MAX; total_assign];
+            let mut wave_assign = 0usize;
+            for (i, &eid) in topk_ids.iter().enumerate() {
+                if eid >= e_lo && eid < e_hi {
+                    remapped[i] = eid - e_lo;
+                    wave_assign += 1;
+                }
+            }
+            wave_ids_buf.write_u32(&remapped).unwrap();
+            ws.expert_y.write_bytes(&nan_pattern_y).unwrap();
+            ws.inter_buf.write_bytes(&nan_pattern_inter).unwrap();
+
+            let w_gate = gate_slice.with_offset(base_off + (e_lo as u64) * exp_bytes_gu);
+            let w_up = up_slice.with_offset(base_off + (e_lo as u64) * exp_bytes_gu);
+            let w_down = down_slice.with_offset(base_off + (e_lo as u64) * exp_bytes_dn);
+
+            let enc = device.encode().unwrap();
+            encode_ggml_moe_grouped_hmma_wave(
+                &enc,
+                &wave_ids_buf,
+                &x_buf,
+                w_gate,
+                w_up,
+                w_down,
+                &ws,
+                num_tokens,
+                slot_count,
+                top_k,
+                wave_assign,
+                hidden_size,
+                intermediate_size,
+                activation,
+            )
+            .unwrap();
+            stream_ws
+                .encode_scatter_wave_y(
+                    &enc,
+                    &wave_ids_buf,
+                    &ws.assign_to_grouped,
+                    &ws.expert_y,
+                    total_assign,
+                    hidden_size,
+                    false,
+                )
+                .unwrap();
+            enc.finish().unwrap();
+        }
+
+        let out_wave = device.buffer(num_tokens * hidden_size * 4).unwrap();
+        let enc = device.encode().unwrap();
+        encode_moe_combine_canonical(
+            &enc,
+            &stream_ws.wave_expert_y,
+            &stream_ws.identity_assign_to_grouped,
+            num_tokens,
+            hidden_size,
+            top_k,
+            false,
+            MoeCombineEpilogue::PlainOut(&out_wave),
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        let got_wave = read_f32_vec(&out_wave, num_tokens * hidden_size);
+        let got_m4_f64: Vec<f64> = got_m4.iter().map(|&v| f64::from(v)).collect();
+        assert!(
+            got_wave.iter().all(|v| v.is_finite()),
+            "0x7E00 NaN tail leaked in RawSplit wave Metal 4 MoE for {fmt:?}"
+        );
+        assert_close(
+            &format!("M4 RawSplit 2-wave vs full-resident {fmt:?}"),
+            &got_wave,
+            &got_m4_f64,
+            hidden_size,
+            1.0e-5,
+            1.0e-5,
+        );
+    }
+
+    // Live > 4 GiB u64 offset parity (IQ1_S with % 4 == 2 offset = (1 << 32) + 1026).
+    let over_4gib: u64 = (1u64 << 32) + 1026;
+    let fmt = GgmlMoeFormat::Iq1S;
+    let m_big = 20usize;
+    let e_big = 2usize;
+    let k_big = 256usize;
+    let i_big = 256usize;
+    let gate_raw = fill_random_ggml_weights(fmt, e_big, i_big, k_big, 0xD001, 0.02);
+    let up_raw = fill_random_ggml_weights(fmt, e_big, i_big, k_big, 0xD002, 0.02);
+    let down_raw = fill_random_ggml_weights(fmt, e_big, k_big, i_big, 0xD003, 0.02);
+    let total_bytes = (over_4gib as usize) + gate_raw.len() + up_raw.len() + down_raw.len() + 64;
+    if device.max_buffer_length() >= total_bytes {
+        let gate_off = over_4gib;
+        let up_off = gate_off + gate_raw.len() as u64;
+        let down_off = up_off + up_raw.len() as u64;
+        let mut big_buf = device.buffer(total_bytes).unwrap();
+        big_buf.write_range(gate_off as usize, &gate_raw).unwrap();
+        big_buf.write_range(up_off as usize, &up_raw).unwrap();
+        big_buf.write_range(down_off as usize, &down_raw).unwrap();
+
+        let x_big: Vec<f32> = (0..m_big * k_big)
+            .map(|i| ((i % 19) as f32 - 9.0) * 0.02)
+            .collect();
+        let x_big_buf = buf_from_f32(&device, &x_big);
+        let mut ws_big =
+            MoeGroupedWorkspace::allocate(&device, m_big, e_big, 1, k_big, i_big).unwrap();
+        let ids_big: Vec<u32> = (0..m_big).map(|t| (t % e_big) as u32).collect();
+        let w_big = vec![1.0f32; m_big];
+        ws_big.topk_ids.write_u32(&ids_big).unwrap();
+        ws_big.topk_weights.write_f32(&w_big).unwrap();
+
+        let g_slice = GgmlMoeWeightSlice::new(&big_buf, fmt, i_big, k_big)
+            .unwrap()
+            .with_offset(gate_off);
+        let u_slice = GgmlMoeWeightSlice::new(&big_buf, fmt, i_big, k_big)
+            .unwrap()
+            .with_offset(up_off);
+        let d_slice = GgmlMoeWeightSlice::new(&big_buf, fmt, k_big, i_big)
+            .unwrap()
+            .with_offset(down_off);
+
+        let out_m4 = device.buffer(m_big * k_big * 4).unwrap();
+        let enc = device.encode().unwrap();
+        encode_ggml_moe_grouped_hmma(
+            &enc,
+            None,
+            &x_big_buf,
+            g_slice,
+            u_slice,
+            d_slice,
+            &ws_big,
+            m_big,
+            e_big,
+            1,
+            k_big,
+            i_big,
+            activation,
+            MoeCombineEpilogue::PlainOut(&out_m4),
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        let out_m3 = device.buffer(m_big * k_big * 4).unwrap();
+        let enc_m3 = device.encode().unwrap();
+        encode_ggml_moe_grouped_hmma_metal3(
+            &enc_m3,
+            None,
+            &x_big_buf,
+            g_slice,
+            u_slice,
+            d_slice,
+            &ws_big,
+            m_big,
+            e_big,
+            1,
+            k_big,
+            i_big,
+            activation,
+            MoeCombineEpilogue::PlainOut(&out_m3),
+        )
+        .unwrap();
+        enc_m3.finish().unwrap();
+
+        let got_m4 = read_f32_vec(&out_m4, m_big * k_big);
+        let got_m3: Vec<f64> = read_f32_vec(&out_m3, m_big * k_big)
+            .into_iter()
+            .map(f64::from)
+            .collect();
+        assert_close(
+            "M4 >4GiB u64 offset IQ1_S",
+            &got_m4,
+            &got_m3,
+            k_big,
+            5.0e-4,
+            2.0e-3,
+        );
+    }
 }
