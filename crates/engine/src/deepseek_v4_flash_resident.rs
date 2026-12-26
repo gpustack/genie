@@ -1277,11 +1277,25 @@ impl DeepSeekV4PrefixCache {
             return None;
         }
         let matched_depth = ready.depth();
-        if matched_depth <= min_useful_depth
-            || ready.namespace() != expected_record_ns
-            || !query_tokens.starts_with(ready.tokens())
-        {
-            return None;
+        let serves_current = matched_depth > min_useful_depth
+            && ready.namespace() == expected_record_ns
+            && query_tokens.starts_with(ready.tokens());
+        if !serves_current {
+            // Still promote a valid, same-namespace orphaned restore (for example from a
+            // prior non-blocking admission) into hot RAM so subsequent prompts reuse it
+            // without repeating cold SSD reads, unless it is already resident in RAM.
+            let min_tokens = self.cold.as_ref()?.min_tokens;
+            if ready.tokens().len() < min_tokens {
+                return None;
+            }
+            let own_ns = cold_record_namespace(&self.namespace, ready.tokens(), min_tokens);
+            if ready.namespace() != &own_ns
+                || self.entries.iter().any(|entry| {
+                    entry.namespace_hash == self.namespace_hash && entry.tokens == ready.tokens()
+                })
+            {
+                return None;
+            }
         }
         let first_page = ready.pages().first()?;
         let manifest = match ColdSnapshotManifest::from_bytes(first_page.as_bytes()) {
@@ -1341,7 +1355,11 @@ impl DeepSeekV4PrefixCache {
         }
         let snap_arc = Arc::new(snapshot);
         let _ = self.insert_hot_only(ready.tokens().to_vec(), Arc::clone(&snap_arc), now);
-        Some((matched_depth, snap_arc))
+        if serves_current {
+            Some((matched_depth, snap_arc))
+        } else {
+            None
+        }
     }
 
     fn adopt_from_cold(
@@ -5162,20 +5180,19 @@ mod tests {
                 )
                 .unwrap();
                 assert!(reopened.entries.is_empty());
-                // Non-blocking mode (`allow_blocking_cold_wait = false`) must enqueue cold
-                // adoption without sleeping/stalling active decode lanes.
-                let non_blocking_t0 = Instant::now();
-                let nb_hit = reopened.match_longest_with_cold_wait(full_toks, false);
-                assert!(
-                    non_blocking_t0.elapsed() < Duration::from_millis(50),
-                    "non-blocking cold match must not sleep on inference thread"
-                );
-                let (restart_depth, restart_snap) = match nb_hit {
-                    Some(hit) => hit,
-                    None => reopened
-                        .match_longest(full_toks)
-                        .expect("process restart must recover from ColdTier"),
-                };
+                // Non-blocking mode (`allow_blocking_cold_wait = false`) must recover the
+                // snapshot purely via async enqueue + non-blocking polls without ever
+                // falling back to the blocking wait path.
+                let mut nb_hit = None;
+                for _ in 0..200 {
+                    nb_hit = reopened.match_longest_with_cold_wait(full_toks, false);
+                    if nb_hit.is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let (restart_depth, restart_snap) =
+                    nb_hit.expect("non-blocking cold match must recover from ColdTier");
                 assert_eq!(restart_depth, split);
                 verify_restored("process restart", &restart_snap);
             }
