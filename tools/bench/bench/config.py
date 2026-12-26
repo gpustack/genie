@@ -1224,8 +1224,8 @@ class BenchConfig:
                 if unsupported_models:
                     raise ValueError(
                         f"numeric eval_reasoning_effort {eval_reasoning_effort!r} is only "
-                        f"supported on DeepSeek-V4.1 models, not {', '.join(unsupported_models)}; "
-                        f"use one of {EVAL_REASONING_EFFORTS}"
+                        f"supported on models with numeric reasoning effort support, not "
+                        f"{', '.join(unsupported_models)}; use one of {EVAL_REASONING_EFFORTS}"
                     )
         if eval_temperature is not None and eval_temperature < 0.0:
             raise ValueError(f"eval_temperature must be >= 0, got {eval_temperature!r}")
