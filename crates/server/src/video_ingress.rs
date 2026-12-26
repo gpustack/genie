@@ -317,57 +317,102 @@ pub(crate) fn decoded_video_to_visual_part(
     })
 }
 
-/// Check whether an HTTP request body contains a video-bearing JSON marker
-/// (`"video_url"`, `"input_video"`, `"video"`, `video/mp4`, or `video/quicktime`,
-/// matched ASCII case-insensitively).
-fn prefix_indicates_video_payload(buf: &[u8]) -> bool {
-    const MARKERS: &[&[u8]] = &[
-        b"\"video_url\"",
-        b"\"input_video\"",
-        b"\"video\"",
-        b"video/mp4",
-        b"video/quicktime",
-    ];
-    for (idx, &byte) in buf.iter().enumerate() {
-        if !matches!(byte, b'"' | b'v' | b'V') {
-            continue;
-        }
-        let tail = &buf[idx..];
-        if MARKERS.iter().any(|marker| {
-            tail.len() >= marker.len() && tail[..marker.len()].eq_ignore_ascii_case(marker)
-        }) {
-            return true;
-        }
-    }
-    false
+/// Media markers found during a single fast pass over a `> max_body_bytes`
+/// generation request body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MediaPayloadMarkers {
+    has_video: bool,
+    has_image: bool,
 }
 
-/// Check whether an HTTP request body contains an image-bearing JSON marker
-/// (`"image_url"`, `"input_image"`, `"image"`, `data:image/`, `image/png`,
-/// `image/jpeg`, `image/webp`, or `image/gif`, matched ASCII case-insensitively).
-fn prefix_indicates_image_payload(buf: &[u8]) -> bool {
-    const MARKERS: &[&[u8]] = &[
-        b"\"image_url\"",
-        b"\"input_image\"",
-        b"\"image\"",
-        b"data:image/",
-        b"image/png",
-        b"image/jpeg",
-        b"image/webp",
-        b"image/gif",
-    ];
+/// Scan a generation HTTP request body once for video or image JSON/MIME
+/// markers (ASCII case-insensitive), anchoring on JSON quote (`"`), data-URI
+/// colon (`:`), or MIME slash (`/`).
+///
+/// Base64 payloads contain none of `"` or `:` and only rare `e/` / `o/` pairs,
+/// keeping multi-MiB inline image/video scans effectively O(N) single-byte
+/// inspection with near-zero marker comparisons.
+///
+/// Deliberately includes the Anthropic block marker `"image"` so unsupported
+/// image MIME types still reach Phase 3/parser validation (HTTP 415 instead of
+/// 413); Phase 3 (`enforce_parsed_generation_body_limit`) strictly enforces
+/// `max_body_bytes` for any parsed request lacking actual image/video parts,
+/// while `large_body_slots` bounds concurrent in-memory buffering.
+fn scan_media_payload_markers(buf: &[u8]) -> MediaPayloadMarkers {
+    const QUOTED_VIDEO_MARKERS: &[&[u8]] = &[b"\"video_url\"", b"\"input_video\"", b"\"video\""];
+    const QUOTED_IMAGE_MARKERS: &[&[u8]] = &[b"\"image_url\"", b"\"input_image\"", b"\"image\""];
+    const VIDEO_MIME_SUFFIXES: &[&[u8]] = &[b"/mp4", b"/quicktime"];
+    const IMAGE_MIME_SUFFIXES: &[&[u8]] = &[b"/png", b"/jpeg", b"/webp", b"/gif"];
+
+    let mut found = MediaPayloadMarkers {
+        has_video: false,
+        has_image: false,
+    };
+
     for (idx, &byte) in buf.iter().enumerate() {
-        if !matches!(byte, b'"' | b'd' | b'D' | b'i' | b'I') {
-            continue;
-        }
-        let tail = &buf[idx..];
-        if MARKERS.iter().any(|marker| {
-            tail.len() >= marker.len() && tail[..marker.len()].eq_ignore_ascii_case(marker)
-        }) {
-            return true;
+        match byte {
+            b'"' => {
+                let tail = &buf[idx..];
+                if !found.has_video
+                    && tail.len() >= 7
+                    && matches!(tail[1], b'v' | b'V' | b'i' | b'I')
+                    && QUOTED_VIDEO_MARKERS
+                        .iter()
+                        .any(|m| tail.len() >= m.len() && tail[..m.len()].eq_ignore_ascii_case(m))
+                {
+                    found.has_video = true;
+                    // Video cap is the widest tier, so scanning can stop immediately.
+                    return found;
+                }
+                if !found.has_image
+                    && tail.len() >= 7
+                    && matches!(tail[1], b'i' | b'I')
+                    && QUOTED_IMAGE_MARKERS
+                        .iter()
+                        .any(|m| tail.len() >= m.len() && tail[..m.len()].eq_ignore_ascii_case(m))
+                {
+                    found.has_image = true;
+                }
+            }
+            b':' => {
+                if !found.has_image
+                    && idx >= 4
+                    && buf[idx - 4..idx].eq_ignore_ascii_case(b"data")
+                    && buf.len() >= idx + 7
+                    && buf[idx + 1..idx + 7].eq_ignore_ascii_case(b"image/")
+                {
+                    found.has_image = true;
+                }
+            }
+            b'/' => {
+                let tail = &buf[idx..];
+                if !found.has_video
+                    && idx >= 5
+                    && matches!(buf[idx - 1], b'o' | b'O')
+                    && buf[idx - 5..idx].eq_ignore_ascii_case(b"video")
+                    && VIDEO_MIME_SUFFIXES
+                        .iter()
+                        .any(|s| tail.len() >= s.len() && tail[..s.len()].eq_ignore_ascii_case(s))
+                {
+                    found.has_video = true;
+                    return found;
+                }
+                if !found.has_image
+                    && idx >= 5
+                    && matches!(buf[idx - 1], b'e' | b'E')
+                    && buf[idx - 5..idx].eq_ignore_ascii_case(b"image")
+                    && IMAGE_MIME_SUFFIXES
+                        .iter()
+                        .any(|s| tail.len() >= s.len() && tail[..s.len()].eq_ignore_ascii_case(s))
+                {
+                    found.has_image = true;
+                }
+            }
+            _ => {}
         }
     }
-    false
+
+    found
 }
 
 /// Fail-closed Phase 3 post-parse structural body-size verification shared by
@@ -489,11 +534,12 @@ pub(crate) async fn read_bounded_generation_body(
     }
 
     if buf.len() > max_body_bytes {
-        if prefix_indicates_video_payload(&buf) {
+        let markers = scan_media_payload_markers(&buf);
+        if markers.has_video {
             if buf.len() > effective_video_cap {
                 return Err(ApiError::body_too_large(effective_video_cap));
             }
-        } else if prefix_indicates_image_payload(&buf) {
+        } else if markers.has_image {
             if buf.len() > effective_image_cap {
                 return Err(ApiError::body_too_large(effective_image_cap));
             }

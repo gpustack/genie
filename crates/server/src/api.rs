@@ -754,6 +754,30 @@ fn request_starts_in_thinking(
         .request_starts_in_thinking(params.enable_thinking, params.reasoning_effort.as_deref())
 }
 
+fn enforce_generation_body_limit<'a>(
+    shared: &Shared,
+    body_len: usize,
+    contents: impl IntoIterator<Item = &'a crate::engine::Content>,
+    pending_videos: &[video_ingress::PendingVideo],
+) -> Result<(), ApiError> {
+    let has_images = contents.into_iter().any(|content| {
+        content.parts().iter().any(|part| {
+            matches!(
+                part,
+                crate::engine::ContentPart::Visual(v) if v.kind == crate::engine::VisualKind::Image
+            )
+        })
+    });
+    video_ingress::enforce_parsed_generation_body_limit(
+        body_len,
+        shared.max_body_bytes,
+        shared.max_image_body_bytes,
+        shared.max_video_body_bytes,
+        !pending_videos.is_empty(),
+        has_images,
+    )
+}
+
 async fn chat(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Body) -> Response {
     if shared.shutdown.load(Ordering::SeqCst) {
         return error_response(&ApiError::shutting_down());
@@ -804,21 +828,11 @@ async fn chat(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Body)
         Ok(request) => request,
         Err(error) => return error_response(&error),
     };
-    let has_images = request.messages.iter().any(|msg| {
-        msg.content.parts().iter().any(|part| {
-            matches!(
-                part,
-                crate::engine::ContentPart::Visual(v) if v.kind == crate::engine::VisualKind::Image
-            )
-        })
-    });
-    if let Err(error) = video_ingress::enforce_parsed_generation_body_limit(
+    if let Err(error) = enforce_generation_body_limit(
+        &shared,
         body.len(),
-        shared.max_body_bytes,
-        shared.max_image_body_bytes,
-        shared.max_video_body_bytes,
-        !request.pending_videos.is_empty(),
-        has_images,
+        request.messages.iter().map(|msg| &msg.content),
+        &request.pending_videos,
     ) {
         return error_response(&error);
     }
@@ -934,21 +948,11 @@ async fn messages(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: B
         Ok(request) => request,
         Err(error) => return error.into_response(),
     };
-    let has_images = request.messages.iter().any(|msg| {
-        msg.content.parts().iter().any(|part| {
-            matches!(
-                part,
-                crate::engine::ContentPart::Visual(v) if v.kind == crate::engine::VisualKind::Image
-            )
-        })
-    });
-    if let Err(error) = video_ingress::enforce_parsed_generation_body_limit(
+    if let Err(error) = enforce_generation_body_limit(
+        &shared,
         body.len(),
-        shared.max_body_bytes,
-        shared.max_image_body_bytes,
-        shared.max_video_body_bytes,
-        !request.pending_videos.is_empty(),
-        has_images,
+        request.messages.iter().map(|msg| &msg.content),
+        &request.pending_videos,
     ) {
         return AnthropicError::from_api_error(&error).into_response();
     }
@@ -1078,21 +1082,11 @@ async fn count_tokens(
         Ok(request) => request,
         Err(error) => return error.into_response(),
     };
-    let has_images = request.messages.iter().any(|msg| {
-        msg.content.parts().iter().any(|part| {
-            matches!(
-                part,
-                crate::engine::ContentPart::Visual(v) if v.kind == crate::engine::VisualKind::Image
-            )
-        })
-    });
-    if let Err(error) = video_ingress::enforce_parsed_generation_body_limit(
+    if let Err(error) = enforce_generation_body_limit(
+        &shared,
         body.len(),
-        shared.max_body_bytes,
-        shared.max_image_body_bytes,
-        shared.max_video_body_bytes,
-        !request.pending_videos.is_empty(),
-        has_images,
+        request.messages.iter().map(|msg| &msg.content),
+        &request.pending_videos,
     ) {
         return AnthropicError::from_api_error(&error).into_response();
     }
@@ -1156,21 +1150,11 @@ async fn responses_handler(
         Ok(request) => request,
         Err(error) => return error_response(&error),
     };
-    let has_images = request.messages.iter().any(|msg| {
-        msg.content.parts().iter().any(|part| {
-            matches!(
-                part,
-                crate::engine::ContentPart::Visual(v) if v.kind == crate::engine::VisualKind::Image
-            )
-        })
-    });
-    if let Err(error) = video_ingress::enforce_parsed_generation_body_limit(
+    if let Err(error) = enforce_generation_body_limit(
+        &shared,
         body.len(),
-        shared.max_body_bytes,
-        shared.max_image_body_bytes,
-        shared.max_video_body_bytes,
-        !request.pending_videos.is_empty(),
-        has_images,
+        request.messages.iter().map(|msg| &msg.content),
+        &request.pending_videos,
     ) {
         return error_response(&error);
     }

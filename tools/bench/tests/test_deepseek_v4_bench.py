@@ -832,6 +832,38 @@ class DeepSeekV4BenchTests(unittest.TestCase):
                         f"expected {arm.engine} without mmproj to be skipped for {suite}",
                     )
 
+    def test_find_mmproj_sibling_prefers_exact_match_across_dirs_and_mmmu_pro_splash_mlx(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            spec = MODEL_CATALOG["deepseek-v4.1-flash-iq1m"]
+            subdir = root / "IQ1_M"
+            subdir.mkdir()
+            shard1 = subdir / "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00001-of-00005.gguf"
+            shard1.write_bytes(b"GGUF-stub")
+            # Lower-precision sibling directly in subdir must NOT beat exact model.mmproj_file in parent dir.
+            q8_local = subdir / "mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"
+            q8_local.write_bytes(b"q8-local")
+            bf16_parent = root / spec.mmproj_file
+            bf16_parent.write_bytes(b"bf16-parent")
+
+            found = find_mmproj_sibling(shard1, spec)
+            self.assertEqual(found, bf16_parent)
+
+            # mmmu-pro-only suite must treat splash as vision-only (selecting MLX rather than GGUF).
+            qwen_spec = MODEL_CATALOG["qwen4-35b-a3b"]
+            paths = BenchPaths(home=root / "bench-splash-mmmu", repo_root=root)
+            cfg_mmmu = BenchConfig(
+                paths=paths,
+                model=qwen_spec,
+                engines=("splash",),
+                suites=("mmmu-pro",),
+                dry_run=True,
+            )
+            with mock.patch("bench.models.ensure_mlx", return_value=root / "mlx-dir") as mock_mlx:
+                resolved = prepare_models(cfg_mmmu, model=qwen_spec)
+            mock_mlx.assert_called_once()
+            self.assertEqual(resolved["splash"], root / "mlx-dir")
+
 
 if __name__ == "__main__":
     unittest.main()

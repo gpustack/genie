@@ -10,7 +10,14 @@ import shutil
 import subprocess
 import time
 
-from .config import BenchConfig, ENGINE_REPOS, ModelSpec, VISION_SUITES, suites_require_vision
+from .config import (
+    BenchConfig,
+    ENGINE_REPOS,
+    ModelSpec,
+    VISION_EVAL_SUITES,
+    VISION_SUITES,
+    suites_require_vision,
+)
 
 
 MARKER_NAME = ".bench-model-ready.json"
@@ -215,10 +222,11 @@ def find_ple_sibling(
 
 
 def _mmproj_precision_rank(path: Path) -> tuple[int, int, str]:
-    """Rank mmproj candidates so BF16 precedes F16/Q8_0 and larger files win ties.
+    """Filename-based heuristic ranking mmproj candidates (`BF16 > F16 > Q8_0`).
 
-    Matches Genie's `discover_compatible_mmproj` ordering (`BF16 > Q8_0`,
-    breaking ties by file size).
+    Note: this inspects only filenames and byte sizes; Genie's Rust
+    `discover_compatible_mmproj` verifies actual GGUF header metadata and
+    tensor dtypes (`BF16` / `Q8_0`) at load time.
     """
 
     name_low = path.name.lower()
@@ -226,7 +234,7 @@ def _mmproj_precision_rank(path: Path) -> tuple[int, int, str]:
         prec_rank = 0
     elif "f16" in name_low or "fp16" in name_low:
         prec_rank = 1
-    elif "q8_0" in name_low or "q8" in name_low:
+    elif "q8_0" in name_low:
         prec_rank = 2
     else:
         prec_rank = 3
@@ -254,22 +262,28 @@ def find_mmproj_sibling(
 
     mmproj_name = model.mmproj_file if model is not None else ""
     mmproj_name_low = mmproj_name.lower()
-    for d in candidate_dirs:
+    all_candidates: list[tuple[int, Path]] = []
+    seen: set[Path] = set()
+    for dir_idx, d in enumerate(candidate_dirs):
         if not d.is_dir():
             continue
-        candidates = [
-            p
-            for p in d.glob("*.gguf")
-            if p.is_file() and p.stat().st_size > 0 and "mmproj" in p.name.lower()
-        ]
-        if candidates:
-            return min(
-                candidates,
-                key=lambda p: (
-                    0 if mmproj_name_low and p.name.lower() == mmproj_name_low else 1,
-                    *_mmproj_precision_rank(p),
-                ),
-            )
+        for p in d.glob("*.gguf"):
+            if not (p.is_file() and p.stat().st_size > 0 and "mmproj" in p.name.lower()):
+                continue
+            resolved = p.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            all_candidates.append((dir_idx, p))
+    if all_candidates:
+        return min(
+            all_candidates,
+            key=lambda item: (
+                0 if mmproj_name_low and item[1].name.lower() == mmproj_name_low else 1,
+                *_mmproj_precision_rank(item[1]),
+                item[0],
+            ),
+        )[1]
 
     if dry_run and mmproj_name:
         include = model.gguf_include if model is not None else ""
@@ -412,9 +426,10 @@ def ensure_gguf(config: BenchConfig, model: ModelSpec) -> Path | None:
             return _dry_run_gguf_target(dest, model)
         resolved_shard1 = find_gguf_shard1(dest, model.gguf_include, ple_file=model.ple_file)
         if resolved_shard1 is None or not _ple_ready(dest) or (need_mmproj and find_mmproj_sibling(dest, model) is None):
+            mmproj_detail = f", mmproj={model.mmproj_file!r}" if need_mmproj else ""
             raise RuntimeError(
                 f"multi-shard GGUF download completed but required files matching "
-                f"{model.gguf_include!r} (ple={model.ple_file!r}, mmproj={model.mmproj_file if need_mmproj else ''!r}) are missing in {dest}"
+                f"{model.gguf_include!r} (ple={model.ple_file!r}{mmproj_detail}) are missing in {dest}"
             )
         _write_marker(
             dest,
@@ -978,7 +993,9 @@ def prepare_models(
     built_bins = built_bins or {}
 
     vision_requested = suites_require_vision(config.suites)
-    vision_only = bool(config.suites) and all(s in VISION_SUITES for s in config.suites)
+    vision_only = bool(config.suites) and all(
+        s in VISION_SUITES or s in VISION_EVAL_SUITES for s in config.suites
+    )
 
     for engine in config.engines:
         if engine in config.model_overrides:

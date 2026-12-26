@@ -148,7 +148,10 @@ fn synthetic_visual_prefix_key(content_digest: &[u8; 32], position: usize) -> u3
 /// Derive a fast deterministic fingerprint for a loaded `mmproj` GGUF file so
 /// ColdTier prefix checkpoints from `BF16` vs `Q8_0` (or different `mmproj`
 /// weights) never collide in the same namespace.
-fn derive_mmproj_fingerprint(mmproj_path: &Path, precision: MmprojPrecision) -> String {
+fn derive_mmproj_fingerprint(
+    mmproj_path: &Path,
+    precision: MmprojPrecision,
+) -> Result<String, std::io::Error> {
     let mut states = [Crc32c::new(), Crc32c::new(), Crc32c::new(), Crc32c::new()];
     for (idx, state) in states.iter_mut().enumerate() {
         state.update(&[b'm', b'm', b'p', b'r', idx as u8]);
@@ -164,19 +167,18 @@ fn derive_mmproj_fingerprint(mmproj_path: &Path, precision: MmprojPrecision) -> 
     if let Some(name) = mmproj_path.file_name().and_then(|n| n.to_str()) {
         feed(&mut states, name.as_bytes());
     }
-    if let Ok(mut file) = File::open(mmproj_path) {
-        let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        feed(&mut states, &file_len.to_le_bytes());
-        let header_cap = usize::try_from(file_len)
-            .unwrap_or(MAX_GGUF_HEADER_FINGERPRINT_BYTES)
-            .min(MAX_GGUF_HEADER_FINGERPRINT_BYTES);
-        let mut header = vec![0u8; header_cap];
-        let n = file.read(&mut header).unwrap_or(0);
-        feed(&mut states, &header[..n]);
-        let mut sample = [0u8; MAX_GGUF_SAMPLE_BYTES];
-        let sn = file.read(&mut sample).unwrap_or(0);
-        feed(&mut states, &sample[..sn]);
-    }
+    let mut file = File::open(mmproj_path)?;
+    let file_len = file.metadata()?.len();
+    feed(&mut states, &file_len.to_le_bytes());
+    let header_cap = usize::try_from(file_len)
+        .unwrap_or(MAX_GGUF_HEADER_FINGERPRINT_BYTES)
+        .min(MAX_GGUF_HEADER_FINGERPRINT_BYTES);
+    let mut header = vec![0u8; header_cap];
+    let n = file.read(&mut header)?;
+    feed(&mut states, &header[..n]);
+    let mut sample = [0u8; MAX_GGUF_SAMPLE_BYTES];
+    let sn = file.read(&mut sample)?;
+    feed(&mut states, &sample[..sn]);
     let mut hex = String::with_capacity(40);
     hex.push_str("mmproj-");
     for state in states {
@@ -184,7 +186,7 @@ fn derive_mmproj_fingerprint(mmproj_path: &Path, precision: MmprojPrecision) -> 
             let _ = write!(hex, "{byte:02x}");
         }
     }
-    hex
+    Ok(hex)
 }
 
 // ---------------------------------------------------------------------------
@@ -2577,6 +2579,16 @@ fn prepare_deepseek_v4_prompt(
     reasoning_effort: ReasoningEffort,
 ) -> Result<PreparedDeepSeekV4Prompt, GenerationError> {
     if let Some(raw_prompt) = &request.prompt {
+        if request.messages.iter().any(|msg| {
+            msg.content
+                .parts()
+                .iter()
+                .any(|part| matches!(part, ContentPart::Visual(_)))
+        }) {
+            return Err(invalid(
+                "raw prompt requests cannot also carry visual message parts",
+            ));
+        }
         let tokens = model
             .tokenizer()
             .encode(raw_prompt, true)
@@ -2655,7 +2667,7 @@ fn prepare_deepseek_v4_prompt(
     }
 
     if model.config().vocab_size >= VISUAL_PREFIX_KEY_TAG as usize {
-        return Err(GenerationError::Device(format!(
+        return Err(invalid(format!(
             "vocab_size ({}) overlaps synthetic visual prefix key tag",
             model.config().vocab_size
         )));
@@ -2863,6 +2875,20 @@ fn add_visual_checkpoint_depths(
     restored: usize,
     final_depth: usize,
 ) {
+    // Drop any fallback/turn checkpoint that falls strictly inside an image
+    // segment so every visual prefix-cache entry spans all `img_tokens >= 4`
+    // independent 31-bit synthetic keys (>= 124 bits of collision resistance).
+    depths.retain(|&depth| {
+        let mut seg_start = 0usize;
+        for seg in segments {
+            let seg_end = seg_start + seg.token_count();
+            if seg.is_image() && depth > seg_start && depth < seg_end {
+                return false;
+            }
+            seg_start = seg_end;
+        }
+        true
+    });
     let mut cursor = 0usize;
     let mut added = false;
     for seg in segments {
@@ -3084,18 +3110,7 @@ pub(crate) fn load_deepseek_v4_flash_resident(
     pressure: Arc<dyn MemoryPressureSource>,
     options: EngineOpenOptions,
 ) -> Result<DeepSeekV4FlashResident, EngineError> {
-    if config.disable_vision && config.mmproj_path.is_some() {
-        return Err(EngineError::InvalidConfig(
-            "cannot specify both --mmproj and --no-vision".to_string(),
-        ));
-    }
-    if let Some(mmproj) = &config.mmproj_path {
-        if mmproj.as_os_str().is_empty() {
-            return Err(EngineError::InvalidConfig(
-                "EngineConfig.mmproj_path must not be empty".to_string(),
-            ));
-        }
-    }
+    config.validate_vision_config()?;
 
     // Inspect GGUF metadata + exact UMA/NVMe sizes before allocating GPU resources.
     let shards = DeepSeekV4FlashWeights::open_shard_set(path, &config.extra_gguf_shards)
@@ -3218,6 +3233,11 @@ pub(crate) fn load_deepseek_v4_flash_resident(
                 },
             ),
             ResolvedMmproj::Selected { path: mmproj_path } => {
+                if vocab_size >= VISUAL_PREFIX_KEY_TAG as usize {
+                    return Err(EngineError::InvalidConfig(format!(
+                        "vocab_size ({vocab_size}) overlaps synthetic visual prefix key tag"
+                    )));
+                }
                 let encoder =
                     DeepSeekV4VisionEncoder::open(&device, &mmproj_path, ds_cfg.hidden_size)
                         .map_err(|err| match err {
@@ -3228,7 +3248,14 @@ pub(crate) fn load_deepseek_v4_flash_resident(
                             )),
                         })?;
                 let bytes = encoder.resident_weight_bytes();
-                let fp = derive_mmproj_fingerprint(&mmproj_path, encoder.precision());
+                let fp = derive_mmproj_fingerprint(&mmproj_path, encoder.precision()).map_err(
+                    |err| {
+                        EngineError::Model(format!(
+                            "failed fingerprinting deepseek41v mmproj '{}': {err}",
+                            mmproj_path.display()
+                        ))
+                    },
+                )?;
                 let summary = VisionSummary::Active {
                     precision: encoder.precision().name().to_string(),
                     resident_bytes: bytes,
@@ -7869,7 +7896,10 @@ mod tests {
             ),
             Message::tool_result_with_content(
                 "call_1",
-                Content::from_parts(vec![ContentPart::Text("slot 1: ".into()), image_part(img1)]),
+                Content::from_parts(vec![
+                    ContentPart::Text("slot 1: ".into()),
+                    image_part(img1.clone()),
+                ]),
             ),
         ]);
         req_dsml.tools = vec![Tool {
@@ -7889,6 +7919,54 @@ mod tests {
         assert_eq!(t_dsml_1, t_dsml_2);
         assert_eq!(o_dsml_1.prompt_tokens, o_dsml_2.prompt_tokens);
 
+        // 4. Raw `prompt` request carrying visual message parts is rejected instead of dropping images.
+        let mut req_raw_with_visual = GenerationRequest::from_prompt("raw text");
+        req_raw_with_visual.messages.push(Message::with_content(
+            Role::User,
+            Content::from_parts(vec![image_part(img1)]),
+        ));
+        let raw_err = collect_stream(eng.submit(req_raw_with_visual).unwrap())
+            .expect_err("raw prompt with visual message parts must be rejected");
+        assert!(
+            matches!(raw_err, GenerationError::InvalidRequest(_)),
+            "expected InvalidRequest, got {raw_err:?}"
+        );
+
         eng.shutdown();
+    }
+
+    #[test]
+    fn add_visual_checkpoint_depths_strips_mid_image_depths_and_marks_image_ends() {
+        let pre_cfg = deepseek_v4_flash::DeepSeekV4VisionPreprocessConfig::default();
+        let preprocessed = deepseek_v4_flash::preprocess_rgb(
+            &[128u8; 28 * 28 * 3],
+            28,
+            28,
+            b"synthetic-test-img",
+            &pre_cfg,
+        )
+        .expect("preprocess synthetic image");
+        let img_tokens = preprocessed.grid.token_count;
+        assert!(img_tokens >= 4);
+        let segments = vec![
+            OwnedPromptSegment::Text(vec![1, 2, 3, 4]),
+            OwnedPromptSegment::Image {
+                preprocessed,
+                embeddings_f32: None,
+            },
+            OwnedPromptSegment::Text(vec![5, 6, 7, 8]),
+        ];
+        // Text occupies [0..4), image occupies [4..4+img_tokens), trailing text [4+img_tokens..8+img_tokens).
+        let img_start = 4;
+        let img_end = 4 + img_tokens;
+        let mut depths = vec![2, img_start, img_start + 1, img_end - 1, img_end + 2];
+        add_visual_checkpoint_depths(&mut depths, &segments, 0, img_end + 4);
+        assert!(
+            !depths.contains(&(img_start + 1)) && !depths.contains(&(img_end - 1)),
+            "mid-image depths must be removed: {depths:?}"
+        );
+        assert!(depths.contains(&img_start));
+        assert!(depths.contains(&img_end));
+        assert!(depths.contains(&(img_end + 2)));
     }
 }

@@ -1642,6 +1642,18 @@ pub fn is_ple_only_shard(path: impl AsRef<Path>) -> Result<bool, GgufError> {
 }
 
 /// Discover backbone GGUF shard paths and an optional unambiguous sibling or
+/// Return whether a GGUF filename represents a multimodal vision projector
+/// (matching either a leading `mmproj*` prefix or a delimiter-bounded `mmproj`
+/// token such as `DeepSeek-V4.1-mmproj-BF16.gguf`).
+pub fn is_mmproj_filename_hint(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("mmproj")
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == "mmproj")
+}
+
+/// Discover all shards of a GGUF model (backbone split shards plus optional
 /// parent-root PLE-only shard starting from either a `.gguf` file or a directory.
 pub fn discover_gguf_shards(path: impl AsRef<Path>) -> Result<DiscoveredGgufShards, GgufError> {
     let input = path.as_ref();
@@ -1651,7 +1663,21 @@ pub fn discover_gguf_shards(path: impl AsRef<Path>) -> Result<DiscoveredGgufShar
 
         let mut backbone_entrypoints = Vec::new();
         for candidate in &gguf_files {
-            let parsed = GgufFile::open(candidate)?;
+            let parsed = match GgufFile::open(candidate) {
+                Ok(parsed) => parsed,
+                // An unreadable or truncated `mmproj` sidecar must not block
+                // text-only backbone discovery.
+                Err(err) => {
+                    let is_mmproj_name = candidate
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(is_mmproj_filename_hint);
+                    if is_mmproj_name {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
             if parsed.is_ple_only() || parsed.is_mmproj() {
                 continue;
             }
@@ -2407,7 +2433,7 @@ pub fn discover_compatible_mmproj(
                 continue;
             };
             let lower = file_name.to_ascii_lowercase();
-            if !lower.starts_with("mmproj") || !lower.ends_with(".gguf") {
+            if !is_mmproj_filename_hint(&lower) || !lower.ends_with(".gguf") {
                 continue;
             }
             // Follow symlinks (for Hugging Face Hub `snapshots/<rev>/` layouts)
@@ -3423,10 +3449,26 @@ mod tests {
             &mmproj_path,
             &base_deepseek41v_mmproj_builder(GgmlType::Bf16, 0).build(),
         );
+        // Truncated/corrupt mmproj sidecar alongside backbone must not break backbone discovery.
+        let corrupt_mmproj = dir.path().join("mmproj-corrupt-partial.gguf");
+        write_bytes(&corrupt_mmproj, b"NOT_GGUF_TRUNCATED");
+        let infix_corrupt = dir.path().join("DeepSeek-V4.1-mmproj-broken.gguf");
+        write_bytes(&infix_corrupt, b"BAD");
 
         let discovered =
             discover_gguf_shards(dir.path()).expect("discover backbone alongside mmproj");
         assert_eq!(discovered.backbone_shards, vec![backbone_path]);
         assert_eq!(discovered.ple_shard, None);
+    }
+
+    #[test]
+    fn is_mmproj_filename_hint_matches_prefix_and_infix_tokens() {
+        assert!(is_mmproj_filename_hint("mmproj-DeepSeek-V4.1-BF16.gguf"));
+        assert!(is_mmproj_filename_hint("DeepSeek-V4.1-mmproj-BF16.gguf"));
+        assert!(is_mmproj_filename_hint("MMPROJ_Q8_0.gguf"));
+        assert!(!is_mmproj_filename_hint(
+            "DeepSeek-V4.1-IQ1_M-00001-of-00005.gguf"
+        ));
+        assert!(!is_mmproj_filename_hint("model-xymmprojz.gguf"));
     }
 }

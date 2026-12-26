@@ -450,6 +450,14 @@ impl EngineConfig {
                 )));
             }
         }
+        self.validate_vision_config()?;
+        self.overrides
+            .validate("EngineConfig.overrides")
+            .map_err(|error: GenerationError| EngineError::InvalidConfig(error.to_string()))
+    }
+
+    /// Validate `--mmproj` / `--no-vision` mutual exclusion and non-empty path.
+    pub(crate) fn validate_vision_config(&self) -> Result<(), EngineError> {
         if self.disable_vision && self.mmproj_path.is_some() {
             return Err(EngineError::InvalidConfig(
                 "cannot specify both --mmproj and --no-vision".to_string(),
@@ -462,9 +470,7 @@ impl EngineConfig {
                 ));
             }
         }
-        self.overrides
-            .validate("EngineConfig.overrides")
-            .map_err(|error: GenerationError| EngineError::InvalidConfig(error.to_string()))
+        Ok(())
     }
 }
 

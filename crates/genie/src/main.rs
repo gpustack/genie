@@ -920,6 +920,15 @@ fn resolve_extra_gguf_shards(
     Ok(out)
 }
 
+/// Reject blank `--mmproj` path values consistently across CLI parsers and
+/// programmatic option resolution.
+fn ensure_non_empty_mmproj_path(path: &Path) -> Result<(), String> {
+    if path.to_string_lossy().trim().is_empty() {
+        return Err("--mmproj path must not be empty".to_string());
+    }
+    Ok(())
+}
+
 /// Resolve `--mmproj` / `GENIE_MMPROJ` and `--no-vision` / `GENIE_NO_VISION`.
 ///
 /// Precedence mirrors [`ExclusiveSource`]:
@@ -933,9 +942,7 @@ fn resolve_vision_mmproj_options(
     env: &impl Fn(&str) -> Option<String>,
 ) -> Result<(Option<PathBuf>, bool), String> {
     if let Some(ref path) = cli_mmproj {
-        if path.to_string_lossy().trim().is_empty() {
-            return Err("--mmproj path must not be empty".to_string());
-        }
+        ensure_non_empty_mmproj_path(path)?;
     }
     if cli_mmproj.is_some() && cli_no_vision {
         return Err("--mmproj and --no-vision cannot be combined".to_string());
@@ -973,9 +980,7 @@ fn validate_mmproj_path(
     let Some(path) = mmproj_path else {
         return Ok(None);
     };
-    if path.to_string_lossy().trim().is_empty() {
-        return Err("--mmproj path must not be empty".to_string());
-    }
+    ensure_non_empty_mmproj_path(path)?;
     if !path.is_file() {
         return Err(format!(
             "mmproj file '{}' does not exist or is not a regular file",
@@ -994,7 +999,10 @@ fn validate_mmproj_for_local_model(
     extra_gguf_shards: &[PathBuf],
     mmproj_path: Option<&Path>,
 ) -> Result<(), String> {
-    let Some(meta) = validate_mmproj_path(mmproj_path)? else {
+    let Some(path) = mmproj_path else {
+        return Ok(());
+    };
+    let Some(meta) = validate_mmproj_path(Some(path))? else {
         return Ok(());
     };
     if is_deepseek_v4_flash_model(model_path) {
@@ -1006,12 +1014,7 @@ fn validate_mmproj_for_local_model(
         let cfg = deepseek_v4_flash::DeepSeekV4FlashConfig::from_shard_set(&shards)
             .map_err(|err| format!("cannot parse DeepSeek-V4.1-Flash GGUF metadata: {err}"))?;
         deepseek_v4_flash::DeepSeekV4VisionConfig::from_mmproj_metadata(&meta, cfg.hidden_size)
-            .map_err(|err| {
-                format!(
-                    "incompatible --mmproj '{}': {err}",
-                    mmproj_path.unwrap_or_else(|| Path::new("")).display()
-                )
-            })?;
+            .map_err(|err| format!("incompatible --mmproj '{}': {err}", path.display()))?;
     }
     Ok(())
 }
@@ -3984,10 +3987,9 @@ fn parse_with_env(
             }
             "--mmproj" => {
                 let raw = value()?;
-                if raw.trim().is_empty() {
-                    return Err("--mmproj path must not be empty".to_string());
-                }
-                cli_mmproj = Some(PathBuf::from(raw));
+                let path = PathBuf::from(raw);
+                ensure_non_empty_mmproj_path(&path)?;
+                cli_mmproj = Some(path);
                 index += 2;
                 continue;
             }
@@ -4781,10 +4783,9 @@ fn parse_plan_cli_with_env(
             }
             "--mmproj" => {
                 let raw = value()?;
-                if raw.trim().is_empty() {
-                    return Err("--mmproj path must not be empty".to_string());
-                }
-                cli_mmproj = Some(PathBuf::from(raw));
+                let path = PathBuf::from(raw);
+                ensure_non_empty_mmproj_path(&path)?;
+                cli_mmproj = Some(path);
                 index += 2;
             }
             "--no-vision" => {
@@ -8089,10 +8090,9 @@ fn parse_serve_with_env(
             }
             "--mmproj" => {
                 let raw = value()?;
-                if raw.trim().is_empty() {
-                    return Err("--mmproj path must not be empty".to_string());
-                }
-                cli_mmproj = Some(PathBuf::from(raw));
+                let path = PathBuf::from(raw);
+                ensure_non_empty_mmproj_path(&path)?;
+                cli_mmproj = Some(path);
                 index += 2;
                 continue;
             }

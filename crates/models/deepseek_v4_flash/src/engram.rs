@@ -1334,8 +1334,8 @@ mod tests {
                     *slot = if blocked { pad } else { c as u64 };
                 }
                 let mut rolling = toks[0].wrapping_mul(cfg.layer_multipliers[0]);
-                for o in 1..n_gram {
-                    rolling ^= toks[o].wrapping_mul(cfg.layer_multipliers[o]);
+                for (o, &tok_o) in toks.iter().enumerate().take(n_gram).skip(1) {
+                    rolling ^= tok_o.wrapping_mul(cfg.layer_multipliers[o]);
                     for h in 0..n_head {
                         let col = (o - 1) * n_head + h;
                         out[i * n_cols + col] =
