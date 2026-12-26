@@ -146,7 +146,8 @@ pub fn image_size_with_config(
 /// Downscale-only longest-edge image resize matching `PixtralImageProcessor`:
 /// downscales with `floor(dim / ratio)` only when `max(width, height) > max_image_size`,
 /// then snaps both axes upward (`ceil`) to whole multiples of `patch_size * merge_size`
-/// without applying a minimum-pixel upscale floor.
+/// clamped back to the factor-aligned `max_image_size` cap so near-cap inputs
+/// never exceed `max_image_size`, `max_image_pixels`, or `max_image_tokens`.
 fn image_size_longest_edge(
     geometry: PatchGeometry,
     width: u32,
@@ -168,16 +169,21 @@ fn image_size_longest_edge(
         (height, width)
     };
 
-    let h_bar = scaled_height.div_ceil(factor).checked_mul(factor).ok_or(
-        LimitError::ArithmeticOverflow {
-            quantity: "planned image height",
-        },
-    )?;
-    let w_bar = scaled_width.div_ceil(factor).checked_mul(factor).ok_or(
-        LimitError::ArithmeticOverflow {
-            quantity: "planned image width",
-        },
-    )?;
+    let aligned_cap = (max_image_size / factor) * factor;
+    let cap = if aligned_cap >= factor {
+        aligned_cap
+    } else {
+        max_image_size
+    };
+    let snap = |dim: u32, quantity: &'static str| -> Result<u32, LimitError> {
+        let snapped = dim
+            .div_ceil(factor)
+            .checked_mul(factor)
+            .ok_or(LimitError::ArithmeticOverflow { quantity })?;
+        Ok(snapped.min(cap))
+    };
+    let h_bar = snap(scaled_height, "planned image height")?;
+    let w_bar = snap(scaled_width, "planned image width")?;
 
     Ok(ResizedSize {
         height: h_bar,
@@ -1083,6 +1089,25 @@ mod tests {
                 width: 1_540
             }
         );
+
+        // Near-cap unaligned inputs (e.g. 1530x1530, 1541x1540) clamp to the
+        // factor-aligned cap (1540) so ceil-snapping never exceeds max_image_size,
+        // max_image_pixels, or max_image_tokens.
+        for (w, h) in [(1_530, 1_530), (1_541, 1_540), (1_539, 1_539)] {
+            let resized = image_size_with_config(&cfg, w, h).expect("near-cap resize");
+            assert!(
+                resized.width <= 1_540 && resized.height <= 1_540,
+                "near-cap ({w}x{h}) exceeded cap: {resized:?}"
+            );
+            assert_eq!(resized.width % 28, 0);
+            assert_eq!(resized.height % 28, 0);
+            let planned_area = u64::from(resized.width) * u64::from(resized.height);
+            assert!(planned_area <= cfg.max_image_pixels);
+            assert!(
+                u64::from(resized.width / 28) * u64::from(resized.height / 28)
+                    <= cfg.max_image_tokens
+            );
+        }
 
         // Configurable max_image_size (e.g. 784 = 28*28) downscales 3000x1500 to 784x392.
         let half_cfg = crate::config::VisionProcessorConfig::pixtral(784, 14, 2);
