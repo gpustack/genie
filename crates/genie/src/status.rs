@@ -16,7 +16,7 @@ use std::time::Duration;
 use server::control::{ControlClient, ManagedModelInfo, STATUS_PROBE_TIMEOUT};
 
 use crate::launchd::{self, LaunchdPaths, PlistSummary};
-use crate::models::{dir_real_size_bytes, resolve_genie_cache_root};
+use crate::models::{dir_real_size_bytes, resolve_genie_cache_root, DiskSpace};
 use crate::registry;
 
 /// Default cold-tier SSD quota matching `crates/genie/src/main.rs` (`4 GiB`).
@@ -186,10 +186,8 @@ pub struct ColdCacheStatus {
     pub used_bytes: u64,
     /// Per-model disk quota in bytes (each model digest subdirectory has its own quota).
     pub quota_bytes: u64,
-    /// Whole host volume total bytes for the filesystem hosting `dir`.
-    pub disk_total_bytes: Option<u64>,
-    /// Whole host volume used bytes (`total - avail` so APFS shared containers match `Capacity%`).
-    pub disk_used_bytes: Option<u64>,
+    /// Whole host volume capacity snapshot for the filesystem hosting `dir`.
+    pub disk: Option<DiskSpace>,
     /// Number of non-empty per-model cache namespaces discovered under `dir`.
     pub namespace_count: usize,
     pub file_count: usize,
@@ -562,20 +560,14 @@ fn query_gpu_telemetry() -> Option<GpuTelemetry> {
 
 /// Inspect a cold-tier prefix cache directory and its backing SSD volume on disk.
 pub fn inspect_cold_cache(dir: &Path, quota_bytes: u64) -> ColdCacheStatus {
-    let (disk_used_bytes, disk_total_bytes) = match crate::models::query_disk_space(dir) {
-        Some((_used, avail, total)) if total > 0 => {
-            (Some(total.saturating_sub(avail)), Some(total))
-        }
-        _ => (None, None),
-    };
+    let disk = crate::models::query_disk_space(dir);
     if !dir.is_dir() {
         return ColdCacheStatus {
             dir: dir.to_path_buf(),
             exists: false,
             used_bytes: 0,
             quota_bytes,
-            disk_total_bytes,
-            disk_used_bytes,
+            disk,
             namespace_count: 0,
             file_count: 0,
             chunk_count: 0,
@@ -642,8 +634,7 @@ pub fn inspect_cold_cache(dir: &Path, quota_bytes: u64) -> ColdCacheStatus {
         exists: true,
         used_bytes,
         quota_bytes,
-        disk_total_bytes,
-        disk_used_bytes,
+        disk,
         namespace_count,
         file_count,
         chunk_count,
@@ -1018,6 +1009,58 @@ pub(crate) fn styled_label(text: &str, use_color: bool) -> String {
     } else {
         text.to_string()
     }
+}
+
+/// Render the unified `SSD` whole-disk meter line shared by `genie ps`,
+/// `genie model ls`, and `genie cache ls`.
+///
+/// Mirrors `MEM`'s `<used>/<total>  (<breakdown>)` grammar: plots whole-volume
+/// occupancy when host disk stats are available, falling back to `fallback_quota`
+/// or `n/a` when unavailable.
+pub(crate) fn format_ssd_meter_line(
+    disk: Option<DiskSpace>,
+    summary: &str,
+    fallback_quota: Option<(u64, u64)>,
+    cols: usize,
+    use_color: bool,
+) -> String {
+    let meter_w = adaptive_meter_width(cols);
+    // Visible prefix width of `"  SSD  [" + meter_w + "]  "` = 2 + 3 + 2 + (meter_w + 2) + 2 = meter_w + 11.
+    let detail_max = cols.saturating_sub(meter_w + 11);
+    let (pct, label, detail) = match disk.filter(|d| d.total_bytes > 0) {
+        Some(disk) => {
+            let pct = disk.used_percent();
+            let detail = format!(
+                "{}/{}  ({summary}, {} free)",
+                format_bytes_compact(disk.used_bytes),
+                format_bytes_compact(disk.total_bytes),
+                format_bytes_compact(disk.avail_bytes),
+            );
+            (pct, format!("{pct:5.1}%"), detail)
+        }
+        None => match fallback_quota {
+            Some((used, quota)) => {
+                let pct = if quota > 0 {
+                    (used as f64 / quota as f64 * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                let detail = format!(
+                    "{}/{}  ({summary})",
+                    format_bytes_compact(used),
+                    format_bytes_compact(quota),
+                );
+                (pct, format!("{pct:5.1}%"), detail)
+            }
+            None => (0.0, "  n/a".to_string(), summary.to_string()),
+        },
+    };
+    format!(
+        "  {}  {}  {}",
+        styled_label("SSD", use_color),
+        htop_meter(pct, meter_w, &label, use_color),
+        truncate_ellipsis(&detail, detail_max),
+    )
 }
 
 pub(crate) fn current_hms_local() -> String {
@@ -1714,42 +1757,16 @@ pub fn format_status_report(
             snap.cold_cache.file_count,
         )
     };
-    let (ssd_pct, ssd_label, ssd_detail) = match (
-        snap.cold_cache.disk_used_bytes,
-        snap.cold_cache.disk_total_bytes,
-    ) {
-        (Some(disk_used), Some(disk_total)) if disk_total > 0 => {
-            let pct = disk_used as f64 / disk_total as f64 * 100.0;
-            let detail = format!(
-                "{}/{}  ({ssd_entries})",
-                format_bytes_compact(disk_used),
-                format_bytes_compact(disk_total),
-            );
-            (pct, format!("{pct:5.1}%"), detail)
-        }
-        _ => {
-            let effective_quota = snap
-                .cold_cache
-                .quota_bytes
-                .saturating_mul(snap.cold_cache.namespace_count.max(1) as u64);
-            let pct = if effective_quota > 0 {
-                snap.cold_cache.used_bytes as f64 / effective_quota as f64 * 100.0
-            } else {
-                0.0
-            };
-            let detail = format!(
-                "{}/{}  ({ssd_entries})",
-                format_bytes_compact(snap.cold_cache.used_bytes),
-                format_bytes_compact(effective_quota),
-            );
-            (pct, format!("{pct:5.1}%"), detail)
-        }
-    };
-    lines.push(format!(
-        "  {}  {}  {}",
-        styled_label("SSD", use_color),
-        htop_meter(ssd_pct, meter_w, &ssd_label, use_color),
-        truncate_ellipsis(&ssd_detail, detail_max),
+    let effective_quota = snap
+        .cold_cache
+        .quota_bytes
+        .saturating_mul(snap.cold_cache.namespace_count.max(1) as u64);
+    lines.push(format_ssd_meter_line(
+        snap.cold_cache.disk,
+        &ssd_entries,
+        Some((snap.cold_cache.used_bytes, effective_quota)),
+        cols,
+        use_color,
     ));
 
     // 5. Process table (content-aware & window-adaptive, prioritizing full MODEL names)
@@ -1788,7 +1805,7 @@ pub fn format_status_report(
     let footer_hint = watch_footer.unwrap_or("Tip: `genie ps -w` for live refresh");
     let footer = truncate_ellipsis(
         &format!(
-            "  Cold cache: {}  •  {footer_hint}",
+            "  Prefix cache: {}  •  {footer_hint}",
             display_path_tilde(&snap.cold_cache.dir)
         ),
         cols,
@@ -2383,8 +2400,10 @@ mod tests {
                 exists: true,
                 used_bytes: 2 * 1024 * 1024 * 1024,
                 quota_bytes: 8 * 1024 * 1024 * 1024,
-                disk_total_bytes: Some(1024 * 1024 * 1024 * 1024),
-                disk_used_bytes: Some(512 * 1024 * 1024 * 1024),
+                disk: DiskSpace::from_avail_total(
+                    200 * 1024 * 1024 * 1024,
+                    1000 * 1024 * 1024 * 1024,
+                ),
                 namespace_count: 1,
                 file_count: 10,
                 chunk_count: 8,
@@ -2396,13 +2415,22 @@ mod tests {
         assert!(rendered_wide.contains("CPU  ["));
         assert!(rendered_wide.contains("GPU  ["));
         assert!(rendered_wide.contains("MEM  ["));
-        assert!(rendered_wide.contains("SSD  ["));
+        let ssd_line = rendered_wide
+            .lines()
+            .find(|line| line.contains("SSD  ["))
+            .expect("expected SSD meter line in status report");
+        assert!(ssd_line.contains("80.0%"), "ssd_line: {ssd_line}");
+        assert!(
+            ssd_line.contains("800.00G/1000.00G  (cache 2.00G, 2 entries, 8 chunks, 200.00G free)"),
+            "ssd_line: {ssd_line}"
+        );
         assert!(rendered_wide.contains("PID"));
         assert!(rendered_wide.contains("ENDPOINT"));
         assert!(rendered_wide.contains("AUTO"));
         assert!(rendered_wide.contains("96950"));
         assert!(rendered_wide.contains("gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic"));
         assert!(rendered_wide.contains("2 entries, 8 chunks"));
+        assert!(rendered_wide.contains("Prefix cache: /tmp/prefix-cache  •  Tip:"));
         for line in rendered_wide.lines() {
             assert!(
                 line.chars().count() <= 120,
@@ -2488,8 +2516,7 @@ mod tests {
                 exists: false,
                 used_bytes: 0,
                 quota_bytes: DEFAULT_COLD_QUOTA_BYTES,
-                disk_total_bytes: None,
-                disk_used_bytes: None,
+                disk: None,
                 namespace_count: 0,
                 file_count: 0,
                 chunk_count: 0,
