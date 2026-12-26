@@ -585,8 +585,76 @@ pub fn list_local_models_in(
     entries
 }
 
-/// Disk capacity summary `(used_bytes, avail_bytes, total_bytes)` for a path.
-pub(crate) fn query_disk_space(path: &Path) -> Option<(u64, u64, u64)> {
+/// Host filesystem capacity snapshot derived from `df -kP`.
+///
+/// On APFS shared containers, `used_bytes` is derived as `total_bytes - avail_bytes`
+/// so occupancy matches container-wide `Capacity%` (accounting for sibling System,
+/// Preboot, Recovery, and VM volumes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskSpace {
+    pub used_bytes: u64,
+    pub avail_bytes: u64,
+    pub total_bytes: u64,
+}
+
+impl DiskSpace {
+    /// Construct a capacity snapshot from available and total bytes, returning
+    /// `None` when `total_bytes == 0`.
+    pub const fn from_avail_total(avail_bytes: u64, total_bytes: u64) -> Option<Self> {
+        if total_bytes == 0 {
+            return None;
+        }
+        let clamped_avail = if avail_bytes > total_bytes {
+            total_bytes
+        } else {
+            avail_bytes
+        };
+        Some(Self {
+            used_bytes: total_bytes - clamped_avail,
+            avail_bytes: clamped_avail,
+            total_bytes,
+        })
+    }
+
+    /// Whole-volume occupancy percentage in `[0.0, 100.0]`.
+    pub fn used_percent(self) -> f64 {
+        if self.total_bytes == 0 {
+            0.0
+        } else {
+            (self.used_bytes as f64 / self.total_bytes as f64 * 100.0).clamp(0.0, 100.0)
+        }
+    }
+}
+
+/// Parse `/bin/df -kP` stdout into a [`DiskSpace`] snapshot.
+pub(crate) fn parse_df_k_output(stdout: &str) -> Option<DiskSpace> {
+    let data_line = stdout.lines().nth(1)?;
+    let cols: Vec<&str> = data_line.split_whitespace().collect();
+    // POSIX `df -kP` emits: `<fs> <1024-blocks> <used> <avail> <capacity%> <mount>`.
+    // Anchoring on the `<capacity%>` token tolerates spaces in both `<fs>` and `<mount>`.
+    for cap_idx in 4..cols.len() {
+        if !cols[cap_idx].ends_with('%') {
+            continue;
+        }
+        let Ok(total_kib) = cols[cap_idx - 3].parse::<u64>() else {
+            continue;
+        };
+        if cols[cap_idx - 2].parse::<u64>().is_err() {
+            continue;
+        }
+        let Ok(avail_kib) = cols[cap_idx - 1].parse::<u64>() else {
+            continue;
+        };
+        return DiskSpace::from_avail_total(
+            avail_kib.saturating_mul(1024),
+            total_kib.saturating_mul(1024),
+        );
+    }
+    None
+}
+
+/// Query filesystem capacity for the volume hosting `path`.
+pub(crate) fn query_disk_space(path: &Path) -> Option<DiskSpace> {
     let mut cur = Some(path);
     let mut target = Path::new("/");
     while let Some(candidate) = cur {
@@ -597,27 +665,14 @@ pub(crate) fn query_disk_space(path: &Path) -> Option<(u64, u64, u64)> {
         cur = candidate.parent();
     }
     let output = Command::new("/bin/df")
-        .args(["-k"])
+        .args(["-kP"])
         .arg(target)
         .output()
         .ok()?;
     if !output.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let data_line = text.lines().nth(1)?;
-    let cols: Vec<&str> = data_line.split_whitespace().collect();
-    if cols.len() < 4 {
-        return None;
-    }
-    let total_kib = cols[1].parse::<u64>().ok()?;
-    let used_kib = cols[2].parse::<u64>().ok()?;
-    let avail_kib = cols[3].parse::<u64>().ok()?;
-    Some((
-        used_kib.saturating_mul(1024),
-        avail_kib.saturating_mul(1024),
-        total_kib.saturating_mul(1024),
-    ))
+    parse_df_k_output(&String::from_utf8_lossy(&output.stdout))
 }
 
 struct ModelsTableLayout {
@@ -850,7 +905,7 @@ pub fn format_models_report(
     entries: &[LocalModelEntry],
     hf_hub_cache: Option<&Path>,
     genie_models_dir: Option<&Path>,
-    disk_space: Option<(u64, u64, u64)>,
+    disk_space: Option<DiskSpace>,
     cols: usize,
     use_color: bool,
 ) -> String {
@@ -882,14 +937,14 @@ pub fn format_models_report(
     }
 
     // Disk & cache occupancy meter (consistent with `genie ps` htop meters).
-    if let Some((_disk_used, avail, total)) = disk_space.filter(|(_, _, t)| *t > 0) {
-        let model_pct = total_bytes as f64 / total as f64 * 100.0;
+    if let Some(disk) = disk_space.filter(|d| d.total_bytes > 0) {
+        let model_pct = total_bytes as f64 / disk.total_bytes as f64 * 100.0;
         let pct_label = format!("{model_pct:5.1}%");
         let detail = format!(
             "{} cached  •  {} free / {}",
             format_bytes_compact(total_bytes),
-            format_bytes_compact(avail),
-            format_bytes_compact(total),
+            format_bytes_compact(disk.avail_bytes),
+            format_bytes_compact(disk.total_bytes),
         );
         lines.push(format!(
             "  {}  {}  {}",
@@ -1542,7 +1597,7 @@ fn format_relative_age(modified_at: Option<SystemTime>, now: SystemTime) -> Stri
 pub fn format_caches_report(
     entries: &[LocalCacheEntry],
     cold_root: &Path,
-    disk_space: Option<(u64, u64, u64)>,
+    disk_space: Option<DiskSpace>,
     cols: usize,
     use_color: bool,
     watch_footer: Option<&str>,
@@ -1577,14 +1632,14 @@ pub fn format_caches_report(
         lines.push(rule.clone());
     }
 
-    if let Some((_disk_used, avail, total)) = disk_space.filter(|(_, _, t)| *t > 0) {
-        let pct = total_bytes as f64 / total as f64 * 100.0;
+    if let Some(disk) = disk_space.filter(|d| d.total_bytes > 0) {
+        let pct = total_bytes as f64 / disk.total_bytes as f64 * 100.0;
         let pct_label = format!("{pct:5.1}%");
         let detail = format!(
             "{} cached  •  {} free / {}",
             format_bytes_compact(total_bytes),
-            format_bytes_compact(avail),
-            format_bytes_compact(total),
+            format_bytes_compact(disk.avail_bytes),
+            format_bytes_compact(disk.total_bytes),
         );
         lines.push(format!(
             "  {}  {}  {}",
@@ -1856,7 +1911,7 @@ mod tests {
             &entries,
             Some(&hf_hub),
             Some(&genie_models),
-            Some((100 * 1024 * 1024, 500 * 1024 * 1024, 600 * 1024 * 1024)),
+            DiskSpace::from_avail_total(500 * 1024 * 1024, 600 * 1024 * 1024),
             110,
             false,
         );
@@ -1879,7 +1934,7 @@ mod tests {
             &entries,
             Some(&hf_hub),
             Some(&genie_models),
-            Some((100 * 1024 * 1024, 500 * 1024 * 1024, 600 * 1024 * 1024)),
+            DiskSpace::from_avail_total(500 * 1024 * 1024, 600 * 1024 * 1024),
             80,
             false,
         );
@@ -1934,8 +1989,14 @@ mod tests {
         assert_eq!(caches[1].entries, 1);
         assert_eq!(caches[1].chunks, 0);
 
-        let rendered =
-            format_caches_report(&caches, &root, Some((100, 900, 1000)), 100, false, None);
+        let rendered = format_caches_report(
+            &caches,
+            &root,
+            DiskSpace::from_avail_total(900, 1000),
+            100,
+            false,
+            None,
+        );
         assert!(rendered.contains("d9ffe00649f1"));
         assert!(rendered.contains("qwen4_moe"));
         assert!(rendered.contains("55f5d8360430"));
@@ -1943,7 +2004,7 @@ mod tests {
         let watched = format_caches_report(
             &caches,
             Path::new("/tmp/prefix-cache"),
-            Some((100, 900, 1000)),
+            DiskSpace::from_avail_total(900, 1000),
             100,
             false,
             Some("Refreshing every 1s (Ctrl-C to quit)"),
@@ -2158,5 +2219,45 @@ mod tests {
         assert!(entry.complete);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_df_k_output_derives_apfs_container_usage_and_rejects_invalid_input() {
+        let apfs = "\
+Filesystem   1024-blocks       Used Available Capacity  Mounted on
+/dev/disk3s5  1948404040 1590996780 324809236    84%    /System/Volumes/Data
+";
+        let disk = parse_df_k_output(apfs).expect("valid macOS APFS df -kP output");
+        assert_eq!(disk.total_bytes, 1_948_404_040u64 * 1024);
+        assert_eq!(disk.avail_bytes, 324_809_236u64 * 1024);
+        // APFS container occupancy uses `total - avail`, not Data-only `Used`.
+        assert_eq!(disk.used_bytes, (1_948_404_040u64 - 324_809_236u64) * 1024);
+        assert!((disk.used_percent() - 83.33).abs() < 0.05);
+
+        let spaced_mount = "\
+Filesystem   1024-blocks Used Available Capacity Mounted on
+/dev/disk4s1        1000  200       700      30% /Volumes/My External SSD
+";
+        let ext = parse_df_k_output(spaced_mount).expect("mount path with spaces");
+        assert_eq!(ext.used_bytes, 300 * 1024);
+        assert_eq!(ext.avail_bytes, 700 * 1024);
+        assert_eq!(ext.total_bytes, 1000 * 1024);
+
+        // Reject header-only, malformed, and zero-capacity outputs.
+        assert_eq!(parse_df_k_output(""), None);
+        assert_eq!(
+            parse_df_k_output("Filesystem 1024-blocks Used Available Capacity Mounted on\n"),
+            None
+        );
+        assert_eq!(
+            parse_df_k_output("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk0 0 0 0 100% /\n"),
+            None
+        );
+        assert_eq!(
+            parse_df_k_output(
+                "Filesystem 1024-blocks Used Available Capacity Mounted on\ngarbage line\n"
+            ),
+            None
+        );
     }
 }

@@ -16,7 +16,7 @@ use std::time::Duration;
 use server::control::{ControlClient, ManagedModelInfo, STATUS_PROBE_TIMEOUT};
 
 use crate::launchd::{self, LaunchdPaths, PlistSummary};
-use crate::models::{dir_real_size_bytes, resolve_genie_cache_root};
+use crate::models::{dir_real_size_bytes, resolve_genie_cache_root, DiskSpace};
 use crate::registry;
 
 /// Default cold-tier SSD quota matching `crates/genie/src/main.rs` (`4 GiB`).
@@ -186,10 +186,8 @@ pub struct ColdCacheStatus {
     pub used_bytes: u64,
     /// Per-model disk quota in bytes (each model digest subdirectory has its own quota).
     pub quota_bytes: u64,
-    /// Whole host volume total bytes for the filesystem hosting `dir`.
-    pub disk_total_bytes: Option<u64>,
-    /// Whole host volume used bytes (`total - avail` so APFS shared containers match `Capacity%`).
-    pub disk_used_bytes: Option<u64>,
+    /// Whole host volume capacity snapshot for the filesystem hosting `dir`.
+    pub disk: Option<DiskSpace>,
     /// Number of non-empty per-model cache namespaces discovered under `dir`.
     pub namespace_count: usize,
     pub file_count: usize,
@@ -562,20 +560,14 @@ fn query_gpu_telemetry() -> Option<GpuTelemetry> {
 
 /// Inspect a cold-tier prefix cache directory and its backing SSD volume on disk.
 pub fn inspect_cold_cache(dir: &Path, quota_bytes: u64) -> ColdCacheStatus {
-    let (disk_used_bytes, disk_total_bytes) = match crate::models::query_disk_space(dir) {
-        Some((_used, avail, total)) if total > 0 => {
-            (Some(total.saturating_sub(avail)), Some(total))
-        }
-        _ => (None, None),
-    };
+    let disk = crate::models::query_disk_space(dir);
     if !dir.is_dir() {
         return ColdCacheStatus {
             dir: dir.to_path_buf(),
             exists: false,
             used_bytes: 0,
             quota_bytes,
-            disk_total_bytes,
-            disk_used_bytes,
+            disk,
             namespace_count: 0,
             file_count: 0,
             chunk_count: 0,
@@ -642,8 +634,7 @@ pub fn inspect_cold_cache(dir: &Path, quota_bytes: u64) -> ColdCacheStatus {
         exists: true,
         used_bytes,
         quota_bytes,
-        disk_total_bytes,
-        disk_used_bytes,
+        disk,
         namespace_count,
         file_count,
         chunk_count,
@@ -1714,20 +1705,18 @@ pub fn format_status_report(
             snap.cold_cache.file_count,
         )
     };
-    let (ssd_pct, ssd_label, ssd_detail) = match (
-        snap.cold_cache.disk_used_bytes,
-        snap.cold_cache.disk_total_bytes,
-    ) {
-        (Some(disk_used), Some(disk_total)) if disk_total > 0 => {
-            let pct = disk_used as f64 / disk_total as f64 * 100.0;
+    let (ssd_pct, ssd_label, ssd_detail) = match snap.cold_cache.disk.filter(|d| d.total_bytes > 0)
+    {
+        Some(disk) => {
+            let pct = disk.used_percent();
             let detail = format!(
                 "{}/{}  ({ssd_entries})",
-                format_bytes_compact(disk_used),
-                format_bytes_compact(disk_total),
+                format_bytes_compact(disk.used_bytes),
+                format_bytes_compact(disk.total_bytes),
             );
             (pct, format!("{pct:5.1}%"), detail)
         }
-        _ => {
+        None => {
             let effective_quota = snap
                 .cold_cache
                 .quota_bytes
@@ -2383,8 +2372,10 @@ mod tests {
                 exists: true,
                 used_bytes: 2 * 1024 * 1024 * 1024,
                 quota_bytes: 8 * 1024 * 1024 * 1024,
-                disk_total_bytes: Some(1024 * 1024 * 1024 * 1024),
-                disk_used_bytes: Some(512 * 1024 * 1024 * 1024),
+                disk: DiskSpace::from_avail_total(
+                    512 * 1024 * 1024 * 1024,
+                    1024 * 1024 * 1024 * 1024,
+                ),
                 namespace_count: 1,
                 file_count: 10,
                 chunk_count: 8,
@@ -2488,8 +2479,7 @@ mod tests {
                 exists: false,
                 used_bytes: 0,
                 quota_bytes: DEFAULT_COLD_QUOTA_BYTES,
-                disk_total_bytes: None,
-                disk_used_bytes: None,
+                disk: None,
                 namespace_count: 0,
                 file_count: 0,
                 chunk_count: 0,
