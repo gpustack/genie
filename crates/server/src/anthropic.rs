@@ -314,7 +314,7 @@ fn parse_request_inner(
             return Err(AnthropicError::new(
                 400,
                 "invalid_request_error",
-                "'output_config.effort' disables thinking, which conflicts with 'thinking.type' = 'enabled'",
+                "thinking disabled via 'output_config.effort' or 'reasoning_effort', which conflicts with 'thinking.type' = 'enabled'",
             ));
         }
         (None, Some(false)) => (Some(false), effort_value),

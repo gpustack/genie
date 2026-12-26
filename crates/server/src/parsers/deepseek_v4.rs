@@ -116,14 +116,6 @@ fn is_strict_prefix_of_any(text: &str, markers: &[&str]) -> bool {
             .any(|marker| text.len() < marker.len() && marker.starts_with(text))
 }
 
-fn skip_ascii_ws(text: &str, mut cursor: usize) -> usize {
-    let bytes = text.as_bytes();
-    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-        cursor += 1;
-    }
-    cursor
-}
-
 fn find_first_calls_open(text: &str) -> Option<(usize, DsmlDialect)> {
     CALLS_DIALECTS
         .iter()
@@ -289,86 +281,17 @@ fn find_first_tag<'a>(text: &str, tags: &[&'a str]) -> Option<(usize, &'a str)> 
         .min_by_key(|&(pos, _)| pos)
 }
 
-fn parse_dsml_invoke(raw: &str) -> Result<Option<(TypedParsedCall, usize)>, ToolParseError> {
-    let open_tag = starts_with_any(raw, &[V41_INVOKE_OPEN, COMPACT_INVOKE_OPEN])
-        .expect("caller verified invoke opener");
-    let after_tag = open_tag.len();
-    if after_tag == raw.len() {
-        return Ok(None);
-    }
-    if !raw.as_bytes()[after_tag].is_ascii_whitespace() {
-        return Err(ToolParseError::Malformed(format!(
-            "expected whitespace after '{open_tag}'"
-        )));
-    }
-    let Some(open_gt) = find_open_tag_end(raw, after_tag, open_tag)? else {
-        return Ok(None);
-    };
-    let invoke_attrs = parse_tag_attributes(&raw[after_tag..open_gt], open_tag, false)?;
-    let mut cursor = open_gt + 1;
-    let mut parameters = Vec::new();
+/// Maximum byte length of a DSML parameter closing tag (`</｜DSML｜ parameter>`).
+const MAX_PARAM_CLOSE_BYTES: usize = V41_PARAM_CLOSE.len();
 
-    loop {
-        cursor = skip_ascii_ws(raw, cursor);
-        let rest = &raw[cursor..];
-        if rest.is_empty() {
-            return Ok(None);
-        }
-        if let Some(close_tag) = starts_with_any(rest, &[V41_INVOKE_CLOSE, COMPACT_INVOKE_CLOSE]) {
-            return Ok(Some((
-                TypedParsedCall {
-                    name: invoke_attrs.name,
-                    parameters,
-                },
-                cursor + close_tag.len(),
-            )));
-        }
-        if let Some(param_open) = starts_with_any(rest, &[V41_PARAM_OPEN, COMPACT_PARAM_OPEN]) {
-            let param_after_tag = cursor + param_open.len();
-            if param_after_tag == raw.len() {
-                return Ok(None);
-            }
-            if !raw.as_bytes()[param_after_tag].is_ascii_whitespace() {
-                return Err(ToolParseError::Malformed(format!(
-                    "expected whitespace after '{param_open}'"
-                )));
-            }
-            let Some(param_gt) = find_open_tag_end(raw, param_after_tag, param_open)? else {
-                return Ok(None);
-            };
-            let param_attrs =
-                parse_tag_attributes(&raw[param_after_tag..param_gt], param_open, true)?;
-            let val_start = param_gt + 1;
-            let val_rest = &raw[val_start..];
-            let Some((close_rel, close_tag)) =
-                find_first_tag(val_rest, &[V41_PARAM_CLOSE, COMPACT_PARAM_CLOSE])
-            else {
-                return Ok(None);
-            };
-            let value = val_rest[..close_rel].to_string();
-            parameters.push(TypedParameter {
-                name: param_attrs.name,
-                value,
-                is_string: param_attrs.is_string,
-            });
-            cursor = val_start + close_rel + close_tag.len();
-            continue;
-        }
-        if is_strict_prefix_of_any(
-            rest,
-            &[
-                V41_INVOKE_CLOSE,
-                COMPACT_INVOKE_CLOSE,
-                V41_PARAM_OPEN,
-                COMPACT_PARAM_OPEN,
-            ],
-        ) {
-            return Ok(None);
-        }
-        return Err(ToolParseError::Malformed(
-            "expected DSML parameter or </｜DSML｜ invoke> inside DSML invoke block".to_string(),
-        ));
-    }
+/// Incremental state while streaming a single `<｜DSML｜ invoke ...>...</｜DSML｜ invoke>` block.
+struct PendingInvoke {
+    name: String,
+    parameters: Vec<TypedParameter>,
+    open_param: Option<TagAttrs>,
+    /// Byte offset inside `DeepSeekV4ToolParser::raw` from which to resume scanning
+    /// for the closing parameter tag, keeping large streamed payloads strictly O(n).
+    param_scan_offset: usize,
 }
 
 /// Streaming parser for DeepSeek-V4.1 `<think>` reasoning and DSML parallel tool calls.
@@ -377,6 +300,7 @@ pub struct DeepSeekV4ToolParser {
     thinking: bool,
     parse_tools: bool,
     in_tool_calls: Option<DsmlDialect>,
+    pending_invoke: Option<PendingInvoke>,
     calls_in_group: usize,
     after_think: bool,
     after_call: bool,
@@ -391,6 +315,7 @@ impl DeepSeekV4ToolParser {
             thinking: starts_in_thinking,
             parse_tools: true,
             in_tool_calls: None,
+            pending_invoke: None,
             calls_in_group: 0,
             after_think: false,
             after_call: false,
@@ -484,6 +409,104 @@ impl DeepSeekV4ToolParser {
             }
 
             if let Some(dialect) = self.in_tool_calls {
+                if let Some(mut invoke) = self.pending_invoke.take() {
+                    if let Some(param_attrs) = invoke.open_param.take() {
+                        // Scan only the newly appended window (with overlap for split tags)
+                        // so streaming arbitrarily large tool arguments stays O(n).
+                        let mut start = invoke.param_scan_offset.min(self.raw.len());
+                        while start > 0 && !self.raw.is_char_boundary(start) {
+                            start -= 1;
+                        }
+                        if let Some((close_rel, close_tag)) = find_first_tag(
+                            &self.raw[start..],
+                            &[V41_PARAM_CLOSE, COMPACT_PARAM_CLOSE],
+                        ) {
+                            let close_pos = start + close_rel;
+                            let value = self.raw[..close_pos].to_string();
+                            self.raw.drain(..close_pos + close_tag.len());
+                            invoke.parameters.push(TypedParameter {
+                                name: param_attrs.name,
+                                value,
+                                is_string: param_attrs.is_string,
+                            });
+                            invoke.param_scan_offset = 0;
+                            self.pending_invoke = Some(invoke);
+                            continue;
+                        }
+                        invoke.param_scan_offset =
+                            self.raw.len().saturating_sub(MAX_PARAM_CLOSE_BYTES);
+                        invoke.open_param = Some(param_attrs);
+                        self.pending_invoke = Some(invoke);
+                        break;
+                    }
+
+                    let ws = self.raw.len() - self.raw.trim_start().len();
+                    if ws > 0 {
+                        self.raw.drain(..ws);
+                    }
+                    if self.raw.is_empty() {
+                        self.pending_invoke = Some(invoke);
+                        break;
+                    }
+                    if let Some(close_tag) =
+                        starts_with_any(&self.raw, &[V41_INVOKE_CLOSE, COMPACT_INVOKE_CLOSE])
+                    {
+                        self.raw.drain(..close_tag.len());
+                        self.calls_in_group += 1;
+                        out.push(TypedOutcome::Call(TypedParsedCall {
+                            name: invoke.name,
+                            parameters: invoke.parameters,
+                        }));
+                        continue;
+                    }
+                    if let Some(param_open) =
+                        starts_with_any(&self.raw, &[V41_PARAM_OPEN, COMPACT_PARAM_OPEN])
+                    {
+                        let param_after_tag = param_open.len();
+                        if param_after_tag == self.raw.len() {
+                            self.pending_invoke = Some(invoke);
+                            break;
+                        }
+                        if !self.raw.as_bytes()[param_after_tag].is_ascii_whitespace() {
+                            return Err(ToolParseError::Malformed(format!(
+                                "expected whitespace after '{param_open}'"
+                            )));
+                        }
+                        let Some(param_gt) =
+                            find_open_tag_end(&self.raw, param_after_tag, param_open)?
+                        else {
+                            self.pending_invoke = Some(invoke);
+                            break;
+                        };
+                        let param_attrs = parse_tag_attributes(
+                            &self.raw[param_after_tag..param_gt],
+                            param_open,
+                            true,
+                        )?;
+                        self.raw.drain(..param_gt + 1);
+                        invoke.open_param = Some(param_attrs);
+                        invoke.param_scan_offset = 0;
+                        self.pending_invoke = Some(invoke);
+                        continue;
+                    }
+                    if is_strict_prefix_of_any(
+                        &self.raw,
+                        &[
+                            V41_INVOKE_CLOSE,
+                            COMPACT_INVOKE_CLOSE,
+                            V41_PARAM_OPEN,
+                            COMPACT_PARAM_OPEN,
+                        ],
+                    ) {
+                        self.pending_invoke = Some(invoke);
+                        break;
+                    }
+                    return Err(ToolParseError::Malformed(
+                        "expected DSML parameter or </｜DSML｜ invoke> inside DSML invoke block"
+                            .to_string(),
+                    ));
+                }
+
                 let ws = self.raw.len() - self.raw.trim_start().len();
                 if ws > 0 {
                     self.raw.drain(..ws);
@@ -505,16 +528,31 @@ impl DeepSeekV4ToolParser {
                     self.after_call = true;
                     continue;
                 }
-                if starts_with_any(&self.raw, &[V41_INVOKE_OPEN, COMPACT_INVOKE_OPEN]).is_some() {
-                    match parse_dsml_invoke(&self.raw)? {
-                        Some((call, consumed)) => {
-                            self.raw.drain(..consumed);
-                            self.calls_in_group += 1;
-                            out.push(TypedOutcome::Call(call));
-                            continue;
-                        }
-                        None => break,
+                if let Some(open_tag) =
+                    starts_with_any(&self.raw, &[V41_INVOKE_OPEN, COMPACT_INVOKE_OPEN])
+                {
+                    let after_tag = open_tag.len();
+                    if after_tag == self.raw.len() {
+                        break;
                     }
+                    if !self.raw.as_bytes()[after_tag].is_ascii_whitespace() {
+                        return Err(ToolParseError::Malformed(format!(
+                            "expected whitespace after '{open_tag}'"
+                        )));
+                    }
+                    let Some(open_gt) = find_open_tag_end(&self.raw, after_tag, open_tag)? else {
+                        break;
+                    };
+                    let invoke_attrs =
+                        parse_tag_attributes(&self.raw[after_tag..open_gt], open_tag, false)?;
+                    self.raw.drain(..open_gt + 1);
+                    self.pending_invoke = Some(PendingInvoke {
+                        name: invoke_attrs.name,
+                        parameters: Vec::new(),
+                        open_param: None,
+                        param_scan_offset: 0,
+                    });
+                    continue;
                 }
                 if is_strict_prefix_of_any(
                     &self.raw,
@@ -586,10 +624,22 @@ impl DeepSeekV4ToolParser {
         let mut out = Vec::new();
         let mut truncated = false;
         if self.thinking {
+            if self.parse_tools {
+                let held = trailing_prefix_hold(
+                    &self.raw,
+                    &[V41_CALLS_OPEN, V32_CALLS_OPEN, V4_CALLS_OPEN],
+                );
+                if held >= DSML_PREFIX_MIN_TRUNCATION_BYTES {
+                    let keep = self.raw.len() - held;
+                    self.raw.truncate(keep);
+                    truncated = true;
+                }
+            }
             if !self.raw.is_empty() {
                 out.push(TypedOutcome::Reasoning(std::mem::take(&mut self.raw)));
             }
         } else if self.in_tool_calls.is_some()
+            || self.pending_invoke.is_some()
             || (self.parse_tools
                 && (find_first_calls_open(&self.raw).is_some()
                     || trailing_prefix_hold(
@@ -892,6 +942,27 @@ mod tests {
         let (tail, truncated) = p.finish();
         assert!(truncated);
         assert!(tail.is_empty());
+
+        // Truncated DSML block at EOF inside thinking drops the partial DSML prefix
+        // without leaking raw markup into reasoning.
+        let mut pt = Box::new(DeepSeekV4ToolParser::new(true));
+        let early_t = pt.feed("Step 1 <｜DSML｜ cal").unwrap();
+        assert_eq!(early_t, vec![Outcome::Reasoning("Step 1 ".to_string())]);
+        let (tail_t, truncated_t) = pt.finish();
+        assert!(truncated_t);
+        assert!(tail_t.is_empty());
+
+        // Large streamed tool parameter (64 KiB fed in small chunks) parses in linear time
+        // and preserves exact multi-byte payload contents.
+        let big_payload = "line-東京-0123456789abcdef\n".repeat(2048);
+        let big_dsml = v41_calls(&[("write_file", &[("content", true, &big_payload)])]);
+        let (_, _, big_calls, big_stop) =
+            run_streaming_assembler(false, true, Vec::new(), &big_dsml, 7);
+        assert_eq!(big_stop, CompletionStop::ToolCalls);
+        assert_eq!(big_calls.len(), 1);
+        let big_args: serde_json::Value =
+            serde_json::from_str(big_calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(big_args["content"], json!(big_payload));
 
         // Malformed DSML blocks fail cleanly.
         for bad in [
