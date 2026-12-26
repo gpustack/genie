@@ -1011,6 +1011,58 @@ pub(crate) fn styled_label(text: &str, use_color: bool) -> String {
     }
 }
 
+/// Render the unified `SSD` whole-disk meter line shared by `genie ps`,
+/// `genie model ls`, and `genie cache ls`.
+///
+/// Mirrors `MEM`'s `<used>/<total>  (<breakdown>)` grammar: plots whole-volume
+/// occupancy when host disk stats are available, falling back to `fallback_quota`
+/// or `n/a` when unavailable.
+pub(crate) fn format_ssd_meter_line(
+    disk: Option<DiskSpace>,
+    summary: &str,
+    fallback_quota: Option<(u64, u64)>,
+    cols: usize,
+    use_color: bool,
+) -> String {
+    let meter_w = adaptive_meter_width(cols);
+    // Visible prefix width of `"  SSD  [" + meter_w + "]  "` = 2 + 3 + 2 + (meter_w + 2) + 2 = meter_w + 11.
+    let detail_max = cols.saturating_sub(meter_w + 11);
+    let (pct, label, detail) = match disk.filter(|d| d.total_bytes > 0) {
+        Some(disk) => {
+            let pct = disk.used_percent();
+            let detail = format!(
+                "{}/{}  ({summary}, {} free)",
+                format_bytes_compact(disk.used_bytes),
+                format_bytes_compact(disk.total_bytes),
+                format_bytes_compact(disk.avail_bytes),
+            );
+            (pct, format!("{pct:5.1}%"), detail)
+        }
+        None => match fallback_quota {
+            Some((used, quota)) => {
+                let pct = if quota > 0 {
+                    (used as f64 / quota as f64 * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                let detail = format!(
+                    "{}/{}  ({summary})",
+                    format_bytes_compact(used),
+                    format_bytes_compact(quota),
+                );
+                (pct, format!("{pct:5.1}%"), detail)
+            }
+            None => (0.0, "  n/a".to_string(), summary.to_string()),
+        },
+    };
+    format!(
+        "  {}  {}  {}",
+        styled_label("SSD", use_color),
+        htop_meter(pct, meter_w, &label, use_color),
+        truncate_ellipsis(&detail, detail_max),
+    )
+}
+
 pub(crate) fn current_hms_local() -> String {
     Command::new("/bin/date")
         .arg("+%H:%M:%S")
@@ -1705,40 +1757,16 @@ pub fn format_status_report(
             snap.cold_cache.file_count,
         )
     };
-    let (ssd_pct, ssd_label, ssd_detail) = match snap.cold_cache.disk.filter(|d| d.total_bytes > 0)
-    {
-        Some(disk) => {
-            let pct = disk.used_percent();
-            let detail = format!(
-                "{}/{}  ({ssd_entries})",
-                format_bytes_compact(disk.used_bytes),
-                format_bytes_compact(disk.total_bytes),
-            );
-            (pct, format!("{pct:5.1}%"), detail)
-        }
-        None => {
-            let effective_quota = snap
-                .cold_cache
-                .quota_bytes
-                .saturating_mul(snap.cold_cache.namespace_count.max(1) as u64);
-            let pct = if effective_quota > 0 {
-                snap.cold_cache.used_bytes as f64 / effective_quota as f64 * 100.0
-            } else {
-                0.0
-            };
-            let detail = format!(
-                "{}/{}  ({ssd_entries})",
-                format_bytes_compact(snap.cold_cache.used_bytes),
-                format_bytes_compact(effective_quota),
-            );
-            (pct, format!("{pct:5.1}%"), detail)
-        }
-    };
-    lines.push(format!(
-        "  {}  {}  {}",
-        styled_label("SSD", use_color),
-        htop_meter(ssd_pct, meter_w, &ssd_label, use_color),
-        truncate_ellipsis(&ssd_detail, detail_max),
+    let effective_quota = snap
+        .cold_cache
+        .quota_bytes
+        .saturating_mul(snap.cold_cache.namespace_count.max(1) as u64);
+    lines.push(format_ssd_meter_line(
+        snap.cold_cache.disk,
+        &ssd_entries,
+        Some((snap.cold_cache.used_bytes, effective_quota)),
+        cols,
+        use_color,
     ));
 
     // 5. Process table (content-aware & window-adaptive, prioritizing full MODEL names)
@@ -2373,8 +2401,8 @@ mod tests {
                 used_bytes: 2 * 1024 * 1024 * 1024,
                 quota_bytes: 8 * 1024 * 1024 * 1024,
                 disk: DiskSpace::from_avail_total(
-                    512 * 1024 * 1024 * 1024,
-                    1024 * 1024 * 1024 * 1024,
+                    200 * 1024 * 1024 * 1024,
+                    1000 * 1024 * 1024 * 1024,
                 ),
                 namespace_count: 1,
                 file_count: 10,
@@ -2387,7 +2415,15 @@ mod tests {
         assert!(rendered_wide.contains("CPU  ["));
         assert!(rendered_wide.contains("GPU  ["));
         assert!(rendered_wide.contains("MEM  ["));
-        assert!(rendered_wide.contains("SSD  ["));
+        let ssd_line = rendered_wide
+            .lines()
+            .find(|line| line.contains("SSD  ["))
+            .expect("expected SSD meter line in status report");
+        assert!(ssd_line.contains("80.0%"), "ssd_line: {ssd_line}");
+        assert!(
+            ssd_line.contains("800.00G/1000.00G  (cache 2.00G, 2 entries, 8 chunks, 200.00G free)"),
+            "ssd_line: {ssd_line}"
+        );
         assert!(rendered_wide.contains("PID"));
         assert!(rendered_wide.contains("ENDPOINT"));
         assert!(rendered_wide.contains("AUTO"));

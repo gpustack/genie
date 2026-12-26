@@ -17,9 +17,8 @@ use serde_json::Value;
 
 use crate::hub::{self, format_bytes};
 use crate::status::{
-    adaptive_meter_width, current_hms_local, display_path_tilde, format_bytes_compact, htop_meter,
-    run_watch_loop, should_use_color, styled_label, terminal_width_opt, truncate_ellipsis,
-    DEFAULT_TERMINAL_COLS,
+    current_hms_local, display_path_tilde, format_bytes_compact, format_ssd_meter_line,
+    run_watch_loop, should_use_color, terminal_width_opt, truncate_ellipsis, DEFAULT_TERMINAL_COLS,
 };
 
 /// Cache root override shared across Genie CLI subcommands.
@@ -910,8 +909,6 @@ pub fn format_models_report(
     use_color: bool,
 ) -> String {
     let cols = cols.max(60);
-    let meter_w = adaptive_meter_width(cols);
-    let detail_max = cols.saturating_sub(meter_w + 12);
     let total_bytes: u64 = entries.iter().map(|e| e.size_bytes).sum();
     let count_label = format!(
         "{} model{}, {}",
@@ -936,33 +933,19 @@ pub fn format_models_report(
         lines.push(rule.clone());
     }
 
-    // Disk & cache occupancy meter (consistent with `genie ps` htop meters).
-    if let Some(disk) = disk_space.filter(|d| d.total_bytes > 0) {
-        let model_pct = total_bytes as f64 / disk.total_bytes as f64 * 100.0;
-        let pct_label = format!("{model_pct:5.1}%");
-        let detail = format!(
-            "{} cached  •  {} free / {}",
-            format_bytes_compact(total_bytes),
-            format_bytes_compact(disk.avail_bytes),
-            format_bytes_compact(disk.total_bytes),
-        );
-        lines.push(format!(
-            "  {}  {}  {}",
-            styled_label("DISK", use_color),
-            htop_meter(model_pct, meter_w, &pct_label, use_color),
-            truncate_ellipsis(&detail, detail_max),
-        ));
+    // Shared SSD whole-disk meter + local model footprint breakdown.
+    let models_summary = if entries.is_empty() {
+        "models empty".to_string()
     } else {
-        lines.push(format!(
-            "  {}  {}  {}",
-            styled_label("DISK", use_color),
-            htop_meter(0.0, meter_w, "  n/a", use_color),
-            truncate_ellipsis(
-                &format!("{} cached", format_bytes_compact(total_bytes)),
-                detail_max
-            ),
-        ));
-    }
+        format!("models {}", format_bytes_compact(total_bytes))
+    };
+    lines.push(format_ssd_meter_line(
+        disk_space,
+        &models_summary,
+        None,
+        cols,
+        use_color,
+    ));
 
     lines.push(String::new());
 
@@ -1603,8 +1586,6 @@ pub fn format_caches_report(
     watch_footer: Option<&str>,
 ) -> String {
     let cols = cols.max(48);
-    let meter_w = adaptive_meter_width(cols);
-    let detail_max = cols.saturating_sub(meter_w + 12);
     let total_bytes: u64 = entries.iter().map(|e| e.size_bytes).sum();
     let count_label = format!(
         "{} cache{}, {}",
@@ -1632,32 +1613,28 @@ pub fn format_caches_report(
         lines.push(rule.clone());
     }
 
-    if let Some(disk) = disk_space.filter(|d| d.total_bytes > 0) {
-        let pct = total_bytes as f64 / disk.total_bytes as f64 * 100.0;
-        let pct_label = format!("{pct:5.1}%");
-        let detail = format!(
-            "{} cached  •  {} free / {}",
+    // Shared SSD whole-disk meter + prefix-cache breakdown (matches `genie ps`).
+    let total_entries: usize = entries.iter().map(|e| e.entries).sum();
+    let total_chunks: usize = entries.iter().map(|e| e.chunks).sum();
+    let cache_summary = if entries.is_empty() {
+        "cache empty".to_string()
+    } else if total_chunks > 0 || total_entries > 0 {
+        format!(
+            "cache {}, {} entries, {} chunks",
             format_bytes_compact(total_bytes),
-            format_bytes_compact(disk.avail_bytes),
-            format_bytes_compact(disk.total_bytes),
-        );
-        lines.push(format!(
-            "  {}  {}  {}",
-            styled_label("DISK", use_color),
-            htop_meter(pct, meter_w, &pct_label, use_color),
-            truncate_ellipsis(&detail, detail_max),
-        ));
+            total_entries,
+            total_chunks,
+        )
     } else {
-        lines.push(format!(
-            "  {}  {}  {}",
-            styled_label("DISK", use_color),
-            htop_meter(0.0, meter_w, "  n/a", use_color),
-            truncate_ellipsis(
-                &format!("{} cached", format_bytes_compact(total_bytes)),
-                detail_max
-            ),
-        ));
-    }
+        format!("cache {}", format_bytes_compact(total_bytes))
+    };
+    lines.push(format_ssd_meter_line(
+        disk_space,
+        &cache_summary,
+        None,
+        cols,
+        use_color,
+    ));
 
     lines.push(String::new());
 
@@ -1916,7 +1893,7 @@ mod tests {
             false,
         );
         assert!(table_wide.contains("Genie Models"));
-        assert!(table_wide.contains("DISK  ["));
+        assert!(table_wide.contains("SSD  ["));
         assert!(table_wide.contains("gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic"));
         assert!(table_wide.contains("qwen4_moe+vision"));
         assert!(table_wide.contains("bundled"));
@@ -2258,6 +2235,72 @@ Filesystem   1024-blocks Used Available Capacity Mounted on
                 "Filesystem 1024-blocks Used Available Capacity Mounted on\ngarbage line\n"
             ),
             None
+        );
+    }
+
+    #[test]
+    fn ssd_meter_shows_whole_disk_occupancy_for_models_and_caches() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let disk = DiskSpace::from_avail_total(200 * GIB, 1000 * GIB);
+        let model_entries = vec![LocalModelEntry {
+            name: "gpustack/Test-Model".to_string(),
+            architecture: "qwen4_moe".to_string(),
+            quantization: "Q4G64".to_string(),
+            speculator: "-".to_string(),
+            size_bytes: 50 * GIB,
+            source: ModelCacheSource::HfCache,
+            path: PathBuf::from("/tmp/models/test"),
+            complete: true,
+        }];
+
+        let models_out = format_models_report(
+            &model_entries,
+            Some(Path::new("/tmp/hf")),
+            Some(Path::new("/tmp/genie-models")),
+            disk,
+            120,
+            false,
+        );
+        let models_meter = models_out
+            .lines()
+            .find(|l| l.contains("SSD  ["))
+            .unwrap_or_else(|| panic!("expected SSD meter in models report:\n{models_out}"));
+        assert!(models_meter.contains("80.0%"), "meter: {models_meter}");
+        assert!(
+            models_meter.contains("800.00G/1000.00G"),
+            "meter: {models_meter}"
+        );
+        assert!(
+            models_meter.contains("models 50.00G, 200.00G free"),
+            "meter: {models_meter}"
+        );
+
+        let empty_caches_out =
+            format_caches_report(&[], Path::new("/tmp/prefix-cache"), disk, 120, false, None);
+        let caches_meter = empty_caches_out
+            .lines()
+            .find(|l| l.contains("SSD  ["))
+            .unwrap_or_else(|| panic!("expected SSD meter in caches report:\n{empty_caches_out}"));
+        assert!(caches_meter.contains("80.0%"), "meter: {caches_meter}");
+        assert!(
+            caches_meter.contains("800.00G/1000.00G"),
+            "meter: {caches_meter}"
+        );
+        assert!(
+            caches_meter.contains("cache empty, 200.00G free"),
+            "meter: {caches_meter}"
+        );
+
+        // Unavailable disk space degrades to `n/a` while preserving the local breakdown.
+        let no_disk_out = format_models_report(&[], None, None, None, 100, false);
+        let no_disk_meter = no_disk_out
+            .lines()
+            .find(|l| l.contains("SSD  ["))
+            .unwrap_or_else(|| panic!("expected SSD meter without disk info:\n{no_disk_out}"));
+        assert!(no_disk_meter.contains("n/a"), "meter: {no_disk_meter}");
+        assert!(
+            no_disk_meter.contains("models empty"),
+            "meter: {no_disk_meter}"
         );
     }
 }
