@@ -1630,6 +1630,16 @@ fn eval_iq_moe_reference(
             let gm = gate_mats[eid].as_ref().expect("touched gate");
             let um = up_mats[eid].as_ref().expect("touched up");
             let dm = down_mats[eid].as_ref().expect("touched down");
+            assert_eq!(
+                intermediate_size % w13_u,
+                0,
+                "periodic reference requires intermediate_size ({intermediate_size}) % w13_u ({w13_u}) == 0"
+            );
+            assert_eq!(
+                hidden_size % w2_u,
+                0,
+                "periodic reference requires hidden_size ({hidden_size}) % w2_u ({w2_u}) == 0"
+            );
             for col in 0..w13_u {
                 let gs = dot_slice_f64(&gm[col * hidden_size..(col + 1) * hidden_size], &x_row);
                 let us = dot_slice_f64(&um[col * hidden_size..(col + 1) * hidden_size], &x_row);
@@ -3014,6 +3024,9 @@ pub(super) fn verify_hybrid_kv_twolevel_dsa_mhc_engram(
             let normed_out = device
                 .buffer(npairs.max(1) * head_dim * 4)
                 .map_err(|e| gpu_err("normed out", e))?;
+            let normed_out_f16 = device
+                .buffer(npairs.max(1) * head_dim * 4)
+                .map_err(|e| gpu_err("normed out f16", e))?;
 
             let enc = device.encode().map_err(|e| gpu_err("comp enc", e))?;
             encode_kv_compress_gated_pool2(
@@ -3036,7 +3049,7 @@ pub(super) fn verify_hybrid_kv_twolevel_dsa_mhc_engram(
                 &carry_kv_f16_buf,
                 &carry_score_f16_buf,
                 &norm_w_buf,
-                &normed_out,
+                &normed_out_f16,
                 Some((&comp_kv_f16_buf, HybridKvDtype::F16)),
             )
             .map_err(|e| gpu_err("comp f16", e))?;
@@ -3983,8 +3996,10 @@ pub(super) fn verify_hybrid_kv_twolevel_dsa_mhc_engram(
         let tokens = 8usize;
         for &h_dim in &[259usize, 512usize] {
             let mut mixes = prng_f32(tokens * 24, 0x4C01 + h_dim as u64, 4.0);
-            for (i, slot) in mixes.iter_mut().enumerate().take(24).skip(8) {
-                *slot = if i % 2 == 0 { 25.0 } else { -25.0 };
+            for t in 0..tokens {
+                for (i, slot) in mixes[t * 24 + 8..(t + 1) * 24].iter_mut().enumerate() {
+                    *slot = if (t + i) % 2 == 0 { 25.0 } else { -25.0 };
+                }
             }
             let scale = vec![0.75f32, 1.15f32, 0.95f32];
             let base = prng_f32(24, 0x4C02, 0.8);
