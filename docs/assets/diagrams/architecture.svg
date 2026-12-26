@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 630" role="img" aria-labelledby="title desc">
 <title id="title">Genie Architecture on Apple Silicon</title>
-<desc id="desc">Minimalist top-to-bottom architecture showing clients accessing Genie, above Apple AI Suite (Metal GPU and Core ML ANE), MLX-compatible weights, radix prefix cache, and Apple Silicon Macs with UMA and NVMe SSD.</desc>
+<desc id="desc">Minimalist top-to-bottom architecture showing clients accessing Genie, above Apple AI Suite (Metal GPU and Core ML ANE), MLX-compatible and low-bit GGUF weights, radix prefix cache, and Apple Silicon Macs with UMA and NVMe SSD.</desc>
 <style>
 :root {
   color-scheme: light dark;
@@ -217,7 +217,7 @@ text {
   <text class="heading" x="114" y="378">Apple AI Suite</text>
   <text class="sub" x="114" y="398">Metal (GPU) · Core ML (ANE)</text>
 
-  <!-- Right: MLX-Compatible Weights -->
+  <!-- Right: MLX & GGUF Weights -->
   <rect x="486" y="338" width="378" height="88" rx="14" fill="var(--surface)" stroke="var(--stroke)" stroke-width="1.1"/>
   <!-- Minimalist Stacked Tensor Icon (44x44) -->
   <g transform="translate(506, 360)">
@@ -228,8 +228,9 @@ text {
       <path d="M11 28 L22 34 L33 28"/>
     </g>
   </g>
-  <text class="heading" x="564" y="378">MLX-Compatible Weights</text>
-  <text class="sub" x="564" y="398">Q4 · Q5 · Q6 · Q8 · BF16</text>
+  <text class="heading" x="564" y="372">MLX &amp; GGUF Weights</text>
+  <text class="sub" x="564" y="391">MLX: Q4 · Q5 · Q6 · Q8 · BF16</text>
+  <text class="sub" x="564" y="407">GGUF: IQ1 · IQ2 · IQ4_NL · Q5_K · Q8_0</text>
 </g>
 
 <!-- ===================================================================== -->
