@@ -461,14 +461,16 @@ genie stop
 ";
 
 const MODEL_USAGE: &str = "\
-genie model <subcommand> [options]
+genie model [<subcommand> | <name>] [options]
 
 Commands:
-  ls       List locally downloaded models across HF Hub and Genie caches
+  ls       List locally downloaded models across HF Hub and Genie caches (default)
+  <name>   Inspect a cached model's directory tree and file sizes (`tree -h` style)
   pull     Pre-download a Hugging Face Hub model into the standard HF cache
   rm       Remove one or more locally cached models (asks for confirmation)
 
-Run 'genie model <subcommand> --help' for detailed options.
+Run 'genie model' to list models, 'genie model <name>' to inspect files, or
+'genie model <subcommand> --help' for detailed options.
 ";
 
 const MODEL_PULL_USAGE: &str = "\
@@ -491,8 +493,8 @@ Environment variables:
 ";
 
 const MODEL_LS_USAGE: &str = "\
-genie model ls
-  (alias: genie model list)
+genie model [ls]
+  (aliases: genie model, genie model list)
 
   List locally downloaded models across the standard Hugging Face Hub cache
   (`$HF_HUB_CACHE`, `$HF_HOME/hub`, or `~/.cache/huggingface/hub`) and
@@ -516,18 +518,19 @@ genie model rm (<name> [<name>...] | --all) [-y|--yes] [--control-socket <path>]
 ";
 
 const CACHE_USAGE: &str = "\
-genie cache <subcommand> [options]
+genie cache [<subcommand>] [options]
 
 Commands:
-  ls       List SSD cold-tier prefix caches and their disk usage
+  ls       List SSD cold-tier prefix caches and their disk usage (default)
   rm       Remove one, several, or all SSD prefix caches (asks for confirmation)
 
-Run 'genie cache <subcommand> --help' for detailed options.
+Run 'genie cache' (or 'genie cache -w') to list caches, or
+'genie cache <subcommand> --help' for detailed options.
 ";
 
 const CACHE_LS_USAGE: &str = "\
-genie cache ls [-w|--watch] [--interval <duration>] [--prefix-cache-cold-dir <path>]
-  (alias: genie cache list)
+genie cache [ls] [-w|--watch] [--interval <duration>] [--prefix-cache-cold-dir <path>]
+  (aliases: genie cache, genie cache list)
 
   List SSD cold-tier prefix cache scopes under `~/.cache/genie/prefix-cache`
   (or the active LaunchAgent / `--prefix-cache-cold-dir` directory), showing
@@ -6560,7 +6563,7 @@ fn persisted_spec_references_target(
 
 fn model_command(arguments: &[String]) -> Result<(), String> {
     let Some(sub) = arguments.first() else {
-        print!("{MODEL_USAGE}");
+        println!("{}", models::run_list());
         return Ok(());
     };
     if sub == "--help" || sub == "-h" {
@@ -6762,9 +6765,36 @@ fn model_command(arguments: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        other => Err(format!(
-            "unknown `genie model` subcommand '{other}'\n\n{MODEL_USAGE}"
-        )),
+        other if other.starts_with('-') => {
+            Err(format!("unknown option '{other}'\n\n{MODEL_USAGE}"))
+        }
+        model_query => {
+            if rest.iter().any(|a| a == "--help" || a == "-h") {
+                print!("{MODEL_USAGE}");
+                return Ok(());
+            }
+            if let Some(extra) = rest.first() {
+                let detail = if extra.starts_with('-') {
+                    format!("unknown option '{extra}'")
+                } else {
+                    format!("unexpected argument '{extra}' (only one model name is supported)")
+                };
+                return Err(format!("{detail}\n\n{MODEL_USAGE}"));
+            }
+            match models::run_show_tree(model_query) {
+                Ok(rendered) => {
+                    println!("{rendered}");
+                    Ok(())
+                }
+                Err(models::ModelLookupError::NotFound) => Err(format!(
+                    "unknown `genie model` subcommand or local model '{model_query}' (run `genie model` to list cached models)\n\n{MODEL_USAGE}"
+                )),
+                Err(models::ModelLookupError::Ambiguous(matches)) => Err(format!(
+                    "local model '{model_query}' is ambiguous (matches: {}); specify the full model name from `genie model`",
+                    matches.join(", ")
+                )),
+            }
+        }
     }
 }
 
@@ -6910,10 +6940,20 @@ fn resolve_cache_cold_dir(explicit: Option<&Path>) -> (PathBuf, PathBuf) {
     (selected, active_service_cold)
 }
 
+fn run_cache_ls_args(arguments: &[String]) -> Result<(), String> {
+    if arguments.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{CACHE_LS_USAGE}");
+        return Ok(());
+    }
+    let parsed =
+        parse_cache_ls_cli(arguments).map_err(|err| format!("{err}\n\n{CACHE_LS_USAGE}"))?;
+    let (cold_root, _) = resolve_cache_cold_dir(parsed.cold_dir.as_deref());
+    models::run_cache_list(&cold_root, parsed.watch, parsed.interval)
+}
+
 fn cache_command(arguments: &[String]) -> Result<(), String> {
     let Some(sub) = arguments.first() else {
-        print!("{CACHE_USAGE}");
-        return Ok(());
+        return run_cache_ls_args(&[]);
     };
     if sub == "--help" || sub == "-h" {
         print!("{CACHE_USAGE}");
@@ -6921,16 +6961,7 @@ fn cache_command(arguments: &[String]) -> Result<(), String> {
     }
     let rest = &arguments[1..];
     match sub.as_str() {
-        "ls" | "list" => {
-            if rest.iter().any(|a| a == "--help" || a == "-h") {
-                print!("{CACHE_LS_USAGE}");
-                return Ok(());
-            }
-            let parsed =
-                parse_cache_ls_cli(rest).map_err(|err| format!("{err}\n\n{CACHE_LS_USAGE}"))?;
-            let (cold_root, _) = resolve_cache_cold_dir(parsed.cold_dir.as_deref());
-            models::run_cache_list(&cold_root, parsed.watch, parsed.interval)
-        }
+        "ls" | "list" => run_cache_ls_args(rest),
         "rm" | "remove" => {
             if rest.iter().any(|a| a == "--help" || a == "-h") {
                 print!("{CACHE_RM_USAGE}");
@@ -7039,6 +7070,7 @@ fn cache_command(arguments: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        other if other.starts_with('-') => run_cache_ls_args(arguments),
         other => Err(format!(
             "unknown `genie cache` subcommand '{other}'\n\n{CACHE_USAGE}"
         )),
@@ -12693,11 +12725,12 @@ mod tests {
         assert!(PS_USAGE.contains("--watch"));
         assert!(MODEL_USAGE.contains("genie model"));
         assert!(MODEL_USAGE.contains("pull"));
-        assert!(MODEL_LS_USAGE.contains("genie model ls"));
+        assert!(MODEL_USAGE.contains("<name>"));
+        assert!(MODEL_LS_USAGE.contains("genie model [ls]"));
         assert!(MODEL_PULL_USAGE.contains("genie model pull"));
         assert!(MODEL_RM_USAGE.contains("genie model rm"));
         assert!(CACHE_USAGE.contains("genie cache"));
-        assert!(CACHE_LS_USAGE.contains("genie cache ls"));
+        assert!(CACHE_LS_USAGE.contains("genie cache [ls]"));
         assert!(CACHE_RM_USAGE.contains("genie cache rm"));
 
         // `genie model pull` argument validation (matches attach/serve `--model-hf` contract).
@@ -12776,8 +12809,31 @@ mod tests {
         assert!(parse_model_rm_cli(&[]).is_err());
         assert!(parse_model_rm_cli(&arguments(&["--bogus"])).is_err());
         assert!(parse_model_rm_cli(&arguments(&["--force", "owner/model-a"])).is_err());
+        assert!(run(&["model".to_string()]).is_ok());
         assert!(run(&["model".to_string(), "--help".to_string()]).is_ok());
         assert!(run(&["model".to_string(), "ls".to_string(), "--help".to_string()]).is_ok());
+        assert!(run(&["model".to_string(), "--bogus".to_string()]).is_err());
+        assert!(run(&[
+            "model".to_string(),
+            "definitely-nonexistent-model-xyz".to_string()
+        ])
+        .is_err());
+        let extra_pos_err =
+            run(&["model".to_string(), "foo".to_string(), "bar".to_string()]).unwrap_err();
+        assert!(
+            extra_pos_err.contains("unexpected argument 'bar'"),
+            "unexpected error: {extra_pos_err}"
+        );
+        let extra_opt_err = run(&[
+            "model".to_string(),
+            "foo".to_string(),
+            "--unknown".to_string(),
+        ])
+        .unwrap_err();
+        assert!(
+            extra_opt_err.contains("unknown option '--unknown'"),
+            "unexpected error: {extra_opt_err}"
+        );
         assert!(run(&[
             "model".to_string(),
             "pull".to_string(),
@@ -12785,8 +12841,10 @@ mod tests {
         ])
         .is_ok());
         assert!(run(&["model".to_string(), "rm".to_string(), "--help".to_string()]).is_ok());
+        assert!(run(&["cache".to_string()]).is_ok());
         assert!(run(&["cache".to_string(), "--help".to_string()]).is_ok());
         assert!(run(&["cache".to_string(), "ls".to_string(), "--help".to_string()]).is_ok());
+        assert!(run(&["cache".to_string(), "--bogus".to_string()]).is_err());
         assert!(run(&["cache".to_string(), "rm".to_string(), "--help".to_string()]).is_ok());
     }
 
