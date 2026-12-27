@@ -107,6 +107,52 @@ pub enum PlannerMode {
     Serve,
 }
 
+/// Bounded count of Genie-owned resident bytes that will actually be reclaimed
+/// before or when the target model runs (for example, evictable loaded models
+/// tracked by [`crate::registry::ModelManager`], capped by this process's live
+/// kernel `phys_footprint`).
+///
+/// # Safety / OOM Contract
+///
+/// [`HostProfile::live_genie_ceiling_bytes_from_snapshot`] and
+/// [`HostProfile::live_genie_ceiling_bytes_with_held`] subtract this value
+/// unconditionally from both `wired_bytes` and `occupied_other` inside
+/// `metal::os::compute_live_wireable_genie_ceiling_for_device`. Callers MUST
+/// only construct a non-zero value via [`EvictableBytes::bounded`] using bytes
+/// belonging to genuinely evictable Genie models — never the unbounded daemon
+/// footprint or non-evictable co-resident models — or the live UMA ceiling will
+/// overstate available host memory and risk Metal allocation failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvictableBytes(u64);
+
+impl EvictableBytes {
+    /// Zero reclaimable bytes (use when no evictable models are held or after
+    /// victim eviction has already completed).
+    pub const ZERO: Self = Self(0);
+
+    /// Construct a bounded evictable-byte credit clamped to the smaller of the
+    /// daemon's measured kernel physical footprint (`process_footprint_bytes`)
+    /// and the scheduler's tracked evictable model footprint
+    /// (`reclaimable_model_bytes`).
+    ///
+    /// Clamping by both terms prevents over-crediting unallocated peak KV
+    /// reserves (`reclaimable_model_bytes > process_footprint_bytes`) as well
+    /// as crediting persistent daemon heap when no evictable model is loaded
+    /// (`reclaimable_model_bytes == 0`).
+    pub const fn bounded(process_footprint_bytes: u64, reclaimable_model_bytes: u64) -> Self {
+        if process_footprint_bytes < reclaimable_model_bytes {
+            Self(process_footprint_bytes)
+        } else {
+            Self(reclaimable_model_bytes)
+        }
+    }
+
+    /// Return the bounded byte count.
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
 /// Physical Apple Silicon host capabilities used by the planner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostProfile {
@@ -184,18 +230,19 @@ impl HostProfile {
     }
 
     /// Compute the live wireable UMA ceiling from a caller-supplied [`metal::os::HostVmSnapshot`],
-    /// crediting back `already_held_bytes` currently wired/allocated by Genie itself that can
-    /// be reclaimed (for example, evictable loaded models during sleeping `attach` planning or
-    /// pre-eviction wake estimation).
+    /// crediting back `evictable_bytes` currently wired/allocated by evictable
+    /// Genie models that can be reclaimed before the target model runs.
+    ///
+    /// See [`EvictableBytes`] for the OOM-safety precondition on `evictable_bytes`.
     pub fn live_genie_ceiling_bytes_from_snapshot(
         &self,
         snapshot: metal::os::HostVmSnapshot,
-        already_held_bytes: u64,
+        evictable_bytes: EvictableBytes,
         is_streaming_shards: bool,
     ) -> Option<u64> {
         metal::os::compute_live_wireable_genie_ceiling_for_device(
             snapshot,
-            already_held_bytes,
+            evictable_bytes.as_u64(),
             self.os_reserve_bytes(),
             Some(self.working_set_bytes),
             is_streaming_shards,
@@ -204,27 +251,24 @@ impl HostProfile {
 
     /// Query the live wireable UMA ceiling on the current macOS host via
     /// `metal::os::live_wireable_genie_ceiling_for_device`, crediting back
-    /// `already_held_bytes` currently held by this Genie process that can be
-    /// reclaimed, while bounding against XNU's managed page pool (`vm.pages`),
-    /// Metal's `working_set_bytes`, and XNU's VFS UBC file-cache floor when
-    /// `is_streaming_shards` is true.
+    /// `evictable_bytes` held by evictable Genie models, while bounding against
+    /// XNU's managed page pool (`vm.pages`), Metal's `working_set_bytes`, and
+    /// XNU's VFS UBC file-cache floor when `is_streaming_shards` is true.
+    ///
+    /// See [`EvictableBytes`] for the OOM-safety precondition on `evictable_bytes`.
     pub fn live_genie_ceiling_bytes_with_held(
         &self,
-        already_held_bytes: u64,
+        evictable_bytes: EvictableBytes,
         is_streaming_shards: bool,
     ) -> Option<u64> {
         let snapshot = metal::os::host_vm_snapshot()?;
-        self.live_genie_ceiling_bytes_from_snapshot(
-            snapshot,
-            already_held_bytes,
-            is_streaming_shards,
-        )
+        self.live_genie_ceiling_bytes_from_snapshot(snapshot, evictable_bytes, is_streaming_shards)
     }
 
     /// Query the live wireable UMA ceiling on the current macOS host without
-    /// crediting back any in-process Genie allocations (`already_held_bytes = 0`).
+    /// crediting back any in-process Genie allocations ([`EvictableBytes::ZERO`]).
     pub fn live_genie_ceiling_bytes_for_streaming(&self, is_streaming_shards: bool) -> Option<u64> {
-        self.live_genie_ceiling_bytes_with_held(0, is_streaming_shards)
+        self.live_genie_ceiling_bytes_with_held(EvictableBytes::ZERO, is_streaming_shards)
     }
 
     /// Hardware-derived `(uma_bandwidth_bytes_per_sec, nvme_bandwidth_bytes_per_sec)`
@@ -10669,31 +10713,82 @@ pub(crate) mod tests {
             purgeable_reclaimable_bytes: 0,
         };
 
-        // Same host while Genie already holds a 25 GiB evictable model in wired Metal buffers.
+        // Same host while Genie already holds a 25 GiB evictable model in wired Metal buffers
+        // (and 18 GiB external app pressure for the clamp regression check).
         let loaded_genie_bytes = 25 * GIB;
         let busy_snap = metal::os::HostVmSnapshot {
             wired_bytes: idle_snap.wired_bytes + loaded_genie_bytes,
             free_bytes: idle_snap.free_bytes - loaded_genie_bytes,
             ..idle_snap
         };
+        let moderate_external_snap = metal::os::HostVmSnapshot {
+            wired_bytes: idle_snap.wired_bytes + 12 * GIB,
+            free_bytes: idle_snap.free_bytes - 12 * GIB,
+            ..idle_snap
+        };
+
+        // `EvictableBytes::bounded` clamps to both process footprint and tracked evictable bytes,
+        // and returns 0 when no evictable model is loaded (never crediting persistent daemon heap).
+        assert_eq!(EvictableBytes::bounded(80 * MIB, 0), EvictableBytes::ZERO);
+        assert_eq!(
+            EvictableBytes::bounded(loaded_genie_bytes, 30 * GIB).as_u64(),
+            loaded_genie_bytes
+        );
+        assert_eq!(
+            EvictableBytes::bounded(loaded_genie_bytes + 80 * MIB, loaded_genie_bytes).as_u64(),
+            loaded_genie_bytes
+        );
+
+        // Verify both non-streaming and `is_streaming_shards = true` (UBC reserve interaction).
+        for is_streaming_shards in [false, true] {
+            let idle_ceil = host
+                .live_genie_ceiling_bytes_from_snapshot(
+                    idle_snap,
+                    EvictableBytes::ZERO,
+                    is_streaming_shards,
+                )
+                .expect("idle ceiling");
+            let credited_ceil = host
+                .live_genie_ceiling_bytes_from_snapshot(
+                    busy_snap,
+                    EvictableBytes::bounded(loaded_genie_bytes, 30 * GIB),
+                    is_streaming_shards,
+                )
+                .expect("credited ceiling");
+            let uncredited_ceil = host
+                .live_genie_ceiling_bytes_from_snapshot(
+                    busy_snap,
+                    EvictableBytes::ZERO,
+                    is_streaming_shards,
+                )
+                .expect("uncredited ceiling");
+            assert_eq!(
+                credited_ceil, idle_ceil,
+                "credited ceiling must match idle ceiling (streaming={is_streaming_shards})"
+            );
+            assert!(
+                uncredited_ceil < idle_ceil,
+                "uncredited ceiling must shrink under 25 GiB pressure (streaming={is_streaming_shards})"
+            );
+        }
 
         let idle_ceil = host
-            .live_genie_ceiling_bytes_from_snapshot(idle_snap, 0, false)
+            .live_genie_ceiling_bytes_from_snapshot(idle_snap, EvictableBytes::ZERO, false)
             .expect("idle ceiling");
         let credited_ceil = host
-            .live_genie_ceiling_bytes_from_snapshot(busy_snap, loaded_genie_bytes, false)
+            .live_genie_ceiling_bytes_from_snapshot(
+                busy_snap,
+                EvictableBytes::bounded(loaded_genie_bytes, 30 * GIB),
+                false,
+            )
             .expect("credited ceiling");
-        let uncredited_ceil = host
-            .live_genie_ceiling_bytes_from_snapshot(busy_snap, 0, false)
-            .expect("uncredited ceiling");
-
-        // Crediting Genie's own evictable footprint reproduces the exact idle ceiling,
-        // making sleeping `attach` and pre-eviction `prepare` order-independent.
-        assert_eq!(credited_ceil, idle_ceil);
-        assert!(
-            uncredited_ceil < idle_ceil,
-            "uncredited ceiling must shrink when 25 GiB is held by another model/app"
-        );
+        let moderate_external_ceil = host
+            .live_genie_ceiling_bytes_from_snapshot(
+                moderate_external_snap,
+                EvictableBytes::ZERO,
+                false,
+            )
+            .expect("moderate external ceiling");
 
         let plan_first = plan_runtime(
             &host,
@@ -10715,12 +10810,13 @@ pub(crate) mod tests {
             &host,
             &qwen4,
             &PlannerConstraints {
-                live_genie_ceiling_bytes: Some(uncredited_ceil),
+                live_genie_ceiling_bytes: Some(moderate_external_ceil),
                 ..PlannerConstraints::default()
             },
         );
 
         assert_eq!(plan_first.context, 262_144);
+        assert!(plan_first.fits_safe_budget);
         assert_eq!(
             plan_last_credited.context, plan_first.context,
             "attaching qwen4 last while an evictable Genie model is loaded must keep 256k context"
@@ -10728,9 +10824,14 @@ pub(crate) mod tests {
         assert_eq!(plan_last_credited.kv_format, plan_first.kv_format);
         assert_eq!(plan_last_credited.concurrency, plan_first.concurrency);
         assert!(
-            plan_external_pressure.context < plan_first.context
-                || !plan_external_pressure.fits_safe_budget,
-            "when 25 GiB is genuinely held by an external app (already_held=0), planner must still clamp safely"
+            plan_external_pressure.context < plan_first.context,
+            "when 12 GiB is genuinely held by an external app (EvictableBytes::ZERO), \
+             planner must strictly clamp context below 256k (got {})",
+            plan_external_pressure.context
+        );
+        assert!(
+            plan_external_pressure.fits_safe_budget,
+            "clamped plan under moderate external pressure should still fit within safe budget"
         );
     }
 }

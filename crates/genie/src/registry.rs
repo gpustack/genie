@@ -237,14 +237,14 @@ pub struct ValidatedModelSpec {
 
 /// Residency state observed by [`ModelManager`] immediately after evicting
 /// victims and right before invoking [`PreparedModel::opener`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenResidencyContext {
     /// Count of other models remaining resident alongside the waking model.
     ///
-    /// When `0`, the waking model will be the sole loaded model in this daemon
-    /// process, so any residual in-process physical footprint can be credited
-    /// back when computing the post-eviction live UMA ceiling. When `> 0`,
-    /// co-resident models remain wired in memory and must stay deducted.
+    /// Because [`ModelManager::reserve_loading_slot`] shuts down every evicted
+    /// victim before invoking the opener, any remaining co-resident models stay
+    /// wired in memory and are reflected directly in the post-eviction host VM
+    /// snapshot.
     pub co_resident_models: usize,
 }
 
@@ -283,6 +283,18 @@ pub trait ModelLoader: Send + Sync {
         arguments: &[String],
     ) -> Result<ValidatedModelSpec, String>;
 
+    /// Like [`ModelLoader::validate`], additionally supplying the scheduler's
+    /// tracked UMA footprint of currently loaded evictable models so sleeping
+    /// registration can credit only genuinely reclaimable Genie bytes.
+    fn validate_with_evictable_bytes(
+        &self,
+        served_model_name: &str,
+        arguments: &[String],
+        _evictable_uma_bytes: u64,
+    ) -> Result<ValidatedModelSpec, String> {
+        self.validate(served_model_name, arguments)
+    }
+
     /// Ensure model weights are locally available (downloading HF repos if needed)
     /// and compute its physical UMA residency estimate prior to opening Metal.
     ///
@@ -305,6 +317,20 @@ pub trait ModelLoader: Send + Sync {
         _on_progress: Option<AttachProgressCallback>,
     ) -> Result<PreparedModel, String> {
         self.prepare(served_model_name, arguments, cancel)
+    }
+
+    /// Like [`ModelLoader::prepare_with_progress`], additionally supplying the
+    /// tracked UMA footprint of other evictable resident models in this daemon
+    /// for pre-eviction planning.
+    fn prepare_with_progress_and_evictable_bytes(
+        &self,
+        served_model_name: &str,
+        arguments: &[String],
+        cancel: &AtomicBool,
+        on_progress: Option<AttachProgressCallback>,
+        _evictable_uma_bytes: u64,
+    ) -> Result<PreparedModel, String> {
+        self.prepare_with_progress(served_model_name, arguments, cancel, on_progress)
     }
 }
 
@@ -1167,7 +1193,7 @@ impl ModelManager {
         }
 
         // Fast conflict check before validation/draining; drop the lock before I/O.
-        {
+        let evictable_uma_bytes = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.shutting_down {
                 return Err(ControlError::overloaded("server is shutting down"));
@@ -1177,11 +1203,12 @@ impl ModelManager {
                     "model '{name}' is already attached (pass --replace to overwrite)"
                 )));
             }
-        }
+            Self::occupied_residency_locked(&guard, None).1
+        };
 
         let valid = self
             .loader
-            .validate(&name, &request.arguments)
+            .validate_with_evictable_bytes(&name, &request.arguments, evictable_uma_bytes)
             .map_err(ControlError::bad_request)?;
         let idle_timeout = valid
             .idle_timeout_override
@@ -1775,8 +1802,9 @@ impl ModelManager {
     /// any new `open()` begins), and reserve `waking_model` in `Loading` inside
     /// one mutex critical section.
     ///
-    /// Returns `(TransitionGuard, unload_elapsed_ms)` so the caller can feed the
-    /// complete `unload_ms + load_ms` measurement into `ewma_switch_ms`.
+    /// Returns `(TransitionGuard, unload_elapsed_ms, OpenResidencyContext)` so the
+    /// caller can feed the complete `unload_ms + load_ms` measurement into
+    /// `ewma_switch_ms` and hand the post-eviction co-resident count to the opener.
     fn reserve_loading_slot(
         self: &Arc<Self>,
         waking_model: &str,
@@ -2088,7 +2116,7 @@ impl ModelManager {
         // Step 2: Wait in our model's queue until either cohort-admitted or elected as
         // the wake leader for this sleeping model.
         loop {
-            let (wake_job, prepare_cancel) = {
+            let (wake_job, prepare_cancel, evictable_uma_bytes) = {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.shutting_down {
                     return Err(ResolveModelError::ShuttingDown);
@@ -2170,6 +2198,8 @@ impl ModelManager {
                     && is_front
                     && guard.scheduled_wake.as_deref() == Some(model_id)
                 {
+                    let (_, evictable_uma_bytes) =
+                        Self::occupied_residency_locked(&guard, Some(model_id));
                     let slot = guard
                         .slots
                         .get_mut(model_id)
@@ -2181,7 +2211,7 @@ impl ModelManager {
                     let prepare_cancel = Arc::clone(&slot.prepare_cancel);
                     guard.recompute_cold_waiting();
                     self.cv.notify_all();
-                    (args, prepare_cancel)
+                    (args, prepare_cancel, evictable_uma_bytes)
                 } else {
                     let (_guard, _) = self
                         .cv
@@ -2204,11 +2234,12 @@ impl ModelManager {
             );
 
             // Step 3: Prepare / download weights and estimate physical UMA footprint.
-            let prepared = match self.loader.prepare_with_progress(
+            let prepared = match self.loader.prepare_with_progress_and_evictable_bytes(
                 model_id,
                 &wake_job,
                 &prepare_cancel,
                 on_progress.cloned(),
+                evictable_uma_bytes,
             ) {
                 Ok(p) => p,
                 Err(err) => {
@@ -4778,6 +4809,8 @@ mod tests {
 
         struct RecordingLoader {
             seen: Arc<Mutex<Vec<(String, OpenResidencyContext)>>>,
+            seen_validate_evictable: Arc<Mutex<Vec<(String, u64)>>>,
+            seen_prepare_evictable: Arc<Mutex<Vec<(String, u64)>>>,
             shutdowns: Arc<AtomicUsize>,
         }
 
@@ -4796,6 +4829,19 @@ mod tests {
                     output_format: OutputFormat::Qwen4,
                     idle_timeout_override: None,
                 })
+            }
+
+            fn validate_with_evictable_bytes(
+                &self,
+                served_model_name: &str,
+                arguments: &[String],
+                evictable_uma_bytes: u64,
+            ) -> Result<ValidatedModelSpec, String> {
+                self.seen_validate_evictable
+                    .lock()
+                    .unwrap()
+                    .push((served_model_name.to_string(), evictable_uma_bytes));
+                self.validate(served_model_name, arguments)
             }
 
             fn prepare(
@@ -4839,12 +4885,31 @@ mod tests {
                     }),
                 })
             }
+
+            fn prepare_with_progress_and_evictable_bytes(
+                &self,
+                served_model_name: &str,
+                arguments: &[String],
+                cancel: &AtomicBool,
+                on_progress: Option<AttachProgressCallback>,
+                evictable_uma_bytes: u64,
+            ) -> Result<PreparedModel, String> {
+                self.seen_prepare_evictable
+                    .lock()
+                    .unwrap()
+                    .push((served_model_name.to_string(), evictable_uma_bytes));
+                self.prepare_with_progress(served_model_name, arguments, cancel, on_progress)
+            }
         }
 
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_validate_evictable = Arc::new(Mutex::new(Vec::new()));
+        let seen_prepare_evictable = Arc::new(Mutex::new(Vec::new()));
         let shutdowns = Arc::new(AtomicUsize::new(0));
         let loader = Arc::new(RecordingLoader {
             seen: Arc::clone(&seen),
+            seen_validate_evictable: Arc::clone(&seen_validate_evictable),
+            seen_prepare_evictable: Arc::clone(&seen_prepare_evictable),
             shutdowns: Arc::clone(&shutdowns),
         });
         let reg_path = temp_registry_path("open-residency-ctx");
@@ -4926,6 +4991,23 @@ mod tests {
                         co_resident_models: 1
                     }
                 ),
+            ]
+        );
+
+        assert_eq!(
+            *seen_validate_evictable.lock().unwrap(),
+            vec![
+                ("cyber".to_string(), 0),
+                ("qwen4".to_string(), 30 * GIB),
+                ("small".to_string(), 30 * GIB),
+            ]
+        );
+        assert_eq!(
+            *seen_prepare_evictable.lock().unwrap(),
+            vec![
+                ("cyber".to_string(), 0),
+                ("qwen4".to_string(), 30 * GIB),
+                ("small".to_string(), 30 * GIB),
             ]
         );
 

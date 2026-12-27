@@ -7529,54 +7529,66 @@ impl RealModelLoader {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn plan_runtime_for_serve_dir(
-    dir: &Path,
-    profile: &planner::ModelProfile,
+struct ServePlanInputs<'a> {
+    dir: &'a Path,
+    profile: &'a planner::ModelProfile,
     context: Option<usize>,
     kv_format: Option<engine::KvFormat>,
     activation_format: Option<engine::ActivationFormat>,
     cached_state_format: Option<engine::CachedStateFormat>,
     concurrency: Option<usize>,
     prefix_cache_enabled: bool,
-    cold_dir: Option<&Path>,
+    cold_dir: Option<&'a Path>,
     speculative_disabled: bool,
     external_drafter_bytes: u64,
     lookup_window_tokens: usize,
     expert_residency: blocks::ExpertResidencyPolicy,
-    already_held_bytes: u64,
+    evictable_bytes: planner::EvictableBytes,
+}
+
+fn plan_runtime_for_serve_dir(
+    inputs: &ServePlanInputs<'_>,
 ) -> (planner::HostProfile, planner::RuntimePlan) {
     let host = planner::HostProfile::probe_current();
     let mut constraints = planner::PlannerConstraints {
-        context,
-        kv_format,
-        activation_format,
-        cached_state_format,
-        concurrency,
-        prefix_cache_enabled,
-        speculative_disabled,
-        external_drafter_bytes,
-        lookup_window_tokens,
-        expert_residency,
+        context: inputs.context,
+        kv_format: inputs.kv_format,
+        activation_format: inputs.activation_format,
+        cached_state_format: inputs.cached_state_format,
+        concurrency: inputs.concurrency,
+        prefix_cache_enabled: inputs.prefix_cache_enabled,
+        speculative_disabled: inputs.speculative_disabled,
+        external_drafter_bytes: inputs.external_drafter_bytes,
+        lookup_window_tokens: inputs.lookup_window_tokens,
+        expert_residency: inputs.expert_residency,
         mode: planner::PlannerMode::Serve,
         hotset_profile: None,
         hotset_knee_bandwidths: None,
         live_genie_ceiling_bytes: host.live_genie_ceiling_bytes_with_held(
-            already_held_bytes,
-            profile.architecture.supports_expert_streaming()
-                && expert_residency != inkling2::ExpertResidencyPolicy::ForceResident,
+            inputs.evictable_bytes,
+            inputs.profile.architecture.supports_expert_streaming()
+                && inputs.expert_residency != inkling2::ExpertResidencyPolicy::ForceResident,
         ),
     };
-    constraints.apply_local_expert_hotset(&host, dir, profile, cold_dir);
-    let plan = planner::plan_runtime(&host, profile, &constraints);
+    constraints.apply_local_expert_hotset(&host, inputs.dir, inputs.profile, inputs.cold_dir);
+    let plan = planner::plan_runtime(&host, inputs.profile, &constraints);
     (host, plan)
 }
 
 impl registry::ModelLoader for RealModelLoader {
     fn validate(
         &self,
+        served_model_name: &str,
+        arguments: &[String],
+    ) -> Result<registry::ValidatedModelSpec, String> {
+        self.validate_with_evictable_bytes(served_model_name, arguments, 0)
+    }
+
+    fn validate_with_evictable_bytes(
+        &self,
         _served_model_name: &str,
         arguments: &[String],
+        evictable_uma_bytes: u64,
     ) -> Result<registry::ValidatedModelSpec, String> {
         let options = parse_serve_with_env(arguments, isolated_model_env_lookup)?;
         validate_model_serve_options(&options, &env_lookup, true)?;
@@ -7611,29 +7623,34 @@ impl registry::ModelLoader for RealModelLoader {
             )
             .unwrap_or(inkling2::ExpertResidencyPolicy::Auto);
             // Sleeping registration (`genie attach` without `--preload`) does not keep
-            // other evictable models wired alongside it; credit this daemon's current
-            // physical footprint so attach order never shrinks planned `default_context`.
-            let held_bytes = metal::os::process_phys_footprint_bytes().unwrap_or(0);
-            let (_host, plan) = plan_runtime_for_serve_dir(
+            // other evictable models wired alongside it; credit only the bounded
+            // intersection of live process footprint and tracked evictable models so
+            // attach order never shrinks planned `default_context` and persistent daemon
+            // heap is never over-credited.
+            let evictable_bytes = planner::EvictableBytes::bounded(
+                metal::os::process_phys_footprint_bytes().unwrap_or(0),
+                evictable_uma_bytes,
+            );
+            let (_host, plan) = plan_runtime_for_serve_dir(&ServePlanInputs {
                 dir,
-                &profile,
-                options.context,
-                options.kv_format_explicit.then_some(options.kv_format),
-                options
+                profile: &profile,
+                context: options.context,
+                kv_format: options.kv_format_explicit.then_some(options.kv_format),
+                activation_format: options
                     .activation_format_explicit
                     .then_some(options.activation_format),
-                options
+                cached_state_format: options
                     .cached_state_format_explicit
                     .then_some(options.cached_state_format),
-                options.concurrency_explicit.then_some(options.concurrency),
-                !options.prefix_cache.disabled,
-                options.prefix_cache.effective_cold_dir(),
-                options.speculative.disabled,
+                concurrency: options.concurrency_explicit.then_some(options.concurrency),
+                prefix_cache_enabled: !options.prefix_cache.disabled,
+                cold_dir: options.prefix_cache.effective_cold_dir(),
+                speculative_disabled: options.speculative.disabled,
                 external_drafter_bytes,
                 lookup_window_tokens,
                 expert_residency,
-                held_bytes,
-            );
+                evictable_bytes,
+            });
             Some((plan.context, plan.concurrency))
         };
 
@@ -7710,6 +7727,23 @@ impl registry::ModelLoader for RealModelLoader {
         arguments: &[String],
         cancel: &std::sync::atomic::AtomicBool,
         on_progress: Option<server::control::AttachProgressCallback>,
+    ) -> Result<registry::PreparedModel, String> {
+        self.prepare_with_progress_and_evictable_bytes(
+            served_model_name,
+            arguments,
+            cancel,
+            on_progress,
+            0,
+        )
+    }
+
+    fn prepare_with_progress_and_evictable_bytes(
+        &self,
+        served_model_name: &str,
+        arguments: &[String],
+        cancel: &std::sync::atomic::AtomicBool,
+        on_progress: Option<server::control::AttachProgressCallback>,
+        evictable_uma_bytes: u64,
     ) -> Result<registry::PreparedModel, String> {
         let mut options = parse_serve_with_env(arguments, isolated_model_env_lookup)?;
         let Some(model_source) = options.model.clone() else {
@@ -7820,30 +7854,35 @@ impl registry::ModelLoader for RealModelLoader {
             .effective_lookup_window(resolved_drafter.is_some());
         let speculative_disabled = options.speculative.disabled;
         let prefix_cache_enabled = !options.prefix_cache.disabled;
-        // Pre-eviction planning for `ModelManager::reserve_loading_slot`: credit this
-        // daemon's own current footprint so an evictable resident model does not shrink
-        // our estimated target context or UMA requirement before eviction runs.
-        let pre_evict_held_bytes = metal::os::process_phys_footprint_bytes().unwrap_or(0);
-        let (_pre_host, pre_plan) = plan_runtime_for_serve_dir(
-            &model_dir,
-            &profile,
-            options.context,
-            options.kv_format_explicit.then_some(options.kv_format),
-            options
+        // Pre-eviction planning for `ModelManager::reserve_loading_slot`: credit only
+        // the bounded intersection of live process footprint and tracked evictable
+        // models so an evictable resident model does not shrink our estimated target
+        // context or UMA requirement before eviction runs, while persistent daemon heap
+        // is never over-credited.
+        let pre_evict_bytes = planner::EvictableBytes::bounded(
+            metal::os::process_phys_footprint_bytes().unwrap_or(0),
+            evictable_uma_bytes,
+        );
+        let (_pre_host, pre_plan) = plan_runtime_for_serve_dir(&ServePlanInputs {
+            dir: &model_dir,
+            profile: &profile,
+            context: options.context,
+            kv_format: options.kv_format_explicit.then_some(options.kv_format),
+            activation_format: options
                 .activation_format_explicit
                 .then_some(options.activation_format),
-            options
+            cached_state_format: options
                 .cached_state_format_explicit
                 .then_some(options.cached_state_format),
-            options.concurrency_explicit.then_some(options.concurrency),
+            concurrency: options.concurrency_explicit.then_some(options.concurrency),
             prefix_cache_enabled,
-            options.prefix_cache.effective_cold_dir(),
+            cold_dir: options.prefix_cache.effective_cold_dir(),
             speculative_disabled,
             external_drafter_bytes,
             lookup_window_tokens,
             expert_residency,
-            pre_evict_held_bytes,
-        );
+            evictable_bytes: pre_evict_bytes,
+        });
         let pre_context = pre_plan.context;
         let pre_estimated_uma_bytes = pre_plan.estimated_peak_uma_bytes;
         let kind = detect_model_kind(&model_dir)?;
@@ -7905,33 +7944,28 @@ impl registry::ModelLoader for RealModelLoader {
             max_images,
             output_format,
             opener: Box::new(move |open_ctx| {
-                // Re-plan after `ModelManager::reserve_loading_slot` finishes victim eviction:
-                // - When `co_resident_models == 0`, this model is the sole resident model in
-                //   the daemon, so any residual in-process footprint (e.g. daemon heap or
-                //   just-released Metal pages still settling in XNU) is credited back.
-                // - When `co_resident_models > 0`, co-resident models stay wired in memory,
-                //   so pass `0` to keep their real footprint deducted from `live_ceil`.
-                let open_held_bytes = if open_ctx.co_resident_models == 0 {
-                    metal::os::process_phys_footprint_bytes().unwrap_or(0)
-                } else {
-                    0
-                };
-                let (host, plan) = plan_runtime_for_serve_dir(
-                    &model_dir,
-                    &profile,
-                    explicit_context,
-                    explicit_kv_format,
-                    explicit_activation_format,
-                    explicit_cached_state_format,
-                    explicit_concurrency,
+                // Re-plan after `ModelManager::reserve_loading_slot` finishes victim eviction.
+                // Every evicted victim's Metal buffers have already been shut down and unwired,
+                // while any remaining co-resident models (`open_ctx.co_resident_models > 0`)
+                // and persistent daemon heap stay resident, so pass `EvictableBytes::ZERO` to
+                // plan strictly against real post-eviction host headroom.
+                let _ = open_ctx.co_resident_models;
+                let (host, plan) = plan_runtime_for_serve_dir(&ServePlanInputs {
+                    dir: &model_dir,
+                    profile: &profile,
+                    context: explicit_context,
+                    kv_format: explicit_kv_format,
+                    activation_format: explicit_activation_format,
+                    cached_state_format: explicit_cached_state_format,
+                    concurrency: explicit_concurrency,
                     prefix_cache_enabled,
-                    prefix_cache_flags.effective_cold_dir(),
+                    cold_dir: prefix_cache_flags.effective_cold_dir(),
                     speculative_disabled,
                     external_drafter_bytes,
                     lookup_window_tokens,
                     expert_residency,
-                    open_held_bytes,
-                );
+                    evictable_bytes: planner::EvictableBytes::ZERO,
+                });
                 let kv_format = explicit_kv_format.unwrap_or(plan.kv_format);
                 let activation_format =
                     explicit_activation_format.unwrap_or(plan.activation_format);
