@@ -27,8 +27,18 @@ pub const PLE_TENSOR_NAME: &str = "per_layer_token_embd.weight";
 
 const GENERAL_ALIGNMENT_KEY: &str = "general.alignment";
 const GENERAL_ARCHITECTURE_KEY: &str = "general.architecture";
+const GENERAL_ARCHITECTURE_DFLASH: &str = "dflash";
 const GENERAL_TYPE_KEY: &str = "general.type";
 const GENERAL_TYPE_MMPROJ: &str = "mmproj";
+const DFLASH_EMBEDDING_LENGTH_KEY: &str = "dflash.embedding_length";
+const DFLASH_BLOCK_COUNT_KEY: &str = "dflash.block_count";
+const DFLASH_BLOCK_SIZE_KEY: &str = "dflash.block_size";
+const DFLASH_TARGET_LAYERS_KEY: &str = "dflash.target_layers";
+const DFLASH_ATTENTION_COMPRESS_RATIOS_KEY: &str = "dflash.attention.compress_ratios";
+const DFLASH_LEGACY_COMPRESS_RATIOS_KEY: &str = "dflash.compress_ratios";
+const DFLASH_EXPERT_GATING_FUNC_KEY: &str = "dflash.expert_gating_func";
+const DFLASH_HC_SINGLE_PASS_KEY: &str = "dflash.hyper_connection.single_pass";
+const DFLASH_EXPERT_GATING_SQRTSOFTPLUS: u32 = 4;
 const CLIP_PROJECTOR_TYPE_KEY: &str = "clip.projector_type";
 const CLIP_HAS_VISION_ENCODER_KEY: &str = "clip.has_vision_encoder";
 const CLIP_VISION_EMBEDDING_LENGTH_KEY: &str = "clip.vision.embedding_length";
@@ -1356,6 +1366,11 @@ impl GgufFile {
     pub fn is_mmproj(&self) -> bool {
         self.metadata_str(GENERAL_TYPE_KEY) == Some(GENERAL_TYPE_MMPROJ)
     }
+
+    /// Whether this file is a speculative drafter sidecar (`general.architecture = "dflash"`).
+    pub fn is_speculator_draft(&self) -> bool {
+        self.metadata_str(GENERAL_ARCHITECTURE_KEY) == Some(GENERAL_ARCHITECTURE_DFLASH)
+    }
 }
 
 /// Entry in a unified multi-shard tensor table.
@@ -1652,6 +1667,17 @@ pub fn is_mmproj_filename_hint(name: &str) -> bool {
             .any(|tok| tok == "mmproj")
 }
 
+/// Return whether a GGUF filename looks like a DSpark / DFlash speculative drafter
+/// sidecar (matching leading `dspark*` / `dflash*` prefixes or delimiter-bounded tokens).
+pub fn is_dspark_filename_hint(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("dspark")
+        || lower.starts_with("dflash")
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == "dspark" || tok == "dflash")
+}
+
 /// Discover all shards of a GGUF model (backbone split shards plus optional
 /// parent-root PLE-only shard) starting from either a `.gguf` file or a directory.
 pub fn discover_gguf_shards(path: impl AsRef<Path>) -> Result<DiscoveredGgufShards, GgufError> {
@@ -1664,20 +1690,20 @@ pub fn discover_gguf_shards(path: impl AsRef<Path>) -> Result<DiscoveredGgufShar
         for candidate in &gguf_files {
             let parsed = match GgufFile::open(candidate) {
                 Ok(parsed) => parsed,
-                // An unreadable or truncated `mmproj` sidecar must not block
-                // text-only backbone discovery.
+                // An unreadable or truncated `mmproj` or `dspark`/`dflash` sidecar
+                // must not block text-only backbone discovery.
                 Err(err) => {
-                    let is_mmproj_name = candidate
+                    let is_sidecar_name = candidate
                         .file_name()
                         .and_then(|n| n.to_str())
-                        .is_some_and(is_mmproj_filename_hint);
-                    if is_mmproj_name {
+                        .is_some_and(|n| is_mmproj_filename_hint(n) || is_dspark_filename_hint(n));
+                    if is_sidecar_name {
                         continue;
                     }
                     return Err(err);
                 }
             };
-            if parsed.is_ple_only() || parsed.is_mmproj() {
+            if parsed.is_ple_only() || parsed.is_mmproj() || parsed.is_speculator_draft() {
                 continue;
             }
             if parsed.split_no()?.unwrap_or(0) > 0 {
@@ -2401,10 +2427,17 @@ pub fn discover_compatible_mmproj(
         }
     };
     push_dir(base_dir.clone());
-    if let Some(parent) = base_dir.parent() {
-        if !parent.as_os_str().is_empty() {
-            push_dir(parent.to_path_buf());
-        }
+    let parent_dir = base_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            fs::canonicalize(&base_dir)
+                .ok()
+                .and_then(|abs| abs.parent().map(Path::to_path_buf))
+        });
+    if let Some(parent) = parent_dir {
+        push_dir(parent);
     }
 
     let mut seen_candidates = HashSet::new();
@@ -2484,6 +2517,322 @@ pub fn discover_compatible_mmproj(
         precision: meta.precision,
         auto_selected_from,
     })
+}
+
+/// Header-validated metadata for a DSpark (`general.architecture = "dflash"`) GGUF
+/// speculative drafter parsed without loading tensor payload bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DsparkHeaderMetadata {
+    /// `general.architecture` (always `"dflash"`).
+    pub general_architecture: String,
+    /// `dflash.embedding_length` (must match backbone `hidden_size`).
+    pub embedding_length: usize,
+    /// `dflash.block_count` (canonical `3`).
+    pub block_count: usize,
+    /// `dflash.block_size` (canonical `5`).
+    pub block_size: usize,
+    /// `dflash.target_layers` tapped on the backbone (canonical `[37, 38, 39]`).
+    pub target_layers: Vec<usize>,
+    /// `dflash.hyper_connection.single_pass` (always `true` for v1.1).
+    pub single_pass: bool,
+    /// `dflash.expert_gating_func` (always `4` = `SqrtSoftplus` for v1.1).
+    pub expert_gating_func: u32,
+    /// File length in bytes.
+    pub file_size_bytes: u64,
+    /// Total tensor count declared in the GGUF header.
+    pub tensor_count: usize,
+}
+
+/// Result of two-tier header-verified DSpark GGUF discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DsparkDiscovery {
+    /// No compatible DSpark GGUF drafter found.
+    None,
+    /// Unambiguous compatible DSpark GGUF drafter selected after header validation.
+    Selected {
+        path: PathBuf,
+        meta: DsparkHeaderMetadata,
+    },
+    /// Multiple distinct compatible DSpark GGUF candidates found in the selected tier;
+    /// callers fail open and advise passing an explicit `--speculative <path.gguf>`.
+    Ambiguous {
+        dir: PathBuf,
+        candidates: Vec<PathBuf>,
+    },
+}
+
+/// Parse and validate a DSpark (`general.architecture = "dflash"`) GGUF v3 header
+/// and tensor descriptor table without loading tensor payload bytes.
+pub fn inspect_dspark_gguf(path: impl AsRef<Path>) -> Result<DsparkHeaderMetadata, GgufError> {
+    let path = path.as_ref();
+    if !path.is_file() {
+        return Err(GgufError::Io {
+            path: Some(path.to_path_buf()),
+            message: "dspark path does not exist or is not a regular file".to_string(),
+        });
+    }
+
+    let file = GgufFile::open(path)?;
+    let general_architecture = req_mmproj_str(&file, GENERAL_ARCHITECTURE_KEY)?.to_string();
+    if general_architecture != GENERAL_ARCHITECTURE_DFLASH {
+        return Err(GgufError::InvalidMetadataValue {
+            key: GENERAL_ARCHITECTURE_KEY.to_string(),
+            reason: format!(
+                "expected '{GENERAL_ARCHITECTURE_DFLASH}', got '{general_architecture}'"
+            ),
+        });
+    }
+
+    let single_pass = req_mmproj_bool(&file, DFLASH_HC_SINGLE_PASS_KEY)?;
+    if !single_pass {
+        return Err(GgufError::InvalidMetadataValue {
+            key: DFLASH_HC_SINGLE_PASS_KEY.to_string(),
+            reason: "DSpark v1.1 requires dflash.hyper_connection.single_pass == true".to_string(),
+        });
+    }
+
+    let embedding_length = req_mmproj_positive_usize(&file, DFLASH_EMBEDDING_LENGTH_KEY)?;
+    let block_count = req_mmproj_positive_usize(&file, DFLASH_BLOCK_COUNT_KEY)?;
+    let block_size = req_mmproj_positive_usize(&file, DFLASH_BLOCK_SIZE_KEY)?;
+
+    let target_layers = req_non_negative_usize_array(&file, DFLASH_TARGET_LAYERS_KEY)?;
+    if target_layers.is_empty() {
+        return Err(GgufError::InvalidMetadataValue {
+            key: DFLASH_TARGET_LAYERS_KEY.to_string(),
+            reason: "target_layers must not be empty".to_string(),
+        });
+    }
+
+    for key in [
+        DFLASH_ATTENTION_COMPRESS_RATIOS_KEY,
+        DFLASH_LEGACY_COMPRESS_RATIOS_KEY,
+    ] {
+        if let Some(val) = file.metadata(key) {
+            let ratios = parse_non_negative_usize_array(val, key)?;
+            if ratios.iter().any(|&r| r != 0) {
+                return Err(GgufError::InvalidMetadataValue {
+                    key: key.to_string(),
+                    reason: format!(
+                        "DSpark v1.1 requires all compress_ratios == 0, got {ratios:?}"
+                    ),
+                });
+            }
+        }
+    }
+
+    let gating_raw = req_mmproj_positive_usize(&file, DFLASH_EXPERT_GATING_FUNC_KEY)?;
+    let expert_gating_func =
+        u32::try_from(gating_raw).map_err(|_| GgufError::InvalidMetadataValue {
+            key: DFLASH_EXPERT_GATING_FUNC_KEY.to_string(),
+            reason: format!("expert_gating_func {gating_raw} exceeds u32"),
+        })?;
+    if expert_gating_func != DFLASH_EXPERT_GATING_SQRTSOFTPLUS {
+        return Err(GgufError::InvalidMetadataValue {
+            key: DFLASH_EXPERT_GATING_FUNC_KEY.to_string(),
+            reason: format!(
+                "DSpark v1.1 requires expert_gating_func == {DFLASH_EXPERT_GATING_SQRTSOFTPLUS} (SqrtSoftplus), got {expert_gating_func}"
+            ),
+        });
+    }
+
+    for tensor in &file.tensors {
+        match tensor.ggml_type {
+            GgmlType::Mxfp4 | GgmlType::Bf16 | GgmlType::F32 => {}
+            other => {
+                return Err(GgufError::UnsupportedKernelType {
+                    tensor: tensor.name.clone(),
+                    ggml_type: other,
+                });
+            }
+        }
+    }
+
+    Ok(DsparkHeaderMetadata {
+        general_architecture,
+        embedding_length,
+        block_count,
+        block_size,
+        target_layers,
+        single_pass,
+        expert_gating_func,
+        file_size_bytes: file.file_len,
+        tensor_count: file.tensor_count(),
+    })
+}
+
+/// Two-tier header-verified discovery for a compatible DSpark GGUF drafter:
+/// 1. Scan the backbone directory first.
+/// 2. Scan the immediate parent directory **only** if the backbone directory
+///    contains zero compatible candidates.
+///
+/// Within the chosen tier, if multiple distinct compatible candidates exist
+/// (after symlink canonicalization), return [`DsparkDiscovery::Ambiguous`]
+/// rather than guessing.
+pub fn discover_compatible_dspark(
+    backbone_path: impl AsRef<Path>,
+    expected_hidden_size: usize,
+    backbone_num_layers: usize,
+) -> Result<DsparkDiscovery, GgufError> {
+    let backbone_path = backbone_path.as_ref();
+    let base_dir = if backbone_path.is_dir() {
+        backbone_path.to_path_buf()
+    } else {
+        match backbone_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        }
+    };
+
+    let mut tiers = Vec::with_capacity(2);
+    let mut seen_dirs = HashSet::with_capacity(2);
+    let mut push_dir = |dir: PathBuf| {
+        let key = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if seen_dirs.insert(key) {
+            tiers.push(dir);
+        }
+    };
+    push_dir(base_dir.clone());
+    let parent_dir = base_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            fs::canonicalize(&base_dir)
+                .ok()
+                .and_then(|abs| abs.parent().map(Path::to_path_buf))
+        });
+    if let Some(parent) = parent_dir {
+        push_dir(parent);
+    }
+
+    for (tier_idx, dir) in tiers.into_iter().enumerate() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if tier_idx == 0 => {
+                return Err(GgufError::Io {
+                    path: Some(dir),
+                    message: err.to_string(),
+                });
+            }
+            Err(_) => continue,
+        };
+
+        let mut gguf_paths = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let entry_path = entry.path();
+            let Some(file_name) = entry_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = file_name.to_ascii_lowercase();
+            if !lower.ends_with(".gguf") || is_mmproj_filename_hint(&lower) {
+                continue;
+            }
+            if !entry_path.is_file() {
+                continue;
+            }
+            gguf_paths.push(entry_path);
+        }
+        gguf_paths.sort();
+
+        let mut seen_blobs = HashSet::new();
+        let mut compatible: Vec<(PathBuf, DsparkHeaderMetadata)> = Vec::new();
+        for candidate in gguf_paths {
+            let dedup_key = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+            if !seen_blobs.insert(dedup_key) {
+                continue;
+            }
+            let Ok(meta) = inspect_dspark_gguf(&candidate) else {
+                continue;
+            };
+            if meta.embedding_length != expected_hidden_size {
+                continue;
+            }
+            if meta.target_layers.iter().any(|&l| l >= backbone_num_layers) {
+                continue;
+            }
+            compatible.push((candidate, meta));
+        }
+
+        match compatible.len() {
+            0 => continue,
+            1 => {
+                let (path, meta) = compatible.into_iter().next().expect("checked len == 1");
+                return Ok(DsparkDiscovery::Selected { path, meta });
+            }
+            _ => {
+                let candidates = compatible.into_iter().map(|(p, _)| p).collect();
+                return Ok(DsparkDiscovery::Ambiguous { dir, candidates });
+            }
+        }
+    }
+
+    Ok(DsparkDiscovery::None)
+}
+
+fn req_non_negative_usize_array(file: &GgufFile, key: &str) -> Result<Vec<usize>, GgufError> {
+    let val = file
+        .metadata(key)
+        .ok_or_else(|| GgufError::MissingMetadataKey(key.to_string()))?;
+    parse_non_negative_usize_array(val, key)
+}
+
+fn parse_non_negative_usize_array(
+    val: &GgufMetadataValue,
+    key: &str,
+) -> Result<Vec<usize>, GgufError> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| GgufError::InvalidMetadataType {
+            key: key.to_string(),
+            expected: GgufValueType::Array,
+            actual: val.value_type(),
+        })?;
+    let mut out = Vec::with_capacity(arr.len());
+    match arr {
+        GgufMetadataArray::U32(vs) => {
+            for &v in vs {
+                out.push(v as usize);
+            }
+        }
+        GgufMetadataArray::I32(vs) => {
+            for &v in vs {
+                let u = usize::try_from(v).map_err(|_| GgufError::InvalidMetadataValue {
+                    key: key.to_string(),
+                    reason: format!("contains negative element {v}"),
+                })?;
+                out.push(u);
+            }
+        }
+        GgufMetadataArray::U64(vs) => {
+            for &v in vs {
+                let u = usize::try_from(v).map_err(|_| GgufError::InvalidMetadataValue {
+                    key: key.to_string(),
+                    reason: format!("element {v} exceeds usize"),
+                })?;
+                out.push(u);
+            }
+        }
+        GgufMetadataArray::I64(vs) => {
+            for &v in vs {
+                let u = usize::try_from(v).map_err(|_| GgufError::InvalidMetadataValue {
+                    key: key.to_string(),
+                    reason: format!("contains negative or oversized element {v}"),
+                })?;
+                out.push(u);
+            }
+        }
+        other => {
+            return Err(GgufError::InvalidMetadataType {
+                key: key.to_string(),
+                expected: GgufValueType::U32,
+                actual: other.element_type(),
+            });
+        }
+    }
+    Ok(out)
 }
 
 fn req_mmproj_str<'a>(file: &'a GgufFile, key: &str) -> Result<&'a str, GgufError> {
@@ -3469,5 +3818,247 @@ mod tests {
             "DeepSeek-V4.1-IQ1_M-00001-of-00005.gguf"
         ));
         assert!(!is_mmproj_filename_hint("model-xymmprojz.gguf"));
+    }
+
+    fn base_dspark_builder(
+        embedding_length: u32,
+        target_layers: Vec<i32>,
+        single_pass: bool,
+        gating_func: u32,
+        moe_type: GgmlType,
+    ) -> SynthGgufBuilder {
+        SynthGgufBuilder::new()
+            .kv(
+                GENERAL_ARCHITECTURE_KEY,
+                GgufMetadataValue::String("dflash".to_string()),
+            )
+            .kv(
+                DFLASH_EMBEDDING_LENGTH_KEY,
+                GgufMetadataValue::U32(embedding_length),
+            )
+            .kv(DFLASH_BLOCK_COUNT_KEY, GgufMetadataValue::U32(3))
+            .kv(DFLASH_BLOCK_SIZE_KEY, GgufMetadataValue::U32(5))
+            .kv(
+                DFLASH_TARGET_LAYERS_KEY,
+                GgufMetadataValue::Array(GgufMetadataArray::I32(target_layers)),
+            )
+            .kv(
+                DFLASH_ATTENTION_COMPRESS_RATIOS_KEY,
+                GgufMetadataValue::Array(GgufMetadataArray::U32(vec![0, 0, 0])),
+            )
+            .kv(
+                DFLASH_EXPERT_GATING_FUNC_KEY,
+                GgufMetadataValue::U32(gating_func),
+            )
+            .kv(
+                DFLASH_HC_SINGLE_PASS_KEY,
+                GgufMetadataValue::Bool(single_pass),
+            )
+            .tensor("dflash.fc.weight", vec![64, 32], GgmlType::Bf16)
+            .tensor("blk.0.ffn_gate_exps.weight", vec![32, 32, 2], moe_type)
+            .tensor("output_norm.weight", vec![32], GgmlType::F32)
+    }
+
+    #[test]
+    fn is_dspark_filename_hint_matches_prefix_and_infix_tokens() {
+        assert!(is_dspark_filename_hint(
+            "dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf"
+        ));
+        assert!(is_dspark_filename_hint("DSPARK_MXFP4.gguf"));
+        assert!(is_dspark_filename_hint("DeepSeek-dspark-v1.gguf"));
+        assert!(is_dspark_filename_hint("dflash-draft.gguf"));
+        assert!(!is_dspark_filename_hint(
+            "DeepSeek-V4.1-IQ1_M-00001-of-00005.gguf"
+        ));
+        assert!(!is_dspark_filename_hint("model-xdsparky.gguf"));
+    }
+
+    #[test]
+    fn discover_gguf_shards_skips_dspark_draft_and_corrupt_sidecars() {
+        let dir = TestTempDir::new("discover-shards-dspark");
+        let backbone_path = dir.path().join("model.gguf");
+        let backbone_bytes = SynthGgufBuilder::new()
+            .kv(
+                GENERAL_ARCHITECTURE_KEY,
+                GgufMetadataValue::String("deepseek41".to_string()),
+            )
+            .kv(
+                GENERAL_TYPE_KEY,
+                GgufMetadataValue::String("model".to_string()),
+            )
+            .tensor("token_embd.weight", vec![32, 32], GgmlType::Bf16)
+            .build();
+        write_bytes(&backbone_path, &backbone_bytes);
+
+        let dspark_path = dir
+            .path()
+            .join("dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf");
+        write_bytes(
+            &dspark_path,
+            &base_dspark_builder(5120, vec![37, 38, 39], true, 4, GgmlType::Mxfp4).build(),
+        );
+        let corrupt_dspark = dir.path().join("dspark-partial.gguf");
+        write_bytes(&corrupt_dspark, b"TRUNCATED");
+        let corrupt_dflash = dir.path().join("model-dflash-bad.gguf");
+        write_bytes(&corrupt_dflash, b"BAD");
+
+        let discovered =
+            discover_gguf_shards(dir.path()).expect("discover backbone alongside dspark");
+        assert_eq!(discovered.backbone_shards, vec![backbone_path]);
+        assert_eq!(discovered.ple_shard, None);
+    }
+
+    #[test]
+    fn inspect_dspark_gguf_validates_headers_and_rejects_incompatibilities() {
+        let dir = TestTempDir::new("inspect-dspark");
+        let good = dir.path().join("dspark-good.gguf");
+        write_bytes(
+            &good,
+            &base_dspark_builder(5120, vec![37, 38, 39], true, 4, GgmlType::Mxfp4).build(),
+        );
+        let meta = inspect_dspark_gguf(&good).expect("valid dspark header");
+        assert_eq!(meta.general_architecture, "dflash");
+        assert_eq!(meta.embedding_length, 5120);
+        assert_eq!(meta.block_count, 3);
+        assert_eq!(meta.block_size, 5);
+        assert_eq!(meta.target_layers, vec![37, 38, 39]);
+        assert!(meta.single_pass);
+        assert_eq!(meta.expert_gating_func, 4);
+
+        // single_pass == false rejected
+        let bad_sp = dir.path().join("dspark-bad-sp.gguf");
+        write_bytes(
+            &bad_sp,
+            &base_dspark_builder(5120, vec![37, 38, 39], false, 4, GgmlType::Mxfp4).build(),
+        );
+        assert!(inspect_dspark_gguf(&bad_sp).is_err());
+
+        // gating != 4 rejected
+        let bad_gate = dir.path().join("dspark-bad-gate.gguf");
+        write_bytes(
+            &bad_gate,
+            &base_dspark_builder(5120, vec![37, 38, 39], true, 2, GgmlType::Mxfp4).build(),
+        );
+        assert!(inspect_dspark_gguf(&bad_gate).is_err());
+
+        // unsupported dtype Q4_0 rejected
+        let bad_dtype = dir.path().join("dspark-bad-dtype.gguf");
+        write_bytes(
+            &bad_dtype,
+            &base_dspark_builder(5120, vec![37, 38, 39], true, 4, GgmlType::Q4_0).build(),
+        );
+        assert!(matches!(
+            inspect_dspark_gguf(&bad_dtype),
+            Err(GgufError::UnsupportedKernelType { .. })
+        ));
+    }
+
+    #[test]
+    fn discover_compatible_dspark_tier_precedence_parent_fallback_and_ambiguity() {
+        let root = TestTempDir::new("discover-dspark-tiers");
+        let sub = root.path().join("IQ1_M");
+        fs::create_dir_all(&sub).expect("create subdir");
+        let backbone = sub.join("DeepSeek-V4.1-IQ1_M.gguf");
+        write_bytes(&backbone, b"placeholder");
+
+        // Parent has one compatible dspark.
+        let parent_dspark = root.path().join("dspark-parent.gguf");
+        write_bytes(
+            &parent_dspark,
+            &base_dspark_builder(5120, vec![37, 38, 39], true, 4, GgmlType::Mxfp4).build(),
+        );
+        // Subdir has an incompatible dspark (wrong hidden size) and one with out-of-range layer.
+        write_bytes(
+            &sub.join("dspark-wrong-h.gguf"),
+            &base_dspark_builder(4096, vec![37, 38, 39], true, 4, GgmlType::Mxfp4).build(),
+        );
+        write_bytes(
+            &sub.join("dspark-oob-layer.gguf"),
+            &base_dspark_builder(5120, vec![37, 38, 40], true, 4, GgmlType::Mxfp4).build(),
+        );
+
+        // Falls back to parent dir when subdir has zero compatible candidates.
+        let res = discover_compatible_dspark(&backbone, 5120, 40).expect("parent fallback");
+        match res {
+            DsparkDiscovery::Selected { path, .. } => assert_eq!(path, parent_dspark),
+            other => panic!("expected parent Selected, got {other:?}"),
+        }
+
+        // Adding one compatible candidate in subdir overrides parent without ambiguity.
+        let same_dir_a = sub.join("dspark-local-a.gguf");
+        write_bytes(
+            &same_dir_a,
+            &base_dspark_builder(5120, vec![37, 38, 39], true, 4, GgmlType::Mxfp4).build(),
+        );
+        let res = discover_compatible_dspark(&backbone, 5120, 40).expect("same-dir precedence");
+        match res {
+            DsparkDiscovery::Selected { path, .. } => assert_eq!(path, same_dir_a),
+            other => panic!("expected same-dir Selected, got {other:?}"),
+        }
+
+        // Adding a second distinct compatible candidate in subdir refuses auto-selection.
+        let same_dir_b = sub.join("dspark-local-b.gguf");
+        write_bytes(
+            &same_dir_b,
+            &base_dspark_builder(5120, vec![37, 38, 39], true, 4, GgmlType::Mxfp4).build(),
+        );
+        let res = discover_compatible_dspark(&backbone, 5120, 40).expect("ambiguity detection");
+        match res {
+            DsparkDiscovery::Ambiguous { dir, candidates } => {
+                assert_eq!(dir, sub);
+                assert_eq!(candidates, vec![same_dir_a, same_dir_b]);
+            }
+            other => panic!("expected Ambiguous, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_compatible_dspark_deduplicates_hf_snapshot_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = TestTempDir::new("discover-dspark-symlink");
+        let blobs = root.path().join("blobs");
+        let snap = root.path().join("snapshots").join("rev1");
+        fs::create_dir_all(&blobs).unwrap();
+        fs::create_dir_all(&snap).unwrap();
+
+        let blob = blobs.join("sha256-dspark");
+        write_bytes(
+            &blob,
+            &base_dspark_builder(5120, vec![37, 38, 39], true, 4, GgmlType::Mxfp4).build(),
+        );
+        let link_a = snap.join("dspark-a.gguf");
+        let link_b = snap.join("dspark-b.gguf");
+        symlink(&blob, &link_a).unwrap();
+        symlink(&blob, &link_b).unwrap();
+
+        let backbone = snap.join("DeepSeek-V4.1-IQ1_M.gguf");
+        write_bytes(&backbone, b"placeholder");
+
+        // Two symlinks pointing to the identical blob deduplicate to 1 selected candidate.
+        let res = discover_compatible_dspark(&backbone, 5120, 40).expect("symlink dedup");
+        match res {
+            DsparkDiscovery::Selected { path, .. } => assert_eq!(path, link_a),
+            other => panic!("expected Selected after symlink dedup, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn inspect_dspark_gguf_rejects_nonzero_attention_compress_ratios() {
+        let dir = TestTempDir::new("dspark-nonzero-compress");
+        let path = dir.path().join("dspark-bad-compress.gguf");
+        let bytes = base_dspark_builder(5120, vec![37, 38, 39], true, 4, GgmlType::Mxfp4)
+            .kv(
+                DFLASH_ATTENTION_COMPRESS_RATIOS_KEY,
+                GgufMetadataValue::Array(GgufMetadataArray::U32(vec![0, 2, 0])),
+            )
+            .build();
+        write_bytes(&path, &bytes);
+        let err = inspect_dspark_gguf(&path).expect_err("non-zero compress_ratios must fail");
+        assert!(
+            err.to_string().contains("dflash.attention.compress_ratios"),
+            "unexpected error: {err}"
+        );
     }
 }
