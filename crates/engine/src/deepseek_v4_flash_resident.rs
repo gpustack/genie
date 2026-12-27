@@ -3553,6 +3553,14 @@ pub(crate) fn load_deepseek_v4_flash_resident(
             let dspark_bytes = cand.cfg.mapped_file_bytes;
             let force_spec = spec_force_enabled();
             if force_spec || !cand.fail_open {
+                if force_spec {
+                    metal::log_info!(
+                        metal::log::LogDomain::Speculative,
+                        model = ARCHITECTURE,
+                        "DSpark UMA admission gate bypassed via {SPEC_FORCE_ENV}=1 ({} MiB)",
+                        dspark_bytes / (1024 * 1024),
+                    );
+                }
                 Some(cand)
             } else {
                 let non_expert_bytes =
@@ -5123,7 +5131,7 @@ impl DeepSeekV4FlashResident {
         active_lanes: &mut Vec<ActiveLane>,
         intake: &ContinuousIntake<'_>,
     ) {
-        let num_lanes = active_lanes.len().min(GROUP_LIMIT);
+        let mut num_lanes = active_lanes.len().min(GROUP_LIMIT);
         let (max_verify_tokens, min_proposals, conf_threshold) = {
             let dspark = self.dspark.as_ref().expect("dspark checked Some");
             (
@@ -5146,12 +5154,39 @@ impl DeepSeekV4FlashResident {
                 }
             })
             .collect();
-        let verify_draft_lens =
+        let mut verify_draft_lens =
             distribute_dspark_draft_budget(&lane_ready_caps, MAX_DSPARK_VERIFY_BATCH_TOKENS);
 
         let mut verify_seqs: Vec<Vec<u32>> = Vec::with_capacity(num_lanes);
         let mut start_positions: Vec<usize> = Vec::with_capacity(num_lanes);
         let mut tok_offsets: Vec<usize> = Vec::with_capacity(num_lanes);
+        // Pre-arm per-lane verify rollback before consuming any lane's pending
+        // draft or Engram prefetch so an allocation failure on one lane never
+        // drops already-drafted tokens for healthy sibling lanes.
+        let mut armed_draft_lens: Vec<usize> = Vec::with_capacity(num_lanes);
+        let mut idx = 0usize;
+        while idx < num_lanes {
+            let k = verify_draft_lens[idx];
+            if let Err(err) = active_lanes[idx]
+                .state
+                .arm_verify_rollback(self.model.device(), max_verify_tokens.max(1 + k))
+            {
+                let lane = active_lanes.remove(idx);
+                verify_draft_lens.remove(idx);
+                num_lanes -= 1;
+                let events = Arc::clone(&lane.job.events);
+                lane.job.fail(GenerationError::Device(err.to_string()));
+                intake.forget_job(&events);
+                self.recycle(lane.state, lane.sampler, lane.draft_state);
+                continue;
+            }
+            armed_draft_lens.push(k);
+            idx += 1;
+        }
+        if num_lanes == 0 {
+            return;
+        }
+
         let mut total_verify_tokens = 0usize;
         for idx in 0..num_lanes {
             let lane = &mut active_lanes[idx];
@@ -5159,23 +5194,11 @@ impl DeepSeekV4FlashResident {
                 let _ = ticket.wait();
             }
             let anchor = lane.next_token.expect("checked Some above");
-            let k = verify_draft_lens[idx];
+            let k = armed_draft_lens[idx];
             let mut seq = Vec::with_capacity(1 + k);
             seq.push(anchor);
             seq.extend_from_slice(&lane.pending_draft[..k]);
             lane.pending_draft.clear();
-
-            if let Err(err) = lane
-                .state
-                .arm_verify_rollback(self.model.device(), max_verify_tokens.max(seq.len()))
-            {
-                let lane = active_lanes.remove(idx);
-                let events = Arc::clone(&lane.job.events);
-                lane.job.fail(GenerationError::Device(err.to_string()));
-                intake.forget_job(&events);
-                self.recycle(lane.state, lane.sampler, lane.draft_state);
-                return;
-            }
             start_positions.push(lane.state.seq_len());
             tok_offsets.push(total_verify_tokens);
             total_verify_tokens += seq.len();
