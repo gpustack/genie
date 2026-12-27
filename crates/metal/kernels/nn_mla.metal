@@ -2250,7 +2250,7 @@ MLA_INLINE void hybrid_kv_attn_impl(
 
     const int pos_i = ((p.flags & 1u) != 0u) ? positions[t] : int(p.p0 + t);
     const uint pos_q = uint(max(pos_i, 0));
-    const uint raw_end = pos_q + 1u;
+    const uint raw_end = (p.mode == 3u) ? p.p0 : (pos_q + 1u);
     const uint raw_start = (raw_end > p.sliding_window) ? (raw_end - p.sliding_window) : 0u;
     const uint n_raw = raw_end - raw_start;
 
@@ -2449,6 +2449,20 @@ MLA_INLINE void hybrid_kv_attn_impl(
                     }
                     hybrid_kv_attn_vec4_update<KVT, TILE_K>(q_reg, kv_vec, hd, lane, m, l, acc);
                 }
+            } else if (p.mode == 3u) {
+                const uint n_blk = p.comp_capacity;
+                for (uint slot = 0u; slot < n_blk; ++slot) {
+                    device const KVT4* row4 = reinterpret_cast<device const KVT4*>(
+                        comp_kv + ulong(slot) * ulong(p.comp_row_stride)
+                    );
+                    float4 kv_vec[4];
+                    #pragma unroll
+                    for (uint i = 0u; i < 4u; ++i) {
+                        const uint c4 = (i << 5u) + lane;
+                        kv_vec[i] = (c4 < hd4) ? float4(row4[c4]) : float4(0.0f);
+                    }
+                    hybrid_kv_attn_vec4_update<KVT, TILE_K>(q_reg, kv_vec, hd, lane, m, l, acc);
+                }
             }
         } else {
             // 4-simdgroup prefill path sharing KVT s_kv[TILE_K][512] across 4 Q heads.
@@ -2550,6 +2564,37 @@ MLA_INLINE void hybrid_kv_attn_impl(
                             if (s_valid[k] == 0u) {
                                 continue;
                             }
+                            threadgroup const KVT4* src4 = reinterpret_cast<threadgroup const KVT4*>(&s_kv[k][0]);
+                            float4 kv_vec[4];
+                            #pragma unroll
+                            for (uint i = 0u; i < 4u; ++i) {
+                                const uint c4 = (i << 5u) + lane;
+                                kv_vec[i] = (c4 < hd4) ? float4(src4[c4]) : float4(0.0f);
+                            }
+                            hybrid_kv_attn_vec4_update<KVT, TILE_K>(q_reg, kv_vec, hd, lane, m, l, acc);
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            } else if (p.mode == 3u) {
+                // Phase 2C: Non-causal temporary block KV [0, p.comp_capacity) in comp_kv
+                const uint n_blk = p.comp_capacity;
+                for (uint base = 0u; base < n_blk; base += TILE_K) {
+                    const uint tile_len = min(TILE_K, n_blk - base);
+                    for (uint k = 0u; k < tile_len; ++k) {
+                        const uint slot = base + k;
+                        device const KVT4* row4 = reinterpret_cast<device const KVT4*>(
+                            comp_kv + ulong(slot) * ulong(p.comp_row_stride)
+                        );
+                        threadgroup KVT4* dst4 = reinterpret_cast<threadgroup KVT4*>(&s_kv[k][0]);
+                        if (tid < hd4) {
+                            dst4[tid] = row4[tid];
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    if (h_valid) {
+                        for (uint k = 0u; k < tile_len; ++k) {
                             threadgroup const KVT4* src4 = reinterpret_cast<threadgroup const KVT4*>(&s_kv[k][0]);
                             float4 kv_vec[4];
                             #pragma unroll
@@ -2713,6 +2758,46 @@ MLA_INLINE void hybrid_kv_attn_impl(
                     if (s_valid[k] == 0u) {
                         continue;
                     }
+                    float partial = 0.0f;
+                    #pragma unroll
+                    for (uint i = 0u; i < 16u; ++i) {
+                        const uint c = lane + (i << 5u);
+                        if (c < hd) {
+                            partial = fma(q_reg[i], float(s_kv[k][c]), partial);
+                        }
+                    }
+                    const float score = simd_sum(partial);
+                    const float new_m = max(m, score);
+                    const float alpha = (l > 0.0f) ? exp(m - new_m) : 0.0f;
+                    const float prob = exp(score - new_m);
+                    l = l * alpha + prob;
+                    m = new_m;
+                    #pragma unroll
+                    for (uint i = 0u; i < 16u; ++i) {
+                        const uint c = lane + (i << 5u);
+                        if (c < hd) {
+                            acc[i] = fma(prob, float(s_kv[k][c]), acc[i] * alpha);
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else if (p.mode == 3u) {
+        const uint n_blk = p.comp_capacity;
+        for (uint base = 0u; base < n_blk; base += TILE_K) {
+            const uint tile_len = min(TILE_K, n_blk - base);
+            for (uint k = 0u; k < tile_len; ++k) {
+                const uint slot = base + k;
+                device const KVT* row = comp_kv + ulong(slot) * ulong(p.comp_row_stride);
+                for (uint d = tid; d < hd; d += nthr) {
+                    s_kv[k][d] = row[d];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (h_valid) {
+                for (uint k = 0u; k < tile_len; ++k) {
                     float partial = 0.0f;
                     #pragma unroll
                     for (uint i = 0u; i < 16u; ++i) {

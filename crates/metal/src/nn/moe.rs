@@ -13710,8 +13710,9 @@ pub const GGML_MOE_SCAN_M64_KERNEL: &str = "ggml_moe_scan_m64";
 pub const GGML_MOE_SCAN_M64_E512_KERNEL: &str = "ggml_moe_scan_m64_e512";
 
 const GGML_IQ_SUPERBLOCK_ELEMS: usize = 256;
+const GGML_MXFP4_BLOCK_ELEMS: usize = 32;
 
-/// Supported GGML importance-quantized weight formats for sparse MoE experts.
+/// Supported GGML quantized weight formats for sparse MoE experts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GgmlMoeFormat {
     Iq1S,
@@ -13719,10 +13720,21 @@ pub enum GgmlMoeFormat {
     Iq2Xxs,
     Iq2Xs,
     Iq2S,
+    Mxfp4,
 }
 
 impl GgmlMoeFormat {
-    /// Bytes per 256-element GGML super-block.
+    /// Elements per GGML quantization block (`256` for IQ1/IQ2, `32` for `Mxfp4`).
+    pub const fn block_elems(self) -> usize {
+        match self {
+            Self::Iq1S | Self::Iq1M | Self::Iq2Xxs | Self::Iq2Xs | Self::Iq2S => {
+                GGML_IQ_SUPERBLOCK_ELEMS
+            }
+            Self::Mxfp4 => GGML_MXFP4_BLOCK_ELEMS,
+        }
+    }
+
+    /// Bytes per GGML quantization block (`50..=82` for 256-elem IQ1/IQ2, `17` for 32-elem `Mxfp4`).
     pub const fn block_bytes(self) -> usize {
         match self {
             Self::Iq1S => 50,
@@ -13730,17 +13742,27 @@ impl GgmlMoeFormat {
             Self::Iq2Xxs => 66,
             Self::Iq2Xs => 74,
             Self::Iq2S => 82,
+            Self::Mxfp4 => 17,
         }
     }
 
-    /// Dense row stride in bytes for `cols` input features (must be a non-zero multiple of 256).
+    /// Minimum required byte alignment for base offsets, row strides, and expert strides.
+    pub const fn min_alignment(self) -> usize {
+        match self {
+            Self::Iq1S | Self::Iq1M | Self::Iq2Xxs | Self::Iq2Xs | Self::Iq2S => 2,
+            Self::Mxfp4 => 1,
+        }
+    }
+
+    /// Dense row stride in bytes for `cols` input features (must be a non-zero multiple of [`Self::block_elems`]).
     pub fn row_stride_bytes(self, cols: usize) -> Result<usize, GpuError> {
-        if cols == 0 || !cols.is_multiple_of(GGML_IQ_SUPERBLOCK_ELEMS) {
+        let blk_elems = self.block_elems();
+        if cols == 0 || !cols.is_multiple_of(blk_elems) {
             return Err(GpuError::Encode(format!(
-                "GGML IQ1/IQ2 cols ({cols}) must be a non-zero multiple of {GGML_IQ_SUPERBLOCK_ELEMS}"
+                "GGML {self:?} cols ({cols}) must be a non-zero multiple of {blk_elems}"
             )));
         }
-        (cols / GGML_IQ_SUPERBLOCK_ELEMS)
+        (cols / blk_elems)
             .checked_mul(self.block_bytes())
             .ok_or_else(|| GpuError::Encode("GGML row_stride_bytes overflow".into()))
     }
@@ -13753,6 +13775,7 @@ impl GgmlMoeFormat {
             Self::Iq2Xxs => "ggml_moe_gemv_gate_up_iq2xxs_f32_r16",
             Self::Iq2Xs => "ggml_moe_gemv_gate_up_iq2xs_f32_r16",
             Self::Iq2S => "ggml_moe_gemv_gate_up_iq2s_f32_r16",
+            Self::Mxfp4 => "ggml_moe_gemv_gate_up_mxfp4_f32_r16",
         }
     }
 
@@ -13764,6 +13787,7 @@ impl GgmlMoeFormat {
             Self::Iq2Xxs => "ggml_moe_gemv_down_iq2xxs_f32_r16",
             Self::Iq2Xs => "ggml_moe_gemv_down_iq2xs_f32_r16",
             Self::Iq2S => "ggml_moe_gemv_down_iq2s_f32_r16",
+            Self::Mxfp4 => "ggml_moe_gemv_down_mxfp4_f32_r16",
         }
     }
 
@@ -13775,6 +13799,7 @@ impl GgmlMoeFormat {
             Self::Iq2Xxs => "ggml_moe_grouped_gate_up_iq2xxs_f16_bk32_constlut_m64",
             Self::Iq2Xs => "ggml_moe_grouped_gate_up_iq2xs_f16_bk32_constlut_m64",
             Self::Iq2S => "ggml_moe_grouped_gate_up_iq2s_f16_bk32_constlut_m64",
+            Self::Mxfp4 => "ggml_moe_grouped_gate_up_mxfp4_f16_bk32_constlut_m64",
         }
     }
 
@@ -13786,6 +13811,7 @@ impl GgmlMoeFormat {
             Self::Iq2Xxs => "ggml_moe_grouped_down_iq2xxs_f16_bk32_constlut_m64",
             Self::Iq2Xs => "ggml_moe_grouped_down_iq2xs_f16_bk32_constlut_m64",
             Self::Iq2S => "ggml_moe_grouped_down_iq2s_f16_bk32_constlut_m64",
+            Self::Mxfp4 => "ggml_moe_grouped_down_mxfp4_f16_bk32_constlut_m64",
         }
     }
 
@@ -13797,6 +13823,7 @@ impl GgmlMoeFormat {
             Self::Iq2Xxs => "ggml_moe_grouped_gate_up_iq2xxs_f16_tensor_m64",
             Self::Iq2Xs => "ggml_moe_grouped_gate_up_iq2xs_f16_tensor_m64",
             Self::Iq2S => "ggml_moe_grouped_gate_up_iq2s_f16_tensor_m64",
+            Self::Mxfp4 => "ggml_moe_grouped_gate_up_mxfp4_f16_tensor_m64",
         }
     }
 
@@ -13808,6 +13835,7 @@ impl GgmlMoeFormat {
             Self::Iq2Xxs => "ggml_moe_grouped_down_iq2xxs_f16_tensor_m64",
             Self::Iq2Xs => "ggml_moe_grouped_down_iq2xs_f16_tensor_m64",
             Self::Iq2S => "ggml_moe_grouped_down_iq2s_f16_tensor_m64",
+            Self::Mxfp4 => "ggml_moe_grouped_down_mxfp4_f16_tensor_m64",
         }
     }
 }
@@ -13875,12 +13903,16 @@ impl<'a> GgmlMoeWeightSlice<'a> {
         label: &str,
     ) -> Result<(), GpuError> {
         let min_row_stride = self.format.row_stride_bytes(cols)?;
-        if !self.base_byte_offset.is_multiple_of(2)
-            || !self.expert_stride_bytes.is_multiple_of(2)
-            || !self.row_stride_bytes.is_multiple_of(2)
+        let min_align = self.format.min_alignment();
+        let min_align_u64 = min_align as u64;
+        if min_align > 1
+            && (!self.base_byte_offset.is_multiple_of(min_align_u64)
+                || !self.expert_stride_bytes.is_multiple_of(min_align_u64)
+                || !self.row_stride_bytes.is_multiple_of(min_align))
         {
             return Err(GpuError::Encode(format!(
-                "{label}: GGML IQ1/IQ2 offsets and strides must be 2-byte aligned"
+                "{label}: GGML {:?} offsets and strides must be {min_align}-byte aligned",
+                self.format
             )));
         }
         if self.row_stride_bytes < min_row_stride {

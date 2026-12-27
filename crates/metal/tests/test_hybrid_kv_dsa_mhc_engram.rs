@@ -2267,3 +2267,340 @@ fn iq4_nl_24head_unpack_and_direct_engram_gate_match_fp64_with_edge_cases() {
         "dot=-0.0f (+1e-3) must exceed dot=-1e-9 (-1e-3): {val_neg_zero} vs {val_neg_tiny}"
     );
 }
+
+#[test]
+fn hybrid_kv_attn_mode3_block_uniform_swa_and_mode012_golden() {
+    let dev = open_test_device();
+
+    let cpu_block_uniform_swa_f64 = |q: &[f32],
+                                     raw_kv: &[f64],
+                                     block_kv: &[f64],
+                                     sinks: &[f32],
+                                     p0: usize,
+                                     tokens: usize,
+                                     num_heads: usize,
+                                     head_dim: usize,
+                                     sliding_window: usize,
+                                     raw_ring_capacity: usize,
+                                     raw_row_stride: usize,
+                                     block_row_stride: usize,
+                                     scale: f64|
+     -> Vec<f64> {
+        let mut out = vec![0.0f64; tokens * num_heads * head_dim];
+        let raw_start = p0.saturating_sub(sliding_window);
+        let mut kv_rows: Vec<&[f64]> = Vec::new();
+        for pos_k in raw_start..p0 {
+            let slot = pos_k % raw_ring_capacity;
+            kv_rows.push(&raw_kv[slot * raw_row_stride..slot * raw_row_stride + head_dim]);
+        }
+        for b in 0..tokens {
+            kv_rows.push(&block_kv[b * block_row_stride..b * block_row_stride + head_dim]);
+        }
+        for t in 0..tokens {
+            for h in 0..num_heads {
+                let q_row = &q[(t * num_heads + h) * head_dim..(t * num_heads + h + 1) * head_dim];
+                let sink = f64::from(sinks[h]);
+                let mut scores = Vec::with_capacity(kv_rows.len());
+                let mut mx = if sink.is_finite() {
+                    sink
+                } else {
+                    f64::NEG_INFINITY
+                };
+                for row in &kv_rows {
+                    let mut dot = 0.0f64;
+                    for d in 0..head_dim {
+                        dot += f64::from(q_row[d]) * row[d];
+                    }
+                    let sc = dot * scale;
+                    mx = mx.max(sc);
+                    scores.push(sc);
+                }
+                let mut denom = if sink.is_finite() {
+                    (sink - mx).exp()
+                } else {
+                    0.0
+                };
+                let mut probs = Vec::with_capacity(scores.len());
+                for &sc in &scores {
+                    let p = (sc - mx).exp();
+                    denom += p;
+                    probs.push(p);
+                }
+                let out_row =
+                    &mut out[(t * num_heads + h) * head_dim..(t * num_heads + h + 1) * head_dim];
+                if denom > 0.0 {
+                    for (p, row) in probs.iter().zip(kv_rows.iter()) {
+                        let w = *p / denom;
+                        for d in 0..head_dim {
+                            out_row[d] += w * row[d];
+                        }
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    // Cover canonical DSpark shape (`64 heads x 512`, `tokens = 5`), small/batched token counts
+    // (`tokens = 1, 2, 5, 15`), wrap-around (`p0 = 0, 5, 16, 40`), `ring_cap == swa` vs `> swa`,
+    // scalar fallback (`head_dim = 66`), and both F16 & F32 KV dtypes.
+    let cases = [
+        (
+            64usize,
+            512usize,
+            5usize,
+            0usize,
+            16usize,
+            16usize,
+            HybridKvDtype::F16,
+        ),
+        (64, 512, 5, 5, 16, 16, HybridKvDtype::F16),
+        (64, 512, 5, 16, 16, 16, HybridKvDtype::F16),
+        (64, 512, 5, 40, 16, 24, HybridKvDtype::F16),
+        (32, 128, 1, 20, 16, 16, HybridKvDtype::F16),
+        (32, 128, 2, 20, 16, 24, HybridKvDtype::F32),
+        (16, 128, 15, 33, 16, 24, HybridKvDtype::F16),
+        (8, 66, 5, 25, 16, 20, HybridKvDtype::F32), // non-multiple-of-4 scalar fallback
+    ];
+
+    for (ci, &(num_heads, head_dim, tokens, p0, swa, ring_cap, dtype)) in cases.iter().enumerate() {
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let q = prng_f32(tokens * num_heads * head_dim, 0x3000 + ci as u64, 0.8);
+        let raw_f32 = prng_f32(ring_cap * head_dim, 0x4000 + ci as u64, 0.7);
+        let blk_f32 = prng_f32(tokens * head_dim, 0x5000 + ci as u64, 0.7);
+        let sinks = prng_f32(num_heads, 0x6000 + ci as u64, 1.2);
+
+        let (raw_bytes, raw_f64, blk_bytes, blk_f64) = match dtype {
+            HybridKvDtype::F16 => {
+                let r16: Vec<u16> = raw_f32.iter().map(|&v| f32_to_f16_rne(v)).collect();
+                let b16: Vec<u16> = blk_f32.iter().map(|&v| f32_to_f16_rne(v)).collect();
+                let r64: Vec<f64> = r16.iter().map(|&h| f64::from(f16_to_f32(h))).collect();
+                let b64: Vec<f64> = b16.iter().map(|&h| f64::from(f16_to_f32(h))).collect();
+                (u16_bytes(&r16), r64, u16_bytes(&b16), b64)
+            }
+            HybridKvDtype::F32 => {
+                let r64: Vec<f64> = raw_f32.iter().map(|&v| f64::from(v)).collect();
+                let b64: Vec<f64> = blk_f32.iter().map(|&v| f64::from(v)).collect();
+                (f32_bytes(&raw_f32), r64, f32_bytes(&blk_f32), b64)
+            }
+        };
+
+        let q_buf = dev.buffer_from_bytes(&f32_bytes(&q)).unwrap();
+        let raw_buf = dev.buffer_from_bytes(&raw_bytes).unwrap();
+        let blk_buf = dev.buffer_from_bytes(&blk_bytes).unwrap();
+        let sinks_buf = dev.buffer_from_bytes(&f32_bytes(&sinks)).unwrap();
+        let out_buf = dev.buffer(q.len() * 4).unwrap();
+
+        let shape = HybridKvAttnShape::new(
+            tokens, num_heads, head_dim, p0, swa, ring_cap, head_dim, scale,
+        )
+        .unwrap();
+        let enc = dev.encode().unwrap();
+        encode_hybrid_kv_attn(
+            &enc,
+            shape,
+            dtype,
+            HybridKvAttnMode::BlockUniformSwa {
+                block_kv: &blk_buf,
+                block_len: tokens,
+                block_row_stride: head_dim,
+            },
+            &q_buf,
+            &raw_buf,
+            &sinks_buf,
+            None,
+            &out_buf,
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        let got = read_f32_vec(&out_buf, q.len());
+        let want = cpu_block_uniform_swa_f64(
+            &q,
+            &raw_f64,
+            &blk_f64,
+            &sinks,
+            p0,
+            tokens,
+            num_heads,
+            head_dim,
+            swa,
+            ring_cap,
+            head_dim,
+            head_dim,
+            f64::from(scale),
+        );
+        let err = max_abs_diff_f64(&got, &want);
+        assert!(
+            err < 2.5e-5,
+            "mode==3 case {ci} (H={num_heads}, D={head_dim}, T={tokens}, p0={p0}, cap={ring_cap}, {dtype:?}) max_abs={err}"
+        );
+
+        // Main-track SWA ring must be bit-identical (immutable).
+        let raw_after = raw_buf.read_range(0, raw_bytes.len()).unwrap();
+        assert_eq!(raw_after, raw_bytes, "mode==3 mutated main-track raw_kv");
+    }
+
+    // Negative controls for mode == 3 validation.
+    let q_buf = dev.buffer(5 * 16 * 64 * 4).unwrap();
+    let raw_buf = dev.buffer(16 * 64 * 2).unwrap();
+    let blk_buf = dev.buffer(5 * 64 * 2).unwrap();
+    let sinks_buf = dev.buffer(16 * 4).unwrap();
+    let pos_buf = dev.buffer(5 * 4).unwrap();
+    let out_buf = dev.buffer(5 * 16 * 64 * 4).unwrap();
+    let enc = dev.encode().unwrap();
+
+    // 1) Explicit positions must be rejected on mode == 3.
+    let shape_ok = HybridKvAttnShape::new(5, 16, 64, 10, 16, 16, 64, 0.125).unwrap();
+    assert!(encode_hybrid_kv_attn(
+        &enc,
+        shape_ok,
+        HybridKvDtype::F16,
+        HybridKvAttnMode::BlockUniformSwa {
+            block_kv: &blk_buf,
+            block_len: 5,
+            block_row_stride: 64,
+        },
+        &q_buf,
+        &raw_buf,
+        &sinks_buf,
+        Some(&pos_buf),
+        &out_buf,
+    )
+    .is_err());
+
+    // 2) raw_ring_capacity < sliding_window must be rejected on mode == 3.
+    let shape_small_ring = HybridKvAttnShape::new(5, 16, 64, 10, 16, 8, 64, 0.125).unwrap();
+    assert!(encode_hybrid_kv_attn(
+        &enc,
+        shape_small_ring,
+        HybridKvDtype::F16,
+        HybridKvAttnMode::BlockUniformSwa {
+            block_kv: &blk_buf,
+            block_len: 5,
+            block_row_stride: 64,
+        },
+        &q_buf,
+        &raw_buf,
+        &sinks_buf,
+        None,
+        &out_buf,
+    )
+    .is_err());
+
+    // 3) block_len != tokens must be rejected on mode == 3.
+    assert!(encode_hybrid_kv_attn(
+        &enc,
+        shape_ok,
+        HybridKvDtype::F16,
+        HybridKvAttnMode::BlockUniformSwa {
+            block_kv: &blk_buf,
+            block_len: 4,
+            block_row_stride: 64,
+        },
+        &q_buf,
+        &raw_buf,
+        &sinks_buf,
+        None,
+        &out_buf,
+    )
+    .is_err());
+    enc.finish().unwrap();
+
+    // Mode 0/1/2 golden regression check (tokens=1 splitk + tokens=3 4-SG).
+    let num_heads = 16usize;
+    let head_dim = 64usize;
+    let swa = 8usize;
+    let ring_cap = 16usize;
+    let comp_cap = 8usize;
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    let raw_f32 = prng_f32(ring_cap * head_dim, 0x7100, 0.6);
+    let comp_f32 = prng_f32(comp_cap * head_dim, 0x7200, 0.6);
+    let raw16: Vec<u16> = raw_f32.iter().map(|&v| f32_to_f16_rne(v)).collect();
+    let comp16: Vec<u16> = comp_f32.iter().map(|&v| f32_to_f16_rne(v)).collect();
+    let raw64: Vec<f64> = raw16.iter().map(|&h| f64::from(f16_to_f32(h))).collect();
+    let comp64: Vec<f64> = comp16.iter().map(|&h| f64::from(f16_to_f32(h))).collect();
+    let sinks = prng_f32(num_heads, 0x7300, 0.5);
+    let raw_g = dev.buffer_from_bytes(&u16_bytes(&raw16)).unwrap();
+    let comp_g = dev.buffer_from_bytes(&u16_bytes(&comp16)).unwrap();
+    let sinks_g = dev.buffer_from_bytes(&f32_bytes(&sinks)).unwrap();
+
+    for &tokens in &[1usize, 3] {
+        let p0 = 10usize;
+        let pos: Vec<i32> = (0..tokens).map(|t| (p0 + t) as i32).collect();
+        let q = prng_f32(tokens * num_heads * head_dim, 0x7400 + tokens as u64, 0.7);
+        let q_g = dev.buffer_from_bytes(&f32_bytes(&q)).unwrap();
+        let out_g = dev.buffer(q.len() * 4).unwrap();
+        let sel_idx = vec![0i32, 2, 4, 1, 3, 5, 0, 1, 2];
+        let sel_cnt = vec![3i32; tokens];
+        let sel_i_buf = dev.buffer_from_bytes(&i32_bytes(&sel_idx)).unwrap();
+        let sel_c_buf = dev.buffer_from_bytes(&i32_bytes(&sel_cnt)).unwrap();
+        let shape = HybridKvAttnShape::new(
+            tokens, num_heads, head_dim, p0, swa, ring_cap, head_dim, scale,
+        )
+        .unwrap();
+
+        for mode_idx in 0..3 {
+            let mode = match mode_idx {
+                0 => HybridKvAttnMode::SwaOnly,
+                1 => HybridKvAttnMode::SwaPlusDenseComp {
+                    comp_kv: &comp_g,
+                    compress_ratio: 2,
+                    comp_capacity: comp_cap,
+                    comp_row_stride: head_dim,
+                },
+                _ => HybridKvAttnMode::SwaPlusSparseComp {
+                    comp_kv: &comp_g,
+                    compress_ratio: 2,
+                    comp_capacity: comp_cap,
+                    comp_row_stride: head_dim,
+                    sel_indices: &sel_i_buf,
+                    sel_counts: &sel_c_buf,
+                    sel_stride: 3,
+                },
+            };
+            let enc = dev.encode().unwrap();
+            encode_hybrid_kv_attn(
+                &enc,
+                shape,
+                HybridKvDtype::F16,
+                mode,
+                &q_g,
+                &raw_g,
+                &sinks_g,
+                None,
+                &out_g,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+            let got = read_f32_vec(&out_g, q.len());
+            let want = cpu_hybrid_kv_attn_f64(
+                &q,
+                &raw64,
+                ring_cap,
+                head_dim,
+                if mode_idx == 0 {
+                    None
+                } else {
+                    Some((&comp64, 2, head_dim))
+                },
+                if mode_idx == 2 {
+                    Some((&sel_idx, &sel_cnt, 3))
+                } else {
+                    None
+                },
+                &sinks,
+                &pos,
+                num_heads,
+                head_dim,
+                swa,
+                f64::from(scale),
+            );
+            let err = max_abs_diff_f64(&got, &want);
+            assert!(
+                err < 2.0e-5,
+                "mode={mode_idx} T={tokens} golden regression failed: max_abs={err}"
+            );
+        }
+    }
+}

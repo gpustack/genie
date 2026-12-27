@@ -447,12 +447,40 @@ fn decode_iq2_mag(code2: u16) -> f64 {
     (8 + 17 * c + (c >> 1)) as f64
 }
 
+const MXFP4_E2M1_F64: [f64; 16] = [
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+];
+
+fn ggml_e8m0_to_f64(e: u8) -> f64 {
+    if e == 255 {
+        f64::INFINITY
+    } else if e == 0 {
+        2.0f64.powi(-127)
+    } else {
+        2.0f64.powi(i32::from(e) - 127)
+    }
+}
+
 fn dequant_ggml_row_f64(format: GgmlMoeFormat, row_bytes: &[u8], cols: usize) -> Vec<f64> {
-    assert_eq!(cols % 256, 0);
-    let nb = cols / 256;
+    let blk_elems = format.block_elems();
+    assert_eq!(cols % blk_elems, 0);
+    let nb = cols / blk_elems;
     let blk_b = format.block_bytes();
     assert_eq!(row_bytes.len(), nb * blk_b);
     let mut out = vec![0.0f64; cols];
+    if format == GgmlMoeFormat::Mxfp4 {
+        for b in 0..nb {
+            let block = &row_bytes[b * blk_b..(b + 1) * blk_b];
+            let scale = ggml_e8m0_to_f64(block[0]);
+            let base = b * 32;
+            for j in 0..16 {
+                let byte = block[1 + j];
+                out[base + j] = MXFP4_E2M1_F64[usize::from(byte & 0x0F)] * scale;
+                out[base + j + 16] = MXFP4_E2M1_F64[usize::from(byte >> 4)] * scale;
+            }
+        }
+        return out;
+    }
     for sb in 0..nb {
         let block = &row_bytes[sb * blk_b..(sb + 1) * blk_b];
         let base = sb * 256;
@@ -565,6 +593,7 @@ fn dequant_ggml_row_f64(format: GgmlMoeFormat, row_bytes: &[u8], cols: usize) ->
                     }
                 }
             }
+            GgmlMoeFormat::Mxfp4 => unreachable!("handled above"),
         }
     }
     out
@@ -580,7 +609,8 @@ fn fill_random_ggml_weights(
 ) -> Vec<u8> {
     let mut rng = seed ^ 0x9e37_79b9_7f4a_7c15;
     let blk_b = format.block_bytes();
-    let nb = cols / 256;
+    let blk_elems = format.block_elems();
+    let nb = cols / blk_elems;
     let row_b = nb * blk_b;
     let mut buf = vec![0u8; num_experts * rows * row_b];
     for e in 0..num_experts {
@@ -591,6 +621,13 @@ fn fill_random_ggml_weights(
                 for chunk in dst.chunks_mut(8) {
                     let v = next_rng(&mut rng).to_le_bytes();
                     chunk.copy_from_slice(&v[..chunk.len()]);
+                }
+                if format == GgmlMoeFormat::Mxfp4 {
+                    // Choose normal E8M0 exponents centered around `scale_mag`.
+                    let base_e = (scale_mag.max(1e-4).log2().round() as i32 + 127).clamp(116, 134);
+                    let jitter = ((next_rng(&mut rng) >> 40) % 5) as i32 - 2;
+                    dst[0] = (base_e + jitter).clamp(115, 138) as u8;
+                    continue;
                 }
                 let raw = ((next_rng(&mut rng) >> 40) % 200) as f32 - 100.0;
                 let d_bits = f32_to_f16_bits(raw * 0.01 * scale_mag);
@@ -1584,6 +1621,7 @@ fn test_ggml_moe_all_5_formats_indirect_gemv_and_grouped_hmma_fp64_parity() {
         let scale_mag = match fmt {
             GgmlMoeFormat::Iq1S | GgmlMoeFormat::Iq1M => 0.025,
             GgmlMoeFormat::Iq2Xxs | GgmlMoeFormat::Iq2Xs | GgmlMoeFormat::Iq2S => 0.01,
+            GgmlMoeFormat::Mxfp4 => 0.03,
         };
         const ROW_PERIOD: usize = 128;
         let gate_raw = fill_random_ggml_weights_periodic(
@@ -2800,5 +2838,1061 @@ fn bench_ggml_moe_metal4_vs_metal3() {
                 m3_ms / m4_ms
             );
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cpu_ggml_moe_f64(
+    x: &[f32],
+    gate_raw: &[u8],
+    up_raw: &[u8],
+    down_raw: &[u8],
+    gate_fmt: GgmlMoeFormat,
+    down_fmt: GgmlMoeFormat,
+    num_experts: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    topk_ids: &[u32],
+    topk_weights: &[f32],
+    num_tokens: usize,
+    top_k: usize,
+    activation: MoeActivationKind,
+    emulate_f16: bool,
+) -> Vec<f64> {
+    let touched = vec![true; num_experts];
+    let pre = PrecomputedGgmlExperts::new(
+        gate_raw,
+        up_raw,
+        down_raw,
+        gate_fmt,
+        down_fmt,
+        &touched,
+        num_experts,
+        hidden_size,
+        intermediate_size,
+    );
+    let token_indices: Vec<usize> = (0..num_tokens).collect();
+    pre.eval_tokens(
+        x,
+        topk_ids,
+        topk_weights,
+        &token_indices,
+        top_k,
+        activation,
+        emulate_f16,
+    )
+}
+
+#[test]
+fn ggml_moe_mxfp4_parity_odd_strides_extreme_e_nan_tail_and_over_4gib() {
+    let device = Device::open(&required_ggml_moe_kernels())
+        .expect("open Metal device with required_ggml_moe_kernels()");
+    assert!(device.supports_ggml_moe());
+
+    // 1. Per-format contract checks & IQ odd-stride negative controls.
+    assert_eq!(GgmlMoeFormat::Mxfp4.block_elems(), 32);
+    assert_eq!(GgmlMoeFormat::Mxfp4.block_bytes(), 17);
+    assert_eq!(GgmlMoeFormat::Mxfp4.min_alignment(), 1);
+    assert_eq!(GgmlMoeFormat::Mxfp4.row_stride_bytes(96).unwrap(), 51);
+    assert_eq!(GgmlMoeFormat::Mxfp4.row_stride_bytes(2080).unwrap(), 1105);
+    assert_eq!(GgmlMoeFormat::Mxfp4.row_stride_bytes(2304).unwrap(), 1224);
+    assert_eq!(GgmlMoeFormat::Mxfp4.row_stride_bytes(5120).unwrap(), 2720);
+    assert!(GgmlMoeFormat::Mxfp4.row_stride_bytes(48).is_err());
+    for fmt in ALL_FORMATS {
+        assert_eq!(fmt.block_elems(), 256);
+        assert_eq!(fmt.min_alignment(), 2);
+    }
+
+    // 2. Static TG SRAM & PSO occupancy checks.
+    for &k in &[
+        GgmlMoeFormat::Mxfp4.grouped_gate_up_kernel(),
+        GgmlMoeFormat::Mxfp4.grouped_down_kernel(),
+    ] {
+        let sram = device
+            .kernel_static_threadgroup_memory_length(k)
+            .expect("Metal 3.1 MXFP4 grouped HMMA PSO");
+        assert!(
+            sram <= 5_760,
+            "{k} static_threadgroup_memory_length={sram} > 5760"
+        );
+    }
+    if device.supports_ggml_moe_tensor() {
+        for &k in &[
+            GgmlMoeFormat::Mxfp4.grouped_gate_up_tensor_kernel(),
+            GgmlMoeFormat::Mxfp4.grouped_down_tensor_kernel(),
+        ] {
+            let max_tg = device
+                .max_threads_per_threadgroup(k)
+                .expect("Apple10 Metal 4 MXFP4 PSO");
+            assert!(
+                max_tg >= 256,
+                "{k} maxTotalThreadsPerThreadgroup={max_tg} < 256"
+            );
+            let sram = device
+                .kernel_static_threadgroup_memory_length(k)
+                .expect("Apple10 Metal 4 MXFP4 static TG SRAM");
+            assert!(
+                sram <= 4_608,
+                "{k} static_threadgroup_memory_length={sram} > 4608"
+            );
+        }
+    }
+
+    // 3. Odd-stride & non-256-multiple `K` (`hidden = 96 -> 51 B`, `inter = 2080 -> 1105 B`)
+    //    with odd `base_byte_offset = 131` and odd `expert_stride_bytes`, across GEMV (`M = 1, 5, 10, 16`),
+    //    Metal 3.1 grouped HMMA (`M = 20, 64`), and Apple10 Metal 4 `matmul2d` (`M = 20, 64`).
+    let activation = MoeActivationKind::PreClampedSwiGlu { limit: 10.0 };
+    for &(hidden_size, intermediate_size) in &[(96usize, 2080usize), (256usize, 2304usize)] {
+        let num_experts = 4usize;
+        let top_k = 3usize;
+        let max_tokens = 64usize;
+        let gate_row_b = GgmlMoeFormat::Mxfp4.row_stride_bytes(hidden_size).unwrap();
+        let down_row_b = GgmlMoeFormat::Mxfp4
+            .row_stride_bytes(intermediate_size)
+            .unwrap();
+
+        let gate_raw = fill_random_ggml_weights(
+            GgmlMoeFormat::Mxfp4,
+            num_experts,
+            intermediate_size,
+            hidden_size,
+            0xA001 + hidden_size as u64,
+            0.03,
+        );
+        let up_raw = fill_random_ggml_weights(
+            GgmlMoeFormat::Mxfp4,
+            num_experts,
+            intermediate_size,
+            hidden_size,
+            0xA002 + hidden_size as u64,
+            0.03,
+        );
+        let down_raw = fill_random_ggml_weights(
+            GgmlMoeFormat::Mxfp4,
+            num_experts,
+            hidden_size,
+            intermediate_size,
+            0xA003 + hidden_size as u64,
+            0.03,
+        );
+
+        let pack_odd = |raw: &[u8], rows: usize, row_b: usize, base_off: usize, pad_exp: usize| {
+            let exp_stride = rows * row_b + pad_exp;
+            let mut full = vec![0xFFu8; base_off + num_experts * exp_stride + 64];
+            for e in 0..num_experts {
+                for r in 0..rows {
+                    let src = (e * rows + r) * row_b;
+                    let dst = base_off + e * exp_stride + r * row_b;
+                    full[dst..dst + row_b].copy_from_slice(&raw[src..src + row_b]);
+                }
+            }
+            (
+                device.buffer_from_bytes(&full).unwrap(),
+                base_off as u64,
+                exp_stride as u64,
+            )
+        };
+
+        let (gate_buf, g_off, g_exp) = pack_odd(&gate_raw, intermediate_size, gate_row_b, 131, 19);
+        let (up_buf, u_off, u_exp) = pack_odd(&up_raw, intermediate_size, gate_row_b, 259, 19);
+        let (down_buf, d_off, d_exp) = pack_odd(&down_raw, hidden_size, down_row_b, 67, 23);
+
+        let g_slice = GgmlMoeWeightSlice::new(
+            &gate_buf,
+            GgmlMoeFormat::Mxfp4,
+            intermediate_size,
+            hidden_size,
+        )
+        .unwrap()
+        .with_strides(g_off, g_exp, gate_row_b);
+        let u_slice = GgmlMoeWeightSlice::new(
+            &up_buf,
+            GgmlMoeFormat::Mxfp4,
+            intermediate_size,
+            hidden_size,
+        )
+        .unwrap()
+        .with_strides(u_off, u_exp, gate_row_b);
+        let d_slice = GgmlMoeWeightSlice::new(
+            &down_buf,
+            GgmlMoeFormat::Mxfp4,
+            hidden_size,
+            intermediate_size,
+        )
+        .unwrap()
+        .with_strides(d_off, d_exp, down_row_b);
+
+        let x_host: Vec<f32> = (0..max_tokens * hidden_size)
+            .map(|i| (((i * 17 + 5) % 41) as f32 - 20.0) * 0.025)
+            .collect();
+        let x_buf = buf_from_f32(&device, &x_host);
+
+        let mut ids = vec![0u32; max_tokens * top_k];
+        let mut weights = vec![0.0f32; max_tokens * top_k];
+        for t in 0..max_tokens {
+            ids[t * top_k] = (t % num_experts) as u32;
+            ids[t * top_k + 1] = ((t + 1) % num_experts) as u32;
+            ids[t * top_k + 2] = ((t + 3) % num_experts) as u32;
+            weights[t * top_k] = 0.5;
+            weights[t * top_k + 1] = 0.3;
+            weights[t * top_k + 2] = 0.2;
+        }
+
+        let mut ws = MoeGroupedWorkspace::allocate(
+            &device,
+            max_tokens,
+            num_experts,
+            top_k,
+            hidden_size,
+            intermediate_size,
+        )
+        .unwrap();
+
+        let ref_all = cpu_ggml_moe_f64(
+            &x_host,
+            &gate_raw,
+            &up_raw,
+            &down_raw,
+            GgmlMoeFormat::Mxfp4,
+            GgmlMoeFormat::Mxfp4,
+            num_experts,
+            hidden_size,
+            intermediate_size,
+            &ids,
+            &weights,
+            max_tokens,
+            top_k,
+            activation,
+            false,
+        );
+
+        for &m in &[1usize, 5, 10, 16, 20, 64] {
+            ws.topk_ids.write_u32(&ids[..m * top_k]).unwrap();
+            ws.topk_weights.write_f32(&weights[..m * top_k]).unwrap();
+
+            // Poison tail rows of `ws.x_half` and `ws.expert_y` with FP16 NaN `0x7E00`.
+            let nan_x = vec![0x7E00u16; ws.x_half.len() / 2];
+            let nan_x_bytes: Vec<u8> = nan_x.iter().flat_map(|v| v.to_le_bytes()).collect();
+            ws.x_half.write_range(0, &nan_x_bytes).unwrap();
+            let nan_ey = vec![0x7E00u16; ws.expert_y.len() / 2];
+            let nan_ey_bytes: Vec<u8> = nan_ey.iter().flat_map(|v| v.to_le_bytes()).collect();
+            ws.expert_y.write_range(0, &nan_ey_bytes).unwrap();
+
+            let out_buf = device.buffer(m * hidden_size * 4).unwrap();
+            let enc = device.encode().unwrap();
+            encode_ggml_moe(
+                &enc,
+                None,
+                &x_buf,
+                g_slice,
+                u_slice,
+                d_slice,
+                &ws,
+                m,
+                num_experts,
+                top_k,
+                hidden_size,
+                intermediate_size,
+                activation,
+                MoeCombineEpilogue::PlainOut(&out_buf),
+            )
+            .unwrap();
+            enc.finish().unwrap();
+            let got = read_f32_vec(&out_buf, m * hidden_size);
+            let (abs_tol, rel_tol) = if m <= 16 {
+                (1.0e-4, 1.0e-3)
+            } else {
+                (5.0e-3, 1.5e-2)
+            };
+            assert_close(
+                &format!("MXFP4 H={hidden_size} I={intermediate_size} M={m}"),
+                &got,
+                &ref_all[..m * hidden_size],
+                hidden_size,
+                abs_tol,
+                rel_tol,
+            );
+
+            // Also explicitly test Metal 3.1 grouped HMMA on Apple10 when M > 16.
+            if m > 16 && device.supports_ggml_moe_tensor() {
+                let out_m3 = device.buffer(m * hidden_size * 4).unwrap();
+                let enc_m3 = device.encode().unwrap();
+                encode_ggml_moe_grouped_hmma_metal3(
+                    &enc_m3,
+                    None,
+                    &x_buf,
+                    g_slice,
+                    u_slice,
+                    d_slice,
+                    &ws,
+                    m,
+                    num_experts,
+                    top_k,
+                    hidden_size,
+                    intermediate_size,
+                    activation,
+                    MoeCombineEpilogue::PlainOut(&out_m3),
+                )
+                .unwrap();
+                enc_m3.finish().unwrap();
+                let got_m3 = read_f32_vec(&out_m3, m * hidden_size);
+                assert_close(
+                    &format!("MXFP4 M3 H={hidden_size} I={intermediate_size} M={m}"),
+                    &got_m3,
+                    &ref_all[..m * hidden_size],
+                    hidden_size,
+                    5.0e-3,
+                    1.5e-2,
+                );
+            }
+        }
+    }
+
+    // 4. Extreme E8M0 exponents (`e ∈ {0, 114, 115, 138, 139, 254}`) & `e == 255` (+Inf).
+    {
+        let hidden_size = 96usize;
+        let intermediate_size = 96usize;
+        let num_experts = 1usize;
+        let top_k = 1usize;
+        let m_gemv = 2usize;
+        let m_hmma = 20usize;
+        let row_b = GgmlMoeFormat::Mxfp4.row_stride_bytes(hidden_size).unwrap(); // 51 B (3 blocks)
+        let mut gate_raw = vec![0u8; intermediate_size * row_b];
+        let mut up_raw = vec![0u8; intermediate_size * row_b];
+        let mut down_raw = vec![0u8; hidden_size * row_b];
+
+        // Fill blocks cleanly: normal e=127 for most rows, extreme exponents for specific rows.
+        for r in 0..intermediate_size {
+            for b in 0..3 {
+                let off = r * row_b + b * 17;
+                gate_raw[off] = 127;
+                up_raw[off] = 127;
+                down_raw[off] = 127;
+                // nibbles: lo=2 (+1.0), hi=10 (-1.0) => 0xA2
+                for j in 0..16 {
+                    gate_raw[off + 1 + j] = 0x22;
+                    up_raw[off + 1 + j] = 0x22;
+                    down_raw[off + 1 + j] = 0x22;
+                }
+            }
+        }
+        // Test extreme exponents on gate row 0..5 across block 0 (keeping up=1.0, down=1.0).
+        // Row 0: e=0 (2^-127, FTZ-safe!)
+        // Row 1: e=114 (just below 115 -> cold FP32 path)
+        // Row 2: e=115 (fast FP16 lower boundary)
+        // Row 3: e=138 (fast FP16 upper boundary)
+        // Row 4: e=139 (just above 138 -> cold FP32 path)
+        // Row 5: e=254 (2^+127, cold FP32 path; clamped by PreClampedSwiGlu(10.0))
+        let test_exps: [(usize, u8); 6] =
+            [(0, 0), (1, 114), (2, 115), (3, 138), (4, 139), (5, 254)];
+        for &(row, exp_val) in &test_exps {
+            let off = row * row_b;
+            gate_raw[off] = exp_val;
+            // Put non-zero weights only in block 0; zero blocks 1 & 2 on gate so row 0 isn't swamped.
+            for j in 0..16 {
+                gate_raw[off + 1 + j] = 0x66; // +4.0 in both lo & hi
+            }
+            for b in 1..3 {
+                let boff = row * row_b + b * 17;
+                gate_raw[boff] = 127;
+                for j in 0..16 {
+                    gate_raw[boff + 1 + j] = 0x00;
+                }
+            }
+        }
+        // Make down_raw identity-like on rows 0..6 (only col = row active, e=127, weight=1.0).
+        for r in 0..hidden_size {
+            for b in 0..3 {
+                let off = r * row_b + b * 17;
+                down_raw[off] = 127;
+                for j in 0..16 {
+                    down_raw[off + 1 + j] = 0x00;
+                }
+            }
+            if r < 6 {
+                // Element `r` sits in block 0, low nibble `j = r`.
+                down_raw[r * row_b + 1 + r] = 0x02; // +1.0
+            }
+        }
+        // Keep up_raw modest on rows 0..6: block 0 element 0 = +0.5 (e=127).
+        for r in 0..6 {
+            for b in 0..3 {
+                let off = r * row_b + b * 17;
+                up_raw[off] = 127;
+                for j in 0..16 {
+                    up_raw[off + 1 + j] = 0x00;
+                }
+            }
+            up_raw[r * row_b + 1] = 0x01; // +0.5 at elem 0
+        }
+
+        // Small x = 0.01 so e=138/139 stay well below clamp limit 10.0 and verify exact magnitude.
+        let mut x_host = vec![0.0f32; m_hmma * hidden_size];
+        for t in 0..m_hmma {
+            x_host[t * hidden_size] = 0.001 * (t as f32 + 1.0);
+        }
+
+        let gate_buf = device.buffer_from_bytes(&gate_raw).unwrap();
+        let up_buf = device.buffer_from_bytes(&up_raw).unwrap();
+        let down_buf = device.buffer_from_bytes(&down_raw).unwrap();
+        let x_buf = buf_from_f32(&device, &x_host);
+        let g_slice = GgmlMoeWeightSlice::new(
+            &gate_buf,
+            GgmlMoeFormat::Mxfp4,
+            intermediate_size,
+            hidden_size,
+        )
+        .unwrap();
+        let u_slice = GgmlMoeWeightSlice::new(
+            &up_buf,
+            GgmlMoeFormat::Mxfp4,
+            intermediate_size,
+            hidden_size,
+        )
+        .unwrap();
+        let d_slice = GgmlMoeWeightSlice::new(
+            &down_buf,
+            GgmlMoeFormat::Mxfp4,
+            hidden_size,
+            intermediate_size,
+        )
+        .unwrap();
+        let mut ws = MoeGroupedWorkspace::allocate(
+            &device,
+            m_hmma,
+            num_experts,
+            top_k,
+            hidden_size,
+            intermediate_size,
+        )
+        .unwrap();
+        let ids = vec![0u32; m_hmma];
+        let wts = vec![1.0f32; m_hmma];
+        ws.topk_ids.write_u32(&ids).unwrap();
+        ws.topk_weights.write_f32(&wts).unwrap();
+
+        let ref_f64 = cpu_ggml_moe_f64(
+            &x_host,
+            &gate_raw,
+            &up_raw,
+            &down_raw,
+            GgmlMoeFormat::Mxfp4,
+            GgmlMoeFormat::Mxfp4,
+            num_experts,
+            hidden_size,
+            intermediate_size,
+            &ids,
+            &wts,
+            m_hmma,
+            top_k,
+            activation,
+            false,
+        );
+
+        let out_gemv = device.buffer(m_gemv * hidden_size * 4).unwrap();
+        let enc = device.encode().unwrap();
+        encode_ggml_moe_indirect_gemv(
+            &enc,
+            None,
+            &x_buf,
+            g_slice,
+            u_slice,
+            d_slice,
+            &ws,
+            m_gemv,
+            num_experts,
+            top_k,
+            hidden_size,
+            intermediate_size,
+            activation,
+            MoeCombineEpilogue::PlainOut(&out_gemv),
+        )
+        .unwrap();
+        enc.finish().unwrap();
+        let got_gemv = read_f32_vec(&out_gemv, m_gemv * hidden_size);
+        assert_close(
+            "MXFP4 extreme-e GEMV",
+            &got_gemv,
+            &ref_f64[..m_gemv * hidden_size],
+            hidden_size,
+            1.0e-5,
+            1.0e-3,
+        );
+
+        // Verify e == 0 FTZ-safe directly with large `x = 2^120` in `down` (no FP16 input clipping).
+        // `gate` produces `inter = 1.0`, `down` row 0 has `e = 0` (`2^-127`), weight `+6.0`,
+        // scaled by `x` or via direct GEMV `down` on large `inter`: we test GEMV `e == 0` with `x = 2^110`!
+        let mut x_huge = vec![0.0f32; hidden_size];
+        x_huge[0] = 2.0f32.powi(110);
+        let mut up_one = vec![0u8; intermediate_size * row_b];
+        up_one[0] = 127;
+        up_one[1] = 0x02; // +1.0 at elem 0
+        let x_huge_buf = buf_from_f32(&device, &x_huge);
+        let up_one_buf = device.buffer_from_bytes(&up_one).unwrap();
+        let u_one_slice = GgmlMoeWeightSlice::new(
+            &up_one_buf,
+            GgmlMoeFormat::Mxfp4,
+            intermediate_size,
+            hidden_size,
+        )
+        .unwrap();
+        let out_ftz = device.buffer(hidden_size * 4).unwrap();
+        let enc_ftz = device.encode().unwrap();
+        encode_ggml_moe_indirect_gemv(
+            &enc_ftz,
+            None,
+            &x_huge_buf,
+            g_slice,
+            u_one_slice,
+            d_slice,
+            &ws,
+            1,
+            num_experts,
+            top_k,
+            hidden_size,
+            intermediate_size,
+            activation,
+            MoeCombineEpilogue::PlainOut(&out_ftz),
+        )
+        .unwrap();
+        enc_ftz.finish().unwrap();
+        let got_ftz = read_f32_vec(&out_ftz, hidden_size);
+        // gate row 0: e=0 (2^-127) * 4.0 * 2^110 = 2^-15 (non-zero! Would be 0.0 if e=0 flushed to zero!)
+        assert!(
+            got_ftz[0] > 0.0 && got_ftz[0].is_finite(),
+            "MXFP4 e == 0 must not flush to zero: got {}",
+            got_ftz[0]
+        );
+
+        // Metal 3.1 grouped HMMA & Metal 4 TensorOps extreme-e parity.
+        let out_m3 = device.buffer(m_hmma * hidden_size * 4).unwrap();
+        let enc_m3 = device.encode().unwrap();
+        encode_ggml_moe_grouped_hmma_metal3(
+            &enc_m3,
+            None,
+            &x_buf,
+            g_slice,
+            u_slice,
+            d_slice,
+            &ws,
+            m_hmma,
+            num_experts,
+            top_k,
+            hidden_size,
+            intermediate_size,
+            activation,
+            MoeCombineEpilogue::PlainOut(&out_m3),
+        )
+        .unwrap();
+        enc_m3.finish().unwrap();
+        let got_m3 = read_f32_vec(&out_m3, m_hmma * hidden_size);
+        assert_close(
+            "MXFP4 extreme-e M3 HMMA",
+            &got_m3,
+            &ref_f64,
+            hidden_size,
+            1.0e-3,
+            5.0e-3,
+        );
+
+        if device.supports_ggml_moe_tensor() {
+            let out_m4 = device.buffer(m_hmma * hidden_size * 4).unwrap();
+            let enc_m4 = device.encode().unwrap();
+            encode_ggml_moe_grouped_hmma(
+                &enc_m4,
+                None,
+                &x_buf,
+                g_slice,
+                u_slice,
+                d_slice,
+                &ws,
+                m_hmma,
+                num_experts,
+                top_k,
+                hidden_size,
+                intermediate_size,
+                activation,
+                MoeCombineEpilogue::PlainOut(&out_m4),
+            )
+            .unwrap();
+            enc_m4.finish().unwrap();
+            let got_m4 = read_f32_vec(&out_m4, m_hmma * hidden_size);
+            assert_close(
+                "MXFP4 extreme-e M4 TensorOps",
+                &got_m4,
+                &ref_f64,
+                hidden_size,
+                1.0e-3,
+                5.0e-3,
+            );
+        }
+
+        // Verify `e == 255` produces `+Inf` (aligned with `ggml-metal/kernels/common.h:e8m0_to_fp32`)
+        // on `down` row 3 (where `inter[3] ~= 4.1e-3`, strictly positive in both FP32 and FP16)
+        // across GEMV, Metal 3.1 HMMA, and Metal 4 TensorOps!
+        let mut down_inf = down_raw.clone();
+        down_inf[3 * row_b] = 255;
+        let down_inf_buf = device.buffer_from_bytes(&down_inf).unwrap();
+        let d_inf_slice = GgmlMoeWeightSlice::new(
+            &down_inf_buf,
+            GgmlMoeFormat::Mxfp4,
+            hidden_size,
+            intermediate_size,
+        )
+        .unwrap();
+        let out_inf_gemv = device.buffer(hidden_size * 4).unwrap();
+        let enc_ig = device.encode().unwrap();
+        encode_ggml_moe_indirect_gemv(
+            &enc_ig,
+            None,
+            &x_buf,
+            g_slice,
+            u_slice,
+            d_inf_slice,
+            &ws,
+            1,
+            num_experts,
+            top_k,
+            hidden_size,
+            intermediate_size,
+            activation,
+            MoeCombineEpilogue::PlainOut(&out_inf_gemv),
+        )
+        .unwrap();
+        enc_ig.finish().unwrap();
+        let v_gemv = read_f32_vec(&out_inf_gemv, hidden_size)[3];
+        assert!(
+            v_gemv.is_infinite() && v_gemv.is_sign_positive(),
+            "MXFP4 e == 255 GEMV expected +Inf, got {v_gemv}"
+        );
+
+        let out_inf_m3 = device.buffer(m_hmma * hidden_size * 4).unwrap();
+        let enc_im3 = device.encode().unwrap();
+        encode_ggml_moe_grouped_hmma_metal3(
+            &enc_im3,
+            None,
+            &x_buf,
+            g_slice,
+            u_slice,
+            d_inf_slice,
+            &ws,
+            m_hmma,
+            num_experts,
+            top_k,
+            hidden_size,
+            intermediate_size,
+            activation,
+            MoeCombineEpilogue::PlainOut(&out_inf_m3),
+        )
+        .unwrap();
+        enc_im3.finish().unwrap();
+        let v_m3 = read_f32_vec(&out_inf_m3, m_hmma * hidden_size)[3];
+        assert!(
+            v_m3.is_infinite() && v_m3.is_sign_positive(),
+            "MXFP4 e == 255 M3 HMMA expected +Inf, got {v_m3}"
+        );
+
+        if device.supports_ggml_moe_tensor() {
+            let out_inf_m4 = device.buffer(m_hmma * hidden_size * 4).unwrap();
+            let enc_im4 = device.encode().unwrap();
+            encode_ggml_moe_grouped_hmma(
+                &enc_im4,
+                None,
+                &x_buf,
+                g_slice,
+                u_slice,
+                d_inf_slice,
+                &ws,
+                m_hmma,
+                num_experts,
+                top_k,
+                hidden_size,
+                intermediate_size,
+                activation,
+                MoeCombineEpilogue::PlainOut(&out_inf_m4),
+            )
+            .unwrap();
+            enc_im4.finish().unwrap();
+            let v_m4 = read_f32_vec(&out_inf_m4, m_hmma * hidden_size)[3];
+            assert!(
+                v_m4.is_infinite() && v_m4.is_sign_positive(),
+                "MXFP4 e == 255 M4 TensorOps expected +Inf, got {v_m4}"
+            );
+        }
+    }
+
+    // 5. Live > 4 GiB odd u64 byte offset (`(1 << 32) + 1027`) parity for MXFP4.
+    let over_4gib_odd: u64 = (1u64 << 32) + 1027;
+    let m_big = 20usize;
+    let e_big = 2usize;
+    let k_big = 96usize;
+    let i_big = 96usize;
+    let gate_raw =
+        fill_random_ggml_weights(GgmlMoeFormat::Mxfp4, e_big, i_big, k_big, 0xE001, 0.03);
+    let up_raw = fill_random_ggml_weights(GgmlMoeFormat::Mxfp4, e_big, i_big, k_big, 0xE002, 0.03);
+    let down_raw =
+        fill_random_ggml_weights(GgmlMoeFormat::Mxfp4, e_big, k_big, i_big, 0xE003, 0.03);
+    let total_bytes =
+        (over_4gib_odd as usize) + gate_raw.len() + up_raw.len() + down_raw.len() + 64;
+    if device.max_buffer_length() >= total_bytes {
+        let gate_off = over_4gib_odd;
+        let up_off = gate_off + gate_raw.len() as u64;
+        let down_off = up_off + up_raw.len() as u64;
+        let mut big_buf = device.buffer(total_bytes).unwrap();
+        big_buf.write_range(gate_off as usize, &gate_raw).unwrap();
+        big_buf.write_range(up_off as usize, &up_raw).unwrap();
+        big_buf.write_range(down_off as usize, &down_raw).unwrap();
+
+        let x_big: Vec<f32> = (0..m_big * k_big)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.03)
+            .collect();
+        let x_big_buf = buf_from_f32(&device, &x_big);
+        let mut ws_big =
+            MoeGroupedWorkspace::allocate(&device, m_big, e_big, 1, k_big, i_big).unwrap();
+        let ids_big: Vec<u32> = (0..m_big).map(|t| (t % e_big) as u32).collect();
+        let w_big = vec![1.0f32; m_big];
+        ws_big.topk_ids.write_u32(&ids_big).unwrap();
+        ws_big.topk_weights.write_f32(&w_big).unwrap();
+
+        let g_slice = GgmlMoeWeightSlice::new(&big_buf, GgmlMoeFormat::Mxfp4, i_big, k_big)
+            .unwrap()
+            .with_offset(gate_off);
+        let u_slice = GgmlMoeWeightSlice::new(&big_buf, GgmlMoeFormat::Mxfp4, i_big, k_big)
+            .unwrap()
+            .with_offset(up_off);
+        let d_slice = GgmlMoeWeightSlice::new(&big_buf, GgmlMoeFormat::Mxfp4, k_big, i_big)
+            .unwrap()
+            .with_offset(down_off);
+
+        let ref_big = cpu_ggml_moe_f64(
+            &x_big,
+            &gate_raw,
+            &up_raw,
+            &down_raw,
+            GgmlMoeFormat::Mxfp4,
+            GgmlMoeFormat::Mxfp4,
+            e_big,
+            k_big,
+            i_big,
+            &ids_big,
+            &w_big,
+            m_big,
+            1,
+            activation,
+            false,
+        );
+
+        let out_m4 = device.buffer(m_big * k_big * 4).unwrap();
+        let enc = device.encode().unwrap();
+        encode_ggml_moe_grouped_hmma(
+            &enc,
+            None,
+            &x_big_buf,
+            g_slice,
+            u_slice,
+            d_slice,
+            &ws_big,
+            m_big,
+            e_big,
+            1,
+            k_big,
+            i_big,
+            activation,
+            MoeCombineEpilogue::PlainOut(&out_m4),
+        )
+        .unwrap();
+        enc.finish().unwrap();
+        let got_m4 = read_f32_vec(&out_m4, m_big * k_big);
+        assert_close(
+            "MXFP4 >4GiB odd u64 offset",
+            &got_m4,
+            &ref_big,
+            k_big,
+            5.0e-3,
+            1.5e-2,
+        );
+    }
+}
+
+#[test]
+#[ignore = "GPU Roofline microbenchmark; run with cargo test --release -p metal --test test_ggml_moe bench_ggml_moe_mxfp4 -- --ignored --nocapture"]
+fn bench_ggml_moe_mxfp4() {
+    use std::time::Instant;
+
+    let device = Device::open(&required_ggml_moe_kernels())
+        .expect("open Metal device with required_ggml_moe_kernels()");
+    assert!(device.supports_ggml_moe());
+    let has_m4 = device.supports_ggml_moe_tensor();
+
+    const WARMUP: usize = 6;
+    const ITERS: usize = 21;
+    let fmt = GgmlMoeFormat::Mxfp4;
+    let activation = MoeActivationKind::PreClampedSwiGlu { limit: 10.0 };
+    let h = 5120usize;
+    let inter = 2304usize;
+
+    // 1. Single-expert dense tile (`rows ∈ {16, 32, 64}`) at canonical `H=5120, I=2304`.
+    println!("=== Single-expert GGML MXFP4 grouped MoE (H=5120, I=2304, top_k=1) ===");
+    println!(
+        "{:<8} {:>6} | {:>10} {:>10} | {:>8}",
+        "fmt", "rows", "M3_us", "M4_us", "speedup"
+    );
+    let mut ws1 = MoeGroupedWorkspace::allocate(&device, 64, 1, 1, h, inter).unwrap();
+    let x_host: Vec<f32> = (0..64 * h)
+        .map(|i| ((i % 29) as f32 - 14.0) * 0.01)
+        .collect();
+    let x_buf = buf_from_f32(&device, &x_host);
+    let out_buf = device.buffer(64 * h * 4).unwrap();
+
+    let gate_raw = fill_random_ggml_weights(fmt, 1, inter, h, 0x5101, 0.02);
+    let up_raw = fill_random_ggml_weights(fmt, 1, inter, h, 0x5201, 0.02);
+    let down_raw = fill_random_ggml_weights(fmt, 1, h, inter, 0x5301, 0.02);
+    let gate_buf = device.buffer_from_bytes(&gate_raw).unwrap();
+    let up_buf = device.buffer_from_bytes(&up_raw).unwrap();
+    let down_buf = device.buffer_from_bytes(&down_raw).unwrap();
+    let g_slice = GgmlMoeWeightSlice::new(&gate_buf, fmt, inter, h).unwrap();
+    let u_slice = GgmlMoeWeightSlice::new(&up_buf, fmt, inter, h).unwrap();
+    let d_slice = GgmlMoeWeightSlice::new(&down_buf, fmt, h, inter).unwrap();
+
+    for &rows in &[16usize, 32, 64] {
+        ws1.topk_ids.write_u32(&vec![0u32; rows]).unwrap();
+        ws1.topk_weights.write_f32(&vec![1.0f32; rows]).unwrap();
+        let out_slice = out_buf.byte_slice(0, rows * h * 4).unwrap();
+
+        let measure_grouped = |use_m4: bool| -> f64 {
+            let mut samples = Vec::with_capacity(ITERS);
+            for it in 0..(WARMUP + ITERS) {
+                let t0 = Instant::now();
+                let enc = device.encode().unwrap();
+                if use_m4 {
+                    encode_ggml_moe_grouped_hmma(
+                        &enc,
+                        None,
+                        &x_buf,
+                        g_slice,
+                        u_slice,
+                        d_slice,
+                        &ws1,
+                        rows,
+                        1,
+                        1,
+                        h,
+                        inter,
+                        activation,
+                        MoeCombineEpilogue::PlainOut(&out_slice),
+                    )
+                    .unwrap();
+                } else {
+                    encode_ggml_moe_grouped_hmma_metal3(
+                        &enc,
+                        None,
+                        &x_buf,
+                        g_slice,
+                        u_slice,
+                        d_slice,
+                        &ws1,
+                        rows,
+                        1,
+                        1,
+                        h,
+                        inter,
+                        activation,
+                        MoeCombineEpilogue::PlainOut(&out_slice),
+                    )
+                    .unwrap();
+                }
+                enc.finish().unwrap();
+                if it >= WARMUP {
+                    samples.push(t0.elapsed().as_secs_f64() * 1e6);
+                }
+            }
+            samples.sort_by(|a, b| a.total_cmp(b));
+            samples[samples.len() / 2]
+        };
+
+        let m3_us = measure_grouped(false);
+        let m4_us = if has_m4 {
+            measure_grouped(true)
+        } else {
+            f64::NAN
+        };
+        println!(
+            "{:<8} {:>6} | {:>10.1} {:>10.1} | {:>7.2}x",
+            "Mxfp4",
+            rows,
+            m3_us,
+            m4_us,
+            m3_us / m4_us
+        );
+    }
+
+    // 2. Canonical E=128 top-3 MXFP4 sparse-MoE (`H=5120, I=2304`, authentic 128-expert UMA).
+    let num_experts = 128usize;
+    let top_k = 3usize;
+    let max_t = 256usize;
+    let g_row_b = fmt.row_stride_bytes(h).unwrap();
+    let d_row_b = fmt.row_stride_bytes(inter).unwrap();
+    let g_exp_b = inter * g_row_b;
+    let d_exp_b = h * d_row_b;
+    let mut g_buf = device.buffer(num_experts * g_exp_b).unwrap();
+    let mut u_buf = device.buffer(num_experts * g_exp_b).unwrap();
+    let mut d_buf = device.buffer(num_experts * d_exp_b).unwrap();
+    for e in 0..num_experts {
+        g_buf.write_range(e * g_exp_b, &gate_raw).unwrap();
+        u_buf.write_range(e * g_exp_b, &up_raw).unwrap();
+        d_buf.write_range(e * d_exp_b, &down_raw).unwrap();
+    }
+    let g128 = GgmlMoeWeightSlice::new(&g_buf, fmt, inter, h).unwrap();
+    let u128 = GgmlMoeWeightSlice::new(&u_buf, fmt, inter, h).unwrap();
+    let d128 = GgmlMoeWeightSlice::new(&d_buf, fmt, h, inter).unwrap();
+
+    let mut ws128 =
+        MoeGroupedWorkspace::allocate(&device, max_t, num_experts, top_k, h, inter).unwrap();
+    let x_big: Vec<f32> = (0..max_t * h)
+        .map(|i| ((i % 31) as f32 - 15.0) * 0.005)
+        .collect();
+    let x_big_buf = buf_from_f32(&device, &x_big);
+    let out_big_buf = device.buffer(max_t * h * 4).unwrap();
+    let mut rng = 0xd5a4_f1a5_cafe_1234_u64;
+    let mut ids_128 = vec![0u32; max_t * top_k];
+    let mut w_128 = vec![0.0f32; max_t * top_k];
+    for t in 0..max_t {
+        let mut chosen = [u32::MAX; 3];
+        for k_i in 0..top_k {
+            let mut eid = ((next_rng(&mut rng) >> 32) as usize % num_experts) as u32;
+            while chosen[..k_i].contains(&eid) {
+                eid = (eid + 1) % (num_experts as u32);
+            }
+            chosen[k_i] = eid;
+            ids_128[t * top_k + k_i] = eid;
+            w_128[t * top_k + k_i] = 1.0 / (top_k as f32);
+        }
+    }
+
+    println!("\n=== E=128 top-3 MXFP4 indirect GEMV _r16 (H=5120, I=2304) ===");
+    println!(
+        "{:<8} {:>6} | {:>10} | {:>10}",
+        "fmt", "T", "GEMV_us", "BW_GBs"
+    );
+    let exp_bytes_per_active = (2 * g_exp_b + d_exp_b) as f64;
+    for &t in &[1usize, 5, 10, 16] {
+        ws128.topk_ids.write_u32(&ids_128[..t * top_k]).unwrap();
+        ws128.topk_weights.write_f32(&w_128[..t * top_k]).unwrap();
+        let out_slice = out_big_buf.byte_slice(0, t * h * 4).unwrap();
+        let mut uniq = ids_128[..t * top_k].to_vec();
+        uniq.sort_unstable();
+        uniq.dedup();
+        let active_bytes = uniq.len() as f64 * exp_bytes_per_active;
+
+        let mut samples = Vec::with_capacity(ITERS);
+        for it in 0..(WARMUP + ITERS) {
+            let t0 = Instant::now();
+            let enc = device.encode().unwrap();
+            encode_ggml_moe_indirect_gemv(
+                &enc,
+                None,
+                &x_big_buf,
+                g128,
+                u128,
+                d128,
+                &ws128,
+                t,
+                num_experts,
+                top_k,
+                h,
+                inter,
+                activation,
+                MoeCombineEpilogue::PlainOut(&out_slice),
+            )
+            .unwrap();
+            enc.finish().unwrap();
+            if it >= WARMUP {
+                samples.push(t0.elapsed().as_secs_f64() * 1e6);
+            }
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        let us = samples[samples.len() / 2];
+        let bw_gbs = (active_bytes / 1e9) / (us * 1e-6);
+        println!(
+            "{:<8} {:>6} | {:>10.1} | {:>9.1} (uniq_e={})",
+            "Mxfp4",
+            t,
+            us,
+            bw_gbs,
+            uniq.len()
+        );
+    }
+
+    println!("\n=== E=128 top-3 MXFP4 grouped HMMA vs Metal 4 (H=5120, I=2304) ===");
+    println!(
+        "{:<8} {:>6} | {:>10} {:>10} | {:>8}",
+        "fmt", "T", "M3_ms", "M4_ms", "speedup"
+    );
+    for &t in &[20usize, 64, 256] {
+        ws128.topk_ids.write_u32(&ids_128[..t * top_k]).unwrap();
+        ws128.topk_weights.write_f32(&w_128[..t * top_k]).unwrap();
+        let out_slice = out_big_buf.byte_slice(0, t * h * 4).unwrap();
+
+        let measure = |use_m4: bool| -> f64 {
+            let mut samples = Vec::with_capacity(ITERS);
+            for it in 0..(WARMUP + ITERS) {
+                let t0 = Instant::now();
+                let enc = device.encode().unwrap();
+                if use_m4 {
+                    encode_ggml_moe_grouped_hmma(
+                        &enc,
+                        None,
+                        &x_big_buf,
+                        g128,
+                        u128,
+                        d128,
+                        &ws128,
+                        t,
+                        num_experts,
+                        top_k,
+                        h,
+                        inter,
+                        activation,
+                        MoeCombineEpilogue::PlainOut(&out_slice),
+                    )
+                    .unwrap();
+                } else {
+                    encode_ggml_moe_grouped_hmma_metal3(
+                        &enc,
+                        None,
+                        &x_big_buf,
+                        g128,
+                        u128,
+                        d128,
+                        &ws128,
+                        t,
+                        num_experts,
+                        top_k,
+                        h,
+                        inter,
+                        activation,
+                        MoeCombineEpilogue::PlainOut(&out_slice),
+                    )
+                    .unwrap();
+                }
+                enc.finish().unwrap();
+                if it >= WARMUP {
+                    samples.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+            samples.sort_by(|a, b| a.total_cmp(b));
+            samples[samples.len() / 2]
+        };
+
+        let m3_ms = measure(false);
+        let m4_ms = if has_m4 { measure(true) } else { f64::NAN };
+        println!(
+            "{:<8} {:>6} | {:>10.2} {:>10.2} | {:>7.2}x",
+            "Mxfp4",
+            t,
+            m3_ms,
+            m4_ms,
+            m3_ms / m4_ms
+        );
     }
 }

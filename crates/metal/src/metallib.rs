@@ -589,11 +589,13 @@ pub const TENSOR_KERNEL_FUNCTIONS: &[&str] = &[
     "ggml_moe_grouped_gate_up_iq2xxs_f16_tensor_m64",
     "ggml_moe_grouped_gate_up_iq2xs_f16_tensor_m64",
     "ggml_moe_grouped_gate_up_iq2s_f16_tensor_m64",
+    "ggml_moe_grouped_gate_up_mxfp4_f16_tensor_m64",
     "ggml_moe_grouped_down_iq1s_f16_tensor_m64",
     "ggml_moe_grouped_down_iq1m_f16_tensor_m64",
     "ggml_moe_grouped_down_iq2xxs_f16_tensor_m64",
     "ggml_moe_grouped_down_iq2xs_f16_tensor_m64",
     "ggml_moe_grouped_down_iq2s_f16_tensor_m64",
+    "ggml_moe_grouped_down_mxfp4_f16_tensor_m64",
 ];
 
 /// The MSL functions committed unconditionally in `nn_linear.metal`.
@@ -1073,21 +1075,25 @@ pub const GGML_MOE_KERNELS: &[&str] = &[
     "ggml_moe_gemv_gate_up_iq2xxs_f32_r16",
     "ggml_moe_gemv_gate_up_iq2xs_f32_r16",
     "ggml_moe_gemv_gate_up_iq2s_f32_r16",
+    "ggml_moe_gemv_gate_up_mxfp4_f32_r16",
     "ggml_moe_gemv_down_iq1s_f32_r16",
     "ggml_moe_gemv_down_iq1m_f32_r16",
     "ggml_moe_gemv_down_iq2xxs_f32_r16",
     "ggml_moe_gemv_down_iq2xs_f32_r16",
     "ggml_moe_gemv_down_iq2s_f32_r16",
+    "ggml_moe_gemv_down_mxfp4_f32_r16",
     "ggml_moe_grouped_gate_up_iq1s_f16_bk32_constlut_m64",
     "ggml_moe_grouped_gate_up_iq1m_f16_bk32_constlut_m64",
     "ggml_moe_grouped_gate_up_iq2xxs_f16_bk32_constlut_m64",
     "ggml_moe_grouped_gate_up_iq2xs_f16_bk32_constlut_m64",
     "ggml_moe_grouped_gate_up_iq2s_f16_bk32_constlut_m64",
+    "ggml_moe_grouped_gate_up_mxfp4_f16_bk32_constlut_m64",
     "ggml_moe_grouped_down_iq1s_f16_bk32_constlut_m64",
     "ggml_moe_grouped_down_iq1m_f16_bk32_constlut_m64",
     "ggml_moe_grouped_down_iq2xxs_f16_bk32_constlut_m64",
     "ggml_moe_grouped_down_iq2xs_f16_bk32_constlut_m64",
     "ggml_moe_grouped_down_iq2s_f16_bk32_constlut_m64",
+    "ggml_moe_grouped_down_mxfp4_f16_bk32_constlut_m64",
 ];
 
 /// The file stem whose sidecar declares Apple10+ Metal 4 grouped sub-2-bit
@@ -1102,11 +1108,13 @@ pub const GGML_MOE_TENSOR_KERNELS: &[&str] = &[
     "ggml_moe_grouped_gate_up_iq2xxs_f16_tensor_m64",
     "ggml_moe_grouped_gate_up_iq2xs_f16_tensor_m64",
     "ggml_moe_grouped_gate_up_iq2s_f16_tensor_m64",
+    "ggml_moe_grouped_gate_up_mxfp4_f16_tensor_m64",
     "ggml_moe_grouped_down_iq1s_f16_tensor_m64",
     "ggml_moe_grouped_down_iq1m_f16_tensor_m64",
     "ggml_moe_grouped_down_iq2xxs_f16_tensor_m64",
     "ggml_moe_grouped_down_iq2xs_f16_tensor_m64",
     "ggml_moe_grouped_down_iq2s_f16_tensor_m64",
+    "ggml_moe_grouped_down_mxfp4_f16_tensor_m64",
 ];
 
 // ---- END T4 ADDITIVE BLOCK ----

@@ -2551,6 +2551,15 @@ pub enum HybridKvAttnMode<'a> {
         sel_counts: &'a Buffer,
         sel_stride: usize,
     },
+    /// Non-causal block-uniform SWA: every query `t in 0..tokens` attends over
+    /// main-track SWA ring positions `[p0.saturating_sub(sliding_window), p0)` plus
+    /// all `block_len` contiguous temporary block keys `[0..block_len)` in `block_kv`,
+    /// without mutating the main-track SWA ring.
+    BlockUniformSwa {
+        block_kv: &'a Buffer,
+        block_len: usize,
+        block_row_stride: usize,
+    },
 }
 
 /// Shape descriptor for simultaneous SWA + compressed KV single-head (`K == V`) attention.
@@ -2731,6 +2740,7 @@ metal_params! {
 
 metal_params! {
     /// Mirrors `struct HybridKvAttnParams` in `crates/metal/kernels/nn_mla.metal`.
+    /// `flags`: bit 0 = explicit `positions`, bit 1 = in-TG 4-SG `splitk_decode`.
     struct HybridKvAttnParams {
         tokens: u32,
         num_heads: u32,
@@ -3063,12 +3073,50 @@ pub fn encode_hybrid_kv_attn(
                 sel_stride,
             )
         }
+        HybridKvAttnMode::BlockUniformSwa {
+            block_kv,
+            block_len,
+            block_row_stride,
+        } => {
+            if positions.is_some() {
+                return Err(GpuError::Encode(
+                    "hybrid_kv_attn BlockUniformSwa does not support explicit positions".to_owned(),
+                ));
+            }
+            if shape.raw_ring_capacity < shape.sliding_window {
+                return Err(GpuError::Encode(format!(
+                    "hybrid_kv_attn BlockUniformSwa requires raw_ring_capacity ({}) >= sliding_window ({})",
+                    shape.raw_ring_capacity, shape.sliding_window
+                )));
+            }
+            if block_len != shape.tokens || block_row_stride < shape.head_dim {
+                return Err(GpuError::Encode(format!(
+                    "hybrid_kv_attn BlockUniformSwa requires block_len ({block_len}) == tokens ({}) and block_row_stride ({block_row_stride}) >= head_dim ({})",
+                    shape.tokens, shape.head_dim
+                )));
+            }
+            check_min_bytes(
+                block_kv,
+                block_len * block_row_stride * kv_dtype.elem_bytes(),
+                "hybrid_kv_attn block_kv",
+            )?;
+            (
+                3u32,
+                block_kv,
+                0usize,
+                block_len,
+                block_row_stride,
+                attn_sinks_f32,
+                attn_sinks_f32,
+                0usize,
+            )
+        }
     };
 
     let vec4_ok = shape.head_dim.is_multiple_of(4)
         && shape.raw_row_stride.is_multiple_of(4)
         && comp_row_stride.is_multiple_of(4);
-    let splitk_decode = vec4_ok && shape.tokens <= 2 && shape.num_heads >= 16;
+    let splitk_decode = mode_id != 3 && vec4_ok && shape.tokens <= 2 && shape.num_heads >= 16;
 
     let pos_buf = positions.unwrap_or(attn_sinks_f32);
     let params = HybridKvAttnParams {
