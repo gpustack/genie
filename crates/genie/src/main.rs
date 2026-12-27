@@ -7529,11 +7529,66 @@ impl RealModelLoader {
     }
 }
 
+struct ServePlanInputs<'a> {
+    dir: &'a Path,
+    profile: &'a planner::ModelProfile,
+    context: Option<usize>,
+    kv_format: Option<engine::KvFormat>,
+    activation_format: Option<engine::ActivationFormat>,
+    cached_state_format: Option<engine::CachedStateFormat>,
+    concurrency: Option<usize>,
+    prefix_cache_enabled: bool,
+    cold_dir: Option<&'a Path>,
+    speculative_disabled: bool,
+    external_drafter_bytes: u64,
+    lookup_window_tokens: usize,
+    expert_residency: blocks::ExpertResidencyPolicy,
+    evictable_bytes: planner::EvictableBytes,
+}
+
+fn plan_runtime_for_serve_dir(
+    inputs: &ServePlanInputs<'_>,
+) -> (planner::HostProfile, planner::RuntimePlan) {
+    let host = planner::HostProfile::probe_current();
+    let mut constraints = planner::PlannerConstraints {
+        context: inputs.context,
+        kv_format: inputs.kv_format,
+        activation_format: inputs.activation_format,
+        cached_state_format: inputs.cached_state_format,
+        concurrency: inputs.concurrency,
+        prefix_cache_enabled: inputs.prefix_cache_enabled,
+        speculative_disabled: inputs.speculative_disabled,
+        external_drafter_bytes: inputs.external_drafter_bytes,
+        lookup_window_tokens: inputs.lookup_window_tokens,
+        expert_residency: inputs.expert_residency,
+        mode: planner::PlannerMode::Serve,
+        hotset_profile: None,
+        hotset_knee_bandwidths: None,
+        live_genie_ceiling_bytes: host.live_genie_ceiling_bytes_with_held(
+            inputs.evictable_bytes,
+            inputs.profile.architecture.supports_expert_streaming()
+                && inputs.expert_residency != inkling2::ExpertResidencyPolicy::ForceResident,
+        ),
+    };
+    constraints.apply_local_expert_hotset(&host, inputs.dir, inputs.profile, inputs.cold_dir);
+    let plan = planner::plan_runtime(&host, inputs.profile, &constraints);
+    (host, plan)
+}
+
 impl registry::ModelLoader for RealModelLoader {
     fn validate(
         &self,
+        served_model_name: &str,
+        arguments: &[String],
+    ) -> Result<registry::ValidatedModelSpec, String> {
+        self.validate_with_evictable_bytes(served_model_name, arguments, 0)
+    }
+
+    fn validate_with_evictable_bytes(
+        &self,
         _served_model_name: &str,
         arguments: &[String],
+        evictable_uma_bytes: u64,
     ) -> Result<registry::ValidatedModelSpec, String> {
         let options = parse_serve_with_env(arguments, isolated_model_env_lookup)?;
         validate_model_serve_options(&options, &env_lookup, true)?;
@@ -7549,7 +7604,6 @@ impl registry::ModelLoader for RealModelLoader {
                 },
             )
             .ok()?;
-            let host = planner::HostProfile::probe_current();
             let resolved_drafter = options.speculative.resolve_drafter(dir);
             let external_drafter_bytes = match resolved_drafter.as_ref() {
                 Some((path, false)) => planner::estimate_local_drafter_bytes(
@@ -7568,7 +7622,18 @@ impl registry::ModelLoader for RealModelLoader {
                 env_lookup(EXPERT_CACHE_BYTES_ENV).as_deref(),
             )
             .unwrap_or(inkling2::ExpertResidencyPolicy::Auto);
-            let mut constraints = planner::PlannerConstraints {
+            // Sleeping registration (`genie attach` without `--preload`) does not keep
+            // other evictable models wired alongside it; credit only the bounded
+            // intersection of live process footprint and tracked evictable models so
+            // attach order never shrinks planned `default_context` and persistent daemon
+            // heap is never over-credited.
+            let evictable_bytes = planner::EvictableBytes::bounded(
+                metal::os::process_phys_footprint_bytes().unwrap_or(0),
+                evictable_uma_bytes,
+            );
+            let (_host, plan) = plan_runtime_for_serve_dir(&ServePlanInputs {
+                dir,
+                profile: &profile,
                 context: options.context,
                 kv_format: options.kv_format_explicit.then_some(options.kv_format),
                 activation_format: options
@@ -7579,25 +7644,13 @@ impl registry::ModelLoader for RealModelLoader {
                     .then_some(options.cached_state_format),
                 concurrency: options.concurrency_explicit.then_some(options.concurrency),
                 prefix_cache_enabled: !options.prefix_cache.disabled,
+                cold_dir: options.prefix_cache.effective_cold_dir(),
                 speculative_disabled: options.speculative.disabled,
                 external_drafter_bytes,
                 lookup_window_tokens,
                 expert_residency,
-                mode: planner::PlannerMode::Serve,
-                hotset_profile: None,
-                hotset_knee_bandwidths: None,
-                live_genie_ceiling_bytes: host.live_genie_ceiling_bytes_for_streaming(
-                    profile.architecture.supports_expert_streaming()
-                        && expert_residency != inkling2::ExpertResidencyPolicy::ForceResident,
-                ),
-            };
-            constraints.apply_local_expert_hotset(
-                &host,
-                dir,
-                &profile,
-                options.prefix_cache.effective_cold_dir(),
-            );
-            let plan = planner::plan_runtime(&host, &profile, &constraints);
+                evictable_bytes,
+            });
             Some((plan.context, plan.concurrency))
         };
 
@@ -7674,6 +7727,23 @@ impl registry::ModelLoader for RealModelLoader {
         arguments: &[String],
         cancel: &std::sync::atomic::AtomicBool,
         on_progress: Option<server::control::AttachProgressCallback>,
+    ) -> Result<registry::PreparedModel, String> {
+        self.prepare_with_progress_and_evictable_bytes(
+            served_model_name,
+            arguments,
+            cancel,
+            on_progress,
+            0,
+        )
+    }
+
+    fn prepare_with_progress_and_evictable_bytes(
+        &self,
+        served_model_name: &str,
+        arguments: &[String],
+        cancel: &std::sync::atomic::AtomicBool,
+        on_progress: Option<server::control::AttachProgressCallback>,
+        evictable_uma_bytes: u64,
     ) -> Result<registry::PreparedModel, String> {
         let mut options = parse_serve_with_env(arguments, isolated_model_env_lookup)?;
         let Some(model_source) = options.model.clone() else {
@@ -7762,10 +7832,6 @@ impl registry::ModelLoader for RealModelLoader {
         }
 
         let resolved_drafter = options.speculative.resolve_drafter(&model_dir);
-        let lookup_window_tokens = options
-            .speculative
-            .effective_lookup_window(resolved_drafter.is_some());
-        let prefix_cache_enabled = !options.prefix_cache.disabled;
         let profile = planner::ModelProfile::from_local_path_with_gguf_options(
             &model_dir,
             planner::GgufAuxOptions {
@@ -7774,7 +7840,6 @@ impl registry::ModelLoader for RealModelLoader {
                 disable_vision: options.disable_vision,
             },
         )?;
-        let host = planner::HostProfile::probe_current();
         let external_drafter_bytes = match resolved_drafter.as_ref() {
             Some((path, false)) => planner::estimate_local_drafter_bytes(
                 path,
@@ -7784,7 +7849,23 @@ impl registry::ModelLoader for RealModelLoader {
             ),
             _ => 0,
         };
-        let mut constraints = planner::PlannerConstraints {
+        let lookup_window_tokens = options
+            .speculative
+            .effective_lookup_window(resolved_drafter.is_some());
+        let speculative_disabled = options.speculative.disabled;
+        let prefix_cache_enabled = !options.prefix_cache.disabled;
+        // Pre-eviction planning for `ModelManager::reserve_loading_slot`: credit only
+        // the bounded intersection of live process footprint and tracked evictable
+        // models so an evictable resident model does not shrink our estimated target
+        // context or UMA requirement before eviction runs, while persistent daemon heap
+        // is never over-credited.
+        let pre_evict_bytes = planner::EvictableBytes::bounded(
+            metal::os::process_phys_footprint_bytes().unwrap_or(0),
+            evictable_uma_bytes,
+        );
+        let (_pre_host, pre_plan) = plan_runtime_for_serve_dir(&ServePlanInputs {
+            dir: &model_dir,
+            profile: &profile,
             context: options.context,
             kv_format: options.kv_format_explicit.then_some(options.kv_format),
             activation_format: options
@@ -7795,82 +7876,37 @@ impl registry::ModelLoader for RealModelLoader {
                 .then_some(options.cached_state_format),
             concurrency: options.concurrency_explicit.then_some(options.concurrency),
             prefix_cache_enabled,
-            speculative_disabled: options.speculative.disabled,
+            cold_dir: options.prefix_cache.effective_cold_dir(),
+            speculative_disabled,
             external_drafter_bytes,
             lookup_window_tokens,
             expert_residency,
-            mode: planner::PlannerMode::Serve,
-            hotset_profile: None,
-            hotset_knee_bandwidths: None,
-            live_genie_ceiling_bytes: host.live_genie_ceiling_bytes_for_streaming(
-                profile.architecture.supports_expert_streaming()
-                    && expert_residency != inkling2::ExpertResidencyPolicy::ForceResident,
-            ),
-        };
-        constraints.apply_local_expert_hotset(
-            &host,
-            &model_dir,
-            &profile,
-            options.prefix_cache.effective_cold_dir(),
-        );
-        let plan = planner::plan_runtime(&host, &profile, &constraints);
-        if !options.kv_format_explicit {
-            options.kv_format = plan.kv_format;
-        }
-        if !options.activation_format_explicit {
-            options.activation_format = plan.activation_format;
-        }
-        if !options.cached_state_format_explicit {
-            options.cached_state_format = plan.cached_state_format;
-        }
-        if !options.concurrency_explicit {
-            options.concurrency = plan.concurrency;
-        }
-        metal::log_info!(
-            metal::log::LogDomain::Engine,
-            "runtime plan: context={} kv={} act={} state={} concurrency={} peak_uma={:.2}G safe_budget={:.2}G os_headroom={:.2}G",
-            plan.context,
-            plan.kv_format,
-            plan.activation_format,
-            plan.cached_state_format,
-            plan.concurrency,
-            plan.estimated_peak_uma_bytes as f64 / GIB as f64,
-            host.safe_budget_bytes() as f64 / GIB as f64,
-            plan.remaining_system_uma_bytes as f64 / GIB as f64,
-        );
-        if let Some(warning) = &plan.warning {
-            metal::log_warn!(metal::log::LogDomain::Engine, "{warning}");
-        }
-        let context = plan.context;
-        let recommended_prefix_budget = Some(plan.prefix_cache_budget_bytes);
-        let estimated_uma_bytes = plan.estimated_peak_uma_bytes;
-        let auto_expert_pool_cap_bytes = plan.auto_expert_pool_cap_bytes;
+            evictable_bytes: pre_evict_bytes,
+        });
+        let pre_context = pre_plan.context;
+        let pre_estimated_uma_bytes = pre_plan.estimated_peak_uma_bytes;
         let kind = detect_model_kind(&model_dir)?;
         let output_format = detect_model_output_format(&model_dir);
-        let max_concurrency = options.concurrency;
+        let pre_max_concurrency = if options.concurrency_explicit {
+            options.concurrency
+        } else {
+            pre_plan.concurrency
+        };
         let max_images = options.max_images;
 
-        let disable_speculative = options.speculative.disabled
+        let disable_speculative = speculative_disabled
             || matches!(
                 kind,
                 server::engine::ModelKind::Decision | server::engine::ModelKind::Transcription
             );
         let cold_dir_optional = options.prefix_cache.uses_default_cold_dir();
-        let prefix_cache_config = if kind == server::engine::ModelKind::Transcription {
-            None
-        } else {
-            options.prefix_cache.into_config_for_concurrency(
-                context,
-                recommended_prefix_budget,
-                options.concurrency,
-            )?
-        };
         let speculative_max_proposals = options.speculative.max_proposals;
         let speculative_lookup_window = if options.speculative.disable_lookup {
             Some(0)
         } else {
             options.speculative.lookup_window
         };
+        // Validate speculative drafter path before Step 4 evicts any live victim.
         let speculative_config = if matches!(
             kind,
             server::engine::ModelKind::Decision | server::engine::ModelKind::Transcription
@@ -7879,102 +7915,181 @@ impl registry::ModelLoader for RealModelLoader {
         } else {
             options.speculative.into_config_for_model(&model_dir)?
         };
-        let engine_config = engine::EngineConfig {
-            context,
-            queue_capacity: serve_queue_capacity(options.concurrency),
-            max_concurrency: options.concurrency,
-            ignore_model_generation_config: options.ignore_model_generation_config,
-            overrides: options.overrides,
-            prefix_cache: prefix_cache_config,
-            speculative: speculative_config,
-            disable_ane_accelerate: options.disable_ane_accelerate,
-            kv_format: options.kv_format,
-            activation_format: options.activation_format,
-            kv_pool_bytes: options.kv_pool_bytes,
-            gpu_keepalive: options.gpu_keepalive,
-            max_images,
-            extra_gguf_shards: options.extra_gguf_shards.clone(),
-            mmproj_path: options.mmproj_path.clone(),
-            disable_vision: options.disable_vision,
-        };
-        let open_options = engine::EngineOpenOptions::default()
-            .with_cached_state_format(options.cached_state_format)
-            .with_disable_speculative(disable_speculative)
-            .with_expert_residency(expert_residency)
-            .with_auto_expert_pool_cap_bytes(auto_expert_pool_cap_bytes)
-            .with_cold_dir_optional(cold_dir_optional)
-            .with_disable_async_schedule(options.disable_async_schedule)
-            .with_mask_eos_on_ignore_eos(options.mask_eos_on_ignore_eos)
-            .with_speculative_max_proposals(speculative_max_proposals)
-            .with_speculative_lookup_window(speculative_lookup_window);
+        let explicit_context = options.context;
+        let explicit_kv_format = options.kv_format_explicit.then_some(options.kv_format);
+        let explicit_activation_format = options
+            .activation_format_explicit
+            .then_some(options.activation_format);
+        let explicit_cached_state_format = options
+            .cached_state_format_explicit
+            .then_some(options.cached_state_format);
+        let explicit_concurrency = options.concurrency_explicit.then_some(options.concurrency);
+        let prefix_cache_flags = options.prefix_cache;
+        let ignore_model_generation_config = options.ignore_model_generation_config;
+        let overrides = options.overrides;
+        let disable_ane_accelerate = options.disable_ane_accelerate;
+        let kv_pool_bytes = options.kv_pool_bytes;
+        let gpu_keepalive = options.gpu_keepalive;
+        let extra_gguf_shards = options.extra_gguf_shards;
+        let mmproj_path = options.mmproj_path;
+        let disable_vision = options.disable_vision;
+        let disable_async_schedule = options.disable_async_schedule;
+        let mask_eos_on_ignore_eos = options.mask_eos_on_ignore_eos;
 
         Ok(registry::PreparedModel {
             kind,
-            estimated_uma_bytes,
-            context,
-            max_concurrency,
+            estimated_uma_bytes: pre_estimated_uma_bytes,
+            context: pre_context,
+            max_concurrency: pre_max_concurrency,
             max_images,
             output_format,
-            opener: Box::new(move || match kind {
-                server::engine::ModelKind::Decision => {
-                    let resident = adapter::ResidentDecisionEngine::open_with_options(
-                        &model_dir,
-                        engine_config,
-                        open_options,
-                    )?;
-                    let actual_uma_bytes =
-                        resident.planned_uma_bytes().unwrap_or(estimated_uma_bytes);
-                    let resident = Arc::new(resident);
-                    let shutdown_handle = Arc::clone(&resident);
-                    Ok(registry::LoadedModelHandle {
-                        runtime: server::engine::ModelRuntime::Decision(resident),
-                        shutdown: Box::new(move || shutdown_handle.shutdown()),
-                        context,
-                        max_concurrency,
-                        max_images,
-                        output_format,
-                        estimated_uma_bytes: actual_uma_bytes,
-                    })
+            opener: Box::new(move || {
+                // Re-plan after `ModelManager::reserve_loading_slot` finishes victim eviction.
+                // Every evicted victim's Metal buffers have already been shut down and unwired,
+                // while any remaining co-resident models and persistent daemon heap stay resident,
+                // so pass `EvictableBytes::ZERO` to plan strictly against real post-eviction host
+                // headroom.
+                let (host, plan) = plan_runtime_for_serve_dir(&ServePlanInputs {
+                    dir: &model_dir,
+                    profile: &profile,
+                    context: explicit_context,
+                    kv_format: explicit_kv_format,
+                    activation_format: explicit_activation_format,
+                    cached_state_format: explicit_cached_state_format,
+                    concurrency: explicit_concurrency,
+                    prefix_cache_enabled,
+                    cold_dir: prefix_cache_flags.effective_cold_dir(),
+                    speculative_disabled,
+                    external_drafter_bytes,
+                    lookup_window_tokens,
+                    expert_residency,
+                    evictable_bytes: planner::EvictableBytes::ZERO,
+                });
+                let kv_format = explicit_kv_format.unwrap_or(plan.kv_format);
+                let activation_format =
+                    explicit_activation_format.unwrap_or(plan.activation_format);
+                let cached_state_format =
+                    explicit_cached_state_format.unwrap_or(plan.cached_state_format);
+                let max_concurrency = explicit_concurrency.unwrap_or(plan.concurrency);
+                metal::log_info!(
+                    metal::log::LogDomain::Engine,
+                    "runtime plan: context={} kv={} act={} state={} concurrency={} peak_uma={:.2}G safe_budget={:.2}G os_headroom={:.2}G",
+                    plan.context,
+                    plan.kv_format,
+                    plan.activation_format,
+                    plan.cached_state_format,
+                    plan.concurrency,
+                    plan.estimated_peak_uma_bytes as f64 / GIB as f64,
+                    host.safe_budget_bytes() as f64 / GIB as f64,
+                    plan.remaining_system_uma_bytes as f64 / GIB as f64,
+                );
+                if let Some(warning) = &plan.warning {
+                    metal::log_warn!(metal::log::LogDomain::Engine, "{warning}");
                 }
-                server::engine::ModelKind::Transcription => {
-                    let asr_config = engine::AsrEngineConfig {
-                        queue_capacity: serve_queue_capacity(max_concurrency),
-                        max_concurrency,
-                        ..engine::AsrEngineConfig::default()
-                    };
-                    let resident = adapter::ResidentAsrEngine::open(&model_dir, asr_config)?;
-                    let resident = Arc::new(resident);
-                    let shutdown_handle = Arc::clone(&resident);
-                    Ok(registry::LoadedModelHandle {
-                        runtime: server::engine::ModelRuntime::Transcription(resident),
-                        shutdown: Box::new(move || shutdown_handle.shutdown()),
+                let context = plan.context;
+                let recommended_prefix_budget = Some(plan.prefix_cache_budget_bytes);
+                let estimated_uma_bytes = plan.estimated_peak_uma_bytes;
+                let auto_expert_pool_cap_bytes = plan.auto_expert_pool_cap_bytes;
+
+                let prefix_cache_config = if kind == server::engine::ModelKind::Transcription {
+                    None
+                } else {
+                    prefix_cache_flags.into_config_for_concurrency(
                         context,
+                        recommended_prefix_budget,
                         max_concurrency,
-                        max_images,
-                        output_format,
-                        estimated_uma_bytes,
-                    })
-                }
-                server::engine::ModelKind::Generation => {
-                    let resident = adapter::ResidentEngine::open_with_options(
-                        &model_dir,
-                        engine_config,
-                        engine::DecodeMlp::default(),
-                        open_options,
-                    )?;
-                    let actual_uma_bytes =
-                        resident.planned_uma_bytes().unwrap_or(estimated_uma_bytes);
-                    let resident = Arc::new(resident);
-                    let shutdown_handle = Arc::clone(&resident);
-                    Ok(registry::LoadedModelHandle {
-                        runtime: server::engine::ModelRuntime::Generation(resident),
-                        shutdown: Box::new(move || shutdown_handle.shutdown()),
-                        context,
-                        max_concurrency,
-                        max_images,
-                        output_format,
-                        estimated_uma_bytes: actual_uma_bytes,
-                    })
+                    )?
+                };
+                let engine_config = engine::EngineConfig {
+                    context,
+                    queue_capacity: serve_queue_capacity(max_concurrency),
+                    max_concurrency,
+                    ignore_model_generation_config,
+                    overrides,
+                    prefix_cache: prefix_cache_config,
+                    speculative: speculative_config,
+                    disable_ane_accelerate,
+                    kv_format,
+                    activation_format,
+                    kv_pool_bytes,
+                    gpu_keepalive,
+                    max_images,
+                    extra_gguf_shards,
+                    mmproj_path,
+                    disable_vision,
+                };
+                let open_options = engine::EngineOpenOptions::default()
+                    .with_cached_state_format(cached_state_format)
+                    .with_disable_speculative(disable_speculative)
+                    .with_expert_residency(expert_residency)
+                    .with_auto_expert_pool_cap_bytes(auto_expert_pool_cap_bytes)
+                    .with_cold_dir_optional(cold_dir_optional)
+                    .with_disable_async_schedule(disable_async_schedule)
+                    .with_mask_eos_on_ignore_eos(mask_eos_on_ignore_eos)
+                    .with_speculative_max_proposals(speculative_max_proposals)
+                    .with_speculative_lookup_window(speculative_lookup_window);
+
+                match kind {
+                    server::engine::ModelKind::Decision => {
+                        let resident = adapter::ResidentDecisionEngine::open_with_options(
+                            &model_dir,
+                            engine_config,
+                            open_options,
+                        )?;
+                        let actual_uma_bytes =
+                            resident.planned_uma_bytes().unwrap_or(estimated_uma_bytes);
+                        let resident = Arc::new(resident);
+                        let shutdown_handle = Arc::clone(&resident);
+                        Ok(registry::LoadedModelHandle {
+                            runtime: server::engine::ModelRuntime::Decision(resident),
+                            shutdown: Box::new(move || shutdown_handle.shutdown()),
+                            context,
+                            max_concurrency,
+                            max_images,
+                            output_format,
+                            estimated_uma_bytes: actual_uma_bytes,
+                        })
+                    }
+                    server::engine::ModelKind::Transcription => {
+                        let asr_config = engine::AsrEngineConfig {
+                            queue_capacity: serve_queue_capacity(max_concurrency),
+                            max_concurrency,
+                            ..engine::AsrEngineConfig::default()
+                        };
+                        let resident = adapter::ResidentAsrEngine::open(&model_dir, asr_config)?;
+                        let resident = Arc::new(resident);
+                        let shutdown_handle = Arc::clone(&resident);
+                        Ok(registry::LoadedModelHandle {
+                            runtime: server::engine::ModelRuntime::Transcription(resident),
+                            shutdown: Box::new(move || shutdown_handle.shutdown()),
+                            context,
+                            max_concurrency,
+                            max_images,
+                            output_format,
+                            estimated_uma_bytes,
+                        })
+                    }
+                    server::engine::ModelKind::Generation => {
+                        let resident = adapter::ResidentEngine::open_with_options(
+                            &model_dir,
+                            engine_config,
+                            engine::DecodeMlp::default(),
+                            open_options,
+                        )?;
+                        let actual_uma_bytes =
+                            resident.planned_uma_bytes().unwrap_or(estimated_uma_bytes);
+                        let resident = Arc::new(resident);
+                        let shutdown_handle = Arc::clone(&resident);
+                        Ok(registry::LoadedModelHandle {
+                            runtime: server::engine::ModelRuntime::Generation(resident),
+                            shutdown: Box::new(move || shutdown_handle.shutdown()),
+                            context,
+                            max_concurrency,
+                            max_images,
+                            output_format,
+                            estimated_uma_bytes: actual_uma_bytes,
+                        })
+                    }
                 }
             }),
         })

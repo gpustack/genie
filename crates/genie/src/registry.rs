@@ -270,6 +270,18 @@ pub trait ModelLoader: Send + Sync {
         arguments: &[String],
     ) -> Result<ValidatedModelSpec, String>;
 
+    /// Like [`ModelLoader::validate`], additionally supplying the scheduler's
+    /// tracked UMA footprint of currently loaded evictable models so sleeping
+    /// registration can credit only genuinely reclaimable Genie bytes.
+    fn validate_with_evictable_bytes(
+        &self,
+        served_model_name: &str,
+        arguments: &[String],
+        _evictable_uma_bytes: u64,
+    ) -> Result<ValidatedModelSpec, String> {
+        self.validate(served_model_name, arguments)
+    }
+
     /// Ensure model weights are locally available (downloading HF repos if needed)
     /// and compute its physical UMA residency estimate prior to opening Metal.
     ///
@@ -292,6 +304,20 @@ pub trait ModelLoader: Send + Sync {
         _on_progress: Option<AttachProgressCallback>,
     ) -> Result<PreparedModel, String> {
         self.prepare(served_model_name, arguments, cancel)
+    }
+
+    /// Like [`ModelLoader::prepare_with_progress`], additionally supplying the
+    /// tracked UMA footprint of other evictable resident models in this daemon
+    /// for pre-eviction planning.
+    fn prepare_with_progress_and_evictable_bytes(
+        &self,
+        served_model_name: &str,
+        arguments: &[String],
+        cancel: &AtomicBool,
+        on_progress: Option<AttachProgressCallback>,
+        _evictable_uma_bytes: u64,
+    ) -> Result<PreparedModel, String> {
+        self.prepare_with_progress(served_model_name, arguments, cancel, on_progress)
     }
 }
 
@@ -1154,7 +1180,7 @@ impl ModelManager {
         }
 
         // Fast conflict check before validation/draining; drop the lock before I/O.
-        {
+        let evictable_uma_bytes = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.shutting_down {
                 return Err(ControlError::overloaded("server is shutting down"));
@@ -1164,11 +1190,12 @@ impl ModelManager {
                     "model '{name}' is already attached (pass --replace to overwrite)"
                 )));
             }
-        }
+            Self::occupied_residency_locked(&guard, None).1
+        };
 
         let valid = self
             .loader
-            .validate(&name, &request.arguments)
+            .validate_with_evictable_bytes(&name, &request.arguments, evictable_uma_bytes)
             .map_err(ControlError::bad_request)?;
         let idle_timeout = valid
             .idle_timeout_override
@@ -1762,8 +1789,8 @@ impl ModelManager {
     /// any new `open()` begins), and reserve `waking_model` in `Loading` inside
     /// one mutex critical section.
     ///
-    /// Returns `(TransitionGuard, unload_elapsed_ms)` so the caller can feed the
-    /// complete `unload_ms + load_ms` measurement into `ewma_switch_ms`.
+    /// Returns `(TransitionGuard, unload_elapsed_ms)` so the caller can feed
+    /// the complete `unload_ms + load_ms` measurement into `ewma_switch_ms`.
     fn reserve_loading_slot(
         self: &Arc<Self>,
         waking_model: &str,
@@ -2072,7 +2099,7 @@ impl ModelManager {
         // Step 2: Wait in our model's queue until either cohort-admitted or elected as
         // the wake leader for this sleeping model.
         loop {
-            let (wake_job, prepare_cancel) = {
+            let (wake_job, prepare_cancel, evictable_uma_bytes) = {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.shutting_down {
                     return Err(ResolveModelError::ShuttingDown);
@@ -2154,6 +2181,8 @@ impl ModelManager {
                     && is_front
                     && guard.scheduled_wake.as_deref() == Some(model_id)
                 {
+                    let (_, evictable_uma_bytes) =
+                        Self::occupied_residency_locked(&guard, Some(model_id));
                     let slot = guard
                         .slots
                         .get_mut(model_id)
@@ -2165,7 +2194,7 @@ impl ModelManager {
                     let prepare_cancel = Arc::clone(&slot.prepare_cancel);
                     guard.recompute_cold_waiting();
                     self.cv.notify_all();
-                    (args, prepare_cancel)
+                    (args, prepare_cancel, evictable_uma_bytes)
                 } else {
                     let (_guard, _) = self
                         .cv
@@ -2188,11 +2217,12 @@ impl ModelManager {
             );
 
             // Step 3: Prepare / download weights and estimate physical UMA footprint.
-            let prepared = match self.loader.prepare_with_progress(
+            let prepared = match self.loader.prepare_with_progress_and_evictable_bytes(
                 model_id,
                 &wake_job,
                 &prepare_cancel,
                 on_progress.cloned(),
+                evictable_uma_bytes,
             ) {
                 Ok(p) => p,
                 Err(err) => {
@@ -4751,6 +4781,203 @@ mod tests {
             "loading model 'qwen4' into Metal memory..."
         );
         assert!(!updates[2].in_place);
+
+        mgr.shutdown_all();
+        let _ = fs::remove_file(&reg_path);
+    }
+
+    #[test]
+    fn evictable_bytes_forwarded_and_opener_runs_after_victim_eviction() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        struct RecordingLoader {
+            seen_open_shutdowns: Arc<Mutex<Vec<(String, usize)>>>,
+            seen_validate_evictable: Arc<Mutex<Vec<(String, u64)>>>,
+            seen_prepare_evictable: Arc<Mutex<Vec<(String, u64)>>>,
+            shutdowns: Arc<AtomicUsize>,
+        }
+
+        impl ModelLoader for RecordingLoader {
+            fn validate(
+                &self,
+                served_model_name: &str,
+                _arguments: &[String],
+            ) -> Result<ValidatedModelSpec, String> {
+                Ok(ValidatedModelSpec {
+                    source_label: format!("mock://{served_model_name}"),
+                    kind: Some(ModelKind::Generation),
+                    default_context: Some(262_144),
+                    max_concurrency: 2,
+                    max_images: 1,
+                    output_format: OutputFormat::Qwen4,
+                    idle_timeout_override: None,
+                })
+            }
+
+            fn validate_with_evictable_bytes(
+                &self,
+                served_model_name: &str,
+                arguments: &[String],
+                evictable_uma_bytes: u64,
+            ) -> Result<ValidatedModelSpec, String> {
+                self.seen_validate_evictable
+                    .lock()
+                    .unwrap()
+                    .push((served_model_name.to_string(), evictable_uma_bytes));
+                self.validate(served_model_name, arguments)
+            }
+
+            fn prepare(
+                &self,
+                served_model_name: &str,
+                _arguments: &[String],
+                _cancel: &AtomicBool,
+            ) -> Result<PreparedModel, String> {
+                let uma_bytes = match served_model_name {
+                    "small" => 2 * GIB,
+                    _ => 30 * GIB,
+                };
+                let name = served_model_name.to_string();
+                let seen_open_shutdowns = Arc::clone(&self.seen_open_shutdowns);
+                let shutdowns = Arc::clone(&self.shutdowns);
+                Ok(PreparedModel {
+                    kind: ModelKind::Generation,
+                    estimated_uma_bytes: uma_bytes,
+                    context: 262_144,
+                    max_concurrency: 2,
+                    max_images: 1,
+                    output_format: OutputFormat::Qwen4,
+                    opener: Box::new(move || {
+                        let observed_shutdowns = shutdowns.load(Ordering::SeqCst);
+                        seen_open_shutdowns
+                            .lock()
+                            .unwrap()
+                            .push((name, observed_shutdowns));
+                        Ok(LoadedModelHandle {
+                            runtime: ModelRuntime::Generation(Arc::new(DummyEngine)),
+                            shutdown: Box::new(move || {
+                                shutdowns.fetch_add(1, Ordering::SeqCst);
+                            }),
+                            context: 262_144,
+                            max_concurrency: 2,
+                            max_images: 1,
+                            output_format: OutputFormat::Qwen4,
+                            estimated_uma_bytes: uma_bytes,
+                        })
+                    }),
+                })
+            }
+
+            fn prepare_with_progress_and_evictable_bytes(
+                &self,
+                served_model_name: &str,
+                arguments: &[String],
+                cancel: &AtomicBool,
+                on_progress: Option<AttachProgressCallback>,
+                evictable_uma_bytes: u64,
+            ) -> Result<PreparedModel, String> {
+                self.seen_prepare_evictable
+                    .lock()
+                    .unwrap()
+                    .push((served_model_name.to_string(), evictable_uma_bytes));
+                self.prepare_with_progress(served_model_name, arguments, cancel, on_progress)
+            }
+        }
+
+        let seen_open_shutdowns = Arc::new(Mutex::new(Vec::new()));
+        let seen_validate_evictable = Arc::new(Mutex::new(Vec::new()));
+        let seen_prepare_evictable = Arc::new(Mutex::new(Vec::new()));
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+        let loader = Arc::new(RecordingLoader {
+            seen_open_shutdowns: Arc::clone(&seen_open_shutdowns),
+            seen_validate_evictable: Arc::clone(&seen_validate_evictable),
+            seen_prepare_evictable: Arc::clone(&seen_prepare_evictable),
+            shutdowns: Arc::clone(&shutdowns),
+        });
+        let reg_path = temp_registry_path("evictable-bytes-opener-order");
+        let mgr = ModelManager::new(
+            loader as Arc<dyn ModelLoader>,
+            ModelManagerConfig {
+                endpoint: "http://127.0.0.1:8000".to_string(),
+                registry_path: Some(reg_path.clone()),
+                default_idle_timeout: None,
+                max_loaded_models: MaxLoadedModels::Auto,
+                uma_total_bytes: Some(64 * GIB),
+                uma_budget_bytes: Some(40 * GIB),
+                idle_switch_grace: Duration::from_secs(0),
+                max_epoch_duration: DEFAULT_MAX_EPOCH_WINDOW,
+            },
+        )
+        .unwrap();
+
+        // 1. Load large model `cyber` (30 GiB) first -> zero prior evictions or resident models.
+        let r1 = mgr
+            .attach_model(AttachRequest {
+                served_model_name: "cyber".to_string(),
+                arguments: vec!["--model".to_string(), "/tmp/cyber".to_string()],
+                preload: true,
+                replace: false,
+            })
+            .expect("preload cyber");
+        assert_eq!(r1.model.context, Some(262_144));
+
+        // 2. Wake large model `qwen4` (30 GiB): exceeds 40 GiB budget alongside `cyber`, so
+        // `cyber` must be shut down before `qwen4`'s opener runs.
+        let r2 = mgr
+            .attach_model(AttachRequest {
+                served_model_name: "qwen4".to_string(),
+                arguments: vec!["--model".to_string(), "/tmp/qwen4".to_string()],
+                preload: true,
+                replace: false,
+            })
+            .expect("preload qwen4");
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 1, "cyber must be evicted");
+        assert_eq!(r2.model.context, Some(262_144));
+
+        // 3. Load small model `small` (2 GiB): fits alongside `qwen4` (30 + 2 <= 40 GiB),
+        // so `qwen4` stays co-resident and no additional shutdown occurs.
+        let r3 = mgr
+            .attach_model(AttachRequest {
+                served_model_name: "small".to_string(),
+                arguments: vec!["--model".to_string(), "/tmp/small".to_string()],
+                preload: true,
+                replace: false,
+            })
+            .expect("preload small");
+        assert_eq!(
+            shutdowns.load(Ordering::SeqCst),
+            1,
+            "qwen4 must stay co-resident with small"
+        );
+        assert_eq!(r3.model.context, Some(262_144));
+
+        // Opener runs strictly after victim shutdown completes on eviction and without
+        // evicting co-resident models when both fit inside the UMA budget.
+        assert_eq!(
+            *seen_open_shutdowns.lock().unwrap(),
+            vec![
+                ("cyber".to_string(), 0),
+                ("qwen4".to_string(), 1),
+                ("small".to_string(), 1),
+            ]
+        );
+
+        assert_eq!(
+            *seen_validate_evictable.lock().unwrap(),
+            vec![
+                ("cyber".to_string(), 0),
+                ("qwen4".to_string(), 30 * GIB),
+                ("small".to_string(), 30 * GIB),
+            ]
+        );
+        assert_eq!(
+            *seen_prepare_evictable.lock().unwrap(),
+            vec![
+                ("cyber".to_string(), 0),
+                ("qwen4".to_string(), 30 * GIB),
+                ("small".to_string(), 30 * GIB),
+            ]
+        );
 
         mgr.shutdown_all();
         let _ = fs::remove_file(&reg_path);
