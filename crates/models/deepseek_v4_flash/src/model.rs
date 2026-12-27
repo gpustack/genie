@@ -55,9 +55,11 @@ use metal::nn::moe::{
     required_ggml_moe_kernels, GgmlMoeRouterLaunch, GgmlMoeWeightSlice, MoeCombineEpilogue,
 };
 use metal::nn::moe_pool::{MoeLayerSlotPool, MoeSlotPool, MoeSlotWriteTarget, MoeStreamWorkspace};
+use metal::nn::response_verify::required_response_verify_kernels;
 use metal::nn::{
     encode_embed_gather_bf16, encode_rmsnorm, Buffer, Device, Encoder, GpuError,
-    EMBED_GATHER_BF16_KERNEL, F16_MATMUL_MMA_TILED_KERNEL, MMA_F32_TO_F16_KERNEL, RMSNORM_KERNEL,
+    EMBED_GATHER_BF16_KERNEL, EMBED_GATHER_F32_KERNEL, F16_MATMUL_MMA_TILED_KERNEL,
+    MMA_F32_TO_F16_KERNEL, RMSNORM_KERNEL,
 };
 
 use crate::cache::{
@@ -464,6 +466,7 @@ pub fn required_deepseek_v4_flash_kernels() -> Vec<&'static str> {
     push(MMA_F32_TO_F16_KERNEL);
     push(F16_MATMUL_MMA_TILED_KERNEL);
     push(EMBED_GATHER_BF16_KERNEL);
+    push(EMBED_GATHER_F32_KERNEL);
     push("moe_f32_to_f16_sat");
 
     for &k in GGML_DEQUANT_KERNELS {
@@ -488,6 +491,9 @@ pub fn required_deepseek_v4_flash_kernels() -> Vec<&'static str> {
         push(k);
     }
     for k in required_ihc_engram_kernels() {
+        push(k);
+    }
+    for k in required_response_verify_kernels() {
         push(k);
     }
     out
@@ -573,6 +579,7 @@ struct ForwardScratch {
     final_normed: Buffer,
     logits: Buffer,
     tap_buffers: BTreeMap<usize, Buffer>,
+    last_tap_total_tokens: usize,
 }
 
 impl ForwardScratch {
@@ -739,6 +746,7 @@ impl ForwardScratch {
             final_normed: device.buffer(t * h * size_of::<f32>())?,
             logits: device.buffer(t * config.vocab_size * size_of::<f32>())?,
             tap_buffers,
+            last_tap_total_tokens: 0,
         })
     }
 
@@ -1304,6 +1312,141 @@ impl DeepSeekV4FlashModel {
         Ok(())
     }
 
+    /// Borrow the GPU hidden-state tap buffers populated by the most recent
+    /// `forward_*` call, avoiding any CPU round-trip when handing target
+    /// features directly to [`crate::dspark::DsparkDrafter`].
+    ///
+    /// The closure receives `(tap_buffers, last_total_tokens)` while holding the
+    /// scratch lock so no concurrent forward can overwrite the tap buffers before
+    /// the caller finishes encoding GPU copies from them.
+    pub fn with_gpu_tap_buffers<R, F>(&self, f: F) -> R
+    where
+        F: FnOnce(&BTreeMap<usize, Buffer>, usize) -> R,
+    {
+        let scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        f(&scratch.tap_buffers, scratch.last_tap_total_tokens)
+    }
+
+    /// Required N-panel FP16 scratch byte size if `output.weight` is projected
+    /// with `rows > 16` on Apple7–Apple9 GPUs (`0` on Apple10+ Metal 4 or non-GGML).
+    pub fn output_panel_scratch_bytes(&self) -> usize {
+        self.panel_scratch_bytes
+    }
+
+    /// Encode shared `token_embd.weight` lookup for `host_token_ids` into
+    /// `out_f32 [rows, hidden_size]` (FP32) inside the caller's command buffer.
+    ///
+    /// For `Q8_0` / `Q5_K` / `BF16` embeddings this runs directly on GPU using
+    /// `token_ids_u32`; for `F32` / `F16` embeddings it stages the gathered rows
+    /// directly into `out_f32` before subsequent GPU passes read it.
+    pub fn encode_embed_tokens_f32(
+        &self,
+        enc: &Encoder<'_>,
+        token_ids_u32: &Buffer,
+        host_token_ids: &[u32],
+        out_f32: &mut Buffer,
+    ) -> Result<(), DeepSeekV4ModelError> {
+        let rows = host_token_ids.len();
+        if rows == 0 {
+            return Err(DeepSeekV4ModelError::InvalidInput(
+                "encode_embed_tokens_f32 requires >= 1 token".to_owned(),
+            ));
+        }
+        let h = self.config.hidden_size;
+        let vocab = self.config.vocab_size;
+        match &self.weights.token_embd {
+            DenseLinearWeight::Ggml {
+                format,
+                shard_index,
+                byte_offset,
+                ..
+            } => {
+                encode_ggml_embed_gather(
+                    enc,
+                    GgmlWeight::new(
+                        *format,
+                        &self.weights.shard_buffers[*shard_index],
+                        *byte_offset,
+                    ),
+                    token_ids_u32,
+                    out_f32,
+                    rows,
+                    h,
+                    vocab,
+                )?;
+            }
+            DenseLinearWeight::Bf16 { buffer, .. } => {
+                encode_embed_gather_bf16(enc, rows, vocab, h, buffer, token_ids_u32, out_f32)?;
+            }
+            DenseLinearWeight::F32 {
+                buffer,
+                in_features,
+                ..
+            } => {
+                let row_bytes = in_features * size_of::<f32>();
+                let mut out = vec![0u8; rows * row_bytes];
+                for (t_idx, &tid) in host_token_ids.iter().enumerate() {
+                    if (tid as usize) < vocab {
+                        let row = buffer.read_range((tid as usize) * row_bytes, row_bytes)?;
+                        out[t_idx * row_bytes..(t_idx + 1) * row_bytes].copy_from_slice(&row);
+                    }
+                }
+                out_f32.write_range(0, &out)?;
+            }
+            DenseLinearWeight::F16 {
+                buffer,
+                in_features,
+                ..
+            } => {
+                let row_bytes_f16 = in_features * size_of::<u16>();
+                let row_bytes_f32 = in_features * size_of::<f32>();
+                let mut out = Vec::with_capacity(rows * row_bytes_f32);
+                for &tid in host_token_ids {
+                    if (tid as usize) < vocab {
+                        let row =
+                            buffer.read_range((tid as usize) * row_bytes_f16, row_bytes_f16)?;
+                        for &c in row.as_chunks::<2>().0 {
+                            let f = blocks::engram::f16_to_f32(u16::from_le_bytes(c));
+                            out.extend_from_slice(&f.to_le_bytes());
+                        }
+                    } else {
+                        out.resize(out.len() + row_bytes_f32, 0);
+                    }
+                }
+                out_f32.write_range(0, &out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Encode shared `output.weight` (`lm_head`) projection for `rows` FP32
+    /// hidden states `x_f32 [rows, hidden_size]` into `out_logits_f32 [rows, vocab_size]`.
+    pub fn encode_lm_head_f32(
+        &self,
+        enc: &Encoder<'_>,
+        rows: usize,
+        x_f32: &Buffer,
+        out_logits_f32: &Buffer,
+        x_half_scratch: &Buffer,
+        w_tiled_scratch: Option<&Buffer>,
+    ) -> Result<(), DeepSeekV4ModelError> {
+        if rows == 0 {
+            return Err(DeepSeekV4ModelError::InvalidInput(
+                "encode_lm_head_f32 requires >= 1 row".to_owned(),
+            ));
+        }
+        self.encode_dense_linear(
+            enc,
+            rows,
+            x_f32,
+            &self.weights.output,
+            out_logits_f32,
+            x_half_scratch,
+            w_tiled_scratch,
+        )?;
+        Ok(())
+    }
+
     /// Dynamically shrink the host `IQ4_NL` Engram Clock-LRU cache under UMA pressure.
     pub fn shrink_engram_cache_to_bytes(&self, max_bytes: usize) -> usize {
         self.engram_store
@@ -1667,6 +1810,21 @@ impl DeepSeekV4FlashModel {
         lanes: &mut [(&mut DeepSeekV4FlashState, DeepSeekV4InputSegment<'_>)],
         logit_mode: DeepSeekV4LogitMode,
     ) -> Result<Vec<DeepSeekV4ForwardOutput>, DeepSeekV4ModelError> {
+        self.forward_batch_with_options(lanes, logit_mode, true)
+    }
+
+    /// Batched forward pass across heterogeneous text/image lanes with explicit
+    /// control over whether hidden-state taps are copied back to host memory.
+    ///
+    /// Pass `readback_taps_to_host = false` in speculative decode loops where
+    /// [`crate::dspark::DsparkDrafter`] consumes GPU tap buffers directly via
+    /// [`Self::with_gpu_tap_buffers`] inside the follow-up submit.
+    pub fn forward_batch_with_options(
+        &self,
+        lanes: &mut [(&mut DeepSeekV4FlashState, DeepSeekV4InputSegment<'_>)],
+        logit_mode: DeepSeekV4LogitMode,
+        readback_taps_to_host: bool,
+    ) -> Result<Vec<DeepSeekV4ForwardOutput>, DeepSeekV4ModelError> {
         if lanes.is_empty() {
             return Err(DeepSeekV4ModelError::InvalidInput(
                 "forward_batch requires at least one lane".to_owned(),
@@ -1731,6 +1889,16 @@ impl DeepSeekV4FlashModel {
         }
 
         let row_runs = coalesce_row_runs(&run_inputs);
+
+        // Arm per-lane verify rollback capture for any lane that armed rollback.
+        for (lane_idx, (state, _)) in lanes.iter_mut().enumerate() {
+            if let Err(err) = state.begin_verify_capture(spans[lane_idx].tokens) {
+                for (prev_state, _) in lanes.iter_mut().take(lane_idx) {
+                    prev_state.clear_active_verify_capture();
+                }
+                return Err(err.into());
+            }
+        }
 
         let tap_layers = self
             .tap_layers
@@ -2339,6 +2507,25 @@ impl DeepSeekV4FlashModel {
                         let carry_kv = src_state.carry_kv.as_ref().expect("ratio=2 carry_kv");
                         let carry_score =
                             src_state.carry_score.as_ref().expect("ratio=2 carry_score");
+                        if let Some(rb_layer) = state.verify_layer_rollback(il) {
+                            if src_state.has_carry {
+                                encode_copy_f32(&enc, carry_kv, &rb_layer.saved_carry_kv, hd)?;
+                                encode_copy_f32(
+                                    &enc,
+                                    carry_score,
+                                    &rb_layer.saved_carry_score,
+                                    hd,
+                                )?;
+                            }
+                            let dst_raw = rb_layer
+                                .verify_comp_raw
+                                .byte_slice(0, lt * hd * size_of::<f32>())?;
+                            let dst_gate = rb_layer
+                                .verify_comp_gate
+                                .byte_slice(0, lt * hd * size_of::<f32>())?;
+                            encode_copy_f32(&enc, &comp_raw_lane, &dst_raw, lt * hd)?;
+                            encode_copy_f32(&enc, &gate_lane, &dst_gate, lt * hd)?;
+                        }
                         let pos_base = p0 - usize::from(src_state.has_carry);
                         let pool_shape = KvCompressPool2Shape::new(
                             lt,
@@ -3110,6 +3297,9 @@ impl DeepSeekV4FlashModel {
 
         // Single GPU submit & wait!
         if let Err(err) = enc.finish() {
+            for (state, _) in lanes.iter_mut() {
+                state.clear_active_verify_capture();
+            }
             if let Some(st) = moe_stream_guard.as_deref_mut() {
                 st.release_all_pins_after_drain();
             }
@@ -3118,6 +3308,7 @@ impl DeepSeekV4FlashModel {
         if let Some(st) = moe_stream_guard.as_deref_mut() {
             st.release_all_pins_after_drain();
         }
+        scratch.last_tap_total_tokens = total_tokens;
 
         // Advance every lane's sequence counters, compressed lengths, carry flags, and Engram history.
         for (state, seg) in lanes.iter_mut() {
@@ -3138,8 +3329,10 @@ impl DeepSeekV4FlashModel {
         };
 
         let mut all_taps_host: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
-        for (&l, buf) in &scratch.tap_buffers {
-            all_taps_host.insert(l, buf.read_range_f32(0, total_tokens * h)?);
+        if readback_taps_to_host {
+            for (&l, buf) in &scratch.tap_buffers {
+                all_taps_host.insert(l, buf.read_range_f32(0, total_tokens * h)?);
+            }
         }
 
         let mut outputs = Vec::with_capacity(spans.len());

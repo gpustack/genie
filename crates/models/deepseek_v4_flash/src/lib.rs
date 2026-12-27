@@ -8,6 +8,7 @@
 
 pub mod cache;
 pub mod config;
+pub mod dspark;
 pub mod encoding;
 pub mod engram;
 pub(crate) mod mmap;
@@ -17,16 +18,17 @@ pub mod vision_preprocess;
 pub mod weights;
 
 pub use blocks::gguf::{
-    discover_compatible_mmproj, inspect_mmproj_gguf, MmprojDiscovery, MmprojHeaderMetadata,
-    MmprojPrecision,
+    discover_compatible_dspark, discover_compatible_mmproj, inspect_dspark_gguf,
+    inspect_mmproj_gguf, DsparkDiscovery, DsparkHeaderMetadata, MmprojDiscovery,
+    MmprojHeaderMetadata, MmprojPrecision,
 };
 pub use blocks::moe_cache::{
-    ExpertHotsetProfile, ExpertResidencyMode, ExpertResidencyPolicy, LayerExpertSpec,
-    UmaResidencyPlan,
+    plan_moe_residency, ExpertHotsetProfile, ExpertResidencyMode, ExpertResidencyPolicy,
+    LayerExpertSpec, UmaResidencyInputs, UmaResidencyPlan,
 };
 pub use cache::{
     CompressedSourceSnapshot, CompressedSourceState, DeepSeekV4CacheError, DeepSeekV4FlashState,
-    DeepSeekV4PrefixSnapshot, DEFAULT_SWA_CHUNK_HEADROOM,
+    DeepSeekV4PrefixSnapshot, DsparkSwaSnapshot, DEFAULT_SWA_CHUNK_HEADROOM,
 };
 pub use config::{
     DeepSeekV4ConfigError, DeepSeekV4EngramConfig, DeepSeekV4FlashConfig, DeepSeekV4IndexerConfig,
@@ -34,6 +36,12 @@ pub use config::{
     ARCHITECTURE, DEFAULT_CAND_PIN, DEFAULT_DSPARK_TAP_LAYERS, DEFAULT_MHC_EPS,
     DEFAULT_MHC_SINKHORN_ITERS, DEFAULT_MHC_STREAMS, DEFAULT_RMS_EPS, DEFAULT_SWIGLU_CLAMP,
     DEFAULT_VISION_ROPE_THETA, EXPERT_GATING_SQRTSOFTPLUS, VISION_PROJECTOR_TYPE,
+};
+pub use dspark::{
+    is_dspark_sidecar_gguf, required_dspark_kernels, DsparkConfig, DsparkDraftDiagnostics,
+    DsparkDraftOutput, DsparkDraftRequest, DsparkDraftState, DsparkDrafter, DsparkEncodedDraftPlan,
+    DsparkError, DsparkInjectLane, DEFAULT_DSPARK_MAX_BLOCK_TOKENS, DEFAULT_DSPARK_MAX_LANES,
+    DSPARK_ARCHITECTURE,
 };
 pub use encoding::{
     encode_case_json, encode_chat_prompt, parse_reasoning_effort, parse_reasoning_effort_json,

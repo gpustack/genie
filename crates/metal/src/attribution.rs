@@ -834,31 +834,37 @@ impl KernelFamily {
             | "ggml_moe_gemv_gate_up_iq2xxs_f32_r16"
             | "ggml_moe_gemv_gate_up_iq2xs_f32_r16"
             | "ggml_moe_gemv_gate_up_iq2s_f32_r16"
+            | "ggml_moe_gemv_gate_up_mxfp4_f32_r16"
             | "ggml_moe_gemv_down_iq1s_f32_r16"
             | "ggml_moe_gemv_down_iq1m_f32_r16"
             | "ggml_moe_gemv_down_iq2xxs_f32_r16"
             | "ggml_moe_gemv_down_iq2xs_f32_r16"
             | "ggml_moe_gemv_down_iq2s_f32_r16"
+            | "ggml_moe_gemv_down_mxfp4_f32_r16"
             | "ggml_moe_grouped_gate_up_iq1s_f16_bk32_constlut_m64"
             | "ggml_moe_grouped_gate_up_iq1m_f16_bk32_constlut_m64"
             | "ggml_moe_grouped_gate_up_iq2xxs_f16_bk32_constlut_m64"
             | "ggml_moe_grouped_gate_up_iq2xs_f16_bk32_constlut_m64"
             | "ggml_moe_grouped_gate_up_iq2s_f16_bk32_constlut_m64"
+            | "ggml_moe_grouped_gate_up_mxfp4_f16_bk32_constlut_m64"
             | "ggml_moe_grouped_down_iq1s_f16_bk32_constlut_m64"
             | "ggml_moe_grouped_down_iq1m_f16_bk32_constlut_m64"
             | "ggml_moe_grouped_down_iq2xxs_f16_bk32_constlut_m64"
             | "ggml_moe_grouped_down_iq2xs_f16_bk32_constlut_m64"
             | "ggml_moe_grouped_down_iq2s_f16_bk32_constlut_m64"
+            | "ggml_moe_grouped_down_mxfp4_f16_bk32_constlut_m64"
             | "ggml_moe_grouped_gate_up_iq1s_f16_tensor_m64"
             | "ggml_moe_grouped_gate_up_iq1m_f16_tensor_m64"
             | "ggml_moe_grouped_gate_up_iq2xxs_f16_tensor_m64"
             | "ggml_moe_grouped_gate_up_iq2xs_f16_tensor_m64"
             | "ggml_moe_grouped_gate_up_iq2s_f16_tensor_m64"
+            | "ggml_moe_grouped_gate_up_mxfp4_f16_tensor_m64"
             | "ggml_moe_grouped_down_iq1s_f16_tensor_m64"
             | "ggml_moe_grouped_down_iq1m_f16_tensor_m64"
             | "ggml_moe_grouped_down_iq2xxs_f16_tensor_m64"
             | "ggml_moe_grouped_down_iq2xs_f16_tensor_m64"
             | "ggml_moe_grouped_down_iq2s_f16_tensor_m64"
+            | "ggml_moe_grouped_down_mxfp4_f16_tensor_m64"
             | "grouped_linear_f32_f32"
             | "grouped_linear_f16_f32"
             | "grouped_linear_bf16_f32"
@@ -2844,8 +2850,8 @@ mod tests {
             }
         }
         assert_eq!(
-            total_count, 61,
-            "expected all 61 GGML/hybrid-KV/DSA/mHC kernels across the 6 kernel slices"
+            total_count, 65,
+            "expected all 65 GGML/hybrid-KV/DSA/mHC kernels across the 6 kernel slices"
         );
 
         for &kernel in crate::metallib::GGML_DEQUANT_KERNELS

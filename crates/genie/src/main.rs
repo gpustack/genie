@@ -73,7 +73,7 @@ genie generate (--model <dir-or-gguf> | --model-hf <owner/repo[/subdir][@rev]>)
                   [--mmproj <path> | --no-vision]
                   --prompt <text> [--max-tokens <n>] [--context <n|auto>]
                   [--reasoning-effort <0..=100|off|none|low|medium|high|xhigh|max>]
-                  [--speculative <dir> | --speculative-hf <owner/repo[/subdir][@rev]> | --no-speculative]
+                  [--speculative <dir-or-gguf> | --speculative-hf <owner/repo[/subdir][@rev]> | --no-speculative]
                   [--image <path> ...] [--frames <directory> ...]
 
   --model       a directory holding index.json (or an mlx-community 4-bit
@@ -241,9 +241,9 @@ genie serve [--model <dir-or-gguf> | --model-hf <owner/repo[/subdir][@rev]>]
                      skip the model's generation_config.json and use neutral
                      sampling defaults
 
-  Speculative decoding auto-loads `<model>/speculator/` or `<model>/dflash2/`
-  when present (with `config.json` and non-empty `.safetensors` weights)
-  unless `--no-speculative` is set, or uses an explicit `--speculative <dir>`.
+  Speculative decoding auto-loads `<model>/speculator/`, `<model>/dflash2/`, or
+  a compatible sibling `dspark-*.gguf` sidecar (for DeepSeek-V4.1-Flash GGUF)
+  unless `--no-speculative` is set, or uses an explicit `--speculative <dir-or-gguf>`.
   If an auto-discovered speculator fails to load or does not fit with headroom,
   Genie logs a warning and continues without it.
 
@@ -253,14 +253,13 @@ genie serve [--model <dir-or-gguf> | --model-hf <owner/repo[/subdir][@rev]>]
   bytes available. GENIE_SPEC_FORCE=1 forces that gate open for a
   measurement leg; it overrides the gate and nothing else.
 
-  --speculative <dir>         explicit drafter directory (overrides auto-discovery;
-                              alias: --draft-model <dir>)
-  --speculative-hf <repo>     Hugging Face Hub drafter (<owner/repo[/subdir][@rev]>)
+  --speculative <dir-or-gguf> explicit drafter directory or `.gguf` DSpark file
+                              (overrides auto-discovery; alias: --draft-model <dir-or-gguf>)
+  --speculative-hf <repo>     Hugging Face Hub safetensors drafter (<owner/repo[/subdir][@rev]>)
                               downloaded into the standard HF Hub cache (env:
                               GENIE_SPECULATIVE_HF; mutually exclusive with
                               --speculative and --no-speculative)
-  --no-speculative            disable `<model>/speculator/` and `<model>/dflash2/`
-                              auto-discovery
+  --no-speculative            disable bundled/sidecar drafter auto-discovery
   --speculative-auto          let the policy decide within this session rather
                               than running on every request; the default without
                               this flag is on
@@ -568,7 +567,7 @@ genie plan (--model <dir-or-gguf> | --model-hf <owner/repo[/subdir][@rev]> | <pa
            [--context <n|auto>] [--kv-format <bf16|int8|fp32>]
            [--activation-format <bf16|int8|auto|fp32>]
            [--cached-state-format <exact|int8>] [--concurrency <n>]
-           [--speculative <dir> | --speculative-hf <repo> | --no-speculative]
+           [--speculative <dir-or-gguf> | --speculative-hf <repo> | --no-speculative]
            [--no-prefix-cache] [--no-expert-streaming] [--json]
 
   Inspect this Mac's unified memory and GPU architecture alongside a local
@@ -600,10 +599,11 @@ genie plan (--model <dir-or-gguf> | --model-hf <owner/repo[/subdir][@rev]> | <pa
                               `auto`, `fp32`)
   --cached-state-format <fmt> pin GDN prefix-cache snapshot format (`exact`, `int8`)
   --concurrency <n>           pin concurrent active request lanes (>= 1)
-  --speculative <dir>         include an external local drafter in the UMA budget
-  --speculative-hf <repo>     include a remote HF drafter (metadata only)
-  --no-speculative            exclude bundled `<model>/speculator/` or `<model>/dflash2/`
-                              from budget
+  --speculative <dir-or-gguf> include an external local drafter dir or `.gguf` in UMA budget
+  --speculative-hf <repo>     include a remote HF safetensors drafter (metadata only)
+  --no-speculative            exclude bundled `<model>/speculator/`,
+                              `<model>/dflash2/`, or sibling `dspark-*.gguf`
+                              drafter from UMA budget
   --no-prefix-cache           plan without hot prefix-cache residency
   --no-expert-streaming       plan with all MoE routed experts resident in UMA
                               (env: GENIE_NO_EXPERT_STREAMING=1)
@@ -873,6 +873,54 @@ fn dir_contains_gguf_files(dir: &Path) -> bool {
     entries
         .flatten()
         .any(|entry| is_gguf_file_path(&entry.path()))
+}
+
+/// Validate a local `--speculative` / `--draft-model` path accepting either a
+/// safetensors drafter directory or a header-verified DSpark `.gguf` file.
+fn validate_local_drafter_path(drafter: &Path) -> Result<(), String> {
+    if drafter.is_dir() {
+        return Ok(());
+    }
+    if is_gguf_file_path(drafter) {
+        blocks::gguf::inspect_dspark_gguf(drafter).map_err(|err| {
+            format!(
+                "invalid GGUF speculative drafter '{}': {err}",
+                drafter.display()
+            )
+        })?;
+        return Ok(());
+    }
+    if drafter.is_file() {
+        return Err(format!(
+            "speculative drafter '{}' must be a drafter directory or a DSpark .gguf file",
+            drafter.display()
+        ));
+    }
+    Err(format!(
+        "speculative drafter '{}' does not exist",
+        drafter.display()
+    ))
+}
+
+/// Reject `--speculative-hf` when targeting a local GGUF model
+/// (since `--speculative-hf` downloads safetensors repos only).
+fn reject_speculative_hf_for_gguf_model(
+    model_path: &Path,
+    drafter_hf: Option<&hub::HfRepoSpec>,
+) -> Result<(), String> {
+    if let Some(spec) = drafter_hf {
+        if is_deepseek_v4_flash_model(model_path) {
+            return Err(format!(
+                "--speculative-hf '{spec}' is only supported for safetensors drafters; for DeepSeek-V4.1-Flash GGUF models, download the DSpark .gguf file locally and pass --speculative <path/to/dspark-*.gguf>"
+            ));
+        }
+        if is_gguf_file_path(model_path) {
+            return Err(format!(
+                "--speculative-hf '{spec}' is only supported for safetensors drafters; for GGUF models, download a compatible drafter .gguf file locally and pass --speculative <path/to/drafter.gguf>"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Detect whether `path` (a `.gguf` file or directory without `config.json`)
@@ -1515,6 +1563,13 @@ fn run(arguments: &[String]) -> Result<(), String> {
         env_lookup(EXPERT_CACHE_BYTES_ENV).as_deref(),
     )?;
 
+    if let ModelSource::LocalDir(local_model) = &options.model {
+        reject_speculative_hf_for_gguf_model(local_model, options.speculative.drafter_hf.as_ref())?;
+    }
+    if let Some(ref drafter) = options.speculative.drafter {
+        validate_local_drafter_path(drafter)?;
+    }
+
     // Resolve any Hugging Face model/drafter specs via a single lightweight
     // tokio runtime into the standard HF Hub cache before opening weights.
     let drafter_hf_spec = if options.visuals.is_empty() {
@@ -1537,6 +1592,7 @@ fn run(arguments: &[String]) -> Result<(), String> {
         options.mmproj_path.as_deref(),
     )?;
     guard_generate_model_dir(&model_dir)?;
+    reject_speculative_hf_for_gguf_model(&model_dir, options.speculative.drafter_hf.as_ref())?;
     if let Some(drafter_path) = downloaded_drafter {
         options.speculative.drafter = Some(drafter_path);
         options.speculative.drafter_hf = None;
@@ -2024,16 +2080,16 @@ struct ResolvedGeneratePlan {
 /// Build [`planner::PlannerConstraints`] for `genie generate` so `generate`,
 /// `plan`, `serve`, `start`, and `attach` share the single unified solver.
 fn build_generate_planner_constraints(
-    model_dir: &Path,
+    _model_dir: &Path,
     default_target_context: usize,
     options: &Options,
-    drafter_dir: Option<&Path>,
+    drafter: Option<(&Path, bool)>,
     lookup_window_tokens: usize,
     expert_residency: blocks::ExpertResidencyPolicy,
 ) -> planner::PlannerConstraints {
-    let external_drafter_bytes = match drafter_dir {
-        Some(dir) if !dir.starts_with(model_dir) => planner::estimate_local_drafter_bytes(
-            dir,
+    let external_drafter_bytes = match drafter {
+        Some((path, false)) => planner::estimate_local_drafter_bytes(
+            path,
             options.context.unwrap_or(default_target_context),
         ),
         _ => 0,
@@ -2082,7 +2138,7 @@ fn default_cold_dir_from_env_fn(
 fn resolve_generate_plan(
     model_dir: &Path,
     options: &Options,
-    drafter_dir: Option<&Path>,
+    drafter: Option<(&Path, bool)>,
     lookup_window_tokens: usize,
     expert_residency: blocks::ExpertResidencyPolicy,
 ) -> Result<ResolvedGeneratePlan, String> {
@@ -2099,7 +2155,7 @@ fn resolve_generate_plan(
         model_dir,
         profile.default_target_context(),
         options,
-        drafter_dir,
+        drafter,
         lookup_window_tokens,
         expert_residency,
     );
@@ -2140,7 +2196,9 @@ fn generate_via_engine(
     spec_config: Option<engine::SpeculativeConfig>,
     expert_residency: blocks::ExpertResidencyPolicy,
 ) -> Result<(), String> {
-    let drafter_dir = spec_config.as_ref().map(|s| s.drafter.as_path());
+    let drafter = spec_config
+        .as_ref()
+        .map(|s| (s.drafter.as_path(), s.fail_open));
     let lookup_window_tokens = if options.max_tokens <= 1 {
         0
     } else {
@@ -2151,7 +2209,7 @@ fn generate_via_engine(
     let resolved_plan = resolve_generate_plan(
         model_dir,
         options,
-        drafter_dir,
+        drafter,
         lookup_window_tokens,
         expert_residency,
     )?;
@@ -2397,7 +2455,9 @@ fn generate_inkling2(
         model_dir.display()
     );
 
-    let drafter_dir = spec_config.as_ref().map(|s| s.drafter.as_path());
+    let drafter = spec_config
+        .as_ref()
+        .map(|s| (s.drafter.as_path(), s.fail_open));
     let lookup_window_tokens = if options.max_tokens <= 1 {
         0
     } else {
@@ -2408,7 +2468,7 @@ fn generate_inkling2(
     let resolved_plan = resolve_generate_plan(
         model_dir,
         options,
-        drafter_dir,
+        drafter,
         lookup_window_tokens,
         expert_residency,
     )?;
@@ -3208,6 +3268,46 @@ fn discover_model_speculator(model_dir: &Path) -> Option<PathBuf> {
             hy4_flash::discover_dfly2_dir(model_dir)
         {
             return (dir == model_dir || planner::has_valid_drafter_weights(&dir)).then_some(dir);
+        }
+    }
+    if is_deepseek_v4_flash_model(model_dir) {
+        match deepseek_v4_flash::DeepSeekV4FlashWeights::open_shard_set(model_dir, &[]) {
+            Ok(shards) => match deepseek_v4_flash::DeepSeekV4FlashConfig::from_shard_set(&shards) {
+                Ok(cfg) => match blocks::gguf::discover_compatible_dspark(
+                    model_dir,
+                    cfg.hidden_size,
+                    cfg.num_layers,
+                ) {
+                    Ok(blocks::gguf::DsparkDiscovery::Selected { path, .. }) => return Some(path),
+                    Ok(blocks::gguf::DsparkDiscovery::Ambiguous { dir, candidates }) => {
+                        metal::log_warn!(
+                            metal::log::LogDomain::Speculative,
+                            "DSpark auto-discovery skipped: {} compatible candidates in '{}'; pass --speculative <path.gguf>",
+                            candidates.len(),
+                            dir.display()
+                        );
+                    }
+                    Ok(blocks::gguf::DsparkDiscovery::None) => {}
+                    Err(err) => {
+                        metal::log_warn!(
+                            metal::log::LogDomain::Speculative,
+                            "DSpark auto-discovery skipped: {err}"
+                        );
+                    }
+                },
+                Err(err) => {
+                    metal::log_warn!(
+                        metal::log::LogDomain::Speculative,
+                        "DSpark auto-discovery skipped (backbone config parse failed): {err}"
+                    );
+                }
+            },
+            Err(err) => {
+                metal::log_warn!(
+                    metal::log::LogDomain::Speculative,
+                    "DSpark auto-discovery skipped (backbone shard open failed): {err}"
+                );
+            }
         }
     }
     None
@@ -4998,15 +5098,15 @@ fn plan_command(arguments: &[String]) -> Result<(), String> {
     let drafter_context_hint = options
         .context
         .unwrap_or_else(|| profile.default_target_context());
+    if let ModelSource::LocalDir(local_model) = &options.model {
+        if let Some(ModelSource::HfRepo(spec)) = &options.drafter {
+            reject_speculative_hf_for_gguf_model(local_model, Some(spec))?;
+        }
+    }
     let external_drafter_bytes = match &options.drafter {
-        Some(ModelSource::LocalDir(dir)) => {
-            if !dir.is_dir() {
-                return Err(format!(
-                    "speculative drafter directory '{}' does not exist",
-                    dir.display()
-                ));
-            }
-            planner::estimate_local_drafter_bytes(dir, drafter_context_hint)
+        Some(ModelSource::LocalDir(drafter)) => {
+            validate_local_drafter_path(drafter)?;
+            planner::estimate_local_drafter_bytes(drafter, drafter_context_hint)
         }
         Some(ModelSource::HfRepo(spec)) => {
             if let Some(cached) = hub::resolve_cached_hf_snapshot(spec) {
@@ -5696,13 +5796,11 @@ fn validate_model_serve_options(
         _ => None,
     };
     validate_clover_options(local_clover_dir, &options.speculative, env)?;
+    if let Some(ModelSource::LocalDir(local_model)) = &options.model {
+        reject_speculative_hf_for_gguf_model(local_model, options.speculative.drafter_hf.as_ref())?;
+    }
     if let Some(ref drafter) = options.speculative.drafter {
-        if !drafter.is_dir() {
-            return Err(format!(
-                "speculative drafter directory '{}' does not exist",
-                drafter.display()
-            ));
-        }
+        validate_local_drafter_path(drafter)?;
     }
     let _ = resolve_expert_residency_policy(
         options.disable_expert_streaming,
@@ -7421,10 +7519,9 @@ impl registry::ModelLoader for RealModelLoader {
             .ok()?;
             let host = planner::HostProfile::probe_current();
             let resolved_drafter = options.speculative.resolve_drafter(dir);
-            let drafter_dir = resolved_drafter.as_ref().map(|(path, _)| path.as_path());
-            let external_drafter_bytes = match drafter_dir {
-                Some(d) if !d.starts_with(dir) => planner::estimate_local_drafter_bytes(
-                    d,
+            let external_drafter_bytes = match resolved_drafter.as_ref() {
+                Some((path, false)) => planner::estimate_local_drafter_bytes(
+                    path,
                     options
                         .context
                         .unwrap_or_else(|| profile.default_target_context()),
@@ -7433,7 +7530,7 @@ impl registry::ModelLoader for RealModelLoader {
             };
             let lookup_window_tokens = options
                 .speculative
-                .effective_lookup_window(drafter_dir.is_some());
+                .effective_lookup_window(resolved_drafter.is_some());
             let expert_residency = resolve_expert_residency_policy(
                 options.disable_expert_streaming,
                 env_lookup(EXPERT_CACHE_BYTES_ENV).as_deref(),
@@ -7626,16 +7723,16 @@ impl registry::ModelLoader for RealModelLoader {
             (ModelSource::HfRepo(_), Some(path)) => path,
             (ModelSource::HfRepo(_), None) => unreachable!("HF model spec must resolve to a path"),
         };
+        reject_speculative_hf_for_gguf_model(&model_dir, options.speculative.drafter_hf.as_ref())?;
         if let Some(drafter_path) = resolved_hf_drafter {
             options.speculative.drafter = Some(drafter_path);
             options.speculative.drafter_hf = None;
         }
 
         let resolved_drafter = options.speculative.resolve_drafter(&model_dir);
-        let drafter_dir = resolved_drafter.as_ref().map(|(path, _)| path.as_path());
         let lookup_window_tokens = options
             .speculative
-            .effective_lookup_window(drafter_dir.is_some());
+            .effective_lookup_window(resolved_drafter.is_some());
         let prefix_cache_enabled = !options.prefix_cache.disabled;
         let profile = planner::ModelProfile::from_local_path_with_gguf_options(
             &model_dir,
@@ -7646,9 +7743,9 @@ impl registry::ModelLoader for RealModelLoader {
             },
         )?;
         let host = planner::HostProfile::probe_current();
-        let external_drafter_bytes = match drafter_dir {
-            Some(dir) if !dir.starts_with(&model_dir) => planner::estimate_local_drafter_bytes(
-                dir,
+        let external_drafter_bytes = match resolved_drafter.as_ref() {
+            Some((path, false)) => planner::estimate_local_drafter_bytes(
+                path,
                 options
                     .context
                     .unwrap_or_else(|| profile.default_target_context()),
@@ -12288,6 +12385,28 @@ mod tests {
             gen_opts.speculative.drafter.as_deref(),
             Some(std::path::Path::new("/tmp/qwen4-dflash2"))
         );
+
+        // GGUF DSpark drafter file validation accepts valid `.gguf` and safetensors dirs,
+        // rejects non-dflash `.gguf` files, and rejects `--speculative-hf` on GGUF models.
+        let tmp = TempDir::new("dspark-cli-val");
+        let valid_dir = tmp.path().join("safetensors_drafter");
+        std::fs::create_dir_all(&valid_dir).unwrap();
+        assert!(validate_local_drafter_path(&valid_dir).is_ok());
+
+        let bad_file = tmp.path().join("not-a-drafter.txt");
+        std::fs::write(&bad_file, b"hello").unwrap();
+        assert!(validate_local_drafter_path(&bad_file).is_err());
+
+        let bad_gguf = tmp.path().join("corrupt.gguf");
+        std::fs::write(&bad_gguf, b"not-gguf").unwrap();
+        assert!(validate_local_drafter_path(&bad_gguf).is_err());
+
+        let fake_model_gguf = tmp.path().join("generic-model-00001-of-00005.gguf");
+        std::fs::write(&fake_model_gguf, b"placeholder").unwrap();
+        let hf_spec = hub::parse_hf_repo_spec("org/dspark-gguf").unwrap();
+        let hf_err = reject_speculative_hf_for_gguf_model(&fake_model_gguf, Some(&hf_spec))
+            .expect_err("--speculative-hf must reject GGUF model targets");
+        assert!(hf_err.contains("--speculative <path/to/drafter.gguf>"));
 
         // Combining --draft-model + --no-speculative is rejected at config resolution,
         // and combining --draft-model + --speculative-hf is rejected at parse time.
