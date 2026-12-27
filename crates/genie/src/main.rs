@@ -902,16 +902,21 @@ fn validate_local_drafter_path(drafter: &Path) -> Result<(), String> {
     ))
 }
 
-/// Reject `--speculative-hf` when targeting a local GGUF DeepSeek-V4.1-Flash model
+/// Reject `--speculative-hf` when targeting a local GGUF model
 /// (since `--speculative-hf` downloads safetensors repos only).
 fn reject_speculative_hf_for_gguf_model(
     model_path: &Path,
     drafter_hf: Option<&hub::HfRepoSpec>,
 ) -> Result<(), String> {
     if let Some(spec) = drafter_hf {
-        if is_deepseek_v4_flash_model(model_path) || is_gguf_file_path(model_path) {
+        if is_deepseek_v4_flash_model(model_path) {
             return Err(format!(
-                "--speculative-hf '{spec}' is only supported for safetensors drafters; for GGUF models, download the DSpark .gguf file locally and pass --speculative <path/to/dspark-*.gguf>"
+                "--speculative-hf '{spec}' is only supported for safetensors drafters; for DeepSeek-V4.1-Flash GGUF models, download the DSpark .gguf file locally and pass --speculative <path/to/dspark-*.gguf>"
+            ));
+        }
+        if is_gguf_file_path(model_path) {
+            return Err(format!(
+                "--speculative-hf '{spec}' is only supported for safetensors drafters; for GGUF models, download a compatible drafter .gguf file locally and pass --speculative <path/to/drafter.gguf>"
             ));
         }
     }
@@ -1587,6 +1592,7 @@ fn run(arguments: &[String]) -> Result<(), String> {
         options.mmproj_path.as_deref(),
     )?;
     guard_generate_model_dir(&model_dir)?;
+    reject_speculative_hf_for_gguf_model(&model_dir, options.speculative.drafter_hf.as_ref())?;
     if let Some(drafter_path) = downloaded_drafter {
         options.speculative.drafter = Some(drafter_path);
         options.speculative.drafter_hf = None;
@@ -3265,19 +3271,42 @@ fn discover_model_speculator(model_dir: &Path) -> Option<PathBuf> {
         }
     }
     if is_deepseek_v4_flash_model(model_dir) {
-        if let Ok(shards) =
-            deepseek_v4_flash::DeepSeekV4FlashWeights::open_shard_set(model_dir, &[])
-        {
-            if let Ok(cfg) = deepseek_v4_flash::DeepSeekV4FlashConfig::from_shard_set(&shards) {
-                if let Ok(blocks::gguf::DsparkDiscovery::Selected { path, .. }) =
-                    blocks::gguf::discover_compatible_dspark(
-                        model_dir,
-                        cfg.hidden_size,
-                        cfg.num_layers,
-                    )
-                {
-                    return Some(path);
+        match deepseek_v4_flash::DeepSeekV4FlashWeights::open_shard_set(model_dir, &[]) {
+            Ok(shards) => match deepseek_v4_flash::DeepSeekV4FlashConfig::from_shard_set(&shards) {
+                Ok(cfg) => match blocks::gguf::discover_compatible_dspark(
+                    model_dir,
+                    cfg.hidden_size,
+                    cfg.num_layers,
+                ) {
+                    Ok(blocks::gguf::DsparkDiscovery::Selected { path, .. }) => return Some(path),
+                    Ok(blocks::gguf::DsparkDiscovery::Ambiguous { dir, candidates }) => {
+                        metal::log_warn!(
+                            metal::log::LogDomain::Speculative,
+                            "DSpark auto-discovery skipped: {} compatible candidates in '{}'; pass --speculative <path.gguf>",
+                            candidates.len(),
+                            dir.display()
+                        );
+                    }
+                    Ok(blocks::gguf::DsparkDiscovery::None) => {}
+                    Err(err) => {
+                        metal::log_warn!(
+                            metal::log::LogDomain::Speculative,
+                            "DSpark auto-discovery skipped: {err}"
+                        );
+                    }
+                },
+                Err(err) => {
+                    metal::log_warn!(
+                        metal::log::LogDomain::Speculative,
+                        "DSpark auto-discovery skipped (backbone config parse failed): {err}"
+                    );
                 }
+            },
+            Err(err) => {
+                metal::log_warn!(
+                    metal::log::LogDomain::Speculative,
+                    "DSpark auto-discovery skipped (backbone shard open failed): {err}"
+                );
             }
         }
     }
@@ -7694,6 +7723,7 @@ impl registry::ModelLoader for RealModelLoader {
             (ModelSource::HfRepo(_), Some(path)) => path,
             (ModelSource::HfRepo(_), None) => unreachable!("HF model spec must resolve to a path"),
         };
+        reject_speculative_hf_for_gguf_model(&model_dir, options.speculative.drafter_hf.as_ref())?;
         if let Some(drafter_path) = resolved_hf_drafter {
             options.speculative.drafter = Some(drafter_path);
             options.speculative.drafter_hf = None;
@@ -12358,28 +12388,25 @@ mod tests {
 
         // GGUF DSpark drafter file validation accepts valid `.gguf` and safetensors dirs,
         // rejects non-dflash `.gguf` files, and rejects `--speculative-hf` on GGUF models.
-        let tmp = std::env::temp_dir().join(format!("genie-dspark-cli-val-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-        let valid_dir = tmp.join("safetensors_drafter");
+        let tmp = TempDir::new("dspark-cli-val");
+        let valid_dir = tmp.path().join("safetensors_drafter");
         std::fs::create_dir_all(&valid_dir).unwrap();
         assert!(validate_local_drafter_path(&valid_dir).is_ok());
 
-        let bad_file = tmp.join("not-a-drafter.txt");
+        let bad_file = tmp.path().join("not-a-drafter.txt");
         std::fs::write(&bad_file, b"hello").unwrap();
         assert!(validate_local_drafter_path(&bad_file).is_err());
 
-        let bad_gguf = tmp.join("corrupt.gguf");
+        let bad_gguf = tmp.path().join("corrupt.gguf");
         std::fs::write(&bad_gguf, b"not-gguf").unwrap();
         assert!(validate_local_drafter_path(&bad_gguf).is_err());
 
-        let fake_model_gguf = tmp.join("DeepSeek-V4.1-Flash-00001-of-00005.gguf");
+        let fake_model_gguf = tmp.path().join("generic-model-00001-of-00005.gguf");
         std::fs::write(&fake_model_gguf, b"placeholder").unwrap();
         let hf_spec = hub::parse_hf_repo_spec("org/dspark-gguf").unwrap();
         let hf_err = reject_speculative_hf_for_gguf_model(&fake_model_gguf, Some(&hf_spec))
             .expect_err("--speculative-hf must reject GGUF model targets");
-        assert!(hf_err.contains("--speculative <path/to/dspark-*.gguf>"));
-        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(hf_err.contains("--speculative <path/to/drafter.gguf>"));
 
         // Combining --draft-model + --no-speculative is rejected at config resolution,
         // and combining --draft-model + --speculative-hf is rejected at parse time.
