@@ -183,17 +183,48 @@ impl HostProfile {
             .saturating_sub(self.safe_budget_bytes())
     }
 
-    /// Query the live wireable UMA ceiling on the current macOS host via
-    /// `metal::os::live_wireable_genie_ceiling_for_device`, bounding against
-    /// XNU's managed page pool (`vm.pages`), Metal's `working_set_bytes`, and
-    /// reserving XNU's VFS UBC file-cache floor when `is_streaming_shards` is true.
-    pub fn live_genie_ceiling_bytes_for_streaming(&self, is_streaming_shards: bool) -> Option<u64> {
-        metal::os::live_wireable_genie_ceiling_for_device(
-            0,
+    /// Compute the live wireable UMA ceiling from a caller-supplied [`metal::os::HostVmSnapshot`],
+    /// crediting back `already_held_bytes` currently wired/allocated by Genie itself that can
+    /// be reclaimed (for example, evictable loaded models during sleeping `attach` planning or
+    /// pre-eviction wake estimation).
+    pub fn live_genie_ceiling_bytes_from_snapshot(
+        &self,
+        snapshot: metal::os::HostVmSnapshot,
+        already_held_bytes: u64,
+        is_streaming_shards: bool,
+    ) -> Option<u64> {
+        metal::os::compute_live_wireable_genie_ceiling_for_device(
+            snapshot,
+            already_held_bytes,
             self.os_reserve_bytes(),
             Some(self.working_set_bytes),
             is_streaming_shards,
         )
+    }
+
+    /// Query the live wireable UMA ceiling on the current macOS host via
+    /// `metal::os::live_wireable_genie_ceiling_for_device`, crediting back
+    /// `already_held_bytes` currently held by this Genie process that can be
+    /// reclaimed, while bounding against XNU's managed page pool (`vm.pages`),
+    /// Metal's `working_set_bytes`, and XNU's VFS UBC file-cache floor when
+    /// `is_streaming_shards` is true.
+    pub fn live_genie_ceiling_bytes_with_held(
+        &self,
+        already_held_bytes: u64,
+        is_streaming_shards: bool,
+    ) -> Option<u64> {
+        let snapshot = metal::os::host_vm_snapshot()?;
+        self.live_genie_ceiling_bytes_from_snapshot(
+            snapshot,
+            already_held_bytes,
+            is_streaming_shards,
+        )
+    }
+
+    /// Query the live wireable UMA ceiling on the current macOS host without
+    /// crediting back any in-process Genie allocations (`already_held_bytes = 0`).
+    pub fn live_genie_ceiling_bytes_for_streaming(&self, is_streaming_shards: bool) -> Option<u64> {
+        self.live_genie_ceiling_bytes_with_held(0, is_streaming_shards)
     }
 
     /// Hardware-derived `(uma_bandwidth_bytes_per_sec, nvme_bandwidth_bytes_per_sec)`
@@ -10582,5 +10613,124 @@ pub(crate) mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_ceiling_with_held_credits_evictable_genie_footprint_and_preserves_context() {
+        let host = mock_host(64, true);
+        // Synthetic Qwen4-like 35B MoE profile (24 GiB resident weights, 256K native ctx,
+        // hybrid GDN + full attention so 256K BF16 fits comfortably on an idle 64 GiB Mac).
+        let qwen4 = ModelProfile {
+            source_label: "mock-qwen4".to_string(),
+            is_remote: false,
+            kind: ModelKind::Generation,
+            architecture: ModelArchitecture::Qwen4Moe,
+            quant_label: "Q4G64".to_string(),
+            max_position_embeddings: 262_144,
+            full_attention_layers: 10,
+            kv_heads: 2,
+            head_dim: 256,
+            fixed_kv_bytes_per_token: None,
+            extra_kv_bytes_per_token: 0,
+            lazy_vision_weight_bytes: 0,
+            gdn_layers: 30,
+            gdn_conv_bytes_per_layer: 128 * 1024,
+            gdn_state_bytes_per_layer_bf16: 4 * MIB,
+            gdn_state_bytes_per_layer_int8: 2 * MIB,
+            self_spec_staging_bytes_per_lane: 0,
+            resident_weight_bytes: 24 * GIB,
+            joint_head_weight_bytes: 0,
+            disk_backed_weight_bytes: 0,
+            disk_backed_label: None,
+            non_expert_weight_bytes: None,
+            routed_expert_weight_bytes: None,
+            moe_layer_specs: Vec::new(),
+            moe_shared_staging_bytes: 0,
+            bundled_speculator_bytes: 750 * MIB,
+            bundled_speculator_label: Some("speculator/".to_string()),
+            bundled_speculator_is_native_mtp: false,
+            native_mtp_fallback_bytes: 0,
+            native_mtp_fallback_label: None,
+            total_download_bytes: 24 * GIB + 750 * MIB,
+            asr_per_chunk_workspace_bytes: 0,
+            asr_per_stream_decoder_bytes: 0,
+        };
+
+        // Baseline idle 64 GiB host (macOS + apps occupy 10 GiB wired + 4 GiB anon + 1 GiB comp).
+        let idle_snap = metal::os::HostVmSnapshot {
+            page_size_bytes: 16_384,
+            total_bytes: 64 * GIB,
+            managed_ram_bytes: 62 * GIB,
+            wired_bytes: 10 * GIB,
+            compressor_bytes: GIB,
+            free_bytes: 35 * GIB,
+            external_file_bytes: 12 * GIB,
+            internal_anon_bytes: 4 * GIB,
+            purgeable_reclaimable_bytes: 0,
+        };
+
+        // Same host while Genie already holds a 25 GiB evictable model in wired Metal buffers.
+        let loaded_genie_bytes = 25 * GIB;
+        let busy_snap = metal::os::HostVmSnapshot {
+            wired_bytes: idle_snap.wired_bytes + loaded_genie_bytes,
+            free_bytes: idle_snap.free_bytes - loaded_genie_bytes,
+            ..idle_snap
+        };
+
+        let idle_ceil = host
+            .live_genie_ceiling_bytes_from_snapshot(idle_snap, 0, false)
+            .expect("idle ceiling");
+        let credited_ceil = host
+            .live_genie_ceiling_bytes_from_snapshot(busy_snap, loaded_genie_bytes, false)
+            .expect("credited ceiling");
+        let uncredited_ceil = host
+            .live_genie_ceiling_bytes_from_snapshot(busy_snap, 0, false)
+            .expect("uncredited ceiling");
+
+        // Crediting Genie's own evictable footprint reproduces the exact idle ceiling,
+        // making sleeping `attach` and pre-eviction `prepare` order-independent.
+        assert_eq!(credited_ceil, idle_ceil);
+        assert!(
+            uncredited_ceil < idle_ceil,
+            "uncredited ceiling must shrink when 25 GiB is held by another model/app"
+        );
+
+        let plan_first = plan_runtime(
+            &host,
+            &qwen4,
+            &PlannerConstraints {
+                live_genie_ceiling_bytes: Some(idle_ceil),
+                ..PlannerConstraints::default()
+            },
+        );
+        let plan_last_credited = plan_runtime(
+            &host,
+            &qwen4,
+            &PlannerConstraints {
+                live_genie_ceiling_bytes: Some(credited_ceil),
+                ..PlannerConstraints::default()
+            },
+        );
+        let plan_external_pressure = plan_runtime(
+            &host,
+            &qwen4,
+            &PlannerConstraints {
+                live_genie_ceiling_bytes: Some(uncredited_ceil),
+                ..PlannerConstraints::default()
+            },
+        );
+
+        assert_eq!(plan_first.context, 262_144);
+        assert_eq!(
+            plan_last_credited.context, plan_first.context,
+            "attaching qwen4 last while an evictable Genie model is loaded must keep 256k context"
+        );
+        assert_eq!(plan_last_credited.kv_format, plan_first.kv_format);
+        assert_eq!(plan_last_credited.concurrency, plan_first.concurrency);
+        assert!(
+            plan_external_pressure.context < plan_first.context
+                || !plan_external_pressure.fits_safe_budget,
+            "when 25 GiB is genuinely held by an external app (already_held=0), planner must still clamp safely"
+        );
     }
 }
