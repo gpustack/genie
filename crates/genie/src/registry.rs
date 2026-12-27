@@ -235,19 +235,6 @@ pub struct ValidatedModelSpec {
     pub idle_timeout_override: Option<Option<Duration>>,
 }
 
-/// Residency state observed by [`ModelManager`] immediately after evicting
-/// victims and right before invoking [`PreparedModel::opener`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OpenResidencyContext {
-    /// Count of other models remaining resident alongside the waking model.
-    ///
-    /// Because [`ModelManager::reserve_loading_slot`] shuts down every evicted
-    /// victim before invoking the opener, any remaining co-resident models stay
-    /// wired in memory and are reflected directly in the post-eviction host VM
-    /// snapshot.
-    pub co_resident_models: usize,
-}
-
 /// Prepared on-disk model ready to open on Metal after UMA headroom check.
 pub struct PreparedModel {
     pub kind: ModelKind,
@@ -256,7 +243,7 @@ pub struct PreparedModel {
     pub max_concurrency: usize,
     pub max_images: usize,
     pub output_format: OutputFormat,
-    pub opener: Box<dyn FnOnce(OpenResidencyContext) -> Result<LoadedModelHandle, String> + Send>,
+    pub opener: Box<dyn FnOnce() -> Result<LoadedModelHandle, String> + Send>,
 }
 
 /// Live loaded runtime handle plus teardown hook.
@@ -1802,16 +1789,15 @@ impl ModelManager {
     /// any new `open()` begins), and reserve `waking_model` in `Loading` inside
     /// one mutex critical section.
     ///
-    /// Returns `(TransitionGuard, unload_elapsed_ms, OpenResidencyContext)` so the
-    /// caller can feed the complete `unload_ms + load_ms` measurement into
-    /// `ewma_switch_ms` and hand the post-eviction co-resident count to the opener.
+    /// Returns `(TransitionGuard, unload_elapsed_ms)` so the caller can feed
+    /// the complete `unload_ms + load_ms` measurement into `ewma_switch_ms`.
     fn reserve_loading_slot(
         self: &Arc<Self>,
         waking_model: &str,
         gen_id: u64,
         prepared: &PreparedModel,
         cancel: &CancelToken,
-    ) -> Result<(TransitionGuard, f64, OpenResidencyContext), ResolveModelError> {
+    ) -> Result<(TransitionGuard, f64), ResolveModelError> {
         let needed_bytes = prepared.estimated_uma_bytes;
         let mut total_unload_ms = 0.0_f64;
 
@@ -1871,9 +1857,6 @@ impl ModelManager {
                     return Ok((
                         TransitionGuard::new(Arc::clone(self), waking_model.to_string()),
                         total_unload_ms,
-                        OpenResidencyContext {
-                            co_resident_models: occupied_count,
-                        },
                     ));
                 }
 
@@ -2263,7 +2246,7 @@ impl ModelManager {
 
             // Step 4: Atomically acquire the global Metal transition gate, evict any
             // LRU idle/drained victim (waiting for shutdown to finish), and mark Loading.
-            let (mut transition_guard, unload_ms, open_ctx) = match self
+            let (mut transition_guard, unload_ms) = match self
                 .reserve_loading_slot(model_id, my_gen, &prepared, &cancel)
             {
                 Ok(pair) => pair,
@@ -2294,7 +2277,7 @@ impl ModelManager {
                 });
             }
             let load_start = Instant::now();
-            let loaded = match (prepared.opener)(open_ctx) {
+            let loaded = match (prepared.opener)() {
                 Ok(handle) => handle,
                 Err(err) => {
                     self.mark_wake_failed(model_id, my_gen, &err);
@@ -2719,7 +2702,7 @@ mod tests {
                 max_concurrency,
                 max_images: server::DEFAULT_MAX_IMAGES,
                 output_format: OutputFormat::QwenXml,
-                opener: Box::new(move |_open_ctx| {
+                opener: Box::new(move || {
                     let current = live.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(current, Ordering::SeqCst);
                     if !delay.is_zero() {
@@ -4134,7 +4117,7 @@ mod tests {
                     max_concurrency: 4,
                     max_images,
                     output_format: OutputFormat::Qwen4,
-                    opener: Box::new(move |_open_ctx| {
+                    opener: Box::new(move || {
                         Ok(LoadedModelHandle {
                             runtime: ModelRuntime::Decision(Arc::new(DummyDecisionEngine)),
                             shutdown: Box::new(|| {}),
@@ -4563,7 +4546,7 @@ mod tests {
                     max_concurrency: plan.concurrency,
                     max_images: 16,
                     output_format: OutputFormat::Qwen4,
-                    opener: Box::new(move |_open_ctx| {
+                    opener: Box::new(move || {
                         let runtime = match kind {
                             ModelKind::Decision => {
                                 ModelRuntime::Decision(Arc::new(DummyDecisionEngine))
@@ -4804,11 +4787,11 @@ mod tests {
     }
 
     #[test]
-    fn opener_receives_post_eviction_co_resident_count_on_evict_and_co_residency() {
+    fn evictable_bytes_forwarded_and_opener_runs_after_victim_eviction() {
         const GIB: u64 = 1024 * 1024 * 1024;
 
         struct RecordingLoader {
-            seen: Arc<Mutex<Vec<(String, OpenResidencyContext)>>>,
+            seen_open_shutdowns: Arc<Mutex<Vec<(String, usize)>>>,
             seen_validate_evictable: Arc<Mutex<Vec<(String, u64)>>>,
             seen_prepare_evictable: Arc<Mutex<Vec<(String, u64)>>>,
             shutdowns: Arc<AtomicUsize>,
@@ -4855,7 +4838,7 @@ mod tests {
                     _ => 30 * GIB,
                 };
                 let name = served_model_name.to_string();
-                let seen = Arc::clone(&self.seen);
+                let seen_open_shutdowns = Arc::clone(&self.seen_open_shutdowns);
                 let shutdowns = Arc::clone(&self.shutdowns);
                 Ok(PreparedModel {
                     kind: ModelKind::Generation,
@@ -4864,19 +4847,18 @@ mod tests {
                     max_concurrency: 2,
                     max_images: 1,
                     output_format: OutputFormat::Qwen4,
-                    opener: Box::new(move |open_ctx| {
-                        seen.lock().unwrap().push((name, open_ctx));
-                        let realized_ctx = if open_ctx.co_resident_models == 0 {
-                            262_144
-                        } else {
-                            196_608
-                        };
+                    opener: Box::new(move || {
+                        let observed_shutdowns = shutdowns.load(Ordering::SeqCst);
+                        seen_open_shutdowns
+                            .lock()
+                            .unwrap()
+                            .push((name, observed_shutdowns));
                         Ok(LoadedModelHandle {
                             runtime: ModelRuntime::Generation(Arc::new(DummyEngine)),
                             shutdown: Box::new(move || {
                                 shutdowns.fetch_add(1, Ordering::SeqCst);
                             }),
-                            context: realized_ctx,
+                            context: 262_144,
                             max_concurrency: 2,
                             max_images: 1,
                             output_format: OutputFormat::Qwen4,
@@ -4902,17 +4884,17 @@ mod tests {
             }
         }
 
-        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_open_shutdowns = Arc::new(Mutex::new(Vec::new()));
         let seen_validate_evictable = Arc::new(Mutex::new(Vec::new()));
         let seen_prepare_evictable = Arc::new(Mutex::new(Vec::new()));
         let shutdowns = Arc::new(AtomicUsize::new(0));
         let loader = Arc::new(RecordingLoader {
-            seen: Arc::clone(&seen),
+            seen_open_shutdowns: Arc::clone(&seen_open_shutdowns),
             seen_validate_evictable: Arc::clone(&seen_validate_evictable),
             seen_prepare_evictable: Arc::clone(&seen_prepare_evictable),
             shutdowns: Arc::clone(&shutdowns),
         });
-        let reg_path = temp_registry_path("open-residency-ctx");
+        let reg_path = temp_registry_path("evictable-bytes-opener-order");
         let mgr = ModelManager::new(
             loader as Arc<dyn ModelLoader>,
             ModelManagerConfig {
@@ -4928,7 +4910,7 @@ mod tests {
         )
         .unwrap();
 
-        // 1. Load large model `cyber` (30 GiB) first -> sole model (`co_resident_models = 0`).
+        // 1. Load large model `cyber` (30 GiB) first -> zero prior evictions or resident models.
         let r1 = mgr
             .attach_model(AttachRequest {
                 served_model_name: "cyber".to_string(),
@@ -4940,7 +4922,7 @@ mod tests {
         assert_eq!(r1.model.context, Some(262_144));
 
         // 2. Wake large model `qwen4` (30 GiB): exceeds 40 GiB budget alongside `cyber`, so
-        // `cyber` is evicted first and `qwen4` opens with `co_resident_models = 0` -> full 256k.
+        // `cyber` must be shut down before `qwen4`'s opener runs.
         let r2 = mgr
             .attach_model(AttachRequest {
                 served_model_name: "qwen4".to_string(),
@@ -4953,7 +4935,7 @@ mod tests {
         assert_eq!(r2.model.context, Some(262_144));
 
         // 3. Load small model `small` (2 GiB): fits alongside `qwen4` (30 + 2 <= 40 GiB),
-        // so `qwen4` stays resident and `small` opens with `co_resident_models = 1`.
+        // so `qwen4` stays co-resident and no additional shutdown occurs.
         let r3 = mgr
             .attach_model(AttachRequest {
                 served_model_name: "small".to_string(),
@@ -4967,30 +4949,16 @@ mod tests {
             1,
             "qwen4 must stay co-resident with small"
         );
-        assert_eq!(r3.model.context, Some(196_608));
+        assert_eq!(r3.model.context, Some(262_144));
 
-        let recorded = seen.lock().unwrap().clone();
+        // Opener runs strictly after victim shutdown completes on eviction and without
+        // evicting co-resident models when both fit inside the UMA budget.
         assert_eq!(
-            recorded,
+            *seen_open_shutdowns.lock().unwrap(),
             vec![
-                (
-                    "cyber".to_string(),
-                    OpenResidencyContext {
-                        co_resident_models: 0
-                    }
-                ),
-                (
-                    "qwen4".to_string(),
-                    OpenResidencyContext {
-                        co_resident_models: 0
-                    }
-                ),
-                (
-                    "small".to_string(),
-                    OpenResidencyContext {
-                        co_resident_models: 1
-                    }
-                ),
+                ("cyber".to_string(), 0),
+                ("qwen4".to_string(), 1),
+                ("small".to_string(), 1),
             ]
         );
 

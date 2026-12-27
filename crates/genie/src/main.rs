@@ -7943,13 +7943,12 @@ impl registry::ModelLoader for RealModelLoader {
             max_concurrency: pre_max_concurrency,
             max_images,
             output_format,
-            opener: Box::new(move |open_ctx| {
+            opener: Box::new(move || {
                 // Re-plan after `ModelManager::reserve_loading_slot` finishes victim eviction.
                 // Every evicted victim's Metal buffers have already been shut down and unwired,
-                // while any remaining co-resident models (`open_ctx.co_resident_models > 0`)
-                // and persistent daemon heap stay resident, so pass `EvictableBytes::ZERO` to
-                // plan strictly against real post-eviction host headroom.
-                let _ = open_ctx.co_resident_models;
+                // while any remaining co-resident models and persistent daemon heap stay resident,
+                // so pass `EvictableBytes::ZERO` to plan strictly against real post-eviction host
+                // headroom.
                 let (host, plan) = plan_runtime_for_serve_dir(&ServePlanInputs {
                     dir: &model_dir,
                     profile: &profile,
