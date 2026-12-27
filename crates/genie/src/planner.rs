@@ -9081,6 +9081,7 @@ pub(crate) mod tests {
         pub(crate) const GGML_TYPE_IQ4_NL: u32 = 20;
         pub(crate) const GGML_TYPE_IQ1_M: u32 = 29;
         pub(crate) const GGML_TYPE_BF16: u32 = 30;
+        pub(crate) const GGML_TYPE_MXFP4: u32 = 39;
 
         enum KvVal {
             U16(u16),
@@ -9473,6 +9474,44 @@ pub(crate) mod tests {
             let tensors = vec![
                 make_tensor("v.blk.0.attn_qkv.weight", &[64, matrix_rows], matrix_type),
                 make_tensor("v.post_ln.weight", &[64], GGML_TYPE_F32),
+            ];
+            let bytes: u64 = tensors.iter().map(|t| t.byte_len as u64).sum();
+            write_gguf(path, &kvs, &tensors);
+            bytes
+        }
+
+        /// Write a synthetic DSpark (`general.architecture = "dflash"`) GGUF file matching
+        /// `blocks::gguf::inspect_dspark_gguf` and return its exact tensor payload byte size.
+        pub(crate) fn write_dspark(
+            path: &Path,
+            embedding_length: u32,
+            target_layers: &[u32],
+            matrix_type: u32,
+        ) -> u64 {
+            let kvs = vec![
+                ("general.architecture", KvVal::Str("dflash".to_owned())),
+                ("general.alignment", KvVal::U32(32)),
+                ("dflash.embedding_length", KvVal::U32(embedding_length)),
+                ("dflash.block_count", KvVal::U32(3)),
+                ("dflash.block_size", KvVal::U32(5)),
+                (
+                    "dflash.target_layers",
+                    KvVal::ArrU32(target_layers.to_vec()),
+                ),
+                ("dflash.hyper_connection.single_pass", KvVal::Bool(true)),
+                ("dflash.expert_gating_func", KvVal::U32(4)),
+            ];
+            let tensors = vec![
+                make_tensor(
+                    "dflash.fc.weight",
+                    &[u64::from(embedding_length) * 3, u64::from(embedding_length)],
+                    matrix_type,
+                ),
+                make_tensor(
+                    "dflash.hidden_norm.weight",
+                    &[u64::from(embedding_length)],
+                    GGML_TYPE_F32,
+                ),
             ];
             let bytes: u64 = tensors.iter().map(|t| t.byte_len as u64).sum();
             write_gguf(path, &kvs, &tensors);

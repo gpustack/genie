@@ -248,6 +248,74 @@ fn dir_has_direct_gguf_files(dir: &Path) -> bool {
     })
 }
 
+fn detect_gguf_bundled_dspark(
+    model_dir: &Path,
+    probe: &Path,
+    hidden_size: usize,
+    num_layers: usize,
+) -> bool {
+    blocks::gguf::discover_compatible_dspark(probe, hidden_size, num_layers)
+        .ok()
+        .is_some_and(|discovery| {
+            matches!(
+                discovery,
+                blocks::gguf::DsparkDiscovery::Selected { path, .. }
+                    if path.starts_with(model_dir)
+            )
+        })
+}
+
+fn detect_gguf_file_quant_label(file: &blocks::gguf::GgufFile) -> String {
+    for tensor in &file.tensors {
+        if tensor.ggml_type.is_quantized() {
+            return tensor.ggml_type.name().to_ascii_uppercase();
+        }
+    }
+    for tensor in &file.tensors {
+        if matches!(
+            tensor.ggml_type,
+            blocks::gguf::GgmlType::Bf16 | blocks::gguf::GgmlType::F16
+        ) {
+            return tensor.ggml_type.name().to_ascii_uppercase();
+        }
+    }
+    "GGUF".to_string()
+}
+
+fn detect_standalone_dspark_metadata(model_dir: &Path) -> Option<(String, String, String)> {
+    let entries = fs::read_dir(model_dir).ok()?;
+    let mut gguf_paths: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+        })
+        .collect();
+    gguf_paths.sort();
+
+    let mut dspark_meta: Option<(PathBuf, blocks::gguf::DsparkHeaderMetadata)> = None;
+    for path in gguf_paths {
+        if let Ok(meta) = blocks::gguf::inspect_dspark_gguf(&path) {
+            if dspark_meta.is_none() {
+                dspark_meta = Some((path, meta));
+            }
+        } else {
+            // Directory also contains a non-DSpark GGUF; let standard discovery handle it.
+            return None;
+        }
+    }
+    let (path, meta) = dspark_meta?;
+    let quant = blocks::gguf::GgufFile::open(&path)
+        .ok()
+        .map(|file| detect_gguf_file_quant_label(&file))
+        .unwrap_or_else(|| "GGUF".to_string());
+    Some((meta.general_architecture, quant, "drafter".to_string()))
+}
+
 fn parse_gguf_dir_metadata(model_dir: &Path) -> Option<(String, String, String)> {
     match blocks::gguf::discover_gguf_shards(model_dir) {
         Ok(discovered) => {
@@ -257,38 +325,91 @@ fn parse_gguf_dir_metadata(model_dir: &Path) -> Option<(String, String, String)>
                 .primary()
                 .metadata_str("general.architecture")
                 .unwrap_or("gguf");
-            let has_vision = base_arch == deepseek_v4_flash::ARCHITECTURE
-                && deepseek_v4_flash::DeepSeekV4FlashConfig::from_shard_set(&shards)
+            let dsv4_cfg = if base_arch == deepseek_v4_flash::ARCHITECTURE {
+                deepseek_v4_flash::DeepSeekV4FlashConfig::from_shard_set(&shards).ok()
+            } else {
+                None
+            };
+            let backbone_probe = discovered
+                .backbone_shards
+                .first()
+                .map(PathBuf::as_path)
+                .unwrap_or(model_dir);
+            let has_vision = dsv4_cfg
+                .as_ref()
+                .and_then(|cfg| {
+                    blocks::gguf::discover_compatible_mmproj(
+                        backbone_probe,
+                        deepseek_v4_flash::VISION_PROJECTOR_TYPE,
+                        cfg.hidden_size,
+                    )
                     .ok()
-                    .and_then(|cfg| {
-                        blocks::gguf::discover_compatible_mmproj(
-                            model_dir,
-                            deepseek_v4_flash::VISION_PROJECTOR_TYPE,
-                            cfg.hidden_size,
-                        )
-                        .ok()
-                    })
-                    .is_some_and(|d| matches!(d, blocks::gguf::MmprojDiscovery::Selected { .. }));
+                })
+                .is_some_and(|d| {
+                    matches!(
+                        d,
+                        blocks::gguf::MmprojDiscovery::Selected { path, .. }
+                            if path.starts_with(model_dir)
+                    )
+                });
             let arch = if has_vision {
                 format!("{base_arch}+vision")
             } else {
                 base_arch.to_string()
             };
             let quant = crate::planner::detect_gguf_quant_label(&shards);
-            Some((arch, quant, "-".to_string()))
+            let has_bundled = dsv4_cfg.as_ref().is_some_and(|cfg| {
+                detect_gguf_bundled_dspark(
+                    model_dir,
+                    backbone_probe,
+                    cfg.hidden_size,
+                    cfg.num_layers,
+                )
+            }) || crate::planner::discover_local_bundled_speculator(model_dir)
+                .is_some();
+            let speculator = if has_bundled {
+                "bundled".to_string()
+            } else {
+                UNKNOWN_METADATA_FIELD.to_string()
+            };
+            Some((arch, quant, speculator))
         }
         Err(blocks::gguf::GgufError::AmbiguousBackbone { candidates, .. }) => {
-            let arch = candidates
+            let first_file = candidates
                 .first()
-                .and_then(|first| blocks::gguf::GgufFile::open(first).ok())
+                .and_then(|first| blocks::gguf::GgufFile::open(first).ok());
+            let arch = first_file
+                .as_ref()
                 .and_then(|file| {
                     file.metadata_str("general.architecture")
                         .map(str::to_string)
                 })
                 .unwrap_or_else(|| "gguf".to_string());
-            Some((arch, "multi-GGUF".to_string(), "-".to_string()))
+            let has_bundled_dspark = arch == deepseek_v4_flash::ARCHITECTURE
+                && first_file.as_ref().is_some_and(|file| {
+                    let hidden_size = file
+                        .metadata_u32("deepseek41.embedding_length")
+                        .map(|v| v as usize);
+                    let num_layers = file
+                        .metadata_u32("deepseek41.block_count")
+                        .map(|v| v as usize);
+                    match (hidden_size, num_layers) {
+                        (Some(h), Some(l)) => {
+                            detect_gguf_bundled_dspark(model_dir, model_dir, h, l)
+                        }
+                        _ => false,
+                    }
+                });
+            let has_bundled = has_bundled_dspark
+                || crate::planner::discover_local_bundled_speculator(model_dir).is_some();
+            let speculator = if has_bundled {
+                "bundled".to_string()
+            } else {
+                UNKNOWN_METADATA_FIELD.to_string()
+            };
+            Some((arch, "multi-GGUF".to_string(), speculator))
         }
-        Err(_) => None,
+        Err(_) => detect_standalone_dspark_metadata(model_dir),
     }
 }
 
@@ -1003,6 +1124,372 @@ pub fn format_models_report(
     }
 
     lines.join("\n")
+}
+
+/// Error returned when looking up a local model entry by name or suffix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelLookupError {
+    NotFound,
+    Ambiguous(Vec<String>),
+}
+
+/// Resolve a user-provided model selector (exact `owner/repo`, case-insensitive match,
+/// or unique repo-name suffix) against discovered local models.
+pub fn resolve_model_entries<'a>(
+    entries: &'a [LocalModelEntry],
+    query: &str,
+) -> Result<Vec<&'a LocalModelEntry>, ModelLookupError> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Err(ModelLookupError::NotFound);
+    }
+
+    let exact: Vec<&LocalModelEntry> = entries.iter().filter(|e| e.name == q).collect();
+    if !exact.is_empty() {
+        return Ok(exact);
+    }
+
+    let ci_exact: Vec<&LocalModelEntry> = entries
+        .iter()
+        .filter(|e| e.name.eq_ignore_ascii_case(q))
+        .collect();
+    if !ci_exact.is_empty() {
+        let mut distinct: Vec<String> = ci_exact.iter().map(|e| e.name.clone()).collect();
+        distinct.sort();
+        distinct.dedup();
+        if distinct.len() == 1 {
+            return Ok(ci_exact);
+        }
+        return Err(ModelLookupError::Ambiguous(distinct));
+    }
+
+    let suffix: Vec<&LocalModelEntry> = entries
+        .iter()
+        .filter(|e| {
+            e.name
+                .rsplit('/')
+                .next()
+                .is_some_and(|repo| repo.eq_ignore_ascii_case(q))
+        })
+        .collect();
+    if suffix.is_empty() {
+        return Err(ModelLookupError::NotFound);
+    }
+    let mut distinct: Vec<String> = suffix.iter().map(|e| e.name.clone()).collect();
+    distinct.sort();
+    distinct.dedup();
+    if distinct.len() == 1 {
+        return Ok(suffix);
+    }
+    Err(ModelLookupError::Ambiguous(distinct))
+}
+
+#[derive(Debug, Clone)]
+struct ModelTreeNode {
+    name: String,
+    is_dir: bool,
+    size_bytes: u64,
+    broken_symlink: bool,
+    symlink_cycle: bool,
+    children: Vec<ModelTreeNode>,
+}
+
+impl ModelTreeNode {
+    fn counts(&self) -> (usize, usize) {
+        let mut files = 0usize;
+        let mut dirs = 0usize;
+        for child in &self.children {
+            if child.is_dir {
+                dirs += 1;
+                let (f, d) = child.counts();
+                files += f;
+                dirs += d;
+            } else {
+                files += 1;
+            }
+        }
+        (files, dirs)
+    }
+
+    fn max_size_label_width(&self) -> usize {
+        let mut w = self.size_label().chars().count();
+        for child in &self.children {
+            w = w.max(child.max_size_label_width());
+        }
+        w
+    }
+
+    fn size_label(&self) -> String {
+        if self.broken_symlink {
+            "broken".to_string()
+        } else if self.symlink_cycle {
+            "cycle".to_string()
+        } else {
+            format_bytes_compact(self.size_bytes)
+        }
+    }
+}
+
+fn build_model_tree_children(
+    dir: &Path,
+    ancestors: &mut HashSet<(u64, u64)>,
+) -> Vec<ModelTreeNode> {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut raw_entries: Vec<(String, PathBuf)> = read_dir
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_string();
+            Some((name, e.path()))
+        })
+        .collect();
+    raw_entries.sort_by(|(a, _), (b, _)| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+
+    let mut children = Vec::with_capacity(raw_entries.len());
+    for (name, path) in raw_entries {
+        let Ok(lmeta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if lmeta.file_type().is_symlink() {
+            match fs::metadata(&path) {
+                Ok(meta) if meta.is_dir() => {
+                    let key = (meta.dev(), meta.ino());
+                    if ancestors.insert(key) {
+                        let sub = build_model_tree_children(&path, ancestors);
+                        ancestors.remove(&key);
+                        let size_bytes = sub
+                            .iter()
+                            .fold(0u64, |acc, c| acc.saturating_add(c.size_bytes));
+                        children.push(ModelTreeNode {
+                            name,
+                            is_dir: true,
+                            size_bytes,
+                            broken_symlink: false,
+                            symlink_cycle: false,
+                            children: sub,
+                        });
+                    } else {
+                        children.push(ModelTreeNode {
+                            name,
+                            is_dir: true,
+                            size_bytes: 0,
+                            broken_symlink: false,
+                            symlink_cycle: true,
+                            children: Vec::new(),
+                        });
+                    }
+                }
+                Ok(meta) => {
+                    children.push(ModelTreeNode {
+                        name,
+                        is_dir: false,
+                        size_bytes: meta.len(),
+                        broken_symlink: false,
+                        symlink_cycle: false,
+                        children: Vec::new(),
+                    });
+                }
+                Err(_) => {
+                    children.push(ModelTreeNode {
+                        name,
+                        is_dir: false,
+                        size_bytes: 0,
+                        broken_symlink: true,
+                        symlink_cycle: false,
+                        children: Vec::new(),
+                    });
+                }
+            }
+        } else if lmeta.is_dir() {
+            let key = (lmeta.dev(), lmeta.ino());
+            if ancestors.insert(key) {
+                let sub = build_model_tree_children(&path, ancestors);
+                ancestors.remove(&key);
+                let size_bytes = sub
+                    .iter()
+                    .fold(0u64, |acc, c| acc.saturating_add(c.size_bytes));
+                children.push(ModelTreeNode {
+                    name,
+                    is_dir: true,
+                    size_bytes,
+                    broken_symlink: false,
+                    symlink_cycle: false,
+                    children: sub,
+                });
+            }
+        } else {
+            children.push(ModelTreeNode {
+                name,
+                is_dir: false,
+                size_bytes: lmeta.len(),
+                broken_symlink: false,
+                symlink_cycle: false,
+                children: Vec::new(),
+            });
+        }
+    }
+    children
+}
+
+fn build_model_tree(root: &Path) -> ModelTreeNode {
+    let mut ancestors = HashSet::new();
+    if let Ok(meta) = fs::metadata(root) {
+        ancestors.insert((meta.dev(), meta.ino()));
+    }
+    let children = build_model_tree_children(root, &mut ancestors);
+    let size_bytes = children
+        .iter()
+        .fold(0u64, |acc, c| acc.saturating_add(c.size_bytes));
+    ModelTreeNode {
+        name: ".".to_string(),
+        is_dir: true,
+        size_bytes,
+        broken_symlink: false,
+        symlink_cycle: false,
+        children,
+    }
+}
+
+fn format_tree_size_bracket(node: &ModelTreeNode, size_w: usize, use_color: bool) -> String {
+    let label = node.size_label();
+    let padded = format!("[{:>size_w$}]", label);
+    if !use_color {
+        return padded;
+    }
+    if node.broken_symlink || node.symlink_cycle {
+        format!("\x1b[33m{padded}\x1b[0m")
+    } else {
+        format!("\x1b[2m{padded}\x1b[0m")
+    }
+}
+
+fn format_tree_node_name(node: &ModelTreeNode, use_color: bool) -> String {
+    let display = if node.is_dir && node.name != "." {
+        format!("{}/", node.name)
+    } else {
+        node.name.clone()
+    };
+    if !use_color {
+        return display;
+    }
+    if node.broken_symlink || node.symlink_cycle {
+        format!("\x1b[33m{display}\x1b[0m")
+    } else if node.is_dir {
+        format!("\x1b[1;36m{display}\x1b[0m")
+    } else {
+        display
+    }
+}
+
+fn render_model_tree_children(
+    children: &[ModelTreeNode],
+    prefix: &str,
+    size_w: usize,
+    use_color: bool,
+    lines: &mut Vec<String>,
+) {
+    let count = children.len();
+    for (idx, child) in children.iter().enumerate() {
+        let is_last = idx + 1 == count;
+        let connector = if is_last { "└── " } else { "├── " };
+        let branch = if use_color {
+            format!("\x1b[2m{prefix}{connector}\x1b[0m")
+        } else {
+            format!("{prefix}{connector}")
+        };
+        let size_col = format_tree_size_bracket(child, size_w, use_color);
+        let name_col = format_tree_node_name(child, use_color);
+        lines.push(format!("  {branch}{size_col}  {name_col}"));
+        if child.is_dir && !child.children.is_empty() {
+            let next_prefix = if is_last {
+                format!("{prefix}    ")
+            } else {
+                format!("{prefix}│   ")
+            };
+            render_model_tree_children(&child.children, &next_prefix, size_w, use_color, lines);
+        }
+    }
+}
+
+/// Render a `tree -h`-style file hierarchy for one cached model entry, following
+/// Hugging Face Hub blob symlinks to report real on-disk file and directory sizes.
+pub fn format_model_tree(entry: &LocalModelEntry, use_color: bool) -> String {
+    let tree = build_model_tree(&entry.path);
+    let size_w = tree.max_size_label_width().max(6);
+    let (file_count, dir_count) = tree.counts();
+
+    let mut header_parts = vec![entry.name.clone()];
+    if entry.architecture != UNKNOWN_METADATA_FIELD {
+        header_parts.push(entry.architecture.clone());
+    }
+    if entry.quantization != UNKNOWN_METADATA_FIELD {
+        header_parts.push(entry.quantization.clone());
+    }
+    if entry.speculator != UNKNOWN_METADATA_FIELD {
+        header_parts.push(format!("spec={}", entry.speculator));
+    }
+    header_parts.push(format_bytes_compact(entry.size_bytes));
+    let header = header_parts.join("  •  ");
+
+    let state = if entry.complete { "ready" } else { "partial" };
+    let path_line = format!(
+        "  Path: {}  ({}, {})",
+        display_path_tilde(&entry.path),
+        entry.source.as_str(),
+        state
+    );
+
+    let mut lines = Vec::new();
+    if use_color {
+        lines.push(format!("\x1b[1m{header}\x1b[0m"));
+        lines.push(format!("\x1b[2m{path_line}\x1b[0m"));
+    } else {
+        lines.push(header);
+        lines.push(path_line);
+    }
+    lines.push(String::new());
+
+    let root_size = format_tree_size_bracket(&tree, size_w, use_color);
+    let root_name = format_tree_node_name(&tree, use_color);
+    lines.push(format!("  {root_size}  {root_name}"));
+    render_model_tree_children(&tree.children, "", size_w, use_color, &mut lines);
+
+    lines.push(String::new());
+    let summary = format!(
+        "  {} file{}, {} director{}, {} total",
+        file_count,
+        if file_count == 1 { "" } else { "s" },
+        dir_count,
+        if dir_count == 1 { "y" } else { "ies" },
+        format_bytes_compact(tree.size_bytes),
+    );
+    if use_color {
+        lines.push(format!("\x1b[2m{summary}\x1b[0m"));
+    } else {
+        lines.push(summary);
+    }
+
+    lines.join("\n")
+}
+
+/// Inspect one local cached model by name (or unique repo suffix) and render a
+/// `tree -h`-style file hierarchy.
+pub fn run_show_tree(query: &str) -> Result<String, ModelLookupError> {
+    let hf_hub = hub::resolve_hf_hub_cache_dir();
+    let genie_models = resolve_genie_cache_root().map(|root| root.join("models"));
+    let entries = list_local_models_in(hf_hub.as_deref(), genie_models.as_deref());
+    let matched = resolve_model_entries(&entries, query)?;
+    let use_color = should_use_color(std::io::stdout().is_terminal());
+    let sections: Vec<String> = matched
+        .into_iter()
+        .map(|entry| format_model_tree(entry, use_color))
+        .collect();
+    Ok(sections.join("\n\n"))
 }
 
 /// Run `genie model ls`, printing the unified terminal-width-adaptive `htop`-style inventory.
@@ -2233,7 +2720,266 @@ mod tests {
             .expect("GGUF entry must be listed without config.json");
         assert_eq!(entry.architecture, "deepseek41");
         assert_eq!(entry.quantization, "IQ1_M");
+        assert_eq!(entry.speculator, "-");
         assert!(entry.complete);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_local_models_detects_gguf_bundled_dspark_and_rejects_invalid_or_external() {
+        use crate::planner::tests::gguf_test_fixtures;
+
+        let root = temp_dir("gguf-dspark-meta");
+        let genie_models = root.join("genie-models");
+        let org_dir = genie_models.join("ISTA-DASLab");
+        fs::create_dir_all(&org_dir).unwrap();
+
+        // 1. Compatible bundled DSpark sidecar inside the model directory -> `bundled`.
+        let bundled_dir = org_dir.join("DeepSeek-With-DSpark");
+        fs::create_dir_all(&bundled_dir).unwrap();
+        gguf_test_fixtures::write_single_backbone(
+            &bundled_dir.join("DeepSeek-V4.1-IQ1_M.gguf"),
+            gguf_test_fixtures::GGML_TYPE_IQ1_M,
+        );
+        gguf_test_fixtures::write_dspark(
+            &bundled_dir.join("dspark-DeepSeek-V4.1-MXFP4.gguf"),
+            256,
+            &[3, 4, 5],
+            gguf_test_fixtures::GGML_TYPE_MXFP4,
+        );
+
+        // 2. Incompatible DSpark sidecar (wrong embedding_length) -> `-`.
+        let mismatch_dir = org_dir.join("DeepSeek-Wrong-DSpark");
+        fs::create_dir_all(&mismatch_dir).unwrap();
+        gguf_test_fixtures::write_single_backbone(
+            &mismatch_dir.join("DeepSeek-V4.1-IQ1_M.gguf"),
+            gguf_test_fixtures::GGML_TYPE_IQ1_M,
+        );
+        gguf_test_fixtures::write_dspark(
+            &mismatch_dir.join("dspark-wrong-dim.gguf"),
+            512,
+            &[3, 4, 5],
+            gguf_test_fixtures::GGML_TYPE_MXFP4,
+        );
+
+        // 3. Ambiguous pair of compatible DSpark sidecars inside one dir -> `-` (fail-open).
+        let ambiguous_dir = org_dir.join("DeepSeek-Two-DSparks");
+        fs::create_dir_all(&ambiguous_dir).unwrap();
+        gguf_test_fixtures::write_single_backbone(
+            &ambiguous_dir.join("DeepSeek-V4.1-IQ1_M.gguf"),
+            gguf_test_fixtures::GGML_TYPE_IQ1_M,
+        );
+        gguf_test_fixtures::write_dspark(
+            &ambiguous_dir.join("dspark-a.gguf"),
+            256,
+            &[3, 4, 5],
+            gguf_test_fixtures::GGML_TYPE_MXFP4,
+        );
+        gguf_test_fixtures::write_dspark(
+            &ambiguous_dir.join("dspark-b.gguf"),
+            256,
+            &[3, 4, 5],
+            gguf_test_fixtures::GGML_TYPE_BF16,
+        );
+
+        // 4. Standalone DSpark GGUF directory (no backbone) -> arch `dflash`, quant `MXFP4`, spec `drafter`.
+        let standalone_dir = org_dir.join("DSpark-Only");
+        fs::create_dir_all(&standalone_dir).unwrap();
+        gguf_test_fixtures::write_dspark(
+            &standalone_dir.join("dspark-DeepSeek-V4.1-MXFP4.gguf"),
+            256,
+            &[3, 4, 5],
+            gguf_test_fixtures::GGML_TYPE_MXFP4,
+        );
+
+        // 5. Model without local DSpark must NOT inherit a loose DSpark placed in its parent directory.
+        let external_parent_root = temp_dir("gguf-dspark-parent-boundary");
+        let parent_models = external_parent_root.join("genie-models");
+        let isolated_dir = parent_models.join("DeepSeek-No-Local-DSpark");
+        fs::create_dir_all(&isolated_dir).unwrap();
+        gguf_test_fixtures::write_single_backbone(
+            &isolated_dir.join("DeepSeek-V4.1-IQ1_M.gguf"),
+            gguf_test_fixtures::GGML_TYPE_IQ1_M,
+        );
+        gguf_test_fixtures::write_dspark(
+            &parent_models.join("dspark-loose-in-parent.gguf"),
+            256,
+            &[3, 4, 5],
+            gguf_test_fixtures::GGML_TYPE_MXFP4,
+        );
+
+        // 6. Multi-GGUF directory (two competing backbones) with a compatible DSpark -> `multi-GGUF` + `bundled`.
+        let multi_dir = org_dir.join("DeepSeek-Multi-GGUF-With-DSpark");
+        fs::create_dir_all(&multi_dir).unwrap();
+        gguf_test_fixtures::write_single_backbone(
+            &multi_dir.join("DeepSeek-V4.1-IQ1_M.gguf"),
+            gguf_test_fixtures::GGML_TYPE_IQ1_M,
+        );
+        gguf_test_fixtures::write_single_backbone(
+            &multi_dir.join("DeepSeek-V4.1-IQ2_XXS.gguf"),
+            gguf_test_fixtures::GGML_TYPE_IQ2_XXS,
+        );
+        gguf_test_fixtures::write_dspark(
+            &multi_dir.join("dspark-DeepSeek-V4.1-MXFP4.gguf"),
+            256,
+            &[3, 4, 5],
+            gguf_test_fixtures::GGML_TYPE_MXFP4,
+        );
+
+        let entries = list_local_models_in(None, Some(&genie_models));
+
+        let bundled = entries
+            .iter()
+            .find(|e| e.name == "ISTA-DASLab/DeepSeek-With-DSpark")
+            .expect("bundled DSpark entry");
+        assert_eq!(bundled.architecture, "deepseek41");
+        assert_eq!(bundled.quantization, "IQ1_M");
+        assert_eq!(bundled.speculator, "bundled");
+        let summary = format_pulled_model_summary("ISTA-DASLab/DeepSeek-With-DSpark", &bundled_dir);
+        assert!(summary.contains("spec=bundled"), "summary: {summary}");
+
+        let mismatch = entries
+            .iter()
+            .find(|e| e.name == "ISTA-DASLab/DeepSeek-Wrong-DSpark")
+            .expect("mismatch DSpark entry");
+        assert_eq!(mismatch.speculator, "-");
+
+        let ambiguous = entries
+            .iter()
+            .find(|e| e.name == "ISTA-DASLab/DeepSeek-Two-DSparks")
+            .expect("ambiguous DSpark entry");
+        assert_eq!(ambiguous.speculator, "-");
+
+        let standalone = entries
+            .iter()
+            .find(|e| e.name == "ISTA-DASLab/DSpark-Only")
+            .expect("standalone DSpark entry");
+        assert_eq!(standalone.architecture, "dflash");
+        assert_eq!(standalone.quantization, "MXFP4");
+        assert_eq!(standalone.speculator, "drafter");
+
+        let multi = entries
+            .iter()
+            .find(|e| e.name == "ISTA-DASLab/DeepSeek-Multi-GGUF-With-DSpark")
+            .expect("multi-GGUF with DSpark entry");
+        assert_eq!(multi.architecture, "deepseek41");
+        assert_eq!(multi.quantization, "multi-GGUF");
+        assert_eq!(multi.speculator, "bundled");
+
+        let isolated_entries = list_local_models_in(None, Some(&parent_models));
+        let isolated = isolated_entries
+            .iter()
+            .find(|e| e.name == "DeepSeek-No-Local-DSpark")
+            .expect("isolated entry");
+        assert_eq!(
+            isolated.speculator, "-",
+            "loose DSpark in parent directory must not leak into model_dir SPEC"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&external_parent_root);
+    }
+
+    #[test]
+    fn resolve_model_entries_and_format_model_tree_handles_subdirs_symlinks_and_cycles() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_dir("model-tree");
+        let hf_hub = root.join("hf-hub");
+        let genie_models = root.join("genie-models");
+
+        // 1. HF Hub model with symlinked blobs and nested `speculator/` subdirectory.
+        let repo_dir = hf_hub.join("models--gpustack--Swift-Qwen4");
+        let blobs_dir = repo_dir.join("blobs");
+        let snap_dir = repo_dir.join("snapshots").join("rev1");
+        fs::create_dir_all(&blobs_dir).unwrap();
+        fs::create_dir_all(snap_dir.join("speculator")).unwrap();
+        fs::create_dir_all(repo_dir.join("refs")).unwrap();
+        fs::write(repo_dir.join("refs").join("main"), "rev1\n").unwrap();
+
+        let weight_blob = blobs_dir.join("blob_main");
+        let draft_blob = blobs_dir.join("blob_draft");
+        fs::write(&weight_blob, vec![1u8; 4096]).unwrap();
+        fs::write(&draft_blob, vec![2u8; 2048]).unwrap();
+        fs::write(
+            snap_dir.join("config.json"),
+            r#"{"model_type":"qwen4_moe"}"#,
+        )
+        .unwrap();
+        symlink(&weight_blob, snap_dir.join("model.safetensors")).unwrap();
+        fs::write(
+            snap_dir.join("speculator").join("config.json"),
+            r#"{"architectures":["DFlash2DraftModel"]}"#,
+        )
+        .unwrap();
+        symlink(
+            &draft_blob,
+            snap_dir.join("speculator").join("model.safetensors"),
+        )
+        .unwrap();
+        // Broken symlink and cyclic dir symlink must render safely without failing or looping.
+        symlink(root.join("does-not-exist"), snap_dir.join("dangling.bin")).unwrap();
+        symlink(&snap_dir, snap_dir.join("speculator").join("loop_root")).unwrap();
+
+        // 2. Two models sharing the same repo suffix under different orgs -> ambiguous suffix.
+        for org in ["orgA", "orgB"] {
+            let dir = genie_models.join(org).join("Shared-Model");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe"}"#).unwrap();
+            fs::write(dir.join("model.safetensors"), vec![3u8; 512]).unwrap();
+        }
+
+        let entries = list_local_models_in(Some(&hf_hub), Some(&genie_models));
+
+        // Exact, case-insensitive, and unique repo-suffix lookups succeed.
+        let exact = resolve_model_entries(&entries, "gpustack/Swift-Qwen4").unwrap();
+        assert_eq!(exact.len(), 1);
+        let ci = resolve_model_entries(&entries, "GPUSTACK/swift-qwen4").unwrap();
+        assert_eq!(ci[0].name, "gpustack/Swift-Qwen4");
+        let suffix = resolve_model_entries(&entries, "swift-qwen4").unwrap();
+        assert_eq!(suffix[0].name, "gpustack/Swift-Qwen4");
+
+        // Ambiguous suffix and missing names fail cleanly.
+        assert!(matches!(
+            resolve_model_entries(&entries, "Shared-Model"),
+            Err(ModelLookupError::Ambiguous(names))
+                if names == vec!["orgA/Shared-Model".to_string(), "orgB/Shared-Model".to_string()]
+        ));
+        assert_eq!(
+            resolve_model_entries(&entries, "no-such-model"),
+            Err(ModelLookupError::NotFound)
+        );
+
+        let tree_out = format_model_tree(exact[0], false);
+        assert!(
+            tree_out.contains("gpustack/Swift-Qwen4  •  qwen4_moe  •  spec=bundled"),
+            "missing header:\n{tree_out}"
+        );
+        assert!(
+            tree_out.contains("├── [    4K]  model.safetensors"),
+            "symlinked HF blob must show real 4K size:\n{tree_out}"
+        );
+        assert!(
+            tree_out.contains("└── [    2K]  speculator/"),
+            "nested subdirectory must show trailing slash and recursive size:\n{tree_out}"
+        );
+        assert!(
+            tree_out.contains("    └── [    2K]  model.safetensors"),
+            "nested child must appear under speculator/:\n{tree_out}"
+        );
+        assert!(
+            tree_out.contains("[broken]  dangling.bin"),
+            "broken symlink should be marked [broken]:\n{tree_out}"
+        );
+        assert!(
+            tree_out.contains("[ cycle]  loop_root/"),
+            "cyclic directory symlink should be marked [ cycle]:\n{tree_out}"
+        );
+        assert!(
+            tree_out.contains("5 files, 2 directories"),
+            "summary counts mismatch:\n{tree_out}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
