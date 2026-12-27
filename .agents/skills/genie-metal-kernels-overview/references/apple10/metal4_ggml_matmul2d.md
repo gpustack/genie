@@ -1,14 +1,14 @@
-# Apple10 Metal 4 `matmul2d` for GGML Dense (`Q8_0`/`Q5_K`) and Sub-2-Bit MoE (`IQ1_S`..`IQ2_S`)
+# Apple10 Metal 4 `matmul2d` for GGML Dense (`Q8_0`/`Q5_K`) and Grouped MoE (`IQ1_S`..`IQ2_S`, `MXFP4`)
 
 > Target family: `apple10` (`apple10`, `apple11`) · Metal: `metal4` (`genie-tensor.metallib`)
 > Status: `✅ Verified`
 
 ## Purpose
-Accelerate zero-copy GGUF dense `Q8_0`/`Q5_K` linear projections and grouped sub-2-bit MoE (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`) projections on Apple10+ Metal 4 matrix units via single-pass `4 KiB` `w_tile` TG SRAM staging and hardware `dextents` activation DMA, eliminating the `<= 160 MiB` two-pass FP16 DRAM dequantization round-trip.
+Accelerate zero-copy GGUF dense `Q8_0`/`Q5_K` linear projections and grouped MoE (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, and interleaved `17 B` `MXFP4`) projections on Apple10+ Metal 4 matrix units via single-pass `4 KiB` `w_tile` TG SRAM staging and hardware `dextents` activation DMA, eliminating the `<= 160 MiB` two-pass FP16 DRAM dequantization round-trip.
 
 ## Hardware Fact & Roofline
 - **Occupancy & Static TG SRAM (`nn_ggml_linear_tensor.metal`, `nn_ggml_moe_tensor.metal`)** `[MEASURED]`:
-  - All 6 dense PSOs (`ggml_{q8_0,q5_k}_f16_matmul_tensor_m{16,32,64}`) and all 10 grouped MoE PSOs (`ggml_moe_grouped_{gate_up,down}_{iq1s,iq1m,iq2xxs,iq2xs,iq2s}_f16_tensor_m64`) compile at **`maxTotalThreadsPerThreadgroup = 1024`** (`< 80` VGPRs) and exact **`static_threadgroup_memory_length = 4,096 B` (`4 KiB`)** with `execution_simdgroups<4>` (`128` threads/TG).
+  - All 6 dense PSOs (`ggml_{q8_0,q5_k}_f16_matmul_tensor_m{16,32,64}`) and all 12 grouped MoE PSOs (`ggml_moe_grouped_{gate_up,down}_{iq1s,iq1m,iq2xxs,iq2xs,iq2s,mxfp4}_f16_tensor_m64`) compile at exact **`static_threadgroup_memory_length = 4,096 B` (`4 KiB`)** with `execution_simdgroups<4>` (`128` threads/TG; `maxTotalThreadsPerThreadgroup = 1024` across all 10 IQ PSOs and `>= 128` across `MXFP4` with cold FP32 extreme-`e` epilogue).
   - All four 2-bit packed IQ codebooks (`IQ1_S` `4 KiB`, `IQ2_S` `2 KiB`, `IQ2_XS` `1 KiB`, `IQ2_XXS` `0.5 KiB`) remain in Metal **`constant` address space** (`0 B` TG SRAM).
   - Super-block (`256`-element) header hoisting across the 8 contiguous `BK = 32` sub-blocks eliminates 7/8 redundant device-memory reloads of `Q5_K` (`d`, `dmin`, `scales[12]`, `qh[16]`) and `IQ1`/`IQ2` (`d`, `IQ1_M` `sc01`/`sc23`) headers; `Q5_K` additionally reuses `qs` across each low/high-nibble pair.
   - Grouped MoE `gate_up` uses **`BM = 32`** (`acc_gate` + `acc_up` = `32` floats/thread, fusing `PreClampedSwiGlu` `act_kind == 3` in registers with zero TG shuffle) and `down` uses **`BM = 64`** (`acc` = `32` floats/thread, single pass over `valid_rows <= 64`), reusing `ws.expert_y` as contiguous `x_grouped_half` (`moe_gather_x_half_f32`) before `down` overwrites it — **zero extra UMA allocation**.
@@ -40,6 +40,9 @@ Accelerate zero-copy GGUF dense `Q8_0`/`Q5_K` linear projections and grouped sub
     - `IQ2_XXS`: `16` = `523.1 -> 470.8 us` (**`1.11×`**), `32` = `856.0 -> 456.6 us` (**`1.87×`**), `64` = `1,479.7 -> 731.5 us` (**`2.02×`**).
     - `IQ2_XS`: `16` = `483.4 -> 444.2 us` (**`1.09×`**), `32` = `801.6 -> 447.8 us` (**`1.79×`**), `64` = `1,412.0 -> 675.4 us` (**`2.09×`**).
     - `IQ2_S`: `16` = `494.6 -> 439.5 us` (**`1.13×`**), `32` = `817.2 -> 447.7 us` (**`1.83×`**), `64` = `1,480.7 -> 671.3 us` (**`2.21×`**).
+    - `MXFP4` (`17 B / 32` elements, `BK = 32` direct single-block loop): `16` = `1,253.6 -> 855.3 us` (**`1.47×`**), `32` = `1,158.4 -> 518.3 us` (**`2.23×`**), `64` = `1,493.8 -> 660.4 us` (**`2.26×`**).
+  - **Full `E = 128, top-3, H = 5120, I = 2304` `MXFP4` sparse-MoE grouped execution (`~2.46 GiB` 128-expert UMA footprint)**:
+    - `MXFP4`: `T = 20`: `5.02 -> 3.95 ms` (**`1.27×`**), `T = 64`: `9.73 -> 7.76 ms` (**`1.25×`**), `T = 256`: `12.15 -> 9.90 ms` (**`1.23×`**).
   - **Full `E = 384, top-6, H = 5120, I = 2304` sparse-MoE prefill (authentic multi-GiB 384-expert UMA footprint)**:
     - `IQ1_S`: `T = 64`: `23.19 -> 15.75 ms` (**`1.47×`**), `T = 256`: `35.43 -> 24.32 ms` (**`1.46×`**), `T = 512`: `36.49 -> 24.86 ms` (**`1.47×`**), `T = 1024`: `53.23 -> 25.79 ms` (**`2.06×`**).
     - `IQ1_M`: `T = 64`: `24.12 -> 16.86 ms` (**`1.43×`**), `T = 256`: `37.62 -> 26.38 ms` (**`1.43×`**), `T = 512`: `37.96 -> 26.87 ms` (**`1.41×`**), `T = 1024`: `55.70 -> 27.93 ms` (**`1.99×`**).
@@ -86,5 +89,5 @@ for (uint sb = 0u; sb < num_sb; ++sb) {
 - `make build metallib` — **PASS** (`0` warnings under `-Wall`, `nn_ggml_linear_tensor.air` & `nn_ggml_moe_tensor.air` linked exclusively into `genie-tensor.metallib`).
 - `MTL_DEBUG_LAYER=1 cargo test -p metal --test test_ggml_linear --test test_ggml_moe` — **PASS** (`11/11` dense + `8/8` MoE tests, including `max_threads_per_threadgroup = 1024`, `static_tg_mem = 4,096 B`, `0x7E00` NaN tail isolation, `% 4 == 2` strides, `RawSplit` 2-wave streaming, and live `> 4 GiB` `u64` offsets).
 - `make verify && make verify negative-control` — **PASS** (`44/44` suites, `ggml_dense_linear` `26` cases, `ggml_moe_iq_and_router` `42` cases, negative controls rejected on both GGML suites).
-- `cargo test --release -p metal --test test_ggml_linear bench_ggml_dense_metal4_vs_metal3 -- --ignored --nocapture` and `cargo test --release -p metal --test test_ggml_moe bench_ggml_moe_metal4_vs_metal3 -- --ignored --nocapture` — **PASS** (`48.13 TFLOPS` `Q8_0`, `46.80 TFLOPS` `Q5_K`, `1.27×–2.45×` grouped MoE speedup).
+- `cargo test --release -p metal --test test_ggml_linear bench_ggml_dense_metal4_vs_metal3 -- --ignored --nocapture`, `cargo test --release -p metal --test test_ggml_moe bench_ggml_moe_metal4_vs_metal3 -- --ignored --nocapture`, and `cargo test --release -p metal --test test_ggml_moe bench_ggml_moe_mxfp4 -- --ignored --nocapture` — **PASS** (`48.13 TFLOPS` `Q8_0`, `46.80 TFLOPS` `Q5_K`, `1.27×–2.45×` grouped IQ MoE speedup, `1.23×–2.26×` grouped `MXFP4` MoE speedup).
 - Hardware verified on: `Apple M5 Max (40c, 64 GiB UMA, apple10, Metal 4)`.
