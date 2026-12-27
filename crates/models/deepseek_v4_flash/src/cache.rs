@@ -16,7 +16,8 @@ use std::fmt;
 use std::mem::size_of;
 
 use metal::kv_pool::PagedArenaBuffer;
-use metal::nn::{Buffer, Device, GpuError};
+use metal::nn::loop_ops::encode_copy_f32;
+use metal::nn::{Buffer, Device, Encoder, GpuError};
 
 use crate::config::DeepSeekV4FlashConfig;
 use crate::engram::ENGRAM_DEAD_TOKEN;
@@ -26,7 +27,8 @@ use crate::engram::ENGRAM_DEAD_TOKEN;
 pub const DEFAULT_SWA_CHUNK_HEADROOM: usize = 128;
 
 const SNAPSHOT_MAGIC: [u8; 8] = *b"DSV4SNAP";
-const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION_V1: u32 = 1;
+const SNAPSHOT_VERSION_V2: u32 = 2;
 
 /// Errors returned while allocating, updating, snapshotting, or restoring session state.
 #[derive(Debug)]
@@ -85,6 +87,33 @@ pub struct CompressedSourceState {
     pub comp_len: usize,
 }
 
+/// Per-layer verify rollback staging for one `ratio > 1` compressed KV source
+/// layer (`L2, L8, L14`).
+///
+/// Because `ForwardScratch::comp_raw` and `comp_gate_logits` are shared across
+/// compressed layers, saving each `ratio > 1` layer's pre-verify carry and its
+/// verify-batch rows (`<= max_verify_tokens`, typically `6`) inside the verify
+/// command buffer lets [`DeepSeekV4FlashState::encode_rollback_verify_to`]
+/// restore exact GPU `(carry_kv, carry_score)` for any committed count
+/// `0 <= committed_count <= verify_tokens` with zero CPU readback.
+pub(crate) struct VerifyLayerRollback {
+    pub layer_idx: usize,
+    pub saved_carry_kv: Buffer,
+    pub saved_carry_score: Buffer,
+    pub verify_comp_raw: Buffer,
+    pub verify_comp_gate: Buffer,
+}
+
+struct VerifyRollbackState {
+    max_verify_tokens: usize,
+    armed: bool,
+    active: bool,
+    seq_before: usize,
+    verify_tokens: usize,
+    engram_history_before: Vec<i32>,
+    layers: Vec<VerifyLayerRollback>,
+}
+
 /// Complete per-sequence mutable GPU/host state for `DeepSeek-V4.1-Flash`.
 pub struct DeepSeekV4FlashState {
     max_context_tokens: usize,
@@ -105,6 +134,8 @@ pub struct DeepSeekV4FlashState {
     pub(crate) comp_sources: Vec<Option<CompressedSourceState>>,
     /// Most recent `<= max_ngram - 1` committed token IDs for Engram hashing.
     engram_history: Vec<i32>,
+    /// Lazily allocated speculative verify rollback checkpoint for `ratio > 1` layers.
+    verify_rollback: Option<VerifyRollbackState>,
 }
 
 impl DeepSeekV4FlashState {
@@ -187,7 +218,255 @@ impl DeepSeekV4FlashState {
             swa_kv,
             comp_sources,
             engram_history: Vec::with_capacity(engram_history_cap),
+            verify_rollback: None,
         })
+    }
+
+    /// Arm speculative verify rollback capture on this state for batches of up to
+    /// `max_verify_tokens` (`<= swa_max_chunk_tokens`, typically `block_size + 1 = 6`).
+    ///
+    /// Lazily allocates `72 KiB` per lane (plus `12 KiB` pre-verify carry staging)
+    /// across `ratio > 1` compressed source layers (`L2, L8, L14`).
+    pub fn arm_verify_rollback(
+        &mut self,
+        device: &Device,
+        max_verify_tokens: usize,
+    ) -> Result<(), DeepSeekV4CacheError> {
+        let cap = max_verify_tokens.max(1);
+        if cap > self.swa_max_chunk_tokens {
+            return Err(DeepSeekV4CacheError::SnapshotMismatch(format!(
+                "verify rollback max_verify_tokens ({cap}) exceeds swa_max_chunk_tokens ({})",
+                self.swa_max_chunk_tokens
+            )));
+        }
+        let needs_alloc = self
+            .verify_rollback
+            .as_ref()
+            .is_none_or(|rb| rb.max_verify_tokens < cap);
+        if needs_alloc {
+            let row_bytes = self.head_dim * size_of::<f32>();
+            let batch_bytes = cap * row_bytes;
+            let mut layers = Vec::new();
+            for src in self.comp_sources.iter().flatten() {
+                if src.ratio > 1 {
+                    let mut saved_carry_kv = device.buffer(row_bytes)?;
+                    let mut saved_carry_score = device.buffer(row_bytes)?;
+                    let mut verify_comp_raw = device.buffer(batch_bytes)?;
+                    let mut verify_comp_gate = device.buffer(batch_bytes)?;
+                    saved_carry_kv.zero();
+                    saved_carry_score.zero();
+                    verify_comp_raw.zero();
+                    verify_comp_gate.zero();
+                    layers.push(VerifyLayerRollback {
+                        layer_idx: src.layer_idx,
+                        saved_carry_kv,
+                        saved_carry_score,
+                        verify_comp_raw,
+                        verify_comp_gate,
+                    });
+                }
+            }
+            self.verify_rollback = Some(VerifyRollbackState {
+                max_verify_tokens: cap,
+                armed: true,
+                active: false,
+                seq_before: 0,
+                verify_tokens: 0,
+                engram_history_before: Vec::with_capacity(self.engram_history_cap),
+                layers,
+            });
+        } else if let Some(rb) = self.verify_rollback.as_mut() {
+            rb.armed = true;
+            rb.active = false;
+        }
+        Ok(())
+    }
+
+    /// Disarm speculative verify rollback capture on this state (retaining any
+    /// allocated staging buffers for cheap re-arming).
+    pub fn disarm_verify_rollback(&mut self) {
+        if let Some(rb) = self.verify_rollback.as_mut() {
+            rb.armed = false;
+            rb.active = false;
+        }
+    }
+
+    /// Whether verify rollback capture is currently armed for the next forward pass.
+    pub fn is_verify_rollback_armed(&self) -> bool {
+        self.verify_rollback.as_ref().is_some_and(|rb| rb.armed)
+    }
+
+    /// Record pre-verify host metadata when a verify forward begins.
+    ///
+    /// Returns `Ok(true)` when verify capture is armed and active for this step.
+    pub(crate) fn begin_verify_capture(
+        &mut self,
+        verify_tokens: usize,
+    ) -> Result<bool, DeepSeekV4CacheError> {
+        let Some(rb) = self.verify_rollback.as_mut() else {
+            return Ok(false);
+        };
+        if !rb.armed {
+            rb.active = false;
+            return Ok(false);
+        }
+        if verify_tokens == 0 || verify_tokens > rb.max_verify_tokens {
+            return Err(DeepSeekV4CacheError::SnapshotMismatch(format!(
+                "verify batch length ({verify_tokens}) exceeds armed rollback capacity ({})",
+                rb.max_verify_tokens
+            )));
+        }
+        rb.seq_before = self.seq_len;
+        rb.verify_tokens = verify_tokens;
+        rb.engram_history_before.clear();
+        rb.engram_history_before
+            .extend_from_slice(&self.engram_history);
+        rb.active = true;
+        Ok(true)
+    }
+
+    /// Clear any active verify capture flag without rolling back (e.g. if a forward fails).
+    pub(crate) fn clear_active_verify_capture(&mut self) {
+        if let Some(rb) = self.verify_rollback.as_mut() {
+            rb.active = false;
+        }
+    }
+
+    /// Look up the armed verify rollback staging buffers for `layer_idx`.
+    pub(crate) fn verify_layer_rollback(&self, layer_idx: usize) -> Option<&VerifyLayerRollback> {
+        let rb = self.verify_rollback.as_ref()?;
+        if !rb.active {
+            return None;
+        }
+        rb.layers.iter().find(|l| l.layer_idx == layer_idx)
+    }
+
+    /// Encode GPU rollback of the most recent armed verify forward down to
+    /// `committed_count` (`0 <= committed_count <= verify_tokens`) committed tokens.
+    ///
+    /// Handles partial speculative acceptance (`a + 1`) as well as intra-block
+    /// early termination (EOS, stop string, `max_tokens`, context limit, or
+    /// `ThinkingStepOutcome::TriggerClose`). Restores `seq_len`, `comp_len`,
+    /// `has_carry`, `engram_history`, and exact GPU `(carry_kv, carry_score)`
+    /// across all `ratio > 1` compressed source layers inside the caller's
+    /// command buffer (zero extra GPU submit).
+    pub fn encode_rollback_verify_to(
+        &mut self,
+        enc: &Encoder<'_>,
+        committed_count: usize,
+        committed_tokens: &[u32],
+    ) -> Result<(), DeepSeekV4CacheError> {
+        let rb = self.verify_rollback.as_mut().ok_or_else(|| {
+            DeepSeekV4CacheError::SnapshotMismatch(
+                "rollback_verify_to called without armed verify rollback".to_owned(),
+            )
+        })?;
+        if !rb.active {
+            return Err(DeepSeekV4CacheError::SnapshotMismatch(
+                "rollback_verify_to called with no active verify forward".to_owned(),
+            ));
+        }
+        if committed_count > rb.verify_tokens {
+            return Err(DeepSeekV4CacheError::SnapshotMismatch(format!(
+                "committed_count ({committed_count}) exceeds verify_tokens ({})",
+                rb.verify_tokens
+            )));
+        }
+        if committed_tokens.len() != committed_count {
+            return Err(DeepSeekV4CacheError::SnapshotMismatch(format!(
+                "committed_tokens len ({}) != committed_count ({committed_count})",
+                committed_tokens.len()
+            )));
+        }
+
+        let seq_before = rb.seq_before;
+        let verify_tokens = rb.verify_tokens;
+        let expected_seq_now = seq_before + verify_tokens;
+        if self.seq_len != expected_seq_now {
+            return Err(DeepSeekV4CacheError::SnapshotMismatch(format!(
+                "state seq_len ({}) != expected post-verify seq_len ({expected_seq_now})",
+                self.seq_len
+            )));
+        }
+
+        if committed_count == verify_tokens {
+            rb.active = false;
+            return Ok(());
+        }
+
+        let new_seq = seq_before + committed_count;
+        self.seq_len = new_seq;
+        self.engram_history.clear();
+        self.engram_history
+            .extend_from_slice(&rb.engram_history_before);
+        if self.engram_history_cap > 0 && !committed_tokens.is_empty() {
+            push_engram_history_u32(
+                &mut self.engram_history,
+                self.engram_history_cap,
+                committed_tokens,
+            );
+        }
+
+        let hd = self.head_dim;
+        let row_bytes = hd * size_of::<f32>();
+        for src in self.comp_sources.iter_mut().flatten() {
+            src.comp_len = new_seq / src.ratio;
+            src.has_carry = src.ratio > 1 && !new_seq.is_multiple_of(src.ratio);
+            if src.ratio > 1 && src.has_carry {
+                let rb_layer = rb
+                    .layers
+                    .iter()
+                    .find(|l| l.layer_idx == src.layer_idx)
+                    .ok_or_else(|| {
+                        DeepSeekV4CacheError::SnapshotMismatch(format!(
+                            "missing verify rollback buffer for layer {}",
+                            src.layer_idx
+                        ))
+                    })?;
+                let carry_kv = src.carry_kv.as_ref().ok_or_else(|| {
+                    DeepSeekV4CacheError::SnapshotMismatch(format!(
+                        "missing carry_kv on ratio={} layer {}",
+                        src.ratio, src.layer_idx
+                    ))
+                })?;
+                let carry_score = src.carry_score.as_ref().ok_or_else(|| {
+                    DeepSeekV4CacheError::SnapshotMismatch(format!(
+                        "missing carry_score on ratio={} layer {}",
+                        src.ratio, src.layer_idx
+                    ))
+                })?;
+                if committed_count == 0 {
+                    encode_copy_f32(enc, &rb_layer.saved_carry_kv, carry_kv, hd)?;
+                    encode_copy_f32(enc, &rb_layer.saved_carry_score, carry_score, hd)?;
+                } else {
+                    let row_idx = committed_count - 1;
+                    let src_raw = rb_layer
+                        .verify_comp_raw
+                        .byte_slice(row_idx * row_bytes, row_bytes)?;
+                    let src_gate = rb_layer
+                        .verify_comp_gate
+                        .byte_slice(row_idx * row_bytes, row_bytes)?;
+                    encode_copy_f32(enc, &src_raw, carry_kv, hd)?;
+                    encode_copy_f32(enc, &src_gate, carry_score, hd)?;
+                }
+            }
+        }
+
+        rb.active = false;
+        Ok(())
+    }
+
+    /// Standalone synchronous convenience wrapper around [`Self::encode_rollback_verify_to`].
+    pub fn rollback_verify_to(
+        &mut self,
+        device: &Device,
+        committed_count: usize,
+        committed_tokens: &[u32],
+    ) -> Result<(), DeepSeekV4CacheError> {
+        let enc = device.encode()?;
+        self.encode_rollback_verify_to(&enc, committed_count, committed_tokens)?;
+        enc.finish()?;
+        Ok(())
     }
 
     /// Number of committed tokens currently stored in this session state.
@@ -245,6 +524,9 @@ impl DeepSeekV4FlashState {
     pub fn reset(&mut self) {
         self.seq_len = 0;
         self.engram_history.clear();
+        if let Some(rb) = self.verify_rollback.as_mut() {
+            rb.active = false;
+        }
         for src in self.comp_sources.iter_mut().flatten() {
             let old = src.comp_len;
             src.comp_len = 0;
@@ -353,6 +635,7 @@ impl DeepSeekV4FlashState {
             swa_kv_bytes,
             comp_sources,
             engram_history: self.engram_history.clone(),
+            dspark_swa: None,
         })
     }
 
@@ -504,6 +787,9 @@ impl DeepSeekV4FlashState {
         }
 
         self.seq_len = snapshot.seq_len;
+        if let Some(rb) = self.verify_rollback.as_mut() {
+            rb.active = false;
+        }
         self.engram_history.clear();
         let keep = snapshot.engram_history.len().min(self.engram_history_cap);
         let start = snapshot.engram_history.len() - keep;
@@ -526,6 +812,29 @@ pub struct CompressedSourceSnapshot {
     pub carry_score_bytes: Option<Vec<u8>>,
 }
 
+/// Serialized DSpark 3-layer SWA ring state (`3 × 128 × 512 × 2 B = 384 KiB`)
+/// optionally embedded inside `DSV4SNAP` v2 snapshots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DsparkSwaSnapshot {
+    /// Deterministic SHA-256 fingerprint of the DSpark drafter GGUF file.
+    pub drafter_fingerprint: [u8; 32],
+    pub num_layers: usize,
+    pub sliding_window: usize,
+    pub head_dim: usize,
+    /// Number of valid populated positions ending at `DeepSeekV4PrefixSnapshot::seq_len`
+    /// (`<= sliding_window`).
+    pub valid_tokens: usize,
+    /// Per-layer FP16 `[sliding_window, head_dim]` SWA ring bytes.
+    pub swa_kv_bytes: Vec<Vec<u8>>,
+}
+
+impl DsparkSwaSnapshot {
+    /// Raw tensor payload bytes stored inside this DSpark SWA snapshot.
+    pub fn payload_bytes(&self) -> usize {
+        self.swa_kv_bytes.iter().map(Vec::len).sum()
+    }
+}
+
 /// Immutable prefix-cache snapshot of [`DeepSeekV4FlashState`], ready for both
 /// RAM radix prefix caching and `cache::cold::ColdTier` persistence (`T8`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -539,9 +848,17 @@ pub struct DeepSeekV4PrefixSnapshot {
     pub swa_kv_bytes: Vec<Vec<u8>>,
     pub comp_sources: Vec<CompressedSourceSnapshot>,
     pub engram_history: Vec<i32>,
+    /// Optional fingerprint-verified DSpark 3-layer SWA ring (`DSV4SNAP` v2).
+    pub dspark_swa: Option<DsparkSwaSnapshot>,
 }
 
 impl DeepSeekV4PrefixSnapshot {
+    /// Attach an optional DSpark 3-layer SWA ring snapshot (`DSV4SNAP` v2).
+    pub fn with_dspark_swa(mut self, swa: Option<DsparkSwaSnapshot>) -> Self {
+        self.dspark_swa = swa;
+        self
+    }
+
     /// Total raw tensor payload bytes stored inside this snapshot.
     pub fn payload_bytes(&self) -> usize {
         let swa: usize = self.swa_kv_bytes.iter().map(Vec::len).sum();
@@ -555,14 +872,26 @@ impl DeepSeekV4PrefixSnapshot {
                     + c.carry_score_bytes.as_ref().map_or(0, Vec::len)
             })
             .sum();
-        swa + comp + self.engram_history.len() * size_of::<i32>()
+        let dspark = self
+            .dspark_swa
+            .as_ref()
+            .map_or(0, DsparkSwaSnapshot::payload_bytes);
+        swa + comp + self.engram_history.len() * size_of::<i32>() + dspark
     }
 
     /// Encode into a self-describing, bounds-checked binary format for SSD ColdTier.
+    ///
+    /// Emits `DSV4SNAP` v1 when `dspark_swa` is `None` (preserving byte-for-byte
+    /// compatibility with existing caches) and v2 when `dspark_swa` is `Some`.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.payload_bytes() + 256);
+        let version = if self.dspark_swa.is_some() {
+            SNAPSHOT_VERSION_V2
+        } else {
+            SNAPSHOT_VERSION_V1
+        };
+        let mut out = Vec::with_capacity(self.payload_bytes() + 320);
         out.extend_from_slice(&SNAPSHOT_MAGIC);
-        out.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+        out.extend_from_slice(&version.to_le_bytes());
         write_u64(&mut out, self.seq_len as u64);
         write_u64(&mut out, self.num_layers as u64);
         write_u64(&mut out, self.head_dim as u64);
@@ -591,10 +920,23 @@ impl DeepSeekV4PrefixSnapshot {
             write_opt_blob(&mut out, c.carry_kv_bytes.as_deref());
             write_opt_blob(&mut out, c.carry_score_bytes.as_deref());
         }
+
+        if let Some(dspark) = &self.dspark_swa {
+            out.push(1);
+            out.extend_from_slice(&dspark.drafter_fingerprint);
+            write_u64(&mut out, dspark.num_layers as u64);
+            write_u64(&mut out, dspark.sliding_window as u64);
+            write_u64(&mut out, dspark.head_dim as u64);
+            write_u64(&mut out, dspark.valid_tokens as u64);
+            write_u64(&mut out, dspark.swa_kv_bytes.len() as u64);
+            for layer_bytes in &dspark.swa_kv_bytes {
+                write_blob(&mut out, layer_bytes);
+            }
+        }
         out
     }
 
-    /// Decode and validate a snapshot serialized by [`Self::to_bytes`].
+    /// Decode and validate a `DSV4SNAP` v1 or v2 snapshot serialized by [`Self::to_bytes`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, DeepSeekV4CacheError> {
         let mut cur = ByteReader::new(bytes);
         let magic = cur.read_exact(8)?;
@@ -604,7 +946,7 @@ impl DeepSeekV4PrefixSnapshot {
             ));
         }
         let version = cur.read_u32()?;
-        if version != SNAPSHOT_VERSION {
+        if version != SNAPSHOT_VERSION_V1 && version != SNAPSHOT_VERSION_V2 {
             return Err(DeepSeekV4CacheError::CorruptSnapshot(format!(
                 "unsupported snapshot version {version}"
             )));
@@ -674,6 +1016,66 @@ impl DeepSeekV4PrefixSnapshot {
             });
         }
 
+        let dspark_swa = if version == SNAPSHOT_VERSION_V2 {
+            match cur.read_u8()? {
+                0 => None,
+                1 => {
+                    let fp_slice = cur.read_exact(32)?;
+                    let mut drafter_fingerprint = [0u8; 32];
+                    drafter_fingerprint.copy_from_slice(fp_slice);
+                    let ds_layers = cur.read_usize()?;
+                    let ds_swa = cur.read_usize()?;
+                    let ds_hd = cur.read_usize()?;
+                    let ds_valid = cur.read_usize()?;
+                    let ds_swa_count = cur.read_usize()?;
+                    if ds_swa_count != ds_layers {
+                        return Err(DeepSeekV4CacheError::CorruptSnapshot(
+                            "dspark_swa layer count != num_layers".to_owned(),
+                        ));
+                    }
+                    if ds_valid > ds_swa {
+                        return Err(DeepSeekV4CacheError::CorruptSnapshot(format!(
+                            "dspark_swa valid_tokens ({ds_valid}) > sliding_window ({ds_swa})"
+                        )));
+                    }
+                    let expected_layer_bytes = ds_swa
+                        .checked_mul(ds_hd)
+                        .and_then(|v| v.checked_mul(size_of::<u16>()))
+                        .ok_or_else(|| {
+                            DeepSeekV4CacheError::CorruptSnapshot(
+                                "dspark_swa byte length overflow".to_owned(),
+                            )
+                        })?;
+                    let mut ds_bytes = Vec::with_capacity(ds_swa_count);
+                    for _ in 0..ds_swa_count {
+                        let blob = cur.read_blob()?;
+                        if blob.len() != expected_layer_bytes {
+                            return Err(DeepSeekV4CacheError::CorruptSnapshot(format!(
+                                "dspark_swa layer blob len {} != expected {expected_layer_bytes}",
+                                blob.len()
+                            )));
+                        }
+                        ds_bytes.push(blob);
+                    }
+                    Some(DsparkSwaSnapshot {
+                        drafter_fingerprint,
+                        num_layers: ds_layers,
+                        sliding_window: ds_swa,
+                        head_dim: ds_hd,
+                        valid_tokens: ds_valid,
+                        swa_kv_bytes: ds_bytes,
+                    })
+                }
+                other => {
+                    return Err(DeepSeekV4CacheError::CorruptSnapshot(format!(
+                        "invalid dspark_swa presence tag {other}"
+                    )))
+                }
+            }
+        } else {
+            None
+        };
+
         if cur.remaining() != 0 {
             return Err(DeepSeekV4CacheError::CorruptSnapshot(format!(
                 "unexpected {} trailing bytes in snapshot",
@@ -691,6 +1093,7 @@ impl DeepSeekV4PrefixSnapshot {
             swa_kv_bytes,
             comp_sources,
             engram_history,
+            dspark_swa,
         })
     }
 }
@@ -843,11 +1246,40 @@ mod tests {
                 carry_score_bytes: Some(vec![11u8; 16 * 4]),
             }],
             engram_history: vec![10, 20, 30],
+            dspark_swa: None,
         };
 
         let bytes = snap.to_bytes();
+        // v1 format emitted when dspark_swa is None.
+        assert_eq!(
+            u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+            SNAPSHOT_VERSION_V1
+        );
         let decoded = DeepSeekV4PrefixSnapshot::from_bytes(&bytes).unwrap();
         assert_eq!(decoded, snap);
+
+        // v2 format emitted and decoded cleanly when dspark_swa is Some.
+        let ds_swa = DsparkSwaSnapshot {
+            drafter_fingerprint: [0xABu8; 32],
+            num_layers: 3,
+            sliding_window: 128,
+            head_dim: 16,
+            valid_tokens: 128,
+            swa_kv_bytes: vec![vec![0x5Au8; 128 * 16 * 2]; 3],
+        };
+        let v1_payload = snap.payload_bytes();
+        let v2_snap = snap.clone().with_dspark_swa(Some(ds_swa.clone()));
+        assert_eq!(v2_snap.payload_bytes(), v1_payload + ds_swa.payload_bytes());
+        let v2_bytes = v2_snap.to_bytes();
+        assert_eq!(
+            u32::from_le_bytes([v2_bytes[8], v2_bytes[9], v2_bytes[10], v2_bytes[11]]),
+            SNAPSHOT_VERSION_V2
+        );
+        let v2_decoded = DeepSeekV4PrefixSnapshot::from_bytes(&v2_bytes).unwrap();
+        assert_eq!(v2_decoded, v2_snap);
+
+        // Corrupt v2 payload (truncated DSpark tail) rejected.
+        assert!(DeepSeekV4PrefixSnapshot::from_bytes(&v2_bytes[..v2_bytes.len() - 10]).is_err());
 
         // Corrupt magic rejected
         let mut bad_magic = bytes.clone();
@@ -897,6 +1329,7 @@ mod tests {
                 swa_kv_bytes: vec![vec![1u8; 32 * 8 * 2]],
                 comp_sources: Vec::new(),
                 engram_history: dead_hist.clone(),
+                dspark_swa: None,
             };
             let encoded = snap.to_bytes();
             let decoded = DeepSeekV4PrefixSnapshot::from_bytes(&encoded).expect("decode snapshot");

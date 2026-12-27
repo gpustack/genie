@@ -26,12 +26,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use blocks::engram::RawEngramRowSource;
-use blocks::gguf::{GgmlType, GGUF_MAGIC, GGUF_VERSION_3, PLE_TENSOR_NAME};
+use blocks::gguf::{
+    discover_compatible_dspark, discover_gguf_shards, DsparkDiscovery, GgmlType, GgufFile,
+    GGUF_MAGIC, GGUF_VERSION_3, PLE_TENSOR_NAME,
+};
 use deepseek_v4_flash::engram::ENGRAM_DEAD_TOKEN;
 use deepseek_v4_flash::model::DeepSeekV4InputSegment;
 use deepseek_v4_flash::{
     DeepSeekV4FlashConfig, DeepSeekV4FlashModel, DeepSeekV4LogitMode, DeepSeekV4OpenOptions,
-    DeepSeekV4PrefixSnapshot,
+    DeepSeekV4PrefixSnapshot, DsparkDraftRequest, DsparkDrafter, DsparkInjectLane,
 };
 
 // ---------------------------------------------------------------------------
@@ -96,6 +99,7 @@ enum KvVal {
     ArrU32(Vec<u32>),
     ArrI32(Vec<i32>),
     ArrU64(Vec<u64>),
+    ArrF32(Vec<f32>),
     ArrStr(Vec<String>),
 }
 
@@ -150,6 +154,14 @@ fn write_kv(buf: &mut Vec<u8>, key: &str, val: &KvVal) {
         KvVal::ArrU64(v) => {
             buf.extend_from_slice(&9u32.to_le_bytes());
             buf.extend_from_slice(&10u32.to_le_bytes());
+            buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            for x in v {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        KvVal::ArrF32(v) => {
+            buf.extend_from_slice(&9u32.to_le_bytes());
+            buf.extend_from_slice(&6u32.to_le_bytes());
             buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
             for x in v {
                 buf.extend_from_slice(&x.to_le_bytes());
@@ -2497,4 +2509,1764 @@ fn synthetic_6l_multimodal_streamed_moe_slot_pool_parity() {
             &ref_mix[1].logits,
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic 3-Layer DSpark Fixture Builder & Independent FP64 CPU Oracle
+// ---------------------------------------------------------------------------
+
+fn gen_bf16(rng: &mut Rng, count: usize, scale: f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(count * 2);
+    for _ in 0..count {
+        let v = rng.next_f32(scale);
+        let bits = (v.to_bits() >> 16) as u16;
+        out.extend_from_slice(&bits.to_le_bytes());
+    }
+    out
+}
+
+fn gen_mxfp4(rng: &mut Rng, experts: usize, rows: usize, cols: usize, exp_byte: u8) -> Vec<u8> {
+    assert_eq!(cols % 32, 0);
+    let nblk = experts * rows * (cols / 32);
+    let mut out = Vec::with_capacity(nblk * 17);
+    for _ in 0..nblk {
+        out.push(exp_byte);
+        for _ in 0..16 {
+            out.push(rng.next_byte());
+        }
+    }
+    out
+}
+
+fn build_synthetic_3l_dspark_fixture(dir: &Path, filename: &str, seed: u64) -> PathBuf {
+    let mut rng = Rng::new(seed);
+    let vocab = 64usize;
+    let hidden = 256usize;
+    let num_layers = 3usize;
+    let n_head = 8usize;
+    let head_dim = 64usize;
+    let rotary_dim = 32usize;
+    let q_rank = 128usize;
+    let swa = 128usize;
+    let o_groups = 4usize;
+    let o_rank = 64usize;
+    let group_in = (n_head * head_dim) / o_groups; // 128
+    let hc_mult = 4usize;
+    let hc_dim = hc_mult * hidden; // 1024
+    let hc_mix_dim = (2 + hc_mult) * hc_mult; // 24
+    let n_exp = 8usize;
+    let n_exp_used = 3usize;
+    let exp_ff = 128usize;
+    let markov_rank = 32usize;
+    let block_size = 5usize;
+    let target_layers: Vec<u32> = vec![4, 5];
+    let mask_token_id = (vocab - 1) as u32;
+
+    let kvs = vec![
+        ("general.architecture", KvVal::Str("dflash".to_owned())),
+        ("dflash.block_count", KvVal::U32(num_layers as u32)),
+        ("dflash.embedding_length", KvVal::U32(hidden as u32)),
+        ("dflash.feed_forward_length", KvVal::U32(exp_ff as u32)),
+        ("dflash.attention.head_count", KvVal::U32(n_head as u32)),
+        ("dflash.attention.head_count_kv", KvVal::U32(1)),
+        ("dflash.attention.key_length", KvVal::U32(head_dim as u32)),
+        ("dflash.attention.value_length", KvVal::U32(head_dim as u32)),
+        ("dflash.rope.dimension_count", KvVal::U32(rotary_dim as u32)),
+        ("dflash.rope.freq_base", KvVal::F32(10_000.0)),
+        ("dflash.attention.layer_norm_rms_epsilon", KvVal::F32(1e-20)),
+        ("dflash.attention.q_lora_rank", KvVal::U32(q_rank as u32)),
+        (
+            "dflash.attention.output_group_count",
+            KvVal::U32(o_groups as u32),
+        ),
+        (
+            "dflash.attention.output_lora_rank",
+            KvVal::U32(o_rank as u32),
+        ),
+        ("dflash.attention.sliding_window", KvVal::U32(swa as u32)),
+        (
+            "dflash.attention.compress_ratios",
+            KvVal::ArrU32(vec![0; num_layers]),
+        ),
+        ("dflash.expert_count", KvVal::U32(n_exp as u32)),
+        ("dflash.expert_used_count", KvVal::U32(n_exp_used as u32)),
+        (
+            "dflash.expert_feed_forward_length",
+            KvVal::U32(exp_ff as u32),
+        ),
+        ("dflash.expert_shared_count", KvVal::U32(1)),
+        ("dflash.expert_weights_scale", KvVal::F32(1.5)),
+        ("dflash.expert_weights_norm", KvVal::Bool(true)),
+        ("dflash.expert_gating_func", KvVal::U32(4)),
+        (
+            "dflash.swiglu_clamp_exp",
+            KvVal::ArrF32(vec![10.0; num_layers]),
+        ),
+        (
+            "dflash.swiglu_clamp_shexp",
+            KvVal::ArrF32(vec![10.0; num_layers]),
+        ),
+        ("dflash.hyper_connection.count", KvVal::U32(hc_mult as u32)),
+        (
+            "dflash.hyper_connection.sinkhorn_iterations",
+            KvVal::U32(20),
+        ),
+        ("dflash.hyper_connection.epsilon", KvVal::F32(1e-6)),
+        ("dflash.hyper_connection.single_pass", KvVal::Bool(true)),
+        ("dflash.block_size", KvVal::U32(block_size as u32)),
+        ("dflash.target_layers", KvVal::ArrU32(target_layers.clone())),
+        ("dflash.sample_from_anchor", KvVal::Bool(true)),
+        ("dflash.has_confidence_head", KvVal::Bool(true)),
+        ("tokenizer.ggml.mask_token_id", KvVal::U32(mask_token_id)),
+    ];
+
+    let mut tensors = vec![
+        TensorEntry {
+            name: "fc.weight".to_owned(),
+            dims: vec![(hidden * target_layers.len()) as u64, hidden as u64],
+            ggml_type: GgmlType::Bf16,
+            data: gen_bf16(&mut rng, hidden * hidden * target_layers.len(), 0.08),
+        },
+        TensorEntry {
+            name: "enc.output_norm.weight".to_owned(),
+            dims: vec![hidden as u64],
+            ggml_type: GgmlType::F32,
+            data: gen_f32(&mut rng, hidden, 0.1, 1.0),
+        },
+        TensorEntry {
+            name: "output_norm.weight".to_owned(),
+            dims: vec![hidden as u64],
+            ggml_type: GgmlType::F32,
+            data: gen_f32(&mut rng, hidden, 0.1, 1.0),
+        },
+        TensorEntry {
+            name: "markov_w1.weight".to_owned(),
+            dims: vec![markov_rank as u64, vocab as u64],
+            ggml_type: GgmlType::Bf16,
+            data: gen_bf16(&mut rng, vocab * markov_rank, 0.25),
+        },
+        TensorEntry {
+            name: "markov_w2.weight".to_owned(),
+            dims: vec![markov_rank as u64, vocab as u64],
+            ggml_type: GgmlType::Bf16,
+            data: gen_bf16(&mut rng, vocab * markov_rank, 0.25),
+        },
+        TensorEntry {
+            name: "conf_proj.weight".to_owned(),
+            dims: vec![(hidden + markov_rank) as u64, 1],
+            ggml_type: GgmlType::F32,
+            data: gen_f32(&mut rng, hidden + markov_rank, 0.12, 0.0),
+        },
+        TensorEntry {
+            name: "conf_proj.bias".to_owned(),
+            dims: vec![1],
+            ggml_type: GgmlType::F32,
+            data: 0.15f32.to_le_bytes().to_vec(),
+        },
+    ];
+
+    for i in 0..num_layers {
+        let mut add = |suffix: &str, dims: Vec<u64>, ggml_type: GgmlType, data: Vec<u8>| {
+            tensors.push(TensorEntry {
+                name: format!("blk.{i}.{suffix}"),
+                dims,
+                ggml_type,
+                data,
+            });
+        };
+        add(
+            "hc_attn_fn.weight",
+            vec![hc_dim as u64, hc_mix_dim as u64],
+            GgmlType::F32,
+            gen_f32(&mut rng, hc_mix_dim * hc_dim, 0.04, 0.0),
+        );
+        add(
+            "hc_attn_base.weight",
+            vec![hc_mix_dim as u64],
+            GgmlType::F32,
+            gen_f32(&mut rng, hc_mix_dim, 0.05, 0.0),
+        );
+        add(
+            "hc_attn_scale.weight",
+            vec![3],
+            GgmlType::F32,
+            gen_f32(&mut rng, 3, 0.05, 0.1),
+        );
+        add(
+            "hc_ffn_fn.weight",
+            vec![hc_dim as u64, hc_mix_dim as u64],
+            GgmlType::F32,
+            gen_f32(&mut rng, hc_mix_dim * hc_dim, 0.04, 0.0),
+        );
+        add(
+            "hc_ffn_base.weight",
+            vec![hc_mix_dim as u64],
+            GgmlType::F32,
+            gen_f32(&mut rng, hc_mix_dim, 0.05, 0.0),
+        );
+        add(
+            "hc_ffn_scale.weight",
+            vec![3],
+            GgmlType::F32,
+            gen_f32(&mut rng, 3, 0.05, 0.1),
+        );
+
+        add(
+            "attn_norm.weight",
+            vec![hidden as u64],
+            GgmlType::F32,
+            gen_f32(&mut rng, hidden, 0.1, 1.0),
+        );
+        add(
+            "attn_sinks.weight",
+            vec![n_head as u64],
+            GgmlType::F32,
+            gen_f32(&mut rng, n_head, 0.3, -0.5),
+        );
+        add(
+            "attn_q_a.weight",
+            vec![hidden as u64, q_rank as u64],
+            GgmlType::Bf16,
+            gen_bf16(&mut rng, q_rank * hidden, 0.08),
+        );
+        add(
+            "attn_q_a_norm.weight",
+            vec![q_rank as u64],
+            GgmlType::F32,
+            gen_f32(&mut rng, q_rank, 0.1, 1.0),
+        );
+        add(
+            "attn_q_b.weight",
+            vec![q_rank as u64, (n_head * head_dim) as u64],
+            GgmlType::Bf16,
+            gen_bf16(&mut rng, n_head * head_dim * q_rank, 0.08),
+        );
+        add(
+            "attn_kv.weight",
+            vec![hidden as u64, head_dim as u64],
+            GgmlType::Bf16,
+            gen_bf16(&mut rng, head_dim * hidden, 0.08),
+        );
+        add(
+            "attn_kv_a_norm.weight",
+            vec![head_dim as u64],
+            GgmlType::F32,
+            gen_f32(&mut rng, head_dim, 0.1, 1.0),
+        );
+        add(
+            "attn_output_a.weight",
+            vec![group_in as u64, (o_groups * o_rank) as u64],
+            GgmlType::Bf16,
+            gen_bf16(&mut rng, o_groups * o_rank * group_in, 0.08),
+        );
+        add(
+            "attn_output_b.weight",
+            vec![(o_groups * o_rank) as u64, hidden as u64],
+            GgmlType::Bf16,
+            gen_bf16(&mut rng, hidden * o_groups * o_rank, 0.08),
+        );
+
+        add(
+            "ffn_norm.weight",
+            vec![hidden as u64],
+            GgmlType::F32,
+            gen_f32(&mut rng, hidden, 0.1, 1.0),
+        );
+        add(
+            "ffn_gate_inp.weight",
+            vec![hidden as u64, n_exp as u64],
+            GgmlType::F32,
+            gen_f32(&mut rng, n_exp * hidden, 0.15, 0.0),
+        );
+        add(
+            "exp_probs_b.bias",
+            vec![n_exp as u64],
+            GgmlType::F32,
+            gen_f32(&mut rng, n_exp, 0.1, 0.0),
+        );
+        // E8M0 exponent 122 -> scale 2^-5 = 0.03125 (cleanly inside normal range, exercises MXFP4).
+        add(
+            "ffn_gate_exps.weight",
+            vec![hidden as u64, exp_ff as u64, n_exp as u64],
+            GgmlType::Mxfp4,
+            gen_mxfp4(&mut rng, n_exp, exp_ff, hidden, 122),
+        );
+        add(
+            "ffn_up_exps.weight",
+            vec![hidden as u64, exp_ff as u64, n_exp as u64],
+            GgmlType::Mxfp4,
+            gen_mxfp4(&mut rng, n_exp, exp_ff, hidden, 122),
+        );
+        add(
+            "ffn_down_exps.weight",
+            vec![exp_ff as u64, hidden as u64, n_exp as u64],
+            GgmlType::Mxfp4,
+            gen_mxfp4(&mut rng, n_exp, hidden, exp_ff, 122),
+        );
+        add(
+            "ffn_gate_shexp.weight",
+            vec![hidden as u64, exp_ff as u64],
+            GgmlType::Bf16,
+            gen_bf16(&mut rng, exp_ff * hidden, 0.08),
+        );
+        add(
+            "ffn_up_shexp.weight",
+            vec![hidden as u64, exp_ff as u64],
+            GgmlType::Bf16,
+            gen_bf16(&mut rng, exp_ff * hidden, 0.08),
+        );
+        add(
+            "ffn_down_shexp.weight",
+            vec![exp_ff as u64, hidden as u64],
+            GgmlType::Bf16,
+            gen_bf16(&mut rng, hidden * exp_ff, 0.08),
+        );
+    }
+
+    let path = dir.join(filename);
+    write_gguf_file(&path, &kvs, &tensors);
+    path
+}
+
+fn oracle_read_tensor_f64(file: &GgufFile, raw: &[u8], name: &str) -> Vec<f64> {
+    const KVALUES_MXFP4: [f64; 16] = [
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+    ];
+    let info = file
+        .tensor(name)
+        .unwrap_or_else(|| panic!("missing oracle tensor {name}"));
+    let start = info.data_offset as usize;
+    let end = start + info.byte_len as usize;
+    let bytes = &raw[start..end];
+    match info.ggml_type {
+        GgmlType::F32 => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f64::from(f32::from_le_bytes(c)))
+            .collect(),
+        GgmlType::Bf16 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| f64::from(f32::from_bits(u32::from(u16::from_le_bytes(c)) << 16)))
+            .collect(),
+        GgmlType::Q8_0 => {
+            let nblk = bytes.len() / 34;
+            let mut out = Vec::with_capacity(nblk * 32);
+            for b in 0..nblk {
+                let blk = &bytes[b * 34..(b + 1) * 34];
+                let d = f64::from(blocks::engram::f16_to_f32(u16::from_le_bytes([
+                    blk[0], blk[1],
+                ])));
+                for &q in &blk[2..34] {
+                    out.push(d * f64::from(q as i8));
+                }
+            }
+            out
+        }
+        GgmlType::Q5_K => {
+            let nblk = bytes.len() / 176;
+            let mut out = Vec::with_capacity(nblk * 256);
+            for b in 0..nblk {
+                let blk = &bytes[b * 176..(b + 1) * 176];
+                let d = f64::from(blocks::engram::f16_to_f32(u16::from_le_bytes([
+                    blk[0], blk[1],
+                ])));
+                let dmin = f64::from(blocks::engram::f16_to_f32(u16::from_le_bytes([
+                    blk[2], blk[3],
+                ])));
+                let scales = &blk[4..16];
+                let qh = &blk[16..48];
+                let qs = &blk[48..176];
+                let get_sc = |j: usize| -> (u8, u8) {
+                    if j < 4 {
+                        (scales[j] & 63, scales[j + 4] & 63)
+                    } else {
+                        (
+                            (scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4),
+                            (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4),
+                        )
+                    }
+                };
+                let mut is = 0usize;
+                let mut u1 = 1u8;
+                let mut u2 = 2u8;
+                for j in 0..4 {
+                    let (sc1, m1) = get_sc(is);
+                    let (sc2, m2) = get_sc(is + 1);
+                    let d1 = d * f64::from(sc1);
+                    let min1 = dmin * f64::from(m1);
+                    let d2 = d * f64::from(sc2);
+                    let min2 = dmin * f64::from(m2);
+                    let q_slice = &qs[j * 32..(j + 1) * 32];
+                    for l in 0..32 {
+                        let q_lo = (q_slice[l] & 0x0F) + if (qh[l] & u1) != 0 { 16 } else { 0 };
+                        out.push(d1 * f64::from(q_lo) - min1);
+                    }
+                    for l in 0..32 {
+                        let q_hi = (q_slice[l] >> 4) + if (qh[l] & u2) != 0 { 16 } else { 0 };
+                        out.push(d2 * f64::from(q_hi) - min2);
+                    }
+                    is += 2;
+                    u1 <<= 2;
+                    u2 <<= 2;
+                }
+            }
+            out
+        }
+        GgmlType::Mxfp4 => {
+            let nblk = bytes.len() / 17;
+            let mut out = Vec::with_capacity(nblk * 32);
+            for b in 0..nblk {
+                let blk = &bytes[b * 17..(b + 1) * 17];
+                let e = blk[0];
+                let scale = if e == 0 {
+                    2.0f64.powi(-127)
+                } else if e == 255 {
+                    f64::INFINITY
+                } else {
+                    2.0f64.powi(i32::from(e) - 127)
+                };
+                let mut row = [0.0f64; 32];
+                for j in 0..16 {
+                    row[j] = scale * KVALUES_MXFP4[(blk[1 + j] & 0x0F) as usize];
+                    row[j + 16] = scale * KVALUES_MXFP4[(blk[1 + j] >> 4) as usize];
+                }
+                out.extend_from_slice(&row);
+            }
+            out
+        }
+        other => panic!("unsupported oracle tensor type {other} for {name}"),
+    }
+}
+
+fn oracle_rmsnorm(x: &[f64], w: &[f64], eps: f64) -> Vec<f64> {
+    let n = x.len();
+    let mean_sq = x.iter().map(|&v| v * v).sum::<f64>() / (n as f64);
+    let inv = 1.0 / (mean_sq + eps).sqrt();
+    x.iter().zip(w.iter()).map(|(&a, &b)| a * inv * b).collect()
+}
+
+fn oracle_matvec(w: &[f64], x: &[f64], out_f: usize, in_f: usize) -> Vec<f64> {
+    let mut out = vec![0.0f64; out_f];
+    for r in 0..out_f {
+        let row = &w[r * in_f..(r + 1) * in_f];
+        out[r] = row.iter().zip(x.iter()).map(|(&a, &b)| a * b).sum();
+    }
+    out
+}
+
+fn oracle_rope_trailing(
+    vec: &mut [f64],
+    head_dim: usize,
+    rot_dim: usize,
+    pos: usize,
+    freq_base: f64,
+    inverse: bool,
+) {
+    let nope = head_dim - rot_dim;
+    let half = rot_dim / 2;
+    let sign = if inverse { -1.0 } else { 1.0 };
+    for i in 0..half {
+        let theta = (pos as f64) * freq_base.powf(-2.0 * (i as f64) / (rot_dim as f64));
+        let (s, c) = (sign * theta).sin_cos();
+        let x0 = vec[nope + 2 * i];
+        let x1 = vec[nope + 2 * i + 1];
+        vec[nope + 2 * i] = x0 * c - x1 * s;
+        vec[nope + 2 * i + 1] = x0 * s + x1 * c;
+    }
+}
+
+#[allow(clippy::needless_range_loop)]
+fn oracle_sinkhorn_mixes(
+    flat_4s: &[f64],
+    fn_w: &[f64],
+    scale: &[f64],
+    base: &[f64],
+    eps: f64,
+    mhc_eps: f64,
+) -> ([f64; 4], [f64; 4], [[f64; 4]; 4]) {
+    let ones = vec![1.0f64; flat_4s.len()];
+    let normed = oracle_rmsnorm(flat_4s, &ones, eps);
+    let raw = oracle_matvec(fn_w, &normed, 24, flat_4s.len());
+    let mut pre = [0.0f64; 4];
+    let mut post = [0.0f64; 4];
+    for i in 0..4 {
+        let p = 1.0 / (1.0 + (-(raw[i] * scale[0] + base[i])).exp());
+        pre[i] = p + mhc_eps;
+        let q = 1.0 / (1.0 + (-(raw[4 + i] * scale[1] + base[4 + i])).exp());
+        post[i] = 2.0 * q;
+    }
+    let mut m = [[0.0f64; 4]; 4];
+    let mut max_v = f64::NEG_INFINITY;
+    for r in 0..4 {
+        for c in 0..4 {
+            let v = raw[8 + r * 4 + c] * scale[2] + base[8 + r * 4 + c];
+            m[r][c] = v;
+            max_v = max_v.max(v);
+        }
+    }
+    for r in 0..4 {
+        for c in 0..4 {
+            m[r][c] = (m[r][c] - max_v).exp() + mhc_eps;
+        }
+    }
+    for _ in 0..20 {
+        for r in 0..4 {
+            let s: f64 = m[r].iter().sum();
+            for c in 0..4 {
+                m[r][c] /= s;
+            }
+        }
+        for c in 0..4 {
+            let s: f64 = (0..4).map(|r| m[r][c]).sum();
+            for r in 0..4 {
+                m[r][c] /= s;
+            }
+        }
+    }
+    (pre, post, m)
+}
+
+fn oracle_read_backbone_tensor_f64(shard1: &Path, name: &str) -> Vec<f64> {
+    let discovered = discover_gguf_shards(shard1).unwrap();
+    for p in &discovered.backbone_shards {
+        let f = GgufFile::open(p).unwrap();
+        if f.tensor(name).is_some() {
+            let raw = fs::read(p).unwrap();
+            return oracle_read_tensor_f64(&f, &raw, name);
+        }
+    }
+    panic!("missing backbone tensor {name}");
+}
+
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+fn run_dspark_fp64_oracle(
+    backbone_shard0: &Path,
+    dspark_path: &Path,
+    taps_by_layer: &std::collections::BTreeMap<usize, Vec<f32>>,
+    prompt_len: usize,
+    anchor_tok: u32,
+    draft_len: usize,
+    banned: &[u32],
+) -> (Vec<u32>, Vec<f64>, Vec<f64>) {
+    let ds_file = GgufFile::open(dspark_path).unwrap();
+    let ds_raw = fs::read(dspark_path).unwrap();
+
+    let h = 256usize;
+    let v = 64usize;
+    let r = 32usize;
+    let num_layers = 3usize;
+    let n_head = 8usize;
+    let hd = 64usize;
+    let rot_dim = 32usize;
+    let swa = 128usize;
+    let q_rank = 128usize;
+    let o_groups = 4usize;
+    let o_rank = 64usize;
+    let group_in = (n_head * hd) / o_groups;
+    let n_exp = 8usize;
+    let top_k = 3usize;
+    let exp_ff = 128usize;
+    let mask_tok = (v - 1) as u32;
+    let eps = 1e-20f64;
+    let mhc_eps = 1e-6f64;
+
+    let tok_embd = oracle_read_backbone_tensor_f64(backbone_shard0, "token_embd.weight");
+    let lm_head = oracle_read_backbone_tensor_f64(backbone_shard0, "output.weight");
+    let fc_w = oracle_read_tensor_f64(&ds_file, &ds_raw, "fc.weight");
+    let enc_norm = oracle_read_tensor_f64(&ds_file, &ds_raw, "enc.output_norm.weight");
+    let out_norm = oracle_read_tensor_f64(&ds_file, &ds_raw, "output_norm.weight");
+    let mw1 = oracle_read_tensor_f64(&ds_file, &ds_raw, "markov_w1.weight");
+    let mw2 = oracle_read_tensor_f64(&ds_file, &ds_raw, "markov_w2.weight");
+    let conf_w = oracle_read_tensor_f64(&ds_file, &ds_raw, "conf_proj.weight");
+    let conf_b = oracle_read_tensor_f64(&ds_file, &ds_raw, "conf_proj.bias")[0];
+
+    // 1. Inject trailing min(prompt_len, swa) target taps into 3-layer FP16 SWA rings.
+    let inj_count = prompt_len.min(swa);
+    let inj_start = prompt_len - inj_count;
+    let mut main_x = vec![vec![0.0f64; h]; inj_count];
+    for t in 0..inj_count {
+        let src_t = inj_start + t;
+        let mut concat = Vec::with_capacity(2 * h);
+        for &l in &[4usize, 5usize] {
+            let slice = &taps_by_layer[&l][src_t * h..(src_t + 1) * h];
+            concat.extend(slice.iter().map(|&x| f64::from(x)));
+        }
+        let proj = oracle_matvec(&fc_w, &concat, h, 2 * h);
+        main_x[t] = oracle_rmsnorm(&proj, &enc_norm, eps);
+    }
+
+    let mut swa_rings = vec![vec![vec![0.0f64; hd]; swa]; num_layers];
+    for il in 0..num_layers {
+        let wkv = oracle_read_tensor_f64(&ds_file, &ds_raw, &format!("blk.{il}.attn_kv.weight"));
+        let kv_n = oracle_read_tensor_f64(
+            &ds_file,
+            &ds_raw,
+            &format!("blk.{il}.attn_kv_a_norm.weight"),
+        );
+        for t in 0..inj_count {
+            let pos = inj_start + t;
+            let mut kv = oracle_rmsnorm(&oracle_matvec(&wkv, &main_x[t], hd, h), &kv_n, eps);
+            oracle_rope_trailing(&mut kv, hd, rot_dim, pos, 10_000.0, false);
+            // Round-trip through FP16 to match ring storage dtype.
+            for x in &mut kv {
+                let f16 = f32_to_f16_bits(*x as f32);
+                *x = f64::from(blocks::engram::f16_to_f32(f16));
+            }
+            swa_rings[il][pos % swa] = kv;
+        }
+    }
+
+    // 2. Noise block `[anchor, mask, ...]` -> 4-stream expansion.
+    let mut inp_4s: Vec<Vec<f64>> = (0..draft_len)
+        .map(|i| {
+            let tid = if i == 0 { anchor_tok } else { mask_tok } as usize;
+            let emb = &tok_embd[tid * h..(tid + 1) * h];
+            let mut s4 = Vec::with_capacity(4 * h);
+            for _ in 0..4 {
+                s4.extend_from_slice(emb);
+            }
+            s4
+        })
+        .collect();
+    let mut prev_ffn_pre: Option<Vec<[f64; 4]>> = None;
+
+    for il in 0..num_layers {
+        let hc_attn_fn =
+            oracle_read_tensor_f64(&ds_file, &ds_raw, &format!("blk.{il}.hc_attn_fn.weight"));
+        let hc_attn_base =
+            oracle_read_tensor_f64(&ds_file, &ds_raw, &format!("blk.{il}.hc_attn_base.weight"));
+        let hc_attn_scale =
+            oracle_read_tensor_f64(&ds_file, &ds_raw, &format!("blk.{il}.hc_attn_scale.weight"));
+        let hc_ffn_fn =
+            oracle_read_tensor_f64(&ds_file, &ds_raw, &format!("blk.{il}.hc_ffn_fn.weight"));
+        let hc_ffn_base =
+            oracle_read_tensor_f64(&ds_file, &ds_raw, &format!("blk.{il}.hc_ffn_base.weight"));
+        let hc_ffn_scale =
+            oracle_read_tensor_f64(&ds_file, &ds_raw, &format!("blk.{il}.hc_ffn_scale.weight"));
+
+        let attn_norm =
+            oracle_read_tensor_f64(&ds_file, &ds_raw, &format!("blk.{il}.attn_norm.weight"));
+        let attn_sinks =
+            oracle_read_tensor_f64(&ds_file, &ds_raw, &format!("blk.{il}.attn_sinks.weight"));
+        let wqa = oracle_read_tensor_f64(&ds_file, &ds_raw, &format!("blk.{il}.attn_q_a.weight"));
+        let qan =
+            oracle_read_tensor_f64(&ds_file, &ds_raw, &format!("blk.{il}.attn_q_a_norm.weight"));
+        let wqb = oracle_read_tensor_f64(&ds_file, &ds_raw, &format!("blk.{il}.attn_q_b.weight"));
+        let wkv = oracle_read_tensor_f64(&ds_file, &ds_raw, &format!("blk.{il}.attn_kv.weight"));
+        let kvn = oracle_read_tensor_f64(
+            &ds_file,
+            &ds_raw,
+            &format!("blk.{il}.attn_kv_a_norm.weight"),
+        );
+        let woa =
+            oracle_read_tensor_f64(&ds_file, &ds_raw, &format!("blk.{il}.attn_output_a.weight"));
+        let wob =
+            oracle_read_tensor_f64(&ds_file, &ds_raw, &format!("blk.{il}.attn_output_b.weight"));
+
+        let mut attn_mixes = Vec::with_capacity(draft_len);
+        let mut q_all = Vec::with_capacity(draft_len);
+        let mut kv_block = Vec::with_capacity(draft_len);
+        for t in 0..draft_len {
+            let mix = oracle_sinkhorn_mixes(
+                &inp_4s[t],
+                &hc_attn_fn,
+                &hc_attn_scale,
+                &hc_attn_base,
+                eps,
+                mhc_eps,
+            );
+            attn_mixes.push(mix);
+            let cur = match &prev_ffn_pre {
+                None => inp_4s[t][0..h].to_vec(),
+                Some(pre_vec) => {
+                    let mut c = vec![0.0f64; h];
+                    for s in 0..4 {
+                        for d in 0..h {
+                            c[d] += pre_vec[t][s] * inp_4s[t][s * h + d];
+                        }
+                    }
+                    c
+                }
+            };
+            let normed = oracle_rmsnorm(&cur, &attn_norm, eps);
+            let qr = oracle_rmsnorm(&oracle_matvec(&wqa, &normed, q_rank, h), &qan, eps);
+            let mut q = oracle_matvec(&wqb, &qr, n_head * hd, q_rank);
+            for head in 0..n_head {
+                oracle_rope_trailing(
+                    &mut q[head * hd..(head + 1) * hd],
+                    hd,
+                    rot_dim,
+                    prompt_len + t,
+                    10_000.0,
+                    false,
+                );
+            }
+            let mut kv = oracle_rmsnorm(&oracle_matvec(&wkv, &normed, hd, h), &kvn, eps);
+            oracle_rope_trailing(&mut kv, hd, rot_dim, prompt_len + t, 10_000.0, false);
+            for x in &mut kv {
+                let f16 = f32_to_f16_bits(*x as f32);
+                *x = f64::from(blocks::engram::f16_to_f32(f16));
+            }
+            q_all.push(q);
+            kv_block.push(kv);
+        }
+
+        // Non-causal BlockUniformSwa attention over main ring `[inj_start..prompt_len)` + `kv_block[0..draft_len)`.
+        let scale = 1.0 / (hd as f64).sqrt();
+        for t in 0..draft_len {
+            let mut attn_raw = vec![0.0f64; n_head * hd];
+            for head in 0..n_head {
+                let qh = &q_all[t][head * hd..(head + 1) * hd];
+                let mut scores = Vec::with_capacity(inj_count + draft_len);
+                let mut keys: Vec<&[f64]> = Vec::with_capacity(inj_count + draft_len);
+                for pos in inj_start..prompt_len {
+                    let k = &swa_rings[il][pos % swa];
+                    let dot: f64 = qh.iter().zip(k.iter()).map(|(&a, &b)| a * b).sum();
+                    scores.push(dot * scale);
+                    keys.push(k);
+                }
+                for bk in &kv_block {
+                    let dot: f64 = qh.iter().zip(bk.iter()).map(|(&a, &b)| a * b).sum();
+                    scores.push(dot * scale);
+                    keys.push(bk);
+                }
+                let mut m = attn_sinks[head];
+                for &s in &scores {
+                    m = m.max(s);
+                }
+                let mut denom = (attn_sinks[head] - m).exp();
+                let mut acc = vec![0.0f64; hd];
+                for (&s, k) in scores.iter().zip(keys.iter()) {
+                    let w = (s - m).exp();
+                    denom += w;
+                    for d in 0..hd {
+                        acc[d] += w * k[d];
+                    }
+                }
+                for d in 0..hd {
+                    attn_raw[head * hd + d] = acc[d] / denom;
+                }
+                oracle_rope_trailing(
+                    &mut attn_raw[head * hd..(head + 1) * hd],
+                    hd,
+                    rot_dim,
+                    prompt_len + t,
+                    10_000.0,
+                    true,
+                );
+            }
+            let mut oa_out = vec![0.0f64; o_groups * o_rank];
+            for g in 0..o_groups {
+                let xg = &attn_raw[g * group_in..(g + 1) * group_in];
+                let wg = &woa[g * o_rank * group_in..(g + 1) * o_rank * group_in];
+                let og = oracle_matvec(wg, xg, o_rank, group_in);
+                oa_out[g * o_rank..(g + 1) * o_rank].copy_from_slice(&og);
+            }
+            let attn_out = oracle_matvec(&wob, &oa_out, h, o_groups * o_rank);
+            let (_, post, comb) = attn_mixes[t];
+            let res = inp_4s[t].clone();
+            let mut next = vec![0.0f64; 4 * h];
+            for r_s in 0..4 {
+                for d in 0..h {
+                    let mut sum = post[r_s] * attn_out[d];
+                    for c_s in 0..4 {
+                        sum += comb[r_s][c_s] * res[c_s * h + d];
+                    }
+                    next[r_s * h + d] = sum;
+                }
+            }
+            inp_4s[t] = next;
+        }
+
+        // FFN mHC + MXFP4 MoE + BF16 shared expert.
+        let ffn_norm =
+            oracle_read_tensor_f64(&ds_file, &ds_raw, &format!("blk.{il}.ffn_norm.weight"));
+        let gate_inp =
+            oracle_read_tensor_f64(&ds_file, &ds_raw, &format!("blk.{il}.ffn_gate_inp.weight"));
+        let exp_b =
+            oracle_read_tensor_f64(&ds_file, &ds_raw, &format!("blk.{il}.exp_probs_b.bias"));
+        let g_exps =
+            oracle_read_tensor_f64(&ds_file, &ds_raw, &format!("blk.{il}.ffn_gate_exps.weight"));
+        let u_exps =
+            oracle_read_tensor_f64(&ds_file, &ds_raw, &format!("blk.{il}.ffn_up_exps.weight"));
+        let d_exps =
+            oracle_read_tensor_f64(&ds_file, &ds_raw, &format!("blk.{il}.ffn_down_exps.weight"));
+        let sh_g = oracle_read_tensor_f64(
+            &ds_file,
+            &ds_raw,
+            &format!("blk.{il}.ffn_gate_shexp.weight"),
+        );
+        let sh_u =
+            oracle_read_tensor_f64(&ds_file, &ds_raw, &format!("blk.{il}.ffn_up_shexp.weight"));
+        let sh_d = oracle_read_tensor_f64(
+            &ds_file,
+            &ds_raw,
+            &format!("blk.{il}.ffn_down_shexp.weight"),
+        );
+
+        let mut next_prev_ffn = Vec::with_capacity(draft_len);
+        for t in 0..draft_len {
+            let (ffn_pre, ffn_post, ffn_comb) = oracle_sinkhorn_mixes(
+                &inp_4s[t],
+                &hc_ffn_fn,
+                &hc_ffn_scale,
+                &hc_ffn_base,
+                eps,
+                mhc_eps,
+            );
+            next_prev_ffn.push(ffn_pre);
+            let attn_pre = attn_mixes[t].0;
+            let mut cur = vec![0.0f64; h];
+            for s in 0..4 {
+                for d in 0..h {
+                    cur[d] += attn_pre[s] * inp_4s[t][s * h + d];
+                }
+            }
+            let normed = oracle_rmsnorm(&cur, &ffn_norm, eps);
+            let r_logits = oracle_matvec(&gate_inp, &normed, n_exp, h);
+            let mut scores = Vec::with_capacity(n_exp);
+            let mut biased = Vec::with_capacity(n_exp);
+            for e in 0..n_exp {
+                let x = r_logits[e];
+                let sp = if x > 20.0 { x } else { (1.0 + x.exp()).ln() };
+                let s = sp.sqrt();
+                scores.push(s);
+                biased.push((e, s + exp_b[e]));
+            }
+            biased.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let top: Vec<usize> = biased[..top_k].iter().map(|&(e, _)| e).collect();
+            let sum_w: f64 = top.iter().map(|&e| scores[e]).sum();
+            let mut moe_out = vec![0.0f64; h];
+            for &e in &top {
+                let w = (scores[e] / (sum_w + 1e-20)) * 1.5;
+                let gw = &g_exps[e * exp_ff * h..(e + 1) * exp_ff * h];
+                let uw = &u_exps[e * exp_ff * h..(e + 1) * exp_ff * h];
+                let dw = &d_exps[e * h * exp_ff..(e + 1) * h * exp_ff];
+                let gv = oracle_matvec(gw, &normed, exp_ff, h);
+                let uv = oracle_matvec(uw, &normed, exp_ff, h);
+                let inter: Vec<f64> = gv
+                    .iter()
+                    .zip(uv.iter())
+                    .map(|(&g, &u)| {
+                        let gc = g.min(10.0);
+                        let uc = u.clamp(-10.0, 10.0);
+                        (gc / (1.0 + (-gc).exp())) * uc
+                    })
+                    .collect();
+                let dv = oracle_matvec(dw, &inter, h, exp_ff);
+                for d in 0..h {
+                    moe_out[d] += w * dv[d];
+                }
+            }
+            let sg = oracle_matvec(&sh_g, &normed, exp_ff, h);
+            let su = oracle_matvec(&sh_u, &normed, exp_ff, h);
+            let sinter: Vec<f64> = sg
+                .iter()
+                .zip(su.iter())
+                .map(|(&g, &u)| {
+                    let gc = g.min(10.0);
+                    let uc = u.clamp(-10.0, 10.0);
+                    (gc / (1.0 + (-gc).exp())) * uc
+                })
+                .collect();
+            let sout = oracle_matvec(&sh_d, &sinter, h, exp_ff);
+            let ffn_out: Vec<f64> = moe_out
+                .iter()
+                .zip(sout.iter())
+                .map(|(&a, &b)| a + b)
+                .collect();
+            let res = inp_4s[t].clone();
+            let mut next = vec![0.0f64; 4 * h];
+            for r_s in 0..4 {
+                for d in 0..h {
+                    let mut sum = ffn_post[r_s] * ffn_out[d];
+                    for c_s in 0..4 {
+                        sum += ffn_comb[r_s][c_s] * res[c_s * h + d];
+                    }
+                    next[r_s * h + d] = sum;
+                }
+            }
+            inp_4s[t] = next;
+        }
+        prev_ffn_pre = Some(next_prev_ffn);
+    }
+
+    // 3. Final collapse + pre-norm conf_proj + output_norm -> shared lm_head -> chained Markov head.
+    let last_pre = prev_ffn_pre.unwrap();
+    let mut prev = anchor_tok as usize;
+    let mut out_tokens = Vec::with_capacity(draft_len);
+    let mut out_confs = Vec::with_capacity(draft_len);
+    let mut out_logits = Vec::with_capacity(draft_len * v);
+    for t in 0..draft_len {
+        let mut cur = vec![0.0f64; h];
+        for s in 0..4 {
+            for d in 0..h {
+                cur[d] += last_pre[t][s] * inp_4s[t][s * h + d];
+            }
+        }
+        let normed = oracle_rmsnorm(&cur, &out_norm, eps);
+        let base_logits = oracle_matvec(&lm_head, &normed, v, h);
+        let w1_prev = &mw1[prev * r..(prev + 1) * r];
+        let bias = oracle_matvec(&mw2, w1_prev, v, r);
+        let mut logits: Vec<f64> = base_logits
+            .iter()
+            .zip(bias.iter())
+            .map(|(&a, &b)| a + b)
+            .collect();
+        out_logits.extend_from_slice(&logits);
+
+        let mut feat = cur.clone();
+        feat.extend_from_slice(w1_prev);
+        let conf_raw: f64 = conf_w
+            .iter()
+            .zip(feat.iter())
+            .map(|(&a, &b)| a * b)
+            .sum::<f64>()
+            + conf_b;
+        out_confs.push(1.0 / (1.0 + (-conf_raw).exp()));
+
+        for &b_id in banned {
+            logits[b_id as usize] = f64::NEG_INFINITY;
+        }
+        let best = logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+            .map(|(idx, _)| idx)
+            .unwrap();
+        out_tokens.push(best as u32);
+        prev = best;
+    }
+    (out_tokens, out_confs, out_logits)
+}
+
+fn bytes_to_f16_vec(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| blocks::engram::f16_to_f32(u16::from_le_bytes(c)))
+        .collect()
+}
+
+fn bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect()
+}
+
+fn assert_active_snapshots_match(
+    label: &str,
+    got: &DeepSeekV4PrefixSnapshot,
+    expected: &DeepSeekV4PrefixSnapshot,
+    pre_verify_len: usize,
+    require_bit_exact: bool,
+) {
+    assert_eq!(got.seq_len, expected.seq_len, "{label}: seq_len mismatch");
+    assert_eq!(
+        got.engram_history, expected.engram_history,
+        "{label}: engram_history mismatch"
+    );
+    assert_eq!(
+        got.comp_sources.len(),
+        expected.comp_sources.len(),
+        "{label}: comp_sources count mismatch"
+    );
+
+    let row_bytes = got.head_dim * std::mem::size_of::<u16>();
+    let active_start = got.seq_len.saturating_sub(got.sliding_window);
+    for il in 0..got.num_layers {
+        for pos in active_start..got.seq_len {
+            let slot = pos % got.swa_ring_capacity;
+            let got_row = &got.swa_kv_bytes[il][slot * row_bytes..(slot + 1) * row_bytes];
+            let exp_row = &expected.swa_kv_bytes[il][slot * row_bytes..(slot + 1) * row_bytes];
+            if require_bit_exact || pos < pre_verify_len {
+                assert_eq!(
+                    got_row, exp_row,
+                    "{label}: active SWA slot mismatch at layer {il} pos {pos}"
+                );
+            } else {
+                let g = bytes_to_f16_vec(got_row);
+                let e = bytes_to_f16_vec(exp_row);
+                let cos = cosine_similarity(&g, &e);
+                assert!(
+                    cos >= 0.9995,
+                    "{label}: post-verify SWA layer {il} pos {pos} cos_sim={cos}"
+                );
+            }
+        }
+    }
+
+    for (gs, es) in got.comp_sources.iter().zip(expected.comp_sources.iter()) {
+        assert_eq!(gs.layer_idx, es.layer_idx, "{label}: comp layer_idx");
+        assert_eq!(gs.ratio, es.ratio, "{label}: comp ratio");
+        assert_eq!(gs.comp_len, es.comp_len, "{label}: comp_len");
+        assert_eq!(gs.has_carry, es.has_carry, "{label}: has_carry");
+        assert_eq!(
+            gs.carry_kv_bytes.is_some(),
+            es.carry_kv_bytes.is_some(),
+            "{label}: carry_kv presence"
+        );
+        assert_eq!(
+            gs.carry_score_bytes.is_some(),
+            es.carry_score_bytes.is_some(),
+            "{label}: carry_score presence"
+        );
+        let pre_comp_rows = pre_verify_len / gs.ratio;
+        let pre_kv_bytes = pre_comp_rows * got.head_dim * std::mem::size_of::<u16>();
+        let pre_ik_bytes = pre_comp_rows * got.idx_key_len * std::mem::size_of::<u16>();
+        assert_eq!(
+            &gs.comp_kv_bytes[..pre_kv_bytes],
+            &es.comp_kv_bytes[..pre_kv_bytes],
+            "{label}: pre-verify comp_kv bytes mutated at layer {}",
+            gs.layer_idx
+        );
+        assert_eq!(
+            &gs.ik_cache_bytes[..pre_ik_bytes],
+            &es.ik_cache_bytes[..pre_ik_bytes],
+            "{label}: pre-verify ik_cache bytes mutated at layer {}",
+            gs.layer_idx
+        );
+        if require_bit_exact {
+            assert_eq!(
+                gs, es,
+                "{label}: exact comp_source mismatch at layer {}",
+                gs.layer_idx
+            );
+        } else {
+            if gs.comp_kv_bytes.len() > pre_kv_bytes {
+                let g = bytes_to_f16_vec(&gs.comp_kv_bytes[pre_kv_bytes..]);
+                let e = bytes_to_f16_vec(&es.comp_kv_bytes[pre_kv_bytes..]);
+                let cos = cosine_similarity(&g, &e);
+                assert!(
+                    cos >= 0.9995,
+                    "{label}: layer {} comp_kv cos_sim={cos}",
+                    gs.layer_idx
+                );
+            }
+            if gs.ik_cache_bytes.len() > pre_ik_bytes {
+                let g = bytes_to_f16_vec(&gs.ik_cache_bytes[pre_ik_bytes..]);
+                let e = bytes_to_f16_vec(&es.ik_cache_bytes[pre_ik_bytes..]);
+                let cos = cosine_similarity(&g, &e);
+                assert!(
+                    cos >= 0.9995,
+                    "{label}: layer {} ik_cache cos_sim={cos}",
+                    gs.layer_idx
+                );
+            }
+            if let (Some(g_kv), Some(e_kv)) = (&gs.carry_kv_bytes, &es.carry_kv_bytes) {
+                let g = bytes_to_f32_vec(g_kv);
+                let e = bytes_to_f32_vec(e_kv);
+                let cos = cosine_similarity(&g, &e);
+                assert!(
+                    cos >= 0.9999 && max_abs_diff(&g, &e) < 5e-3,
+                    "{label}: layer {} carry_kv cos_sim={cos}, max_abs={}",
+                    gs.layer_idx,
+                    max_abs_diff(&g, &e)
+                );
+            }
+            if let (Some(g_sc), Some(e_sc)) = (&gs.carry_score_bytes, &es.carry_score_bytes) {
+                let g = bytes_to_f32_vec(g_sc);
+                let e = bytes_to_f32_vec(e_sc);
+                let cos = cosine_similarity(&g, &e);
+                assert!(
+                    cos >= 0.9999 && max_abs_diff(&g, &e) < 5e-3,
+                    "{label}: layer {} carry_score cos_sim={cos}, max_abs={}",
+                    gs.layer_idx,
+                    max_abs_diff(&g, &e)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn synthetic_6l_dspark_3l_gpu_vs_fp64_cpu_oracle_parity() {
+    let tmp = TempModelDir::new("dspark-oracle");
+    let shard1 = build_synthetic_6l_fixture(&tmp.dir);
+    let dspark_path =
+        build_synthetic_3l_dspark_fixture(&tmp.dir, "dspark-synth-MXFP4.gguf", 0xD5AA_0001);
+
+    // Verify discover_gguf_shards skips sibling dflash sidecar and discover_compatible_dspark finds it.
+    let shards =
+        discover_gguf_shards(&tmp.dir).expect("discover backbone shards with sibling dspark");
+    assert_eq!(shards.backbone_shards.len(), 2);
+
+    let model = DeepSeekV4FlashModel::open(
+        &shard1,
+        DeepSeekV4OpenOptions {
+            engram_cache_bytes: 512 * 1024,
+            engram_pread_threads: 4,
+            max_batch_tokens: 64,
+            tap_layers: vec![4, 5],
+            ..Default::default()
+        },
+    )
+    .expect("open 6L target with tap_layers=[4, 5]");
+
+    match discover_compatible_dspark(
+        &shard1,
+        model.config().hidden_size,
+        model.config().num_layers,
+    )
+    .expect("discover_compatible_dspark")
+    {
+        DsparkDiscovery::Selected { path: found, .. } => assert_eq!(found, dspark_path),
+        other => panic!("expected DsparkDiscovery::Found, got {other:?}"),
+    }
+
+    let drafter = DsparkDrafter::open(&dspark_path, &model).expect("open 3L DSpark drafter");
+    assert_eq!(drafter.config().target_layers, vec![4, 5]);
+    assert_eq!(drafter.config().block_size, 5);
+
+    let vocab = model.config().vocab_size;
+
+    // Exercise both short prompt (pos < swa) and SWA wrap-around (> 128 tokens, SWA Bounded Replay).
+    for (case_name, prompt_len) in [("short_10", 10usize), ("wrap_135", 135usize)] {
+        let prompt: Vec<u32> = (0..prompt_len)
+            .map(|i| ((i * 7 + 3) % (vocab - 1)) as u32)
+            .collect();
+        let mut target_state = model.new_state(256).unwrap();
+        let out = model
+            .prefill(
+                &mut target_state,
+                &prompt,
+                32,
+                DeepSeekV4LogitMode::LastTokenPerLane,
+            )
+            .unwrap();
+        let anchor = argmax(&out.logits) as u32;
+
+        // Test host injection path (matching GPU tap injection) + diagnostic readback.
+        let mut draft_state = drafter.new_state().unwrap();
+        drafter
+            .inject_target_features_host(&mut draft_state, &out.hidden_taps, prompt_len, 0)
+            .unwrap();
+        assert_eq!(draft_state.next_pos(), prompt_len);
+        assert_eq!(draft_state.valid_tokens(), prompt_len.min(128));
+
+        let req = DsparkDraftRequest {
+            draft_state: &draft_state,
+            anchor_token_id: anchor,
+            draft_len: 5,
+            seq_pos: prompt_len,
+            conf_threshold: 0.0,
+            banned_token_ids: &[],
+        };
+        let gpu_diag = drafter
+            .draft_block_with_diagnostics(&model, &req)
+            .expect("gpu draft_block_with_diagnostics");
+
+        let (cpu_toks, cpu_confs, cpu_logits) = run_dspark_fp64_oracle(
+            &shard1,
+            &dspark_path,
+            &out.hidden_taps,
+            prompt_len,
+            anchor,
+            5,
+            &[],
+        );
+
+        assert_eq!(
+            gpu_diag.tokens, cpu_toks,
+            "{case_name}: drafted token IDs mismatch vs FP64 oracle"
+        );
+        for i in 0..5 {
+            let gpu_row = &gpu_diag.logits[i * vocab..(i + 1) * vocab];
+            let cpu_row: Vec<f32> = cpu_logits[i * vocab..(i + 1) * vocab]
+                .iter()
+                .map(|&v| v as f32)
+                .collect();
+            let cos = cosine_similarity(gpu_row, &cpu_row);
+            assert!(
+                cos >= 0.9995,
+                "{case_name} pos={i}: Markov logits cos_sim={cos} < 0.9995"
+            );
+            let conf_err = (f64::from(gpu_diag.confidences[i]) - cpu_confs[i]).abs();
+            assert!(
+                conf_err < 1e-3,
+                "{case_name} pos={i}: conf mismatch gpu={} cpu={} (err={conf_err})",
+                gpu_diag.confidences[i],
+                cpu_confs[i]
+            );
+        }
+
+        // Verify banned_token_ids masking (mask_eos_on_ignore_eos) changes argmax coherently vs oracle.
+        let ban_first = [cpu_toks[0]];
+        let req_ban = DsparkDraftRequest {
+            draft_state: &draft_state,
+            anchor_token_id: anchor,
+            draft_len: 5,
+            seq_pos: prompt_len,
+            conf_threshold: 0.0,
+            banned_token_ids: &ban_first,
+        };
+        let gpu_ban = drafter
+            .draft_block_batched(&model, &[req_ban])
+            .unwrap()
+            .pop()
+            .unwrap();
+        let (cpu_ban_toks, _, _) = run_dspark_fp64_oracle(
+            &shard1,
+            &dspark_path,
+            &out.hidden_taps,
+            prompt_len,
+            anchor,
+            5,
+            &ban_first,
+        );
+        assert_ne!(
+            gpu_ban.tokens[0], ban_first[0],
+            "{case_name}: banned token was not masked"
+        );
+        assert_eq!(
+            gpu_ban.tokens, cpu_ban_toks,
+            "{case_name}: banned-token chain mismatch vs oracle"
+        );
+
+        // Verify confidence early stopping truncates at the first position below threshold.
+        let min_conf = gpu_diag
+            .confidences
+            .iter()
+            .copied()
+            .fold(f32::INFINITY, f32::min);
+        let max_conf = gpu_diag
+            .confidences
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        let mid_thresh = (min_conf + max_conf) * 0.5;
+        let expected_len = gpu_diag
+            .confidences
+            .iter()
+            .take_while(|&&c| c >= mid_thresh)
+            .count();
+        let req_thresh = DsparkDraftRequest {
+            draft_state: &draft_state,
+            anchor_token_id: anchor,
+            draft_len: 5,
+            seq_pos: prompt_len,
+            conf_threshold: mid_thresh,
+            banned_token_ids: &[],
+        };
+        let gpu_thresh = drafter
+            .draft_block_batched(&model, &[req_thresh])
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(gpu_thresh.tokens.len(), expected_len);
+        assert_eq!(gpu_thresh.tokens, &gpu_diag.tokens[..expected_len]);
+    }
+}
+
+#[test]
+fn synthetic_6l_dspark_bit_exact_rollback_oracle_and_batched_lanes() {
+    let tmp = TempModelDir::new("dspark-rollback");
+    let shard1 = build_synthetic_6l_fixture(&tmp.dir);
+    let dspark_path =
+        build_synthetic_3l_dspark_fixture(&tmp.dir, "dspark-synth-MXFP4.gguf", 0xD5AA_0002);
+
+    let model = DeepSeekV4FlashModel::open(
+        &shard1,
+        DeepSeekV4OpenOptions {
+            engram_cache_bytes: 512 * 1024,
+            engram_pread_threads: 4,
+            max_batch_tokens: 64,
+            tap_layers: vec![4, 5],
+            ..Default::default()
+        },
+    )
+    .expect("open 6L target");
+    let drafter = DsparkDrafter::open(&dspark_path, &model).expect("open 3L DSpark");
+    let vocab = model.config().vocab_size;
+
+    // Test both even and odd starting seq_len (including across SWA-128 boundary!)
+    // across EVERY committed count 0..=6 (covering partial accept AND intra-block early stop).
+    let verify_block: [u32; 6] = [11, 17, 23, 29, 31, 37];
+    let probe_next: [u32; 3] = [41, 43, 47];
+
+    for &start_len in &[12usize, 13usize, 130usize, 131usize] {
+        let prefix: Vec<u32> = (0..start_len)
+            .map(|i| ((i * 5 + 1) % (vocab - 1)) as u32)
+            .collect();
+        let mut base_prefix = model.new_state(256).unwrap();
+        model
+            .prefill(&mut base_prefix, &prefix, 32, DeepSeekV4LogitMode::None)
+            .unwrap();
+        let prefix_snap = model.capture_prefix_snapshot(&base_prefix).unwrap();
+
+        for committed in 0..=verify_block.len() {
+            // Unspeculated baseline: advance prefix by exactly `verify_block[..committed]`.
+            let mut baseline = model.new_state(256).unwrap();
+            model
+                .restore_prefix_snapshot(&mut baseline, &prefix_snap)
+                .unwrap();
+            if committed > 0 {
+                model
+                    .forward_batch_with_embeddings(
+                        &mut [(
+                            &mut baseline,
+                            DeepSeekV4InputSegment::Text(&verify_block[..committed]),
+                        )],
+                        DeepSeekV4LogitMode::None,
+                    )
+                    .unwrap();
+            }
+            let base_snap = model.capture_prefix_snapshot(&baseline).unwrap();
+            let base_next = model
+                .prefill(
+                    &mut baseline,
+                    &probe_next,
+                    16,
+                    DeepSeekV4LogitMode::AllTokens,
+                )
+                .unwrap();
+
+            // Speculative verify of all 6 tokens + rollback to `committed`.
+            let mut spec = model.new_state(256).unwrap();
+            model
+                .restore_prefix_snapshot(&mut spec, &prefix_snap)
+                .unwrap();
+            spec.arm_verify_rollback(model.device(), 6).unwrap();
+            model
+                .forward_batch_with_options(
+                    &mut [(&mut spec, DeepSeekV4InputSegment::Text(&verify_block))],
+                    DeepSeekV4LogitMode::AllTokens,
+                    false,
+                )
+                .unwrap();
+            spec.rollback_verify_to(model.device(), committed, &verify_block[..committed])
+                .unwrap();
+            spec.disarm_verify_rollback();
+
+            let spec_snap = model.capture_prefix_snapshot(&spec).unwrap();
+            assert_active_snapshots_match(
+                &format!("start={start_len}/committed={committed}"),
+                &spec_snap,
+                &base_snap,
+                start_len,
+                committed == 0,
+            );
+
+            // Also verify bit-exact determinism when two M=6 verify passes with different
+            // rejected tails (`verify_block` vs `alt_verify_block`) roll back to `committed`:
+            // rejected tail tokens MUST leave zero observable residue on active state!
+            if committed > 0 && committed < verify_block.len() {
+                let mut alt_block = verify_block;
+                for slot in &mut alt_block[committed..] {
+                    *slot = (*slot + 13) % (vocab as u32 - 1);
+                }
+                let mut spec_alt = model.new_state(256).unwrap();
+                model
+                    .restore_prefix_snapshot(&mut spec_alt, &prefix_snap)
+                    .unwrap();
+                spec_alt.arm_verify_rollback(model.device(), 6).unwrap();
+                model
+                    .forward_batch_with_options(
+                        &mut [(&mut spec_alt, DeepSeekV4InputSegment::Text(&alt_block))],
+                        DeepSeekV4LogitMode::AllTokens,
+                        false,
+                    )
+                    .unwrap();
+                spec_alt
+                    .rollback_verify_to(model.device(), committed, &alt_block[..committed])
+                    .unwrap();
+                let alt_snap = model.capture_prefix_snapshot(&spec_alt).unwrap();
+                assert_active_snapshots_match(
+                    &format!("start={start_len}/committed={committed}/tail_isolation"),
+                    &spec_snap,
+                    &alt_snap,
+                    start_len,
+                    true,
+                );
+            }
+
+            let spec_next = model
+                .prefill(&mut spec, &probe_next, 16, DeepSeekV4LogitMode::AllTokens)
+                .unwrap();
+            for (row, (g, e)) in spec_next
+                .logits
+                .chunks_exact(vocab)
+                .zip(base_next.logits.chunks_exact(vocab))
+                .enumerate()
+            {
+                let cos = cosine_similarity(g, e);
+                assert!(
+                    cos >= 0.9999,
+                    "start={start_len}/committed={committed} probe row={row}: cos_sim={cos}"
+                );
+                assert_eq!(argmax(g), argmax(e));
+            }
+        }
+    }
+
+    // Concurrent c=3 batched verify -> Submit 2 (fused rollback + GPU tap inject + heterogeneous draft).
+    let prompts: [Vec<u32>; 3] = [
+        vec![2, 4, 6, 8, 10, 12],
+        vec![3, 6, 9, 12, 15, 18, 21],
+        vec![5, 10, 15, 20, 25],
+    ];
+    let mut t_states = Vec::new();
+    let mut d_states = Vec::new();
+    let mut anchors = Vec::new();
+    for p in &prompts {
+        let mut ts = model.new_state(256).unwrap();
+        let out = model
+            .prefill(&mut ts, p, 32, DeepSeekV4LogitMode::LastTokenPerLane)
+            .unwrap();
+        let mut ds = drafter.new_state().unwrap();
+        drafter
+            .inject_target_features_host(&mut ds, &out.hidden_taps, p.len(), 0)
+            .unwrap();
+        ts.arm_verify_rollback(model.device(), 6).unwrap();
+        anchors.push(argmax(&out.logits) as u32);
+        t_states.push(ts);
+        d_states.push(ds);
+    }
+
+    // Heterogeneous draft lengths [5, 3, 2] with heterogeneous banned sets.
+    let draft_outs = drafter
+        .draft_block_batched(
+            &model,
+            &[
+                DsparkDraftRequest {
+                    draft_state: &d_states[0],
+                    anchor_token_id: anchors[0],
+                    draft_len: 5,
+                    seq_pos: t_states[0].seq_len(),
+                    conf_threshold: 0.0,
+                    banned_token_ids: &[1],
+                },
+                DsparkDraftRequest {
+                    draft_state: &d_states[1],
+                    anchor_token_id: anchors[1],
+                    draft_len: 3,
+                    seq_pos: t_states[1].seq_len(),
+                    conf_threshold: 0.0,
+                    banned_token_ids: &[],
+                },
+                DsparkDraftRequest {
+                    draft_state: &d_states[2],
+                    anchor_token_id: anchors[2],
+                    draft_len: 2,
+                    seq_pos: t_states[2].seq_len(),
+                    conf_threshold: 0.0,
+                    banned_token_ids: &[1],
+                },
+            ],
+        )
+        .expect("heterogeneous c=3 draft_block_batched");
+    assert_eq!(draft_outs[0].tokens.len(), 5);
+    assert_eq!(draft_outs[1].tokens.len(), 3);
+    assert_eq!(draft_outs[2].tokens.len(), 2);
+
+    // Submit 1: Batched target verify (`total_tokens = 6 + 4 + 3 = 13 <= 16`).
+    let mut v_seqs: Vec<Vec<u32>> = Vec::new();
+    for i in 0..3 {
+        let mut seq = vec![anchors[i]];
+        seq.extend_from_slice(&draft_outs[i].tokens);
+        v_seqs.push(seq);
+    }
+    let start_pos: Vec<usize> = t_states.iter().map(|s| s.seq_len()).collect();
+    {
+        let (s0, rest) = t_states.split_at_mut(1);
+        let (s1, s2) = rest.split_at_mut(1);
+        model
+            .forward_batch_with_options(
+                &mut [
+                    (&mut s0[0], DeepSeekV4InputSegment::Text(&v_seqs[0])),
+                    (&mut s1[0], DeepSeekV4InputSegment::Text(&v_seqs[1])),
+                    (&mut s2[0], DeepSeekV4InputSegment::Text(&v_seqs[2])),
+                ],
+                DeepSeekV4LogitMode::AllTokens,
+                false,
+            )
+            .unwrap();
+    }
+
+    // Submit 2: Single GPU command buffer fusing rollback + GPU tap inject + next-round draft (lane 2 exits!).
+    let committed_counts = [1usize, 4usize, 2usize];
+    let tok_offsets = [0usize, v_seqs[0].len(), v_seqs[0].len() + v_seqs[1].len()];
+    let enc = model.device().encode().unwrap();
+    for i in 0..3 {
+        t_states[i]
+            .encode_rollback_verify_to(&enc, committed_counts[i], &v_seqs[i][..committed_counts[i]])
+            .unwrap();
+    }
+    model.with_gpu_tap_buffers(|taps, total_tok| {
+        assert_eq!(total_tok, v_seqs.iter().map(Vec::len).sum::<usize>());
+        let (d0, drest) = d_states.split_at_mut(1);
+        let (d1, d2) = drest.split_at_mut(1);
+        let mut inj = [
+            DsparkInjectLane {
+                draft_state: &mut d0[0],
+                tok_offset: tok_offsets[0],
+                token_count: committed_counts[0],
+                start_pos: start_pos[0],
+            },
+            DsparkInjectLane {
+                draft_state: &mut d1[0],
+                tok_offset: tok_offsets[1],
+                token_count: committed_counts[1],
+                start_pos: start_pos[1],
+            },
+            DsparkInjectLane {
+                draft_state: &mut d2[0],
+                tok_offset: tok_offsets[2],
+                token_count: committed_counts[2],
+                start_pos: start_pos[2],
+            },
+        ];
+        drafter
+            .encode_inject_target_features_gpu(&enc, taps, &mut inj)
+            .unwrap();
+    });
+    // Continuing lanes 0 and 1 draft next round inside the SAME Submit 2 encoder.
+    let plan = drafter
+        .encode_draft_block_batched(
+            &enc,
+            &model,
+            &[
+                DsparkDraftRequest {
+                    draft_state: &d_states[0],
+                    anchor_token_id: 7,
+                    draft_len: 5,
+                    seq_pos: t_states[0].seq_len(),
+                    conf_threshold: 0.0,
+                    banned_token_ids: &[],
+                },
+                DsparkDraftRequest {
+                    draft_state: &d_states[1],
+                    anchor_token_id: 9,
+                    draft_len: 5,
+                    seq_pos: t_states[1].seq_len(),
+                    conf_threshold: 0.0,
+                    banned_token_ids: &[],
+                },
+            ],
+            false,
+        )
+        .unwrap();
+    enc.finish().unwrap();
+    let round2 = drafter.read_draft_block_outputs(&plan).unwrap();
+    assert_eq!(round2.len(), 2);
+    assert_eq!(round2[0].tokens.len(), 5);
+    assert_eq!(round2[1].tokens.len(), 5);
+    for i in 0..3 {
+        assert_eq!(t_states[i].seq_len(), start_pos[i] + committed_counts[i]);
+        assert_eq!(d_states[i].next_pos(), t_states[i].seq_len());
+    }
+}
+
+#[test]
+fn synthetic_6l_dspark_snapshot_v1_v2_streaming_and_multimodal() {
+    let tmp = TempModelDir::new("dspark-v2-stream-mm");
+    let shard1 = build_synthetic_6l_fixture(&tmp.dir);
+    let dspark_path =
+        build_synthetic_3l_dspark_fixture(&tmp.dir, "dspark-synth-MXFP4.gguf", 0xD5AA_0003);
+
+    let full_model = DeepSeekV4FlashModel::open(
+        &shard1,
+        DeepSeekV4OpenOptions {
+            engram_cache_bytes: 512 * 1024,
+            engram_pread_threads: 4,
+            max_batch_tokens: 64,
+            tap_layers: vec![4, 5],
+            expert_residency: deepseek_v4_flash::ExpertResidencyPolicy::ForceResident,
+            ..Default::default()
+        },
+    )
+    .expect("open FullResident target");
+    let full_drafter =
+        DsparkDrafter::open(&dspark_path, &full_model).expect("open FullResident DSpark");
+
+    // 1. DSV4SNAP v2 round-trip + v1 / fingerprint-mismatch fail-open restore.
+    let prompt: Vec<u32> = (0..19).map(|i| ((i * 3 + 2) % 63) as u32).collect();
+    let mut ts = full_model.new_state(128).unwrap();
+    let pre = full_model
+        .prefill(&mut ts, &prompt, 16, DeepSeekV4LogitMode::LastTokenPerLane)
+        .unwrap();
+    let anchor = argmax(&pre.logits) as u32;
+    let mut ds = full_drafter.new_state().unwrap();
+    full_drafter
+        .inject_target_features_host(&mut ds, &pre.hidden_taps, prompt.len(), 0)
+        .unwrap();
+
+    let ref_draft = full_drafter
+        .draft_block_with_diagnostics(
+            &full_model,
+            &DsparkDraftRequest {
+                draft_state: &ds,
+                anchor_token_id: anchor,
+                draft_len: 5,
+                seq_pos: ts.seq_len(),
+                conf_threshold: 0.0,
+                banned_token_ids: &[],
+            },
+        )
+        .unwrap();
+
+    let dspark_snap = ds.capture_swa_snapshot(full_drafter.fingerprint()).unwrap();
+    let snap_v2 = full_model
+        .capture_prefix_snapshot(&ts)
+        .unwrap()
+        .with_dspark_swa(Some(dspark_snap));
+    let decoded_v2 = DeepSeekV4PrefixSnapshot::from_bytes(&snap_v2.to_bytes()).unwrap();
+    assert_eq!(decoded_v2, snap_v2);
+
+    let mut ds_restored = full_drafter.new_state().unwrap();
+    let matched = ds_restored
+        .restore_swa_snapshot(
+            decoded_v2.seq_len,
+            decoded_v2.dspark_swa.as_ref().unwrap(),
+            &full_drafter.fingerprint(),
+        )
+        .unwrap();
+    assert!(
+        matched,
+        "matching drafter fingerprint must restore SWA ring"
+    );
+    let restored_draft = full_drafter
+        .draft_block_with_diagnostics(
+            &full_model,
+            &DsparkDraftRequest {
+                draft_state: &ds_restored,
+                anchor_token_id: anchor,
+                draft_len: 5,
+                seq_pos: decoded_v2.seq_len,
+                conf_threshold: 0.0,
+                banned_token_ids: &[],
+            },
+        )
+        .unwrap();
+    assert_eq!(restored_draft.tokens, ref_draft.tokens);
+    assert!(max_abs_diff(&restored_draft.logits, &ref_draft.logits) < 1e-5);
+
+    // Mismatched drafter fingerprint fails open (resets empty ring at seq_len, still drafts cleanly).
+    let mut bad_fp = full_drafter.fingerprint();
+    bad_fp[0] ^= 0xFF;
+    let mut ds_mismatch = full_drafter.new_state().unwrap();
+    let matched_bad = ds_mismatch
+        .restore_swa_snapshot(
+            decoded_v2.seq_len,
+            decoded_v2.dspark_swa.as_ref().unwrap(),
+            &bad_fp,
+        )
+        .unwrap();
+    assert!(!matched_bad, "mismatched fingerprint must fail open");
+    assert_eq!(ds_mismatch.next_pos(), decoded_v2.seq_len);
+    assert_eq!(ds_mismatch.valid_tokens(), 0);
+    let cold_draft = full_drafter
+        .draft_block_batched(
+            &full_model,
+            &[DsparkDraftRequest {
+                draft_state: &ds_mismatch,
+                anchor_token_id: anchor,
+                draft_len: 5,
+                seq_pos: decoded_v2.seq_len,
+                conf_threshold: 0.0,
+                banned_token_ids: &[],
+            }],
+        )
+        .unwrap();
+    assert_eq!(cold_draft[0].tokens.len(), 5);
+    assert!(cold_draft[0].confidences.iter().all(|c| c.is_finite()));
+
+    // 2. MoeSlotPool RawSplit streamed target + DSpark parity vs FullResident.
+    let shards =
+        deepseek_v4_flash::DeepSeekV4FlashWeights::open_shard_set(&shard1, &[]).expect("shards");
+    let specs = full_model.config().moe_layer_specs(&shards).unwrap();
+    let tight_cap: usize = specs.iter().map(|s| s.top_k * s.bytes_per_expert).sum();
+    let streamed_model = DeepSeekV4FlashModel::open(
+        &shard1,
+        DeepSeekV4OpenOptions {
+            engram_cache_bytes: 512 * 1024,
+            engram_pread_threads: 4,
+            max_batch_tokens: 64,
+            tap_layers: vec![4, 5],
+            expert_residency: deepseek_v4_flash::ExpertResidencyPolicy::CappedBytes(tight_cap),
+            ..Default::default()
+        },
+    )
+    .expect("open streamed target");
+    assert!(streamed_model.is_moe_streamed());
+    let streamed_drafter = DsparkDrafter::open(&dspark_path, &streamed_model).unwrap();
+
+    let mut ts_st = streamed_model.new_state(128).unwrap();
+    let pre_st = streamed_model
+        .prefill(
+            &mut ts_st,
+            &prompt,
+            16,
+            DeepSeekV4LogitMode::LastTokenPerLane,
+        )
+        .unwrap();
+    let mut ds_st = streamed_drafter.new_state().unwrap();
+    streamed_drafter
+        .inject_target_features_host(&mut ds_st, &pre_st.hidden_taps, prompt.len(), 0)
+        .unwrap();
+    let st_draft = streamed_drafter
+        .draft_block_with_diagnostics(
+            &streamed_model,
+            &DsparkDraftRequest {
+                draft_state: &ds_st,
+                anchor_token_id: anchor,
+                draft_len: 5,
+                seq_pos: ts_st.seq_len(),
+                conf_threshold: 0.0,
+                banned_token_ids: &[],
+            },
+        )
+        .unwrap();
+    assert_eq!(st_draft.tokens, ref_draft.tokens);
+    assert!(cosine_similarity(&st_draft.logits, &ref_draft.logits) >= 0.99999);
+
+    // 3. Multimodal [text, ImageEmbeddings, text] prompt taps -> DSpark inject + draft + rollback.
+    let h = full_model.config().hidden_size;
+    let img_emb = gen_synthetic_image_embeddings(0x7788_99AA, 4, h);
+    let mut mm_ts = full_model.new_state(128).unwrap();
+    let mm_out = full_model
+        .forward_multimodal_segments(
+            &mut mm_ts,
+            &[
+                DeepSeekV4InputSegment::Text(&[2, 5, 9]),
+                DeepSeekV4InputSegment::ImageEmbeddings {
+                    embeddings_f32: &img_emb,
+                    token_count: 4,
+                },
+                DeepSeekV4InputSegment::Text(&[14, 19]),
+            ],
+            16,
+            DeepSeekV4LogitMode::LastTokenPerLane,
+        )
+        .unwrap();
+    assert_eq!(mm_ts.seq_len(), 9);
+    let mut mm_ds = full_drafter.new_state().unwrap();
+    full_drafter
+        .inject_target_features_host(&mut mm_ds, &mm_out.hidden_taps, mm_ts.seq_len(), 0)
+        .unwrap();
+    assert_eq!(mm_ds.next_pos(), 9);
+    assert_eq!(mm_ds.valid_tokens(), 9);
+    let mm_anchor = argmax(&mm_out.logits) as u32;
+    let mm_draft = full_drafter
+        .draft_block_batched(
+            &full_model,
+            &[DsparkDraftRequest {
+                draft_state: &mm_ds,
+                anchor_token_id: mm_anchor,
+                draft_len: 5,
+                seq_pos: mm_ts.seq_len(),
+                conf_threshold: 0.0,
+                banned_token_ids: &[],
+            }],
+        )
+        .unwrap();
+    assert_eq!(mm_draft[0].tokens.len(), 5);
+    assert!(mm_draft[0].confidences.iter().all(|c| c.is_finite()));
 }
