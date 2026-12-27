@@ -6774,7 +6774,12 @@ fn model_command(arguments: &[String]) -> Result<(), String> {
                 return Ok(());
             }
             if let Some(extra) = rest.first() {
-                return Err(format!("unknown option '{extra}'\n\n{MODEL_USAGE}"));
+                let detail = if extra.starts_with('-') {
+                    format!("unknown option '{extra}'")
+                } else {
+                    format!("unexpected argument '{extra}' (only one model name is supported)")
+                };
+                return Err(format!("{detail}\n\n{MODEL_USAGE}"));
             }
             match models::run_show_tree(model_query) {
                 Ok(rendered) => {
@@ -12813,6 +12818,22 @@ mod tests {
             "definitely-nonexistent-model-xyz".to_string()
         ])
         .is_err());
+        let extra_pos_err =
+            run(&["model".to_string(), "foo".to_string(), "bar".to_string()]).unwrap_err();
+        assert!(
+            extra_pos_err.contains("unexpected argument 'bar'"),
+            "unexpected error: {extra_pos_err}"
+        );
+        let extra_opt_err = run(&[
+            "model".to_string(),
+            "foo".to_string(),
+            "--unknown".to_string(),
+        ])
+        .unwrap_err();
+        assert!(
+            extra_opt_err.contains("unknown option '--unknown'"),
+            "unexpected error: {extra_opt_err}"
+        );
         assert!(run(&[
             "model".to_string(),
             "pull".to_string(),

@@ -297,12 +297,19 @@ fn detect_standalone_dspark_metadata(model_dir: &Path) -> Option<(String, String
         .collect();
     gguf_paths.sort();
 
+    let mut seen_blobs = HashSet::new();
     let mut dspark_meta: Option<(PathBuf, blocks::gguf::DsparkHeaderMetadata)> = None;
     for path in gguf_paths {
+        let dedup_key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !seen_blobs.insert(dedup_key) {
+            continue;
+        }
         if let Ok(meta) = blocks::gguf::inspect_dspark_gguf(&path) {
-            if dspark_meta.is_none() {
-                dspark_meta = Some((path, meta));
+            if dspark_meta.is_some() {
+                // Ambiguous standalone DSpark directory: fail open like bundled discovery.
+                return None;
             }
+            dspark_meta = Some((path, meta));
         } else {
             // Directory also contains a non-DSpark GGUF; let standard discovery handle it.
             return None;
@@ -2793,6 +2800,22 @@ mod tests {
             gguf_test_fixtures::GGML_TYPE_MXFP4,
         );
 
+        // 4b. Ambiguous standalone directory with two distinct DSpark GGUFs -> fails open to `-`.
+        let standalone_ambiguous_dir = org_dir.join("DSpark-Only-Ambiguous");
+        fs::create_dir_all(&standalone_ambiguous_dir).unwrap();
+        gguf_test_fixtures::write_dspark(
+            &standalone_ambiguous_dir.join("dspark-a-MXFP4.gguf"),
+            256,
+            &[3, 4, 5],
+            gguf_test_fixtures::GGML_TYPE_MXFP4,
+        );
+        gguf_test_fixtures::write_dspark(
+            &standalone_ambiguous_dir.join("dspark-b-BF16.gguf"),
+            256,
+            &[3, 4, 5],
+            gguf_test_fixtures::GGML_TYPE_BF16,
+        );
+
         // 5. Model without local DSpark must NOT inherit a loose DSpark placed in its parent directory.
         let external_parent_root = temp_dir("gguf-dspark-parent-boundary");
         let parent_models = external_parent_root.join("genie-models");
@@ -2858,6 +2881,14 @@ mod tests {
         assert_eq!(standalone.architecture, "dflash");
         assert_eq!(standalone.quantization, "MXFP4");
         assert_eq!(standalone.speculator, "drafter");
+
+        let standalone_ambiguous = entries
+            .iter()
+            .find(|e| e.name == "ISTA-DASLab/DSpark-Only-Ambiguous")
+            .expect("ambiguous standalone DSpark entry");
+        assert_eq!(standalone_ambiguous.architecture, "-");
+        assert_eq!(standalone_ambiguous.quantization, "-");
+        assert_eq!(standalone_ambiguous.speculator, "-");
 
         let multi = entries
             .iter()
