@@ -39,6 +39,7 @@ const DFLASH_LEGACY_COMPRESS_RATIOS_KEY: &str = "dflash.compress_ratios";
 const DFLASH_EXPERT_GATING_FUNC_KEY: &str = "dflash.expert_gating_func";
 const DFLASH_HC_SINGLE_PASS_KEY: &str = "dflash.hyper_connection.single_pass";
 const DFLASH_EXPERT_GATING_SQRTSOFTPLUS: u32 = 4;
+const MAX_DSPARK_BLOCK_SIZE: usize = 16;
 const CLIP_PROJECTOR_TYPE_KEY: &str = "clip.projector_type";
 const CLIP_HAS_VISION_ENCODER_KEY: &str = "clip.has_vision_encoder";
 const CLIP_VISION_EMBEDDING_LENGTH_KEY: &str = "clip.vision.embedding_length";
@@ -2594,6 +2595,12 @@ pub fn inspect_dspark_gguf(path: impl AsRef<Path>) -> Result<DsparkHeaderMetadat
     let embedding_length = req_mmproj_positive_usize(&file, DFLASH_EMBEDDING_LENGTH_KEY)?;
     let block_count = req_mmproj_positive_usize(&file, DFLASH_BLOCK_COUNT_KEY)?;
     let block_size = req_mmproj_positive_usize(&file, DFLASH_BLOCK_SIZE_KEY)?;
+    if block_size > MAX_DSPARK_BLOCK_SIZE {
+        return Err(GgufError::InvalidMetadataValue {
+            key: DFLASH_BLOCK_SIZE_KEY.to_string(),
+            reason: format!("DSpark block_size {block_size} exceeds limit {MAX_DSPARK_BLOCK_SIZE}"),
+        });
+    }
 
     let target_layers = req_non_negative_usize_array(&file, DFLASH_TARGET_LAYERS_KEY)?;
     if target_layers.is_empty() {
@@ -2601,6 +2608,15 @@ pub fn inspect_dspark_gguf(path: impl AsRef<Path>) -> Result<DsparkHeaderMetadat
             key: DFLASH_TARGET_LAYERS_KEY.to_string(),
             reason: "target_layers must not be empty".to_string(),
         });
+    }
+    let mut seen_layers = HashSet::with_capacity(target_layers.len());
+    for &layer in &target_layers {
+        if !seen_layers.insert(layer) {
+            return Err(GgufError::InvalidMetadataValue {
+                key: DFLASH_TARGET_LAYERS_KEY.to_string(),
+                reason: format!("target_layers contains duplicate layer index {layer}"),
+            });
+        }
     }
 
     for key in [
@@ -2825,10 +2841,12 @@ fn parse_non_negative_usize_array(
             }
         }
         other => {
-            return Err(GgufError::InvalidMetadataType {
+            return Err(GgufError::InvalidMetadataValue {
                 key: key.to_string(),
-                expected: GgufValueType::U32,
-                actual: other.element_type(),
+                reason: format!(
+                    "expected integer array (U32/I32/U64/I64), got {:?}",
+                    other.element_type()
+                ),
             });
         }
     }
@@ -4059,6 +4077,28 @@ mod tests {
         assert!(
             err.to_string().contains("dflash.attention.compress_ratios"),
             "unexpected error: {err}"
+        );
+
+        let dup_path = dir.path().join("dspark-dup-layers.gguf");
+        write_bytes(
+            &dup_path,
+            &base_dspark_builder(5120, vec![37, 37, 39], true, 4, GgmlType::Mxfp4).build(),
+        );
+        assert!(
+            inspect_dspark_gguf(&dup_path).is_err(),
+            "duplicate target_layers must fail"
+        );
+
+        let huge_blk_path = dir.path().join("dspark-huge-block.gguf");
+        write_bytes(
+            &huge_blk_path,
+            &base_dspark_builder(5120, vec![37, 38, 39], true, 4, GgmlType::Mxfp4)
+                .kv(DFLASH_BLOCK_SIZE_KEY, GgufMetadataValue::U32(99))
+                .build(),
+        );
+        assert!(
+            inspect_dspark_gguf(&huge_blk_path).is_err(),
+            "oversized block_size must fail"
         );
     }
 }
