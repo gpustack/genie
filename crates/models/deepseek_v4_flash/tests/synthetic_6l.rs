@@ -3618,7 +3618,7 @@ fn synthetic_6l_dspark_3l_gpu_vs_fp64_cpu_oracle_parity() {
     .expect("discover_compatible_dspark")
     {
         DsparkDiscovery::Selected { path: found, .. } => assert_eq!(found, dspark_path),
-        other => panic!("expected DsparkDiscovery::Found, got {other:?}"),
+        other => panic!("expected DsparkDiscovery::Selected, got {other:?}"),
     }
 
     let drafter = DsparkDrafter::open(&dspark_path, &model).expect("open 3L DSpark drafter");
