@@ -197,6 +197,15 @@ pub enum SpeculativeSummary {
         /// Resolved maximum concurrent speculative lanes.
         spec_max_lanes: usize,
     },
+    /// DeepSeek-V4.1-Flash GGUF DSpark speculative decoding active.
+    Dspark {
+        /// Short drafter checkpoint label.
+        drafter: String,
+        /// Maximum draft tokens proposed per round (`<= block_size`).
+        block_size: usize,
+        /// Resident zero-copy drafter bytes in UMA.
+        resident_bytes: u64,
+    },
     /// Embedded native Multi-Token Prediction (`mtp.*`) self-speculation active.
     Mtp {
         /// Number of chained draft tokens proposed per verification round.
@@ -389,6 +398,14 @@ impl StartupEntryLog {
                 drafter,
                 spec_max_lanes,
             } => format!("dfly2 (drafter={drafter}, spec_max_lanes={spec_max_lanes})"),
+            SpeculativeSummary::Dspark {
+                drafter,
+                block_size,
+                resident_bytes,
+            } => format!(
+                "dspark (drafter={drafter}, block_size={block_size}, resident={})",
+                format_bytes(*resident_bytes)
+            ),
             SpeculativeSummary::Mtp { draft_tokens } => {
                 format!("mtp (embedded, draft_tokens={draft_tokens})")
             }

@@ -1239,6 +1239,15 @@ impl ModelProfile {
                     model_path.display(),
                 ));
             }
+            if matches!(
+                blocks::gguf::GgufFile::open(model_path).map(|file| file.is_speculator_draft()),
+                Ok(true)
+            ) {
+                return Err(format!(
+                    "'{}' is a DSpark/DFlash speculative drafter GGUF file; pass the backbone .gguf shard to --model and this file to --speculative",
+                    model_path.display(),
+                ));
+            }
         }
 
         let shards = deepseek_v4_flash::DeepSeekV4FlashWeights::open_shard_set(
@@ -1304,6 +1313,24 @@ impl ModelProfile {
         let fixed_kv_bytes_per_token = comp_bytes_1024.div_ceil(PLANNER_CONTEXT_ALIGN as u64);
         let quant_label = detect_gguf_quant_label(&shards);
 
+        let (bundled_speculator_bytes, bundled_speculator_label) =
+            match blocks::gguf::discover_compatible_dspark(
+                model_path,
+                cfg.hidden_size,
+                cfg.num_layers,
+            ) {
+                Ok(blocks::gguf::DsparkDiscovery::Selected { path, .. }) => {
+                    let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    let label = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("dspark.gguf")
+                        .to_string();
+                    (bytes, Some(label))
+                }
+                _ => (0u64, None),
+            };
+
         Ok(ModelProfile {
             source_label: model_path.display().to_string(),
             is_remote: false,
@@ -1330,12 +1357,14 @@ impl ModelProfile {
             routed_expert_weight_bytes,
             moe_layer_specs,
             moe_shared_staging_bytes: 0,
-            bundled_speculator_bytes: 0,
-            bundled_speculator_label: None,
+            bundled_speculator_bytes,
+            bundled_speculator_label,
             bundled_speculator_is_native_mtp: false,
             native_mtp_fallback_bytes: 0,
             native_mtp_fallback_label: None,
-            total_download_bytes: resident_weight_bytes.saturating_add(engram_nvme_bytes),
+            total_download_bytes: resident_weight_bytes
+                .saturating_add(engram_nvme_bytes)
+                .saturating_add(bundled_speculator_bytes),
             asr_per_chunk_workspace_bytes: 0,
             asr_per_stream_decoder_bytes: 0,
         })
@@ -1796,7 +1825,7 @@ pub fn plan_runtime(
     let drafter_pricing_ctx = constraints.context.unwrap_or(target_context);
     let mut dual_spec_selected_dflash2 = false;
     let mut dual_spec_fell_back_to_mtp = false;
-    let (mut drafter_weight_bytes, active_speculator_label, native_mtp_active) =
+    let (mut drafter_weight_bytes, mut active_speculator_label, native_mtp_active) =
         if is_decision || constraints.speculative_disabled {
             bundled_local_drafter_dir = None;
             (0u64, None, false)
@@ -1911,6 +1940,51 @@ pub fn plan_runtime(
         safe_budget
     };
     let phase1_budget = base_budget;
+
+    // Physical UMA auto-admission gate for DeepSeek-V4.1-Flash auto-discovered
+    // DSpark sidecars: omit auto-DSpark when reserving its bytes would shrink
+    // `MoeSlotPool` below one verify working set (`moe_min_bytes`).
+    let mut dspark_auto_omitted_reason: Option<String> = None;
+    if model.architecture == ModelArchitecture::DeepSeekV4Flash
+        && !constraints.speculative_disabled
+        && constraints.external_drafter_bytes == 0
+        && drafter_weight_bytes > 0
+    {
+        if let Some(bounds) = &moe_bounds {
+            let probe_conc = constraints.concurrency.unwrap_or(1).max(1);
+            let probe_ctx = constraints.context.unwrap_or(target_context);
+            let probe_sessions = model
+                .session_state_bytes_per_lane(probe_ctx, KvFormat::Bf16)
+                .saturating_mul(probe_conc as u64);
+            let (moe_required_bytes, residency_label) = match constraints.expert_residency {
+                ExpertResidencyPolicy::ForceResident => {
+                    (bounds.routed_plus_staging_bytes(), "FullResident MoE")
+                }
+                ExpertResidencyPolicy::CappedBytes(cap) => {
+                    ((cap as u64).max(bounds.moe_min_bytes), "MoeSlotPool")
+                }
+                ExpertResidencyPolicy::Auto => (bounds.moe_min_bytes, "MoeSlotPool"),
+            };
+            let min_required_with_dspark = bounds
+                .non_expert_bytes
+                .saturating_add(moe_required_bytes)
+                .saturating_add(probe_sessions)
+                .saturating_add(drafter_weight_bytes);
+            if min_required_with_dspark > phase1_budget {
+                dspark_auto_omitted_reason = Some(format!(
+                    "Auto-DSpark ({}, {}) omitted on this UMA budget ({}) to preserve required {} residency ({}); pass --speculative <path.gguf> or GENIE_SPEC_FORCE=1 to force",
+                    active_speculator_label.as_deref().unwrap_or("dspark.gguf"),
+                    hub::format_bytes(drafter_weight_bytes),
+                    hub::format_bytes(phase1_budget),
+                    residency_label,
+                    hub::format_bytes(moe_required_bytes),
+                ));
+                drafter_weight_bytes = 0;
+                active_speculator_label = None;
+                bundled_local_drafter_dir = None;
+            }
+        }
+    }
 
     let kv_candidates: Vec<KvFormat> = match constraints.kv_format {
         Some(explicit) => vec![explicit],
@@ -2283,6 +2357,9 @@ pub fn plan_runtime(
             hub::format_bytes(session_bytes),
             format_context_tokens(context),
         ));
+        if let Some(reason) = dspark_auto_omitted_reason {
+            rationale.push(reason);
+        }
     }
     if model.architecture == ModelArchitecture::MistralLarge5 {
         let gdp_per_lane =
@@ -4264,13 +4341,18 @@ pub(crate) fn detect_gguf_quant_label(shards: &blocks::gguf::GgufShardSet) -> St
 /// uses [`dflash2::Drafter::planned_resident_bytes_with_max_context`] so Layer 4
 /// full-attention KV scales accurately with `max_context`. Falls back to raw
 /// `.safetensors` byte sum for non-DFlash2 drafters (e.g. `dfly/`).
-pub(crate) fn estimate_local_drafter_bytes(drafter_dir: &Path, max_context: usize) -> u64 {
-    if let Ok(drafter) = dflash2::Drafter::open(drafter_dir) {
+pub(crate) fn estimate_local_drafter_bytes(drafter_path: &Path, max_context: usize) -> u64 {
+    if is_gguf_file_path(drafter_path) {
+        return std::fs::metadata(drafter_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+    }
+    if let Ok(drafter) = dflash2::Drafter::open(drafter_path) {
         if let Ok(bytes) = drafter.planned_resident_bytes_with_max_context(max_context) {
             return bytes as u64;
         }
     }
-    local_safetensors_bytes(drafter_dir)
+    local_safetensors_bytes(drafter_path)
 }
 
 /// Estimate BF16 Pixtral vision encoder + projector weight bytes from `vision_config`
@@ -9623,6 +9705,41 @@ pub(crate) mod tests {
         assert!(
             plan_64.expert_streaming_expected && plan_64.expert_pool_budget_bytes.is_some(),
             "64 GiB plan must enable MoeSlotPool streamed expert residency"
+        );
+
+        // 1b. With auto-discovered 7.92 GiB DSpark sidecar:
+        // - Admitted cleanly on 64 GiB host (leaves ample MoeSlotPool headroom).
+        // - Cleanly omitted on 16 GiB host where reserving 7.92 GiB would starve MoeSlotPool
+        //   below its single verify working set floor.
+        let mut profile_with_dspark = profile.clone();
+        profile_with_dspark.bundled_speculator_bytes = 8_506_280_032;
+        profile_with_dspark.bundled_speculator_label =
+            Some("dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf".to_string());
+        let plan_64_dspark = plan_runtime(
+            &host_64,
+            &profile_with_dspark,
+            &PlannerConstraints::default(),
+        );
+        assert_eq!(plan_64_dspark.drafter_weight_bytes, 8_506_280_032);
+        assert!(plan_64_dspark.warning.is_none());
+
+        let host_16 = mock_host(16, true);
+        let plan_16_dspark = plan_runtime(
+            &host_16,
+            &profile_with_dspark,
+            &PlannerConstraints::default(),
+        );
+        assert_eq!(
+            plan_16_dspark.drafter_weight_bytes, 0,
+            "16 GiB UMA gate must disable auto-DSpark when MoeSlotPool would shrink below verify floor"
+        );
+        assert!(
+            plan_16_dspark
+                .rationale
+                .iter()
+                .any(|line| line.contains("Auto-DSpark") && line.contains("MoeSlotPool")),
+            "expected explicit Auto-DSpark UMA gate rationale, got: {:?}",
+            plan_16_dspark.rationale
         );
 
         // 2. Under ForceResident (--no-expert-streaming) on 64 GiB, planner warns about UMA overflow.

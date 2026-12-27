@@ -26,18 +26,22 @@ use cache::cold::{
 use cache::page::{Page, PageRef};
 use cache::Namespace;
 use deepseek_v4_flash::{
-    discover_compatible_mmproj, encode_case_json, encode_chat_prompt, inspect_mmproj_gguf,
-    preprocess_encoded_image, required_deepseek_v4_vision_kernels, ChatMessage, ChatRole,
-    ChatToolCall, ChatToolFunction, DeepSeekV4FlashConfig, DeepSeekV4FlashModel,
-    DeepSeekV4FlashState, DeepSeekV4FlashWeights, DeepSeekV4InputSegment, DeepSeekV4LogitMode,
-    DeepSeekV4ModelError, DeepSeekV4OpenOptions, DeepSeekV4PrefixSnapshot, DeepSeekV4VisionConfig,
-    DeepSeekV4VisionEncoder, DeepSeekV4VisionError, DeepSeekV4VisionPreprocessConfig,
-    EncodePromptOptions, EngramPrefetchTicket, ExpertResidencyMode, ExpertResidencyPolicy,
-    MmprojDiscovery, MmprojPrecision, PreprocessedDeepSeekV4Image, ReasoningEffort, ToolDefinition,
-    ARCHITECTURE, ASSISTANT_TOKEN, DEFAULT_ENGRAM_CACHE_BYTES, DEFAULT_ENGRAM_PREAD_THREADS,
+    discover_compatible_dspark, discover_compatible_mmproj, encode_case_json, encode_chat_prompt,
+    inspect_dspark_gguf, inspect_mmproj_gguf, is_dspark_sidecar_gguf, plan_moe_residency,
+    preprocess_encoded_image, required_deepseek_v4_vision_kernels, required_dspark_kernels,
+    ChatMessage, ChatRole, ChatToolCall, ChatToolFunction, DeepSeekV4FlashConfig,
+    DeepSeekV4FlashModel, DeepSeekV4FlashState, DeepSeekV4FlashWeights, DeepSeekV4InputSegment,
+    DeepSeekV4LogitMode, DeepSeekV4ModelError, DeepSeekV4OpenOptions, DeepSeekV4PrefixSnapshot,
+    DeepSeekV4VisionConfig, DeepSeekV4VisionEncoder, DeepSeekV4VisionError,
+    DeepSeekV4VisionPreprocessConfig, DsparkConfig, DsparkDiscovery, DsparkDraftRequest,
+    DsparkDraftState, DsparkDrafter, DsparkInjectLane, EncodePromptOptions, EngramPrefetchTicket,
+    ExpertResidencyMode, ExpertResidencyPolicy, MmprojDiscovery, MmprojPrecision,
+    PreprocessedDeepSeekV4Image, ReasoningEffort, ToolDefinition, UmaResidencyInputs, ARCHITECTURE,
+    ASSISTANT_TOKEN, DEFAULT_ENGRAM_CACHE_BYTES, DEFAULT_ENGRAM_PREAD_THREADS,
     DEFAULT_SWA_CHUNK_HEADROOM, ENGRAM_DEAD_TOKEN, EOS_TOKEN, IMAGE_PLACEHOLDER, THINK_END_TOKEN,
     THINK_START_TOKEN, VISION_PROJECTOR_TYPE,
 };
+use sampling::verify_match::{verify_match, RowDraw, StopIds};
 use serde_json::Value as JsonValue;
 
 use crate::config::{EngineConfig, EngineOpenOptions};
@@ -403,7 +407,7 @@ fn derive_deepseek_v4_weights_key(model_path: &Path, extra_gguf_shards: &[PathBu
             if let Ok(entries) = fs::read_dir(parent) {
                 for entry in entries.flatten() {
                     let p = entry.path();
-                    if is_gguf_file_path(&p) {
+                    if is_gguf_file_path(&p) && !is_dspark_sidecar_gguf(&p) {
                         shard_paths.push(p);
                     }
                 }
@@ -416,14 +420,16 @@ fn derive_deepseek_v4_weights_key(model_path: &Path, extra_gguf_shards: &[PathBu
         if let Ok(entries) = fs::read_dir(model_path) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if is_gguf_file_path(&p) {
+                if is_gguf_file_path(&p) && !is_dspark_sidecar_gguf(&p) {
                     shard_paths.push(p);
                 }
             }
         }
     }
     for extra in extra_gguf_shards {
-        shard_paths.push(extra.clone());
+        if !is_dspark_sidecar_gguf(extra) {
+            shard_paths.push(extra.clone());
+        }
     }
     shard_paths.sort();
     shard_paths.dedup();
@@ -2069,6 +2075,64 @@ impl DeepSeekV4Sampler {
             sampling::reference::ReferenceError::NoCandidates => GenerationError::NoCandidates,
         })
     }
+
+    fn is_greedy(&self) -> bool {
+        self.params.temperature <= 0.0
+    }
+
+    fn banned_tokens_vec(&self) -> Vec<u32> {
+        self.banned.iter().copied().collect()
+    }
+
+    /// Temporarily push `token` into the repetition-penalty history for
+    /// speculative verification of subsequent rows, returning the evicted
+    /// window token (if any) so [`Self::pop_speculative_history`] can restore
+    /// the exact pre-verify state.
+    fn push_speculative_history(&mut self, token: u32) -> Option<u32> {
+        let limit = self.params.suffix_repetition_length;
+        if limit == 0 {
+            return None;
+        }
+        let idx = token as usize;
+        if idx < self.vocab_size {
+            self.counts[idx] = self.counts[idx].saturating_add(1);
+        }
+        if limit != sampling::WHOLE_REQUEST {
+            self.window.push_back(token);
+            if self.window.len() > limit {
+                if let Some(old) = self.window.pop_front() {
+                    let old_idx = old as usize;
+                    if old_idx < self.vocab_size {
+                        self.counts[old_idx] = self.counts[old_idx].saturating_sub(1);
+                    }
+                    return Some(old);
+                }
+            }
+        }
+        None
+    }
+
+    /// Undo a speculative history entry pushed by [`Self::push_speculative_history`].
+    fn pop_speculative_history(&mut self, pushed: u32, evicted: Option<u32>) {
+        let limit = self.params.suffix_repetition_length;
+        if limit == 0 {
+            return;
+        }
+        let idx = pushed as usize;
+        if idx < self.vocab_size {
+            self.counts[idx] = self.counts[idx].saturating_sub(1);
+        }
+        if limit != sampling::WHOLE_REQUEST {
+            let _ = self.window.pop_back();
+            if let Some(old) = evicted {
+                self.window.push_front(old);
+                let old_idx = old as usize;
+                if old_idx < self.vocab_size {
+                    self.counts[old_idx] = self.counts[old_idx].saturating_add(1);
+                }
+            }
+        }
+    }
 }
 
 fn to_sampler_params(p: SamplingParams) -> sampling::Params {
@@ -3028,9 +3092,80 @@ fn map_model_error(err: DeepSeekV4ModelError) -> GenerationError {
 // Resident State & Continuous Batching Scheduler
 // ---------------------------------------------------------------------------
 
+/// Physical multi-lane verify batch cap (`Σ(k_i + 1) <= 16`) keeping target
+/// MoE inside `ggml_moe_gemv_*_r16`'s FP32 GEMV tile width and bounding
+/// speculative NVMe Engram read amplification.
+const MAX_DSPARK_VERIFY_BATCH_TOKENS: usize = 16;
+
+/// Environment variable overriding the physical UMA auto-admission gate for
+/// speculative drafters (`GENIE_SPEC_FORCE=1`).
+const SPEC_FORCE_ENV: &str = "GENIE_SPEC_FORCE";
+
+fn spec_force_enabled() -> bool {
+    std::env::var(SPEC_FORCE_ENV).is_ok_and(|raw| {
+        let t = raw.trim();
+        t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// Fairly distribute the remaining verify-batch draft token budget across
+/// concurrent lanes while keeping `Σ(k_i + 1) <= total_verify_budget` (`16`).
+fn distribute_dspark_draft_budget(lane_caps: &[usize], total_verify_budget: usize) -> Vec<usize> {
+    let c = lane_caps.len();
+    let mut budgets = vec![0usize; c];
+    let mut rem = total_verify_budget.saturating_sub(c);
+    while rem > 0 {
+        let mut progressed = false;
+        for (idx, &cap) in lane_caps.iter().enumerate() {
+            if rem == 0 {
+                break;
+            }
+            if budgets[idx] < cap {
+                budgets[idx] += 1;
+                rem -= 1;
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    budgets
+}
+
+struct DsparkRuntime {
+    drafter: DsparkDrafter,
+    free_draft_states: Vec<DsparkDraftState>,
+    max_proposals: usize,
+    min_proposals: usize,
+    conf_threshold: f32,
+}
+
+impl DsparkRuntime {
+    fn acquire_state(&mut self) -> Result<DsparkDraftState, GenerationError> {
+        if let Some(mut st) = self.free_draft_states.pop() {
+            st.reset();
+            return Ok(st);
+        }
+        self.drafter
+            .new_state()
+            .map_err(|err| GenerationError::Device(err.to_string()))
+    }
+
+    fn recycle_state(&mut self, mut st: DsparkDraftState) {
+        st.reset();
+        self.free_draft_states.push(st);
+    }
+
+    const fn max_verify_tokens(&self) -> usize {
+        self.max_proposals + 1
+    }
+}
+
 struct PrefillingJob {
     job: Job,
     state: DeepSeekV4FlashState,
+    draft_state: Option<DsparkDraftState>,
     sampler: DeepSeekV4Sampler,
     segments: Vec<OwnedPromptSegment>,
     prefix_keys: Vec<u32>,
@@ -3051,6 +3186,8 @@ struct PrefillingJob {
 struct ActiveLane {
     job: Job,
     state: DeepSeekV4FlashState,
+    draft_state: Option<DsparkDraftState>,
+    pending_draft: Vec<u32>,
     sampler: DeepSeekV4Sampler,
     next_token: Option<u32>,
     pending_prefetch: Option<EngramPrefetchTicket>,
@@ -3069,6 +3206,7 @@ struct ActiveLane {
 
 pub(crate) struct DeepSeekV4FlashResident {
     model: DeepSeekV4FlashModel,
+    dspark: Option<DsparkRuntime>,
     vision_encoder: Option<DeepSeekV4VisionEncoder>,
     max_images: usize,
     swa_chunk_headroom: usize,
@@ -3093,6 +3231,10 @@ pub(crate) struct DeepSeekV4FlashResident {
     decode_forward_count: usize,
     #[cfg(test)]
     vision_encode_count: usize,
+    #[cfg(test)]
+    speculative_rounds: usize,
+    #[cfg(test)]
+    speculative_accepted_tokens: usize,
 }
 
 pub(crate) fn load_deepseek_v4_flash_with_pressure_and_options(
@@ -3192,6 +3334,131 @@ pub(crate) fn load_deepseek_v4_flash_resident(
         }
     };
 
+    // Resolve optional DSpark GGUF drafter before opening Metal so explicit
+    // invalid `--speculative <path.gguf>` fails fast, auto-discovered sidecars
+    // obey ambiguity refusal + the physical UMA gate, and `dspark_weight_bytes`
+    // is reserved out of UMA before planning `MoeSlotPool` residency.
+    struct ResolvedDsparkCandidate {
+        path: PathBuf,
+        cfg: DsparkConfig,
+        fail_open: bool,
+        min_proposals: usize,
+        max_proposals: usize,
+        conf_threshold: f32,
+    }
+
+    let mut dspark_off_reason = "no drafter".to_string();
+    let dspark_candidate: Option<ResolvedDsparkCandidate> = if options.disable_speculative {
+        dspark_off_reason = "disabled (--no-speculative)".to_string();
+        None
+    } else if let Some(spec_cfg) = &config.speculative {
+        let drafter_path = &spec_cfg.drafter;
+        let parsed = if is_gguf_file_path(drafter_path) {
+            validate_dspark_file_for_target(drafter_path, &ds_cfg)
+        } else {
+            Err(format!(
+                "DeepSeek-V4.1-Flash speculative decoding requires a DSpark .gguf file, got '{}'",
+                drafter_path.display()
+            ))
+        };
+        match parsed {
+            Ok(dspark_cfg) => {
+                let max_p = spec_cfg
+                    .max_proposals
+                    .or(options.speculative_max_proposals)
+                    .unwrap_or(dspark_cfg.block_size)
+                    .clamp(1, dspark_cfg.block_size);
+                let min_p = spec_cfg.min_proposals.clamp(1, max_p);
+                let conf_t = spec_cfg.confidence_threshold.unwrap_or(0.0).max(0.0);
+                Some(ResolvedDsparkCandidate {
+                    path: drafter_path.clone(),
+                    cfg: dspark_cfg,
+                    fail_open: spec_cfg.fail_open,
+                    min_proposals: min_p,
+                    max_proposals: max_p,
+                    conf_threshold: conf_t,
+                })
+            }
+            Err(reason) => {
+                if spec_cfg.fail_open {
+                    metal::log_warn!(
+                        metal::log::LogDomain::Speculative,
+                        model = ARCHITECTURE,
+                        "skipping auto-discovered DSpark drafter '{}': {reason}",
+                        drafter_path.display()
+                    );
+                    dspark_off_reason = reason;
+                    None
+                } else {
+                    return Err(EngineError::Model(reason));
+                }
+            }
+        }
+    } else {
+        match discover_compatible_dspark(path, ds_cfg.hidden_size, ds_cfg.num_layers) {
+            Ok(DsparkDiscovery::None) => None,
+            Ok(DsparkDiscovery::Ambiguous { candidates, .. }) => {
+                let names: Vec<String> =
+                    candidates.iter().map(|p| p.display().to_string()).collect();
+                metal::log_info!(
+                    metal::log::LogDomain::Speculative,
+                    model = ARCHITECTURE,
+                    "multiple compatible DSpark GGUF candidates found ({}); skipping auto-load — pass --speculative <path.gguf> explicitly",
+                    names.join(", ")
+                );
+                dspark_off_reason =
+                    "ambiguous dspark sidecars (pass --speculative <path.gguf>)".to_string();
+                None
+            }
+            Ok(DsparkDiscovery::Selected {
+                path: discovered_path,
+                ..
+            }) => match validate_dspark_file_for_target(&discovered_path, &ds_cfg) {
+                Ok(dspark_cfg) => {
+                    let max_p = options
+                        .speculative_max_proposals
+                        .unwrap_or(dspark_cfg.block_size)
+                        .clamp(1, dspark_cfg.block_size);
+                    metal::log_info!(
+                        metal::log::LogDomain::Speculative,
+                        model = ARCHITECTURE,
+                        "discovered compatible DSpark drafter '{}' (block_size={}, resident={} MiB)",
+                        discovered_path.display(),
+                        dspark_cfg.block_size,
+                        dspark_cfg.mapped_file_bytes / (1024 * 1024)
+                    );
+                    Some(ResolvedDsparkCandidate {
+                        path: discovered_path,
+                        cfg: dspark_cfg,
+                        fail_open: true,
+                        min_proposals: 1,
+                        max_proposals: max_p,
+                        conf_threshold: 0.0,
+                    })
+                }
+                Err(reason) => {
+                    metal::log_warn!(
+                        metal::log::LogDomain::Speculative,
+                        model = ARCHITECTURE,
+                        "skipping incompatible DSpark sidecar '{}': {reason}",
+                        discovered_path.display()
+                    );
+                    dspark_off_reason = reason;
+                    None
+                }
+            },
+            Err(err) => {
+                metal::log_warn!(
+                    metal::log::LogDomain::Speculative,
+                    model = ARCHITECTURE,
+                    "DSpark auto-discovery failed ({err}); continuing without speculative decoding"
+                );
+                dspark_off_reason = format!("discovery failed: {err}");
+                None
+            }
+        }
+    };
+
     let max_lanes = config.max_concurrency.clamp(1, GROUP_LIMIT);
     let effective_context = config.context.min(ds_cfg.max_context_length).max(1);
     let swa_chunk_headroom = if effective_context >= 1024 {
@@ -3207,14 +3474,23 @@ pub(crate) fn load_deepseek_v4_flash_resident(
         usize::try_from(session_bytes.saturating_mul(max_lanes as u64)).unwrap_or(usize::MAX);
 
     // Open device once with all DeepSeek-V4.1-Flash Metal kernels (plus vision
-    // kernels only when an `mmproj` is selected) so we can read exact
+    // and DSpark kernels when selected) so we can read exact
     // `recommended_max_working_set_bytes` before sizing the Engram LRU & MoeSlotPool.
     let mut kernels = deepseek_v4_flash::required_deepseek_v4_flash_kernels();
-    if matches!(resolved_mmproj, ResolvedMmproj::Selected { .. }) {
+    {
         let mut seen: HashSet<&'static str> = kernels.iter().copied().collect();
-        for k in required_deepseek_v4_vision_kernels() {
-            if seen.insert(k) {
-                kernels.push(k);
+        if matches!(resolved_mmproj, ResolvedMmproj::Selected { .. }) {
+            for k in required_deepseek_v4_vision_kernels() {
+                if seen.insert(k) {
+                    kernels.push(k);
+                }
+            }
+        }
+        if dspark_candidate.is_some() {
+            for k in required_dspark_kernels() {
+                if seen.insert(k) {
+                    kernels.push(k);
+                }
             }
         }
     }
@@ -3268,6 +3544,104 @@ pub(crate) fn load_deepseek_v4_flash_resident(
         };
     let mmproj_reserve_bytes = usize::try_from(mmproj_weight_bytes).unwrap_or(usize::MAX);
 
+    // Physical UMA auto-admission gate for DSpark: admit iff reserving
+    // `dspark_weight_bytes` keeps the backbone either FullResident (for ForceResident)
+    // or eligible under `blocks::plan_moe_residency` (`GENIE_SPEC_FORCE=1` bypasses).
+    let admitted_dspark: Option<ResolvedDsparkCandidate> = match dspark_candidate {
+        None => None,
+        Some(cand) => {
+            let dspark_bytes = cand.cfg.mapped_file_bytes;
+            let force_spec = spec_force_enabled();
+            if force_spec || !cand.fail_open {
+                Some(cand)
+            } else {
+                let non_expert_bytes =
+                    usize::try_from(DeepSeekV4FlashConfig::non_expert_backbone_bytes(&shards))
+                        .unwrap_or(usize::MAX);
+                let dspark_bytes_usize = usize::try_from(dspark_bytes).unwrap_or(usize::MAX);
+                let fixed_with_dspark = non_expert_bytes
+                    .saturating_add(active_sessions_bytes)
+                    .saturating_add(mmproj_reserve_bytes)
+                    .saturating_add(dspark_bytes_usize);
+                let layer_specs = ds_cfg.moe_layer_specs(&shards).unwrap_or_default();
+                let recommended_max_working_set_bytes = device.recommended_max_working_set_bytes();
+                let working_set_usize =
+                    usize::try_from(recommended_max_working_set_bytes).unwrap_or(usize::MAX);
+                let total_uma_bytes = metal::os::total_memory_bytes()
+                    .unwrap_or_else(|| recommended_max_working_set_bytes.saturating_mul(4) / 3);
+                let routed_expert_bytes: usize = layer_specs
+                    .iter()
+                    .map(|s| s.num_experts.saturating_mul(s.bytes_per_expert))
+                    .fold(0usize, usize::saturating_add);
+
+                let gate_err: Option<String> = match options.expert_residency {
+                    ExpertResidencyPolicy::ForceResident => {
+                        let required = fixed_with_dspark.saturating_add(routed_expert_bytes);
+                        if required <= working_set_usize {
+                            None
+                        } else {
+                            Some(format!(
+                                "UMA gate: DSpark ({} MiB) + ForceResident backbone ({} MiB) exceeds budget ({} MiB); set {SPEC_FORCE_ENV}=1 to force",
+                                dspark_bytes / (1024 * 1024),
+                                (required.saturating_sub(dspark_bytes_usize)) / (1024 * 1024),
+                                recommended_max_working_set_bytes / (1024 * 1024),
+                            ))
+                        }
+                    }
+                    policy => {
+                        if layer_specs.is_empty() {
+                            if fixed_with_dspark <= working_set_usize {
+                                None
+                            } else {
+                                Some(format!(
+                                    "UMA gate: DSpark ({} MiB) + backbone ({} MiB) exceeds budget ({} MiB); set {SPEC_FORCE_ENV}=1 to force",
+                                    dspark_bytes / (1024 * 1024),
+                                    (fixed_with_dspark.saturating_sub(dspark_bytes_usize))
+                                        / (1024 * 1024),
+                                    recommended_max_working_set_bytes / (1024 * 1024),
+                                ))
+                            }
+                        } else {
+                            match plan_moe_residency(&UmaResidencyInputs {
+                                recommended_max_working_set_bytes,
+                                total_uma_bytes,
+                                fixed_non_expert_bytes: fixed_with_dspark,
+                                shared_staging_bytes: 0,
+                                layer_specs,
+                                policy,
+                            }) {
+                                Ok(_) => None,
+                                Err(err) => Some(format!(
+                                    "UMA gate: DSpark ({} MiB) incompatible with MoE residency ({err}); set {SPEC_FORCE_ENV}=1 to force",
+                                    dspark_bytes / (1024 * 1024),
+                                )),
+                            }
+                        }
+                    }
+                };
+
+                if let Some(reason) = gate_err {
+                    metal::log_warn!(
+                        metal::log::LogDomain::Speculative,
+                        model = ARCHITECTURE,
+                        "auto-DSpark skipped: {reason}"
+                    );
+                    dspark_off_reason = reason;
+                    None
+                } else {
+                    Some(cand)
+                }
+            }
+        }
+    };
+    let dspark_weight_bytes = admitted_dspark
+        .as_ref()
+        .map_or(0u64, |c| c.cfg.mapped_file_bytes);
+    let dspark_reserve_bytes = usize::try_from(dspark_weight_bytes).unwrap_or(usize::MAX);
+    let dspark_tap_layers = admitted_dspark
+        .as_ref()
+        .map_or_else(Vec::new, |c| c.cfg.target_layers.clone());
+
     let weights_key = derive_deepseek_v4_weights_key(path, &config.extra_gguf_shards);
     let cold_dir_path = cold.as_ref().map(|c| c.root.as_path()).or_else(|| {
         config
@@ -3293,7 +3667,8 @@ pub(crate) fn load_deepseek_v4_flash_resident(
         }
         _ => backbone_weight_bytes.min(working_set_bytes.saturating_mul(3) / 4),
     }
-    .saturating_add(mmproj_weight_bytes);
+    .saturating_add(mmproj_weight_bytes)
+    .saturating_add(dspark_weight_bytes);
     let pre_open_budgets = compute_unified_uma_budgets(
         working_set_bytes,
         initial_weight_estimate,
@@ -3307,10 +3682,12 @@ pub(crate) fn load_deepseek_v4_flash_resident(
         extra_gguf_shards: config.extra_gguf_shards.clone(),
         engram_cache_bytes: pre_open_budgets.engram_cache_bytes,
         engram_pread_threads: DEFAULT_ENGRAM_PREAD_THREADS,
-        tap_layers: Vec::new(),
-        max_batch_tokens: swa_chunk_headroom.max(max_lanes),
+        tap_layers: dspark_tap_layers,
+        max_batch_tokens: swa_chunk_headroom.max(max_lanes.max(MAX_DSPARK_VERIFY_BATCH_TOKENS)),
         expert_residency: options.expert_residency,
-        fixed_non_expert_reserve_bytes: active_sessions_bytes.saturating_add(mmproj_reserve_bytes),
+        fixed_non_expert_reserve_bytes: active_sessions_bytes
+            .saturating_add(mmproj_reserve_bytes)
+            .saturating_add(dspark_reserve_bytes),
         hotset_profile: startup_hotset.clone(),
         ..DeepSeekV4OpenOptions::default()
     };
@@ -3323,12 +3700,71 @@ pub(crate) fn load_deepseek_v4_flash_resident(
             },
         )?;
 
+    // Open admitted DSpark drafter zero-copy onto the shared Metal device and target model.
+    let (dspark_runtime, actual_dspark_bytes, speculative_summary) = match admitted_dspark {
+        None => (
+            None,
+            0u64,
+            SpeculativeSummary::Off {
+                reason: dspark_off_reason,
+            },
+        ),
+        Some(cand) => match DsparkDrafter::open(&cand.path, &model) {
+            Ok(drafter) => {
+                let bytes = drafter.config().mapped_file_bytes;
+                let label = cand
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("dspark.gguf")
+                    .to_string();
+                let summary = SpeculativeSummary::Dspark {
+                    drafter: label,
+                    block_size: cand.max_proposals,
+                    resident_bytes: bytes,
+                };
+                let initial_draft_state = drafter
+                    .new_state()
+                    .map_err(|err| EngineError::Device(err.to_string()))?;
+                (
+                    Some(DsparkRuntime {
+                        drafter,
+                        free_draft_states: vec![initial_draft_state],
+                        max_proposals: cand.max_proposals,
+                        min_proposals: cand.min_proposals,
+                        conf_threshold: cand.conf_threshold,
+                    }),
+                    bytes,
+                    summary,
+                )
+            }
+            Err(err) => {
+                if cand.fail_open {
+                    let _ = model.set_hidden_state_tap_layers(&[]);
+                    let reason = format!("failed to open auto-discovered DSpark drafter: {err}");
+                    metal::log_warn!(
+                        metal::log::LogDomain::Speculative,
+                        model = ARCHITECTURE,
+                        "{reason}"
+                    );
+                    (None, 0u64, SpeculativeSummary::Off { reason })
+                } else {
+                    return Err(EngineError::Model(format!(
+                        "failed to open explicit DSpark drafter '{}': {err}",
+                        cand.path.display()
+                    )));
+                }
+            }
+        },
+    };
+
     // Recompute final budgets against actual GPU-resident weights (dense trunk +
     // `MoeSlotPool` when streamed, or full zero-copy backbone when resident, plus
-    // resident `mmproj` weight bytes when vision is loaded).
+    // resident `mmproj` and `DSpark` weight bytes when loaded).
     let total_resident_weight_bytes = model
         .resident_weight_bytes()
-        .saturating_add(mmproj_weight_bytes);
+        .saturating_add(mmproj_weight_bytes)
+        .saturating_add(actual_dspark_bytes);
     let budgets = compute_unified_uma_budgets(
         working_set_bytes,
         total_resident_weight_bytes,
@@ -3538,9 +3974,7 @@ pub(crate) fn load_deepseek_v4_flash_resident(
             model.weights().engram_nvme_bytes,
             budgets.engram_cache_bytes,
         )),
-        speculative: SpeculativeSummary::Off {
-            reason: "no drafter".to_string(),
-        },
+        speculative: speculative_summary,
         prefix_cache: prefix_cache_summary,
     }
     .emit_with_vision(Some(&vision_summary));
@@ -3550,6 +3984,7 @@ pub(crate) fn load_deepseek_v4_flash_resident(
 
     Ok(DeepSeekV4FlashResident {
         model,
+        dspark: dspark_runtime,
         vision_encoder,
         max_images: config.max_images,
         swa_chunk_headroom,
@@ -3574,7 +4009,31 @@ pub(crate) fn load_deepseek_v4_flash_resident(
         decode_forward_count: 0,
         #[cfg(test)]
         vision_encode_count: 0,
+        #[cfg(test)]
+        speculative_rounds: 0,
+        #[cfg(test)]
+        speculative_accepted_tokens: 0,
     })
+}
+
+fn validate_dspark_file_for_target(
+    dspark_path: &Path,
+    target_cfg: &DeepSeekV4FlashConfig,
+) -> Result<DsparkConfig, String> {
+    // `inspect_dspark_gguf` validates GGUF header + architecture + basic invariants,
+    // then `DsparkConfig::from_gguf` + `validate_against_target` checks exact
+    // tensor dimensions (`markov_w1`, `target_layers`, `hidden_size`, `vocab_size`).
+    let _ = inspect_dspark_gguf(dspark_path)
+        .map_err(|err| format!("invalid DSpark GGUF '{}': {err}", dspark_path.display()))?;
+    let file = deepseek_v4_flash::dspark::open_dspark_config(dspark_path)
+        .map_err(|err| format!("invalid DSpark GGUF '{}': {err}", dspark_path.display()))?;
+    file.validate_against_target(target_cfg).map_err(|err| {
+        format!(
+            "incompatible DSpark GGUF '{}': {err}",
+            dspark_path.display()
+        )
+    })?;
+    Ok(file)
 }
 
 impl DeepSeekV4FlashResident {
@@ -3603,10 +4062,124 @@ impl DeepSeekV4FlashResident {
             .unwrap_or_else(|| DeepSeekV4Sampler::new(self.info.vocab_size))
     }
 
-    fn recycle(&mut self, mut state: DeepSeekV4FlashState, sampler: DeepSeekV4Sampler) {
+    fn recycle(
+        &mut self,
+        mut state: DeepSeekV4FlashState,
+        sampler: DeepSeekV4Sampler,
+        draft_state: Option<DsparkDraftState>,
+    ) {
+        state.disarm_verify_rollback();
         state.reset();
         self.free_states.push(state);
         self.free_samplers.push(sampler);
+        if let (Some(dspark), Some(ds)) = (self.dspark.as_mut(), draft_state) {
+            dspark.recycle_state(ds);
+        }
+    }
+
+    fn acquire_draft_state(&mut self) -> Result<Option<DsparkDraftState>, GenerationError> {
+        match self.dspark.as_mut() {
+            Some(dspark) => dspark.acquire_state().map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn inject_gpu_taps_single_lane(
+        &self,
+        draft_state: &mut DsparkDraftState,
+        tok_offset: usize,
+        token_count: usize,
+        start_pos: usize,
+    ) -> Result<(), GenerationError> {
+        if token_count == 0 {
+            return Ok(());
+        }
+        let Some(dspark) = &self.dspark else {
+            return Ok(());
+        };
+        let enc = self
+            .model
+            .device()
+            .encode()
+            .map_err(|err| GenerationError::Device(err.to_string()))?;
+        let inj_res = self.model.with_gpu_tap_buffers(|taps, _| {
+            let mut lanes = [DsparkInjectLane {
+                draft_state,
+                tok_offset,
+                token_count,
+                start_pos,
+            }];
+            dspark
+                .drafter
+                .encode_inject_target_features_gpu(&enc, taps, &mut lanes)
+        });
+        inj_res.map_err(|err| GenerationError::Device(err.to_string()))?;
+        enc.finish()
+            .map_err(|err| GenerationError::Device(err.to_string()))?;
+        Ok(())
+    }
+
+    /// Compute the maximum number of draft tokens `lane` may legally propose for
+    /// its next verify round, clamped by `dspark.max_proposals`,
+    /// `spec::block_loop::check_context_fit`, and `lane.max_new_tokens`.
+    fn lane_max_draft_len(&self, lane: &ActiveLane) -> usize {
+        let Some(dspark) = &self.dspark else {
+            return 0;
+        };
+        let mut cap = dspark.max_proposals;
+        let seq_pos = lane.state.seq_len();
+        // Ensure `[anchor, draft_0..draft_{cap-1}]` (cap + 1 rows) fits within context
+        // leaving room for at least the verify batch via `spec::block_loop::check_context_fit`.
+        while cap > 0
+            && spec::block_loop::check_context_fit(seq_pos as u64, cap + 1, self.info.context)
+                .is_err()
+        {
+            cap -= 1;
+        }
+        if let Some(max_new) = lane.max_new_tokens {
+            let rem = max_new.saturating_sub(lane.generated_tokens);
+            // At most `rem - 1` draft tokens so `a + 1 <= rem` (when `rem <= 1`, baseline 0 drafts).
+            cap = cap.min(rem.saturating_sub(1));
+        }
+        cap
+    }
+
+    /// Draft an initial block for one continuing lane right after prefill or
+    /// thinking-budget closure injection.
+    fn draft_single_lane_initial(&self, lane: &mut ActiveLane) -> Result<(), GenerationError> {
+        lane.pending_draft.clear();
+        let Some(dspark) = &self.dspark else {
+            return Ok(());
+        };
+        let Some(anchor) = lane.next_token else {
+            return Ok(());
+        };
+        let Some(draft_state) = lane.draft_state.as_ref() else {
+            return Ok(());
+        };
+        let draft_len = self.lane_max_draft_len(lane);
+        if draft_len < dspark.min_proposals {
+            return Ok(());
+        }
+        let banned = lane.sampler.banned_tokens_vec();
+        let req = DsparkDraftRequest {
+            draft_state,
+            anchor_token_id: anchor,
+            draft_len,
+            seq_pos: lane.state.seq_len(),
+            conf_threshold: dspark.conf_threshold,
+            banned_token_ids: &banned,
+        };
+        let mut outs = dspark
+            .drafter
+            .draft_block_batched(&self.model, &[req])
+            .map_err(|err| GenerationError::Device(err.to_string()))?;
+        if let Some(out) = outs.pop() {
+            if out.tokens.len() >= dspark.min_proposals {
+                lane.pending_draft = out.tokens;
+            }
+        }
+        Ok(())
     }
 
     fn admit_job(&mut self, job: Job, allow_blocking_cold_wait: bool) -> Option<PrefillingJob> {
@@ -3673,6 +4246,14 @@ impl DeepSeekV4FlashResident {
                 return None;
             }
         };
+        let mut draft_state = match self.acquire_draft_state() {
+            Ok(ds) => ds,
+            Err(err) => {
+                job.fail(err);
+                self.free_states.push(state);
+                return None;
+            }
+        };
         let mut sampler = self.acquire_sampler();
         let mut banned_set: BTreeSet<u32> = resolved.banned_tokens.into_iter().collect();
         if self.mask_eos_on_ignore_eos && job.request.ignore_eos {
@@ -3701,8 +4282,23 @@ impl DeepSeekV4FlashResident {
                     .is_ok()
                 {
                     cached_tokens = depth;
+                    if let (Some(dspark), Some(ds)) = (self.dspark.as_ref(), draft_state.as_mut()) {
+                        match &snap.dspark_swa {
+                            Some(ds_snap) => {
+                                let _ = ds.restore_swa_snapshot(
+                                    depth,
+                                    ds_snap,
+                                    &dspark.drafter.fingerprint(),
+                                );
+                            }
+                            None => ds.reset_at_pos(depth),
+                        }
+                    }
                 } else {
                     state.reset();
+                    if let Some(ds) = draft_state.as_mut() {
+                        ds.reset();
+                    }
                 }
             }
             checkpoint_depths = plan_deepseek_v4_checkpoint_depths(
@@ -3740,7 +4336,7 @@ impl DeepSeekV4FlashResident {
                                 job.fail(invalid(
                                     "DeepSeek-V4.1-Flash vision is unavailable: no compatible deepseek41v mmproj loaded",
                                 ));
-                                self.recycle(state, sampler);
+                                self.recycle(state, sampler, draft_state);
                                 return None;
                             }
                         };
@@ -3758,7 +4354,7 @@ impl DeepSeekV4FlashResident {
                             }
                             Err(err) => {
                                 job.fail(map_vision_error(err));
-                                self.recycle(state, sampler);
+                                self.recycle(state, sampler, draft_state);
                                 return None;
                             }
                         }
@@ -3807,6 +4403,7 @@ impl DeepSeekV4FlashResident {
             streamer: DeepSeekV4TextStreamer::new(stops),
             job,
             state,
+            draft_state,
             sampler,
             segments: prepared.segments,
             prefix_keys: prepared.prefix_keys,
@@ -3843,7 +4440,7 @@ impl DeepSeekV4FlashResident {
             pre.job
                 .finish(Outcome::new(FinishReason::Cancelled, prompt_len, 0, None));
             intake.forget_job(&events);
-            self.recycle(pre.state, pre.sampler);
+            self.recycle(pre.state, pre.sampler, pre.draft_state);
             return None;
         }
 
@@ -3888,7 +4485,7 @@ impl DeepSeekV4FlashResident {
                     let events = Arc::clone(&pre.job.events);
                     pre.job.fail(err);
                     intake.forget_job(&events);
-                    self.recycle(pre.state, pre.sampler);
+                    self.recycle(pre.state, pre.sampler, pre.draft_state);
                     return None;
                 }
             };
@@ -3914,8 +4511,25 @@ impl DeepSeekV4FlashResident {
 
         let step_res = if !is_final_chunk {
             let mut lanes = [(&mut pre.state, seg_slice)];
-            self.model
-                .forward_batch_with_embeddings(&mut lanes, DeepSeekV4LogitMode::None)
+            let res =
+                self.model
+                    .forward_batch_with_options(&mut lanes, DeepSeekV4LogitMode::None, false);
+            if res.is_ok() {
+                if let Some(ds) = pre.draft_state.as_mut() {
+                    if let Err(err) = self.inject_gpu_taps_single_lane(ds, 0, slice_len, kv_start) {
+                        drop(fg_guard);
+                        if let Some(ticket) = pre.pending_prefetch.take() {
+                            let _ = ticket.wait();
+                        }
+                        let events = Arc::clone(&pre.job.events);
+                        pre.job.fail(err);
+                        intake.forget_job(&events);
+                        self.recycle(pre.state, pre.sampler, pre.draft_state);
+                        return None;
+                    }
+                }
+            }
+            res
         } else {
             // Final prefill chunk: check immediate budget==0 closure injection.
             let immediate_inject = pre
@@ -3934,7 +4548,7 @@ impl DeepSeekV4FlashResident {
                             .with_cache_usage(pre.cached_tokens, pre.cache_creation_tokens),
                     );
                     intake.forget_job(&events);
-                    self.recycle(pre.state, pre.sampler);
+                    self.recycle(pre.state, pre.sampler, pre.draft_state);
                     return None;
                 }
                 // Run prompt slice first, then feed injected close tokens.
@@ -3942,19 +4556,52 @@ impl DeepSeekV4FlashResident {
                 // `finalize_prefill_to_lane` via `emit_generated_token` before sampling
                 // `first_out.logits`.
                 let mut lanes = [(&mut pre.state, seg_slice)];
-                let r1 = self
-                    .model
-                    .forward_batch_with_embeddings(&mut lanes, DeepSeekV4LogitMode::None);
+                let r1 = self.model.forward_batch_with_options(
+                    &mut lanes,
+                    DeepSeekV4LogitMode::None,
+                    false,
+                );
                 match r1 {
                     Ok(_) => {
+                        if let Some(ds) = pre.draft_state.as_mut() {
+                            if let Err(err) =
+                                self.inject_gpu_taps_single_lane(ds, 0, slice_len, kv_start)
+                            {
+                                drop(fg_guard);
+                                let events = Arc::clone(&pre.job.events);
+                                pre.job.fail(err);
+                                intake.forget_job(&events);
+                                self.recycle(pre.state, pre.sampler, pre.draft_state);
+                                return None;
+                            }
+                        }
+                        let inj_pos = kv_start + slice_len;
                         let mut inject_lanes = [(
                             &mut pre.state,
                             DeepSeekV4InputSegment::Text(immediate_inject.as_slice()),
                         )];
-                        let r2 = self.model.forward_batch_with_embeddings(
+                        let r2 = self.model.forward_batch_with_options(
                             &mut inject_lanes,
                             DeepSeekV4LogitMode::LastTokenPerLane,
+                            false,
                         );
+                        if r2.is_ok() {
+                            if let Some(ds) = pre.draft_state.as_mut() {
+                                if let Err(err) = self.inject_gpu_taps_single_lane(
+                                    ds,
+                                    0,
+                                    immediate_inject.len(),
+                                    inj_pos,
+                                ) {
+                                    drop(fg_guard);
+                                    let events = Arc::clone(&pre.job.events);
+                                    pre.job.fail(err);
+                                    intake.forget_job(&events);
+                                    self.recycle(pre.state, pre.sampler, pre.draft_state);
+                                    return None;
+                                }
+                            }
+                        }
                         drop(fg_guard);
                         let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
                         self.latency_tracker.observe_at_kv(
@@ -3971,10 +4618,26 @@ impl DeepSeekV4FlashResident {
                 }
             } else {
                 let mut lanes = [(&mut pre.state, seg_slice)];
-                self.model.forward_batch_with_embeddings(
+                let res = self.model.forward_batch_with_options(
                     &mut lanes,
                     DeepSeekV4LogitMode::LastTokenPerLane,
-                )
+                    false,
+                );
+                if res.is_ok() {
+                    if let Some(ds) = pre.draft_state.as_mut() {
+                        if let Err(err) =
+                            self.inject_gpu_taps_single_lane(ds, 0, slice_len, kv_start)
+                        {
+                            drop(fg_guard);
+                            let events = Arc::clone(&pre.job.events);
+                            pre.job.fail(err);
+                            intake.forget_job(&events);
+                            self.recycle(pre.state, pre.sampler, pre.draft_state);
+                            return None;
+                        }
+                    }
+                }
+                res
             }
         };
         drop(fg_guard);
@@ -3994,7 +4657,7 @@ impl DeepSeekV4FlashResident {
                 let events = Arc::clone(&pre.job.events);
                 pre.job.fail(map_model_error(err));
                 intake.forget_job(&events);
-                self.recycle(pre.state, pre.sampler);
+                self.recycle(pre.state, pre.sampler, pre.draft_state);
                 return None;
             }
             pre.cursor = seg_chunk_end;
@@ -4023,7 +4686,12 @@ impl DeepSeekV4FlashResident {
             if depth != pre.state.seq_len() {
                 continue;
             }
-            if let Ok(snap) = self.model.capture_prefix_snapshot(&pre.state) {
+            if let Ok(mut snap) = self.model.capture_prefix_snapshot(&pre.state) {
+                if let (Some(dspark), Some(ds)) = (self.dspark.as_ref(), pre.draft_state.as_ref()) {
+                    if let Ok(ds_snap) = ds.capture_swa_snapshot(dspark.drafter.fingerprint()) {
+                        snap = snap.with_dspark_swa(Some(ds_snap));
+                    }
+                }
                 let mut cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
                 if cache.insert(pre.prefix_keys[..depth].to_vec(), Arc::new(snap)) {
                     pre.cache_creation_tokens = depth.saturating_sub(pre.cached_tokens);
@@ -4048,7 +4716,7 @@ impl DeepSeekV4FlashResident {
                 let events = Arc::clone(&pre.job.events);
                 pre.job.fail(map_model_error(err));
                 intake.forget_job(&events);
-                self.recycle(pre.state, pre.sampler);
+                self.recycle(pre.state, pre.sampler, pre.draft_state);
                 return None;
             }
         };
@@ -4057,6 +4725,8 @@ impl DeepSeekV4FlashResident {
         let mut lane = ActiveLane {
             job: pre.job,
             state: pre.state,
+            draft_state: pre.draft_state,
+            pending_draft: Vec::new(),
             sampler: pre.sampler,
             next_token: None,
             pending_prefetch: None,
@@ -4086,7 +4756,7 @@ impl DeepSeekV4FlashResident {
                 let events = Arc::clone(&lane.job.events);
                 lane.job.fail(err);
                 intake.forget_job(&events);
-                self.recycle(lane.state, lane.sampler);
+                self.recycle(lane.state, lane.sampler, lane.draft_state);
                 return None;
             }
         };
@@ -4096,10 +4766,40 @@ impl DeepSeekV4FlashResident {
             return None;
         }
 
+        if let Some(dspark) = &self.dspark {
+            let max_verify = dspark.max_verify_tokens();
+            if let Err(err) = lane
+                .state
+                .arm_verify_rollback(self.model.device(), max_verify)
+            {
+                let events = Arc::clone(&lane.job.events);
+                lane.job.fail(GenerationError::Device(err.to_string()));
+                intake.forget_job(&events);
+                self.recycle(lane.state, lane.sampler, lane.draft_state);
+                return None;
+            }
+            if let Err(err) = self.draft_single_lane_initial(&mut lane) {
+                let events = Arc::clone(&lane.job.events);
+                lane.job.fail(err);
+                intake.forget_job(&events);
+                self.recycle(lane.state, lane.sampler, lane.draft_state);
+                return None;
+            }
+        }
+
         if let Some(next_tok) = lane.next_token {
-            lane.pending_prefetch = self
-                .model
-                .prefetch_engram_tokens(&[next_tok], lane.state.engram_history());
+            if lane.pending_draft.is_empty() {
+                lane.pending_prefetch = self
+                    .model
+                    .prefetch_engram_tokens(&[next_tok], lane.state.engram_history());
+            } else {
+                let mut seq = Vec::with_capacity(1 + lane.pending_draft.len());
+                seq.push(next_tok);
+                seq.extend_from_slice(&lane.pending_draft);
+                lane.pending_prefetch = self
+                    .model
+                    .prefetch_engram_tokens(&seq, lane.state.engram_history());
+            }
         }
         Some(Ok(lane))
     }
@@ -4169,7 +4869,7 @@ impl DeepSeekV4FlashResident {
                     .map(ThinkingBudgetState::take_pending_close)
                     .unwrap_or_default();
                 if !inject.is_empty() {
-                    return self.inject_thinking_closure(lane, tok, &inject);
+                    return self.inject_thinking_closure(lane, Some(tok), &inject);
                 }
             }
         }
@@ -4181,16 +4881,22 @@ impl DeepSeekV4FlashResident {
     fn inject_thinking_closure(
         &mut self,
         lane: &mut ActiveLane,
-        prev_tok: u32,
+        prev_tok: Option<u32>,
         inject: &[u32],
     ) -> Option<(FinishReason, Option<String>)> {
-        let max_fit = self.info.context.saturating_sub(lane.state.seq_len() + 1);
+        let extra = usize::from(prev_tok.is_some());
+        let max_fit = self
+            .info
+            .context
+            .saturating_sub(lane.state.seq_len() + extra);
         if max_fit == 0 {
             return Some((FinishReason::ContextFull, None));
         }
         let take_inj = inject.len().min(max_fit);
-        let mut feed = Vec::with_capacity(1 + take_inj);
-        feed.push(prev_tok);
+        let mut feed = Vec::with_capacity(extra + take_inj);
+        if let Some(pt) = prev_tok {
+            feed.push(pt);
+        }
         feed.extend_from_slice(&inject[..take_inj]);
 
         for &itok in &inject[..take_inj] {
@@ -4199,14 +4905,46 @@ impl DeepSeekV4FlashResident {
             }
         }
 
+        let was_armed = lane.state.is_verify_rollback_armed();
+        if was_armed {
+            lane.state.disarm_verify_rollback();
+        }
         let step = lane.step;
         lane.step += 1;
+        let feed_start_pos = lane.state.seq_len();
         let fg_guard = self.begin_foreground_io();
-        let mut lanes = [(&mut lane.state, feed.as_slice())];
-        let res = self
-            .model
-            .forward_batch(&mut lanes, DeepSeekV4LogitMode::LastTokenPerLane);
+        let mut lanes = [(
+            &mut lane.state,
+            DeepSeekV4InputSegment::Text(feed.as_slice()),
+        )];
+        let res = self.model.forward_batch_with_options(
+            &mut lanes,
+            DeepSeekV4LogitMode::LastTokenPerLane,
+            false,
+        );
+        if res.is_ok() {
+            if let Some(ds) = lane.draft_state.as_mut() {
+                if let Err(err) =
+                    self.inject_gpu_taps_single_lane(ds, 0, feed.len(), feed_start_pos)
+                {
+                    drop(fg_guard);
+                    lane.job.fail(err);
+                    return Some((FinishReason::Cancelled, None));
+                }
+            }
+        }
         drop(fg_guard);
+        if was_armed {
+            if let Some(dspark) = &self.dspark {
+                if let Err(err) = lane
+                    .state
+                    .arm_verify_rollback(self.model.device(), dspark.max_verify_tokens())
+                {
+                    lane.job.fail(GenerationError::Device(err.to_string()));
+                    return Some((FinishReason::Cancelled, None));
+                }
+            }
+        }
         match res {
             Ok(mut out) => {
                 let row = out.remove(0);
@@ -4257,7 +4995,7 @@ impl DeepSeekV4FlashResident {
         }
         lane.job.finish(outcome);
         intake.forget_job(&events);
-        self.recycle(lane.state, lane.sampler);
+        self.recycle(lane.state, lane.sampler, lane.draft_state);
     }
 
     /// Advance all active decode lanes (`c = 1..=8`) in a single batched GPU
@@ -4277,6 +5015,10 @@ impl DeepSeekV4FlashResident {
             }
         }
         if active_lanes.is_empty() {
+            return;
+        }
+        if self.dspark.is_some() {
+            self.step_decode_lanes_dspark(active_lanes, intake);
             return;
         }
 
@@ -4321,7 +5063,7 @@ impl DeepSeekV4FlashResident {
                     let events = Arc::clone(&lane.job.events);
                     lane.job.fail(map_model_error_ref(&err));
                     intake.forget_job(&events);
-                    self.recycle(lane.state, lane.sampler);
+                    self.recycle(lane.state, lane.sampler, lane.draft_state);
                 }
                 return;
             }
@@ -4354,7 +5096,497 @@ impl DeepSeekV4FlashResident {
                     let events = Arc::clone(&lane.job.events);
                     lane.job.fail(err);
                     intake.forget_job(&events);
-                    self.recycle(lane.state, lane.sampler);
+                    self.recycle(lane.state, lane.sampler, lane.draft_state);
+                }
+            }
+        }
+    }
+
+    /// 2-submit batched DSpark speculative decode step (`c = 1..=8`):
+    ///
+    /// 1. **Submit 1 (Target Verify)**: run one batched target forward over
+    ///    `[anchor, draft_0..draft_{k-1}]` for all active lanes (`Σ(k_i + 1) <= 16`)
+    ///    with per-layer `ratio = 2` verify carry capture armed and zero host tap
+    ///    readback.
+    /// 2. **Host Verification (`sampling::verify_match`)**: lossless draw-and-match
+    ///    at `(seed, base_step + i)` across both `temp == 0` and `temp > 0` with
+    ///    exact penalty overlays, `mask_eos_on_ignore_eos`, and intra-block early
+    ///    termination (`EOS`, stop strings, `max_tokens`, context limit, and
+    ///    `ThinkingStepOutcome::TriggerClose`).
+    /// 3. **Submit 2 (Rollback + GPU Tap Inject + Next-Round Batched Draft)**:
+    ///    single command buffer rolling back target states to exact `committed_count`,
+    ///    injecting committed target taps from GPU scratch into every continuing
+    ///    lane's DSpark SWA ring (including baseline-fallback lanes), and drafting
+    ///    the next speculative block across all eligible continuing lanes.
+    fn step_decode_lanes_dspark(
+        &mut self,
+        active_lanes: &mut Vec<ActiveLane>,
+        intake: &ContinuousIntake<'_>,
+    ) {
+        let num_lanes = active_lanes.len().min(GROUP_LIMIT);
+        let (max_verify_tokens, min_proposals, conf_threshold) = {
+            let dspark = self.dspark.as_ref().expect("dspark checked Some");
+            (
+                dspark.max_verify_tokens(),
+                dspark.min_proposals,
+                dspark.conf_threshold,
+            )
+        };
+
+        // Clamp ready draft tokens across concurrent lanes to physical `Σ(k_i + 1) <= 16`
+        // and `spec::block_loop::check_context_fit`.
+        let lane_ready_caps: Vec<usize> = active_lanes[..num_lanes]
+            .iter()
+            .map(|lane| {
+                let cap = self.lane_max_draft_len(lane).min(lane.pending_draft.len());
+                if cap < min_proposals {
+                    0
+                } else {
+                    cap
+                }
+            })
+            .collect();
+        let verify_draft_lens =
+            distribute_dspark_draft_budget(&lane_ready_caps, MAX_DSPARK_VERIFY_BATCH_TOKENS);
+
+        let mut verify_seqs: Vec<Vec<u32>> = Vec::with_capacity(num_lanes);
+        let mut start_positions: Vec<usize> = Vec::with_capacity(num_lanes);
+        let mut tok_offsets: Vec<usize> = Vec::with_capacity(num_lanes);
+        let mut total_verify_tokens = 0usize;
+        for idx in 0..num_lanes {
+            let lane = &mut active_lanes[idx];
+            if let Some(ticket) = lane.pending_prefetch.take() {
+                let _ = ticket.wait();
+            }
+            let anchor = lane.next_token.expect("checked Some above");
+            let k = verify_draft_lens[idx];
+            let mut seq = Vec::with_capacity(1 + k);
+            seq.push(anchor);
+            seq.extend_from_slice(&lane.pending_draft[..k]);
+            lane.pending_draft.clear();
+
+            if let Err(err) = lane
+                .state
+                .arm_verify_rollback(self.model.device(), max_verify_tokens.max(seq.len()))
+            {
+                let lane = active_lanes.remove(idx);
+                let events = Arc::clone(&lane.job.events);
+                lane.job.fail(GenerationError::Device(err.to_string()));
+                intake.forget_job(&events);
+                self.recycle(lane.state, lane.sampler, lane.draft_state);
+                return;
+            }
+            start_positions.push(lane.state.seq_len());
+            tok_offsets.push(total_verify_tokens);
+            total_verify_tokens += seq.len();
+            verify_seqs.push(seq);
+        }
+
+        // Submit 1: Batched Target Verify (`readback_taps_to_host = false`).
+        let t0 = Instant::now();
+        let fg_guard = self.begin_foreground_io();
+        let batch_res = {
+            let mut batch: Vec<(&mut DeepSeekV4FlashState, DeepSeekV4InputSegment<'_>)> =
+                Vec::with_capacity(num_lanes);
+            for (lane, seq) in active_lanes[..num_lanes].iter_mut().zip(verify_seqs.iter()) {
+                batch.push((
+                    &mut lane.state,
+                    DeepSeekV4InputSegment::Text(seq.as_slice()),
+                ));
+            }
+            self.model
+                .forward_batch_with_options(&mut batch, DeepSeekV4LogitMode::AllTokens, false)
+        };
+        drop(fg_guard);
+
+        let outputs = match batch_res {
+            Ok(v) => v,
+            Err(err) => {
+                for _ in 0..num_lanes {
+                    let lane = active_lanes.remove(0);
+                    let events = Arc::clone(&lane.job.events);
+                    lane.job.fail(map_model_error_ref(&err));
+                    intake.forget_job(&events);
+                    self.recycle(lane.state, lane.sampler, lane.draft_state);
+                }
+                return;
+            }
+        };
+
+        // Host Verification (`sampling::verify_match`) + intra-block early termination.
+        let vocab = self.info.vocab_size;
+        let empty_stops = BTreeSet::new();
+        struct LaneRoundOutcome {
+            committed_count: usize,
+            done_reason: Option<(FinishReason, Option<String>)>,
+            failed_err: Option<GenerationError>,
+            pending_close: Option<(Option<u32>, Vec<u32>)>,
+        }
+        let mut outcomes: Vec<LaneRoundOutcome> = Vec::with_capacity(num_lanes);
+
+        for idx in 0..num_lanes {
+            let proposals = &verify_seqs[idx][1..];
+            let k = proposals.len();
+            let logits_all = &outputs[idx].logits;
+            let base_step = active_lanes[idx].step;
+            let ignore_eos = active_lanes[idx].ignore_eos;
+            let stop_set = if ignore_eos { &empty_stops } else { &self.eos };
+
+            // Draw rows lazily with exact accepted-prefix penalty overlay.
+            let mut draws: Vec<RowDraw> = Vec::with_capacity(k + 1);
+            let mut undo_log: Vec<(u32, Option<u32>)> = Vec::with_capacity(k);
+            let mut sample_err: Option<GenerationError> = None;
+            let is_greedy = active_lanes[idx].sampler.is_greedy();
+
+            for row in 0..=k {
+                let row_logits = &logits_all[row * vocab..(row + 1) * vocab];
+                match active_lanes[idx]
+                    .sampler
+                    .sample(row_logits, base_step + row as u64)
+                {
+                    Ok(tok) => {
+                        draws.push(if is_greedy {
+                            RowDraw::argmax(tok)
+                        } else {
+                            RowDraw::sampled(tok)
+                        });
+                        if row < k && tok == proposals[row] && !stop_set.contains(&tok) {
+                            let evicted = active_lanes[idx].sampler.push_speculative_history(tok);
+                            undo_log.push((tok, evicted));
+                        } else {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        sample_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            for (pushed, evicted) in undo_log.into_iter().rev() {
+                active_lanes[idx]
+                    .sampler
+                    .pop_speculative_history(pushed, evicted);
+            }
+
+            if let Some(err) = sample_err {
+                outcomes.push(LaneRoundOutcome {
+                    committed_count: 0,
+                    done_reason: None,
+                    failed_err: Some(err),
+                    pending_close: None,
+                });
+                continue;
+            }
+
+            let (emitted_tokens, accepted_count) = if k == 0 {
+                (vec![draws[0].token], 0usize)
+            } else {
+                let ver = verify_match(proposals, &draws, StopIds::new(stop_set));
+                #[cfg(test)]
+                {
+                    self.speculative_rounds += 1;
+                    self.speculative_accepted_tokens += ver.accepted;
+                }
+                (ver.emitted, ver.accepted)
+            };
+
+            // Walk emitted tokens in order, applying EOS / stop string / max_tokens /
+            // context limit / ThinkingStepOutcome::TriggerClose and computing the exact
+            // `committed_count` of `verify_seqs[idx]` rows to retain in target KV.
+            let mut committed_count = 1usize; // row 0 (`anchor`) is always committed
+            let mut consumed_draws = 0usize;
+            let mut done_reason: Option<(FinishReason, Option<String>)> = None;
+            let mut pending_close: Option<(Option<u32>, Vec<u32>)> = None;
+            let mut last_continuing_tok: Option<u32> = None;
+
+            for (j, &tok) in emitted_tokens.iter().enumerate() {
+                consumed_draws += 1;
+                let is_accepted_draft = j < accepted_count;
+                let lane = &mut active_lanes[idx];
+                if lane.job.is_cancelled() {
+                    done_reason = Some((FinishReason::Cancelled, None));
+                    break;
+                }
+                if !lane.ignore_eos && self.eos.contains(&tok) {
+                    done_reason = Some((FinishReason::Eos, None));
+                    break;
+                }
+
+                lane.generated_tokens += 1;
+                lane.sampler.push_history(tok);
+                #[cfg(feature = "acceptance")]
+                lane.emitted_ids.push(tok);
+
+                let piece_bytes = self
+                    .model
+                    .tokenizer()
+                    .decode_bytes(&[tok], true)
+                    .unwrap_or_default();
+                let (emit_opt, status) = lane.streamer.push_bytes(&piece_bytes);
+                match status {
+                    StreamPushOutcome::StopMatched {
+                        emit_before_stop,
+                        matched_stop,
+                    } => {
+                        if !emit_before_stop.is_empty() && !lane.job.send_chunk(emit_before_stop) {
+                            done_reason = Some((FinishReason::Cancelled, None));
+                        } else {
+                            done_reason = Some((FinishReason::StopString, Some(matched_stop)));
+                        }
+                        break;
+                    }
+                    StreamPushOutcome::Continue => {
+                        if let Some(chunk) = emit_opt {
+                            if !chunk.is_empty() && !lane.job.send_chunk(chunk) {
+                                done_reason = Some((FinishReason::Cancelled, None));
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if let Some(max_new) = lane.max_new_tokens {
+                    if lane.generated_tokens >= max_new {
+                        done_reason = Some((FinishReason::MaxTokens, None));
+                        break;
+                    }
+                }
+
+                if is_accepted_draft {
+                    // Accepted draft `tok == verify_seqs[idx][j + 1]` is already in target KV.
+                    committed_count = j + 2;
+                }
+
+                let seq_after_commit = start_positions[idx] + committed_count;
+                let pending_tokens_after = if is_accepted_draft { 0 } else { 1 };
+                if seq_after_commit + pending_tokens_after >= self.info.context {
+                    done_reason = Some((FinishReason::ContextFull, None));
+                    break;
+                }
+
+                let triggered = lane
+                    .thinking_budget
+                    .as_mut()
+                    .is_some_and(|b| b.observe_token(tok) == ThinkingStepOutcome::TriggerClose);
+                if triggered {
+                    let inject = lane
+                        .thinking_budget
+                        .as_mut()
+                        .map(ThinkingBudgetState::take_pending_close)
+                        .unwrap_or_default();
+                    if !inject.is_empty() {
+                        // If `tok` was an accepted draft, it is ALREADY committed at row `j + 1`;
+                        // if `tok` was the bonus/correction token, feed `[tok] + inject` after rollback.
+                        let extra_prev = if is_accepted_draft { None } else { Some(tok) };
+                        pending_close = Some((extra_prev, inject));
+                        last_continuing_tok = None;
+                        break;
+                    }
+                }
+
+                last_continuing_tok = Some(tok);
+            }
+
+            active_lanes[idx].step = base_step + consumed_draws as u64;
+            active_lanes[idx].next_token = last_continuing_tok;
+
+            outcomes.push(LaneRoundOutcome {
+                committed_count,
+                done_reason,
+                failed_err: None,
+                pending_close,
+            });
+        }
+
+        // Submit 2: Single GPU command buffer fusing:
+        //   (a) per-lane `encode_rollback_verify_to(committed_count)`,
+        //   (b) zero-copy GPU tap injection into every continuing lane's DSpark SWA ring,
+        //   (c) batched next-round DSpark drafting across all continuing eligible lanes.
+        let continuing_indices: Vec<usize> = (0..num_lanes)
+            .filter(|&idx| {
+                outcomes[idx].done_reason.is_none() && outcomes[idx].failed_err.is_none()
+            })
+            .collect();
+
+        if !continuing_indices.is_empty() {
+            let fg_guard = self.begin_foreground_io();
+            let submit2_res: Result<(), GenerationError> = (|| {
+                let enc = self
+                    .model
+                    .device()
+                    .encode()
+                    .map_err(|err| GenerationError::Device(err.to_string()))?;
+
+                // (a) Roll back every continuing / pending-close lane to its exact committed count.
+                for &idx in &continuing_indices {
+                    let cc = outcomes[idx].committed_count;
+                    active_lanes[idx]
+                        .state
+                        .encode_rollback_verify_to(&enc, cc, &verify_seqs[idx][..cc])
+                        .map_err(|err| GenerationError::Device(err.to_string()))?;
+                }
+
+                // (b) Inject committed GPU target taps into every continuing lane (including k == 0).
+                let dspark = self.dspark.as_ref().expect("dspark checked Some");
+                self.model
+                    .with_gpu_tap_buffers(|taps, _| {
+                        // Collect disjoint `&mut DsparkDraftState` borrows safely via index slice iteration.
+                        let mut inj_lanes: Vec<DsparkInjectLane<'_>> =
+                            Vec::with_capacity(continuing_indices.len());
+                        for (idx, lane) in active_lanes[..num_lanes].iter_mut().enumerate() {
+                            if outcomes[idx].done_reason.is_none()
+                                && outcomes[idx].failed_err.is_none()
+                            {
+                                if let Some(ds) = lane.draft_state.as_mut() {
+                                    inj_lanes.push(DsparkInjectLane {
+                                        draft_state: ds,
+                                        tok_offset: tok_offsets[idx],
+                                        token_count: outcomes[idx].committed_count,
+                                        start_pos: start_positions[idx],
+                                    });
+                                }
+                            }
+                        }
+                        dspark
+                            .drafter
+                            .encode_inject_target_features_gpu(&enc, taps, &mut inj_lanes)
+                    })
+                    .map_err(|err| GenerationError::Device(err.to_string()))?;
+
+                // (c) Plan & encode batched next-round draft for continuing non-close lanes.
+                let draft_eligible: Vec<usize> = continuing_indices
+                    .iter()
+                    .copied()
+                    .filter(|&idx| {
+                        outcomes[idx].pending_close.is_none()
+                            && active_lanes[idx].next_token.is_some()
+                            && active_lanes[idx].draft_state.is_some()
+                    })
+                    .collect();
+
+                let next_caps: Vec<usize> = draft_eligible
+                    .iter()
+                    .map(|&idx| self.lane_max_draft_len(&active_lanes[idx]))
+                    .collect();
+                let next_budgets =
+                    distribute_dspark_draft_budget(&next_caps, MAX_DSPARK_VERIFY_BATCH_TOKENS);
+
+                let mut active_draft_indices = Vec::new();
+                let mut banned_storage: Vec<Vec<u32>> = Vec::new();
+                for (&idx, &budget) in draft_eligible.iter().zip(next_budgets.iter()) {
+                    if budget >= min_proposals {
+                        active_draft_indices.push((idx, budget));
+                        banned_storage.push(active_lanes[idx].sampler.banned_tokens_vec());
+                    }
+                }
+
+                let encoded_plan = if !active_draft_indices.is_empty() {
+                    let mut reqs: Vec<DsparkDraftRequest<'_>> =
+                        Vec::with_capacity(active_draft_indices.len());
+                    for ((idx, draft_len), banned) in
+                        active_draft_indices.iter().zip(banned_storage.iter())
+                    {
+                        let lane = &active_lanes[*idx];
+                        reqs.push(DsparkDraftRequest {
+                            draft_state: lane.draft_state.as_ref().expect("checked Some"),
+                            anchor_token_id: lane.next_token.expect("checked Some"),
+                            draft_len: *draft_len,
+                            seq_pos: lane.state.seq_len(),
+                            conf_threshold,
+                            banned_token_ids: banned.as_slice(),
+                        });
+                    }
+                    Some(
+                        dspark
+                            .drafter
+                            .encode_draft_block_batched(&enc, &self.model, &reqs, false)
+                            .map_err(|err| GenerationError::Device(err.to_string()))?,
+                    )
+                } else {
+                    None
+                };
+
+                enc.finish()
+                    .map_err(|err| GenerationError::Device(err.to_string()))?;
+
+                if let Some(plan) = encoded_plan {
+                    let draft_outs = dspark
+                        .drafter
+                        .read_draft_block_outputs(&plan)
+                        .map_err(|err| GenerationError::Device(err.to_string()))?;
+                    for ((idx, _), out) in active_draft_indices.into_iter().zip(draft_outs) {
+                        if out.tokens.len() >= min_proposals {
+                            active_lanes[idx].pending_draft = out.tokens;
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            drop(fg_guard);
+
+            if let Err(err) = submit2_res {
+                for &idx in &continuing_indices {
+                    outcomes[idx].failed_err = Some(GenerationError::Device(err.to_string()));
+                }
+            }
+        }
+
+        let round_ms = t0.elapsed().as_secs_f64() * 1e3;
+        self.latency_tracker.observe_decode_round_ms(round_ms);
+        self.time_debt.record_decode_round(round_ms);
+        #[cfg(test)]
+        {
+            self.decode_forward_count += 1;
+        }
+
+        // Process pending thinking-budget closures (after rollback + tap injection),
+        // launch async Engram prefetch for continuing lanes, and retire finished lanes
+        // in reverse index order.
+        for idx in (0..num_lanes).rev() {
+            if let Some(err) = outcomes[idx].failed_err.take() {
+                let lane = active_lanes.remove(idx);
+                let events = Arc::clone(&lane.job.events);
+                lane.job.fail(err);
+                intake.forget_job(&events);
+                self.recycle(lane.state, lane.sampler, lane.draft_state);
+                continue;
+            }
+            if let Some(done_reason) = outcomes[idx].done_reason.take() {
+                let lane = active_lanes.remove(idx);
+                self.finish_lane(lane, done_reason, intake);
+                continue;
+            }
+            if let Some((extra_prev, inject_toks)) = outcomes[idx].pending_close.take() {
+                let maybe_done =
+                    self.inject_thinking_closure(&mut active_lanes[idx], extra_prev, &inject_toks);
+                if let Some(done_reason) = maybe_done {
+                    let lane = active_lanes.remove(idx);
+                    self.finish_lane(lane, done_reason, intake);
+                    continue;
+                }
+                if let Err(err) = self.draft_single_lane_initial(&mut active_lanes[idx]) {
+                    let lane = active_lanes.remove(idx);
+                    let events = Arc::clone(&lane.job.events);
+                    lane.job.fail(err);
+                    intake.forget_job(&events);
+                    self.recycle(lane.state, lane.sampler, lane.draft_state);
+                    continue;
+                }
+            }
+            if let Some(next_tok) = active_lanes[idx].next_token {
+                let lane = &mut active_lanes[idx];
+                if lane.pending_draft.is_empty() {
+                    lane.pending_prefetch = self
+                        .model
+                        .prefetch_engram_tokens(&[next_tok], lane.state.engram_history());
+                } else {
+                    let mut seq = Vec::with_capacity(1 + lane.pending_draft.len());
+                    seq.push(next_tok);
+                    seq.extend_from_slice(&lane.pending_draft);
+                    lane.pending_prefetch = self
+                        .model
+                        .prefetch_engram_tokens(&seq, lane.state.engram_history());
                 }
             }
         }
@@ -4384,6 +5616,9 @@ impl DeepSeekV4FlashResident {
             self.model.clear_engram_cache();
             self.free_states.truncate(1);
             self.free_samplers.truncate(1);
+            if let Some(dspark) = self.dspark.as_mut() {
+                dspark.free_draft_states.truncate(1);
+            }
         } else {
             let current_engram = self.current_engram_resident_bytes();
             let target_evict = current_engram / 2;
@@ -4858,6 +6093,7 @@ mod tests {
             swa_kv_bytes: vec![payload],
             comp_sources: Vec::new(),
             engram_history: vec![1, 2, 3],
+            dspark_swa: None,
         })
     }
 
@@ -7971,5 +9207,556 @@ mod tests {
         assert!(depths.contains(&img_start));
         assert!(depths.contains(&img_end));
         assert!(depths.contains(&(img_end + 2)));
+    }
+
+    #[test]
+    fn dspark_draft_budget_distribution_respects_16_token_verify_cap() {
+        assert_eq!(distribute_dspark_draft_budget(&[5], 16), vec![5]);
+        assert_eq!(distribute_dspark_draft_budget(&[5, 5], 16), vec![5, 5]);
+        assert_eq!(
+            distribute_dspark_draft_budget(&[5, 5, 5], 16),
+            vec![5, 4, 4]
+        );
+        assert_eq!(
+            distribute_dspark_draft_budget(&[5, 5, 5, 5], 16),
+            vec![3, 3, 3, 3]
+        );
+        assert_eq!(
+            distribute_dspark_draft_budget(&[5, 1, 5, 5], 16),
+            vec![4, 1, 4, 3]
+        );
+        let c8 = distribute_dspark_draft_budget(&[5; 8], 16);
+        assert_eq!(c8, vec![1; 8]);
+        for caps in [
+            vec![5],
+            vec![5, 5],
+            vec![5, 5, 5],
+            vec![5, 5, 5, 5],
+            vec![5; 6],
+            vec![5; 8],
+        ] {
+            let budgets = distribute_dspark_draft_budget(&caps, MAX_DSPARK_VERIFY_BATCH_TOKENS);
+            let verify_total: usize = budgets.iter().map(|&k| k + 1).sum();
+            assert!(verify_total <= MAX_DSPARK_VERIFY_BATCH_TOKENS);
+        }
+    }
+
+    fn write_synthetic_dspark_gguf(path: &Path, vocab: usize, seed: u64) {
+        let mut rng = Rng::new(seed);
+        let hidden = 256usize;
+        let num_layers = 3usize;
+        let n_head = 8usize;
+        let head_dim = 64usize;
+        let rotary_dim = 32usize;
+        let q_rank = 128usize;
+        let swa = 128usize;
+        let o_groups = 4usize;
+        let o_rank = 64usize;
+        let group_in = (n_head * head_dim) / o_groups;
+        let hc_mult = 4usize;
+        let hc_dim = hc_mult * hidden;
+        let hc_mix_dim = (2 + hc_mult) * hc_mult;
+        let n_exp = 8usize;
+        let n_exp_used = 3usize;
+        let exp_ff = 128usize;
+        let markov_rank = 32usize;
+        let block_size = 5usize;
+        let target_layers: Vec<u32> = vec![4, 5];
+        let mask_token_id = (vocab - 1) as u32;
+
+        let gen_bf16 = |rng: &mut Rng, count: usize, scale: f32| -> Vec<u8> {
+            let mut out = Vec::with_capacity(count * 2);
+            for _ in 0..count {
+                let v = rng.next_f32(scale);
+                let bits = (v.to_bits() >> 16) as u16;
+                out.extend_from_slice(&bits.to_le_bytes());
+            }
+            out
+        };
+        let gen_mxfp4 = |rng: &mut Rng, experts: usize, rows: usize, cols: usize| -> Vec<u8> {
+            let nblk = experts * rows * (cols / 32);
+            let mut out = Vec::with_capacity(nblk * 17);
+            for _ in 0..nblk {
+                let mut blk = [0u8; 17];
+                blk[0] = 122u8;
+                for byte in &mut blk[1..] {
+                    *byte = ((rng.next_u64() >> 40) & 0xFF) as u8;
+                }
+                out.extend_from_slice(&blk);
+            }
+            out
+        };
+
+        let kvs = vec![
+            ("general.architecture", KvVal::Str("dflash".to_owned())),
+            ("dflash.block_count", KvVal::U32(num_layers as u32)),
+            ("dflash.embedding_length", KvVal::U32(hidden as u32)),
+            ("dflash.feed_forward_length", KvVal::U32(exp_ff as u32)),
+            ("dflash.attention.head_count", KvVal::U32(n_head as u32)),
+            ("dflash.attention.head_count_kv", KvVal::U32(1)),
+            ("dflash.attention.key_length", KvVal::U32(head_dim as u32)),
+            ("dflash.attention.value_length", KvVal::U32(head_dim as u32)),
+            ("dflash.rope.dimension_count", KvVal::U32(rotary_dim as u32)),
+            ("dflash.rope.freq_base", KvVal::F32(10_000.0)),
+            ("dflash.attention.layer_norm_rms_epsilon", KvVal::F32(1e-20)),
+            ("dflash.attention.q_lora_rank", KvVal::U32(q_rank as u32)),
+            (
+                "dflash.attention.output_group_count",
+                KvVal::U32(o_groups as u32),
+            ),
+            (
+                "dflash.attention.output_lora_rank",
+                KvVal::U32(o_rank as u32),
+            ),
+            ("dflash.attention.sliding_window", KvVal::U32(swa as u32)),
+            (
+                "dflash.attention.compress_ratios",
+                KvVal::ArrU32(vec![0; num_layers]),
+            ),
+            ("dflash.expert_count", KvVal::U32(n_exp as u32)),
+            ("dflash.expert_used_count", KvVal::U32(n_exp_used as u32)),
+            (
+                "dflash.expert_feed_forward_length",
+                KvVal::U32(exp_ff as u32),
+            ),
+            ("dflash.expert_shared_count", KvVal::U32(1)),
+            ("dflash.expert_weights_scale", KvVal::F32(1.5)),
+            ("dflash.expert_weights_norm", KvVal::Bool(true)),
+            ("dflash.expert_gating_func", KvVal::U32(4)),
+            ("dflash.swiglu_clamp_exp", KvVal::F32(10.0)),
+            ("dflash.swiglu_clamp_shexp", KvVal::F32(10.0)),
+            ("dflash.hyper_connection.count", KvVal::U32(hc_mult as u32)),
+            (
+                "dflash.hyper_connection.sinkhorn_iterations",
+                KvVal::U32(20),
+            ),
+            ("dflash.hyper_connection.epsilon", KvVal::F32(1e-6)),
+            ("dflash.hyper_connection.single_pass", KvVal::Bool(true)),
+            ("dflash.block_size", KvVal::U32(block_size as u32)),
+            ("dflash.target_layers", KvVal::ArrU32(target_layers.clone())),
+            ("dflash.sample_from_anchor", KvVal::Bool(true)),
+            ("dflash.has_confidence_head", KvVal::Bool(true)),
+            ("tokenizer.ggml.mask_token_id", KvVal::U32(mask_token_id)),
+        ];
+
+        // GGML type 30 = BF16, 39 = MXFP4, 0 = F32.
+        let mut tensors = vec![
+            TensorEntry {
+                name: "fc.weight".to_owned(),
+                dims: vec![(hidden * target_layers.len()) as u64, hidden as u64],
+                ggml_type: 30,
+                data: gen_bf16(&mut rng, hidden * hidden * target_layers.len(), 0.08),
+            },
+            TensorEntry {
+                name: "enc.output_norm.weight".to_owned(),
+                dims: vec![hidden as u64],
+                ggml_type: 0,
+                data: gen_f32(&mut rng, hidden, 0.1, 1.0),
+            },
+            TensorEntry {
+                name: "output_norm.weight".to_owned(),
+                dims: vec![hidden as u64],
+                ggml_type: 0,
+                data: gen_f32(&mut rng, hidden, 0.1, 1.0),
+            },
+            TensorEntry {
+                name: "markov_w1.weight".to_owned(),
+                dims: vec![markov_rank as u64, vocab as u64],
+                ggml_type: 30,
+                data: gen_bf16(&mut rng, vocab * markov_rank, 0.2),
+            },
+            TensorEntry {
+                name: "markov_w2.weight".to_owned(),
+                dims: vec![markov_rank as u64, vocab as u64],
+                ggml_type: 30,
+                data: gen_bf16(&mut rng, vocab * markov_rank, 0.2),
+            },
+            TensorEntry {
+                name: "conf_proj.weight".to_owned(),
+                dims: vec![(hidden + markov_rank) as u64, 1],
+                ggml_type: 0,
+                data: gen_f32(&mut rng, hidden + markov_rank, 0.1, 0.0),
+            },
+        ];
+
+        for i in 0..num_layers {
+            let mut add = |suffix: &str, dims: Vec<u64>, ggml_type: u32, data: Vec<u8>| {
+                tensors.push(TensorEntry {
+                    name: format!("blk.{i}.{suffix}"),
+                    dims,
+                    ggml_type,
+                    data,
+                });
+            };
+            add(
+                "hc_attn_fn.weight",
+                vec![hc_dim as u64, hc_mix_dim as u64],
+                0,
+                gen_f32(&mut rng, hc_mix_dim * hc_dim, 0.04, 0.0),
+            );
+            add(
+                "hc_attn_base.weight",
+                vec![hc_mix_dim as u64],
+                0,
+                gen_f32(&mut rng, hc_mix_dim, 0.05, 0.0),
+            );
+            add(
+                "hc_attn_scale.weight",
+                vec![3],
+                0,
+                gen_f32(&mut rng, 3, 0.05, 0.1),
+            );
+            add(
+                "hc_ffn_fn.weight",
+                vec![hc_dim as u64, hc_mix_dim as u64],
+                0,
+                gen_f32(&mut rng, hc_mix_dim * hc_dim, 0.04, 0.0),
+            );
+            add(
+                "hc_ffn_base.weight",
+                vec![hc_mix_dim as u64],
+                0,
+                gen_f32(&mut rng, hc_mix_dim, 0.05, 0.0),
+            );
+            add(
+                "hc_ffn_scale.weight",
+                vec![3],
+                0,
+                gen_f32(&mut rng, 3, 0.05, 0.1),
+            );
+            add(
+                "attn_norm.weight",
+                vec![hidden as u64],
+                0,
+                gen_f32(&mut rng, hidden, 0.1, 1.0),
+            );
+            add(
+                "attn_sinks.weight",
+                vec![n_head as u64],
+                0,
+                gen_f32(&mut rng, n_head, 0.3, -0.5),
+            );
+            add(
+                "attn_q_a.weight",
+                vec![hidden as u64, q_rank as u64],
+                30,
+                gen_bf16(&mut rng, q_rank * hidden, 0.08),
+            );
+            add(
+                "attn_q_a_norm.weight",
+                vec![q_rank as u64],
+                0,
+                gen_f32(&mut rng, q_rank, 0.1, 1.0),
+            );
+            add(
+                "attn_q_b.weight",
+                vec![q_rank as u64, (n_head * head_dim) as u64],
+                30,
+                gen_bf16(&mut rng, n_head * head_dim * q_rank, 0.08),
+            );
+            add(
+                "attn_kv.weight",
+                vec![hidden as u64, head_dim as u64],
+                30,
+                gen_bf16(&mut rng, head_dim * hidden, 0.08),
+            );
+            add(
+                "attn_kv_a_norm.weight",
+                vec![head_dim as u64],
+                0,
+                gen_f32(&mut rng, head_dim, 0.1, 1.0),
+            );
+            add(
+                "attn_output_a.weight",
+                vec![group_in as u64, (o_groups * o_rank) as u64],
+                30,
+                gen_bf16(&mut rng, o_groups * o_rank * group_in, 0.08),
+            );
+            add(
+                "attn_output_b.weight",
+                vec![(o_groups * o_rank) as u64, hidden as u64],
+                30,
+                gen_bf16(&mut rng, hidden * o_groups * o_rank, 0.08),
+            );
+            add(
+                "ffn_norm.weight",
+                vec![hidden as u64],
+                0,
+                gen_f32(&mut rng, hidden, 0.1, 1.0),
+            );
+            add(
+                "ffn_gate_inp.weight",
+                vec![hidden as u64, n_exp as u64],
+                0,
+                gen_f32(&mut rng, n_exp * hidden, 0.15, 0.0),
+            );
+            add(
+                "exp_probs_b.bias",
+                vec![n_exp as u64],
+                0,
+                gen_f32(&mut rng, n_exp, 0.1, 0.0),
+            );
+            add(
+                "ffn_gate_exps.weight",
+                vec![hidden as u64, exp_ff as u64, n_exp as u64],
+                39,
+                gen_mxfp4(&mut rng, n_exp, exp_ff, hidden),
+            );
+            add(
+                "ffn_up_exps.weight",
+                vec![hidden as u64, exp_ff as u64, n_exp as u64],
+                39,
+                gen_mxfp4(&mut rng, n_exp, exp_ff, hidden),
+            );
+            add(
+                "ffn_down_exps.weight",
+                vec![exp_ff as u64, hidden as u64, n_exp as u64],
+                39,
+                gen_mxfp4(&mut rng, n_exp, hidden, exp_ff),
+            );
+            add(
+                "ffn_gate_shexp.weight",
+                vec![hidden as u64, exp_ff as u64],
+                30,
+                gen_bf16(&mut rng, exp_ff * hidden, 0.08),
+            );
+            add(
+                "ffn_up_shexp.weight",
+                vec![hidden as u64, exp_ff as u64],
+                30,
+                gen_bf16(&mut rng, exp_ff * hidden, 0.08),
+            );
+            add(
+                "ffn_down_shexp.weight",
+                vec![exp_ff as u64, hidden as u64],
+                30,
+                gen_bf16(&mut rng, hidden * exp_ff, 0.08),
+            );
+        }
+        write_gguf_file(path, &kvs, &tensors);
+    }
+
+    #[test]
+    fn derive_deepseek_v4_weights_key_is_invariant_to_dspark_sidecar() {
+        let dir = TempDir::new("weights-key-dspark");
+        let paths = build_synthetic_6l_fixture(&dir.path, None);
+        let key_before = derive_deepseek_v4_weights_key(&paths.shard1_path, &[]);
+        let key_dir_before = derive_deepseek_v4_weights_key(&dir.path, &[]);
+
+        let dspark_path = dir.path.join("dspark-DeepSeek-V4.1-Flash-MXFP4.gguf");
+        write_synthetic_dspark_gguf(&dspark_path, 262, 0xD599_0001);
+
+        let key_after = derive_deepseek_v4_weights_key(&paths.shard1_path, &[]);
+        let key_dir_after = derive_deepseek_v4_weights_key(&dir.path, &[]);
+        assert_eq!(key_before, key_after);
+        assert_eq!(key_dir_before, key_dir_after);
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn device_dspark_greedy_parity_concurrent_stop_and_thinking_budget() {
+        let dir = TempDir::new("dspark-greedy-parity");
+        let _paths = build_synthetic_6l_fixture_with_context(&dir.path, None, 512);
+        let dspark_path = dir.path.join("dspark-DeepSeek-V4.1-Flash-MXFP4.gguf");
+        write_synthetic_dspark_gguf(&dspark_path, 262, 0xD599_0002);
+
+        // Baseline engine with --no-speculative.
+        let mut base_cfg = base_greedy_config(3, None, Vec::new());
+        base_cfg.context = 512;
+        let base_eng = Engine::open_with_options(
+            &dir.path,
+            base_cfg.clone(),
+            crate::DecodeMlp::default(),
+            EngineOpenOptions::default()
+                .with_disable_speculative(true)
+                .with_mask_eos_on_ignore_eos(true),
+        )
+        .expect("open baseline engine");
+
+        // Auto-discovered DSpark engine.
+        let dspark_eng = Engine::open_with_options(
+            &dir.path,
+            base_cfg.clone(),
+            crate::DecodeMlp::default(),
+            EngineOpenOptions::default().with_mask_eos_on_ignore_eos(true),
+        )
+        .expect("open auto-DSpark engine");
+
+        // 1. Single-stream greedy parity (`max_tokens = 12`, `ignore_eos = true`).
+        let mut req1 = GenerationRequest::from_prompt("Explain speculative decoding briefly.");
+        req1.max_tokens = Some(12);
+        req1.ignore_eos = true;
+        let (base_text, base_out) = collect_stream(base_eng.submit(req1.clone()).unwrap()).unwrap();
+        let (spec_text, spec_out) =
+            collect_stream(dspark_eng.submit(req1.clone()).unwrap()).unwrap();
+        assert_eq!(base_out.generated_tokens, 12);
+        assert_eq!(spec_out.generated_tokens, 12);
+        assert_eq!(
+            spec_text, base_text,
+            "greedy DSpark output must match baseline 100.0%"
+        );
+
+        // 2. Concurrent c=3 greedy parity across heterogeneous prompt lengths and max_tokens.
+        let mut reqs = [
+            GenerationRequest::from_prompt("Alpha prompt one."),
+            GenerationRequest::from_prompt("Beta prompt two with a bit more text here."),
+            GenerationRequest::from_prompt("Gamma."),
+        ];
+        reqs[0].max_tokens = Some(10);
+        reqs[1].max_tokens = Some(7);
+        reqs[2].max_tokens = Some(4);
+        for r in &mut reqs {
+            r.ignore_eos = true;
+        }
+        let base_streams: Vec<_> = reqs
+            .iter()
+            .map(|r| base_eng.submit(r.clone()).unwrap())
+            .collect();
+        let spec_streams: Vec<_> = reqs
+            .iter()
+            .map(|r| dspark_eng.submit(r.clone()).unwrap())
+            .collect();
+        for (idx, (bs, ss)) in base_streams.into_iter().zip(spec_streams).enumerate() {
+            let (bt, bo) = collect_stream(bs).unwrap();
+            let (st, so) = collect_stream(ss).unwrap();
+            assert_eq!(so.generated_tokens, bo.generated_tokens, "lane {idx} len");
+            assert_eq!(st, bt, "concurrent lane {idx} greedy parity mismatch");
+        }
+
+        // 3. Intra-block stop-string termination matches baseline.
+        let stop_prefix: String = base_text.chars().take(3).collect();
+        if !stop_prefix.is_empty() {
+            let mut req_stop = req1.clone();
+            req_stop.stop = Some(vec![stop_prefix]);
+            let (bt_stop, bo_stop) =
+                collect_stream(base_eng.submit(req_stop.clone()).unwrap()).unwrap();
+            let (st_stop, so_stop) = collect_stream(dspark_eng.submit(req_stop).unwrap()).unwrap();
+            assert_eq!(so_stop.finish_reason, bo_stop.finish_reason);
+            assert_eq!(st_stop, bt_stop);
+        }
+
+        // 4. Thinking budget TriggerClose (`thinking_budget = 2`) matches baseline.
+        let mut req_think = request_from_messages(vec![Message::new(Role::User, "hi")]);
+        req_think.max_tokens = Some(8);
+        req_think.thinking_budget = Some(2);
+        req_think.ignore_eos = true;
+        let (bt_t, bo_t) = collect_stream(base_eng.submit(req_think.clone()).unwrap()).unwrap();
+        let (st_t, so_t) = collect_stream(dspark_eng.submit(req_think).unwrap()).unwrap();
+        assert_eq!(so_t.generated_tokens, bo_t.generated_tokens);
+        assert_eq!(st_t, bt_t, "thinking_budget TriggerClose parity mismatch");
+        assert!(st_t.contains(THINK_END_TOKEN));
+
+        // 5. Explicit --speculative pointing to a bad file fails fast.
+        let bad_path = dir.path.join("nonexistent-dspark.gguf");
+        let mut bad_cfg = base_cfg.clone();
+        bad_cfg.speculative = Some(crate::SpeculativeConfig::new(bad_path));
+        assert!(
+            Engine::open(&dir.path, bad_cfg).is_err(),
+            "explicit invalid --speculative path must fail fast"
+        );
+
+        base_eng.shutdown();
+        dspark_eng.shutdown();
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn device_dspark_stochastic_same_seed_parity_penalties_and_prefix_cache_v1_v2() {
+        let dir = TempDir::new("dspark-stochastic-cache");
+        let _paths = build_synthetic_6l_fixture_with_context(&dir.path, None, 512);
+        let dspark_path = dir.path.join("dspark-DeepSeek-V4.1-Flash-MXFP4.gguf");
+        write_synthetic_dspark_gguf(&dspark_path, 262, 0xD599_0003);
+
+        let cold_dir = dir.path.join("cold-cache");
+        let pcfg = PrefixCacheConfig {
+            page_size: 16,
+            gdn_chunk: 1,
+            hot_bytes: 32 * 1024 * 1024,
+            ttl_ms: 60_000,
+            admission_total_bytes: 32 * 1024 * 1024,
+            admission_session_bytes: 16 * 1024 * 1024,
+            salt: "dspark-v1-v2".to_string(),
+            cold_dir: Some(cold_dir.clone()),
+            cold_disk_quota: Some(64 * 1024 * 1024),
+        };
+
+        // Phase 1: Baseline engine (no DSpark) populates ColdTier with DSV4SNAP v1
+        // and records golden stochastic output (temp > 0, top_k, top_p, min_p, penalties).
+        let mut base_cfg = base_greedy_config(2, Some(pcfg.clone()), Vec::new());
+        base_cfg.context = 512;
+        let base_eng = Engine::open_with_options(
+            &dir.path,
+            base_cfg.clone(),
+            crate::DecodeMlp::default(),
+            EngineOpenOptions::default()
+                .with_disable_speculative(true)
+                .with_mask_eos_on_ignore_eos(true),
+        )
+        .expect("open baseline with cold tier");
+
+        let mut stoch_req = GenerationRequest::from_prompt(
+            "This shared prompt is long enough to cross a sixteen token page boundary for cold cache.",
+        );
+        stoch_req.max_tokens = Some(10);
+        stoch_req.ignore_eos = true;
+        stoch_req.seed = Some(4242);
+        stoch_req.sampling.temperature = Some(0.8);
+        stoch_req.sampling.top_k = Some(16);
+        stoch_req.sampling.top_p = Some(0.9);
+        stoch_req.sampling.min_p = Some(0.05);
+        stoch_req.sampling.repetition_penalty = Some(1.15);
+        stoch_req.sampling.frequency_penalty = Some(0.1);
+        stoch_req.sampling.presence_penalty = Some(0.1);
+
+        let (base_stoch_text, base_stoch_out) =
+            collect_stream(base_eng.submit(stoch_req.clone()).unwrap()).unwrap();
+        assert_eq!(base_stoch_out.generated_tokens, 10);
+        base_eng.shutdown();
+
+        // Phase 2: Open DSpark engine against the SAME ColdTier directory!
+        // First request hits DSV4SNAP v1 (empty DSpark ring warm-up) and must match
+        // same-seed baseline 100.0% via sampling::verify_match!
+        let mut spec_cfg = base_cfg.clone();
+        let mut sc = crate::SpeculativeConfig::new(dspark_path.clone());
+        sc.max_proposals = Some(5);
+        spec_cfg.speculative = Some(sc);
+
+        let spec_eng = Engine::open_with_options(
+            &dir.path,
+            spec_cfg,
+            crate::DecodeMlp::default(),
+            EngineOpenOptions::default().with_mask_eos_on_ignore_eos(true),
+        )
+        .expect("open DSpark engine on v1 cold tier");
+
+        let (spec_stoch_text_1, spec_stoch_out_1) =
+            collect_stream(spec_eng.submit(stoch_req.clone()).unwrap()).unwrap();
+        assert_eq!(spec_stoch_out_1.generated_tokens, 10);
+        assert!(
+            spec_stoch_out_1.cached_tokens > 0,
+            "DSpark engine must hit existing DSV4SNAP v1 ColdTier entry"
+        );
+        assert_eq!(
+            spec_stoch_text_1, base_stoch_text,
+            "stochastic draw-and-match with penalties must match same-seed baseline 100.0%"
+        );
+
+        // Turn 2 with extended prefix writes & reuses DSV4SNAP v2 (carrying DsparkSwaSnapshot).
+        let mut turn2 = stoch_req.clone();
+        turn2.prompt = Some(
+            "This shared prompt is long enough to cross a sixteen token page boundary for cold cache. Follow up question here."
+                .to_string(),
+        );
+        let (t2_a, o2_a) = collect_stream(spec_eng.submit(turn2.clone()).unwrap()).unwrap();
+        let (t2_b, o2_b) = collect_stream(spec_eng.submit(turn2).unwrap()).unwrap();
+        assert_eq!(o2_a.generated_tokens, 10);
+        assert_eq!(o2_b.generated_tokens, 10);
+        assert!(o2_b.cached_tokens >= o2_a.cached_tokens);
+        assert_eq!(
+            t2_a, t2_b,
+            "DSV4SNAP v2 cached replay must be deterministic"
+        );
+
+        spec_eng.shutdown();
     }
 }
