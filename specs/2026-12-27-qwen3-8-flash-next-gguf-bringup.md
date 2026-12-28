@@ -268,14 +268,14 @@ Wave parallelism summary: `T0`/`T1`/`T2` run in parallel (Wave 0); `T3` and `T4`
       Acceptance: Add `GpuLinearWeight::Ggml` (plus lossless `F32`/`F16`-promoted-to-`F32` handling for small router/HC/indexer 2D weights), `StackedExpertsW13::Ggml`, and `StackedExpertsW2::Ggml` via `16 KiB`-aligned `MAP_PRIVATE` zero-copy `mmap` (`NormWeightCentering::OneCentered`), transforming `a_log[h] = (-ssm_a[h]).ln()` (`ssm_a[h] < 0.0 && is_finite`) and converting `F16` `blk.1.ple_conv1d.weight` to `F32`. Allocate one shared `w_tiled` (`<= GGML_MAX_PANEL_BYTES`, skipped on Apple10 when `supports_ggml_linear_tensor()`) on `Qwen4GpuScratch` and thread it into `model.rs`, `hc.rs`, and `ple.rs`. Wire GGUF `MoeSlotPrecision::RawSplit` + `F_NOCACHE` dense-trunk `pread` + `encode_ggml_moe_wave` into `Qwen4MoeStreamState` (`100.0%` greedy parity vs `ForceResident`). Pass synthetic `qwen4exp` GGUF + `mmproj` parity tests (`tests/gguf_parity.rs`) and full SafeTensors `qwen4` regression tests under `MTL_DEBUG_LAYER=1`.
       Verify: `MTL_DEBUG_LAYER=1 cargo test -p qwen4`
 
-- [ ] **T7 · `crates/engine` & `crates/server` `qwen4exp` GGUF resident, ColdTier `mmproj` namespace & PLE pressure shedding**
+- [x] **T7 · `crates/engine` & `crates/server` `qwen4exp` GGUF resident, ColdTier `mmproj` namespace & PLE pressure shedding**
       Blocked by: T6
       Owns: `crates/engine/src/engine.rs`, `crates/engine/src/qwen4_resident.rs`, `crates/engine/src/startup_log.rs`, `crates/engine/tests/qwen4_gguf_resident.rs`, `crates/server/src/**`
       Gate: review
       Acceptance: Route `general.architecture == "qwen4exp"` GGUF paths in `detect_model_family` / `is_qwen4_directory` into `Qwen4Resident`, skipping DFlash2 kernel compilation when speculative decoding is unconfigured on GGUF v1. Include external `mmproj` identity in `qwen4_layout_tag` and `startup_hotset` so Cold Tier namespaces isolate `mmproj` active vs `--no-vision`. Partition `IQ4_NL` PLE Clock-LRU and hot RAM prefix cache from one unified `uma_remaining` budget, report PLE host bytes in `HotCacheStats`, and shed PLE Clock-LRU inside `on_memory_pressure()` (`Warn` / `Critical`). Verify OpenAI (`/v1/chat/completions`, `/v1/responses`) and Anthropic (`/v1/messages`) support `ReasoningEffort::Medium`, `<think>`, XML `<tool_call>`, and multimodal image requests on `qwen4exp` GGUF.
       Verify: `cargo test -p engine --lib qwen4 && cargo test -p engine --test qwen4_gguf_resident && cargo test -p server`
 
-- [ ] **T8 · `crates/genie` CLI, architecture-routed GGUF planner, `--model-hf :variant` wiring & `+vision` badges**
+- [x] **T8 · `crates/genie` CLI, architecture-routed GGUF planner, `--model-hf :variant` wiring & `+vision` badges**
       Blocked by: T1, T7
       Owns: `crates/genie/src/main.rs`, `crates/genie/src/planner.rs`, `crates/genie/src/models.rs`, `crates/genie/src/adapter.rs`
       Gate: review

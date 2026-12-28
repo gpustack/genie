@@ -30,10 +30,10 @@ pub use chat::{
     DEFAULT_QWEN4_CHAT_TEMPLATE, DEFAULT_QWEN_SPLIT_PATTERN,
 };
 pub use config::{
-    is_qwen4_directory, is_qwen4_gguf_architecture, OutputGateType, Qwen4Config, Qwen4ConfigError,
-    Qwen4GgufPleMetadata, Qwen4LayerType, Qwen4ModuleQuantization, Qwen4MtpConfig,
-    Qwen4QuantizationConfig, Qwen4RopeConfig, Qwen4TextConfig, Qwen4VisionConfig, ARCHITECTURES,
-    DEFAULT_IMAGE_TOKEN_ID, DEFAULT_VIDEO_TOKEN_ID, DEFAULT_VISION_END_TOKEN_ID,
+    is_qwen4_directory, is_qwen4_gguf_architecture, is_qwen4_gguf_backbone_header, OutputGateType,
+    Qwen4Config, Qwen4ConfigError, Qwen4GgufPleMetadata, Qwen4LayerType, Qwen4ModuleQuantization,
+    Qwen4MtpConfig, Qwen4QuantizationConfig, Qwen4RopeConfig, Qwen4TextConfig, Qwen4VisionConfig,
+    ARCHITECTURES, DEFAULT_IMAGE_TOKEN_ID, DEFAULT_VIDEO_TOKEN_ID, DEFAULT_VISION_END_TOKEN_ID,
     DEFAULT_VISION_START_TOKEN_ID, GGUF_ARCHITECTURE, MODEL_TYPE, QUANT_GROUP_128, QUANT_GROUP_32,
     QUANT_GROUP_64, QUANT_MODE, QWEN3VL_MERGER_PROJECTOR_TYPE, TEXT_MODEL_TYPE, VISION_MODEL_TYPE,
 };

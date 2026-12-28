@@ -150,7 +150,6 @@ impl HfRepoSpec {
     }
 
     /// Optional GGUF quantization/variant selector after `:` (e.g. `IQ3_XXS`).
-    #[allow(dead_code)]
     pub fn variant(&self) -> Option<&str> {
         self.variant.as_deref()
     }
@@ -941,9 +940,7 @@ fn write_gguf_variant_count_sidecar(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedHfModel {
     pub primary_path: PathBuf,
-    #[allow(dead_code)]
     pub ple_path: Option<PathBuf>,
-    #[allow(dead_code)]
     pub mmproj_path: Option<PathBuf>,
 }
 
@@ -4912,7 +4909,6 @@ async fn download_hf_repo_model_inner_with_policy(
 
 /// Resolve an optional model spec and optional drafter spec asynchronously using
 /// one shared [`HFClient`], returning structured [`ResolvedHfModel`] paths.
-#[allow(dead_code)]
 pub async fn download_hf_model_specs_async(
     model_spec: Option<&HfRepoSpec>,
     drafter_spec: Option<&HfRepoSpec>,
@@ -4965,7 +4961,6 @@ async fn download_hf_model_specs_async_inner(
 /// Resolve an optional model spec and optional drafter spec on a dedicated tokio
 /// runtime that is shut down when `cancel` is set, returning structured
 /// [`ResolvedHfModel`] paths.
-#[allow(dead_code)]
 pub fn download_hf_model_specs_cancelable(
     model_spec: Option<&HfRepoSpec>,
     drafter_spec: Option<&HfRepoSpec>,
@@ -5064,7 +5059,6 @@ pub fn download_hf_model_specs_cancelable_with_options(
 /// Resolve an optional model spec and optional drafter spec synchronously via a
 /// single lightweight `current_thread` tokio runtime, returning structured
 /// [`ResolvedHfModel`] paths.
-#[allow(dead_code)]
 pub fn download_hf_model_specs_blocking(
     model_spec: Option<&HfRepoSpec>,
     drafter_spec: Option<&HfRepoSpec>,
@@ -5110,6 +5104,7 @@ pub async fn download_hf_specs_async_with_options(
 /// Dropping an `hf-hub` download future leaves its Xet transfer running in the
 /// background, so cancellation must tear down the runtime that owns it. The
 /// partial `*.incomplete` blobs stay in the cache.
+#[cfg(test)]
 pub fn download_hf_specs_cancelable(
     model_spec: Option<&HfRepoSpec>,
     drafter_spec: Option<&HfRepoSpec>,
@@ -5125,6 +5120,7 @@ pub fn download_hf_specs_cancelable(
 
 /// Resolve an optional model spec and optional drafter spec on a dedicated tokio
 /// runtime with explicit logging and live-progress options.
+#[cfg(test)]
 pub fn download_hf_specs_cancelable_with_options(
     model_spec: Option<&HfRepoSpec>,
     drafter_spec: Option<&HfRepoSpec>,
@@ -5180,7 +5176,6 @@ pub struct RemoteModelMetadata {
 
 /// Check if a Hugging Face repo spec already has a complete local snapshot
 /// (returning [`ResolvedHfModel`] for both SafeTensors and GGUF repositories).
-#[allow(dead_code)]
 pub fn resolve_cached_hf_model(spec: &HfRepoSpec) -> Option<ResolvedHfModel> {
     let hub_dir = resolve_hf_hub_cache_dir()?;
     resolve_cached_hf_model_in(&hub_dir, spec)
@@ -6337,7 +6332,6 @@ async fn fetch_remote_gguf_header_with_http_client_async(
 
 /// Fetch lightweight GGUF metadata for an uncached Hugging Face repository via
 /// bounded HTTP `Range` header inspection without downloading tensor payloads.
-#[allow(dead_code)]
 pub async fn fetch_remote_gguf_metadata_async(
     spec: &HfRepoSpec,
 ) -> Result<RemoteGgufMetadata, HfDownloadError> {
@@ -6493,7 +6487,6 @@ pub async fn fetch_remote_gguf_metadata_with_client_async(
 }
 
 /// Synchronous wrapper around [`fetch_remote_gguf_metadata_async`].
-#[allow(dead_code)]
 pub fn fetch_remote_gguf_metadata_blocking(
     spec: &HfRepoSpec,
 ) -> Result<RemoteGgufMetadata, HfDownloadError> {

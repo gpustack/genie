@@ -7137,8 +7137,8 @@ impl Qwen4Model {
                 tokens,
                 out,
                 rows,
-                *out_features,
                 hidden,
+                *out_features,
             );
         }
         let (vocab, embed_weight) = match &self.lm_head {
@@ -11053,8 +11053,8 @@ impl Qwen4Model {
                 &self.scratch.tokens_u32,
                 &self.scratch.embed_out,
                 total_rows,
-                *out_features,
                 *in_features,
+                *out_features,
             ),
             GpuLinearWeight::F32 {
                 out_features,

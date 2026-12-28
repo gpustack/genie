@@ -3356,14 +3356,20 @@ mod tests {
         next_events: Mutex<VecDeque<Vec<crate::engine::StreamEvent>>>,
         next_errors: Mutex<VecDeque<EngineError>>,
         last_params: Mutex<Option<GenerateParams>>,
+        output_format: parsers::OutputFormat,
     }
 
     impl ScriptedDeepSeekEngine {
         fn new() -> Arc<Self> {
+            Self::with_output_format(parsers::OutputFormat::DeepSeekV4)
+        }
+
+        fn with_output_format(output_format: parsers::OutputFormat) -> Arc<Self> {
             Arc::new(Self {
                 next_events: Mutex::new(VecDeque::new()),
                 next_errors: Mutex::new(VecDeque::new()),
                 last_params: Mutex::new(None),
+                output_format,
             })
         }
 
@@ -3447,7 +3453,7 @@ mod tests {
         }
 
         fn output_format(&self) -> parsers::OutputFormat {
-            parsers::OutputFormat::DeepSeekV4
+            self.output_format
         }
     }
 
@@ -4048,5 +4054,296 @@ mod tests {
             raw.contains(&tight_cap.to_string()),
             "tight cap error must name {tight_cap}: {raw}"
         );
+    }
+
+    #[tokio::test]
+    async fn http_qwen4_medium_effort_think_xml_tools_and_multimodal_across_all_three_apis() {
+        let engine = ScriptedDeepSeekEngine::with_output_format(parsers::OutputFormat::Qwen4);
+        let shared = Arc::new(Shared::new(
+            engine.clone(),
+            "qwen4exp".to_string(),
+            Limits::default(),
+        ));
+        let app = router(shared);
+
+        let tools_openai = serde_json::json!([
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "city": {"type": "string"},
+                            "days": {"type": "integer"}
+                        }
+                    }
+                }
+            }
+        ]);
+        let tools_flat = serde_json::json!([
+            {
+                "type": "function",
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "days": {"type": "integer"}
+                    }
+                }
+            }
+        ]);
+        let tools_anthropic = serde_json::json!([
+            {
+                "name": "get_weather",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "days": {"type": "integer"}
+                    }
+                }
+            }
+        ]);
+
+        let xml_tool_chunks = || {
+            vec![
+                "Check Tokyo ",
+                "weather.</think>\nCalling tool.\n",
+                "<tool_call>\n<function=get_weather>\n",
+                "<parameter=city>Tokyo</parameter>\n",
+                "<parameter=days>3</parameter>\n",
+                "</function>\n</tool_call>",
+            ]
+        };
+
+        // 1. OpenAI Chat Completions: non-streaming + streaming with `reasoning_effort = "medium"`.
+        engine.push_stream(xml_tool_chunks(), crate::engine::FinishReason::Stop);
+        let (status, raw) = post_json(
+            &app,
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "qwen4exp",
+                "reasoning_effort": "medium",
+                "tools": tools_openai,
+                "messages": [{"role": "user", "content": "weather in Tokyo"}]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "raw={raw}");
+        let params = engine.take_last_params().unwrap();
+        assert_eq!(params.reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(params.enable_thinking, None);
+        let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(
+            body["choices"][0]["message"]["reasoning_content"],
+            "Check Tokyo weather."
+        );
+        assert_eq!(body["choices"][0]["message"]["content"], "Calling tool.\n");
+        let tcs = body["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .unwrap();
+        assert_eq!(tcs.len(), 1);
+        assert_eq!(tcs[0]["function"]["name"], "get_weather");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                tcs[0]["function"]["arguments"].as_str().unwrap()
+            )
+            .unwrap(),
+            serde_json::json!({"city": "Tokyo", "days": 3})
+        );
+
+        engine.push_stream(xml_tool_chunks(), crate::engine::FinishReason::Stop);
+        let (status, sse_raw) = post_json(
+            &app,
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "qwen4exp",
+                "stream": true,
+                "reasoning_effort": "medium",
+                "tools": tools_openai,
+                "messages": [{"role": "user", "content": "weather in Tokyo"}]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            engine
+                .take_last_params()
+                .unwrap()
+                .reasoning_effort
+                .as_deref(),
+            Some("medium")
+        );
+        let sse_events = parse_sse_data_events(&sse_raw);
+        let streamed_calls: Vec<&serde_json::Value> = sse_events
+            .iter()
+            .filter_map(|ev| ev["choices"][0]["delta"]["tool_calls"].as_array())
+            .flat_map(|arr| arr.iter())
+            .collect();
+        assert_eq!(streamed_calls.len(), 1);
+        assert_eq!(streamed_calls[0]["function"]["name"], "get_weather");
+
+        // 2. OpenAI Responses: `reasoning.effort = "medium"` + `<think>` + XML `<tool_call>`.
+        engine.push_stream(xml_tool_chunks(), crate::engine::FinishReason::Stop);
+        let (status, resp_raw) = post_json(
+            &app,
+            "/v1/responses",
+            serde_json::json!({
+                "model": "qwen4exp",
+                "reasoning": {"effort": "medium"},
+                "tools": tools_flat,
+                "input": "weather in Tokyo"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "resp_raw={resp_raw}");
+        assert_eq!(
+            engine
+                .take_last_params()
+                .unwrap()
+                .reasoning_effort
+                .as_deref(),
+            Some("medium")
+        );
+        let resp_json: serde_json::Value = serde_json::from_str(&resp_raw).unwrap();
+        let fc_items: Vec<&serde_json::Value> = resp_json["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "function_call")
+            .collect();
+        assert_eq!(fc_items.len(), 1);
+        assert_eq!(fc_items[0]["name"], "get_weather");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(fc_items[0]["arguments"].as_str().unwrap())
+                .unwrap(),
+            serde_json::json!({"city": "Tokyo", "days": 3})
+        );
+
+        // 3. Anthropic Messages: `output_config.effort = "medium"` + `<think>` + XML `<tool_call>`.
+        engine.push_stream(xml_tool_chunks(), crate::engine::FinishReason::Stop);
+        let (status, ant_raw) = post_json(
+            &app,
+            "/v1/messages",
+            serde_json::json!({
+                "model": "qwen4exp",
+                "max_tokens": 256,
+                "output_config": {"effort": "medium"},
+                "tools": tools_anthropic,
+                "messages": [{"role": "user", "content": "weather in Tokyo"}]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "ant_raw={ant_raw}");
+        assert_eq!(
+            engine
+                .take_last_params()
+                .unwrap()
+                .reasoning_effort
+                .as_deref(),
+            Some("medium")
+        );
+        let ant_json: serde_json::Value = serde_json::from_str(&ant_raw).unwrap();
+        assert_eq!(ant_json["stop_reason"], "tool_use");
+        let thinking_blocks: Vec<&serde_json::Value> = ant_json["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|blk| blk["type"] == "thinking")
+            .collect();
+        assert_eq!(thinking_blocks.len(), 1);
+        assert_eq!(thinking_blocks[0]["thinking"], "Check Tokyo weather.");
+        let tool_uses: Vec<&serde_json::Value> = ant_json["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|blk| blk["type"] == "tool_use")
+            .collect();
+        assert_eq!(tool_uses.len(), 1);
+        assert_eq!(tool_uses[0]["name"], "get_weather");
+        assert_eq!(
+            tool_uses[0]["input"],
+            serde_json::json!({"city": "Tokyo", "days": 3})
+        );
+
+        // 4. Multimodal image forwarding across all three APIs under `OutputFormat::Qwen4`.
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let data_url = format!("data:image/png;base64,{png_b64}");
+        let payloads = [
+            (
+                "/v1/chat/completions",
+                serde_json::json!({
+                    "model": "qwen4exp",
+                    "reasoning_effort": "medium",
+                    "messages": [{
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "describe"},
+                            {"type": "image_url", "image_url": {"url": data_url}}
+                        ]
+                    }]
+                }),
+                "chat",
+            ),
+            (
+                "/v1/responses",
+                serde_json::json!({
+                    "model": "qwen4exp",
+                    "reasoning": {"effort": "medium"},
+                    "input": [{
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": "describe"},
+                            {"type": "input_image", "image_url": data_url}
+                        ]
+                    }]
+                }),
+                "responses",
+            ),
+            (
+                "/v1/messages",
+                serde_json::json!({
+                    "model": "qwen4exp",
+                    "max_tokens": 64,
+                    "output_config": {"effort": "medium"},
+                    "messages": [{
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "describe"},
+                            {"type": "image", "source": {
+                                "type": "base64",
+                                "media_type": "image/png",
+                                "data": png_b64
+                            }}
+                        ]
+                    }]
+                }),
+                "anthropic",
+            ),
+        ];
+        for (path, payload, label) in payloads {
+            engine.push_stream(
+                vec!["Inspecting pixel.</think>A single pixel."],
+                crate::engine::FinishReason::Stop,
+            );
+            let (status, raw) = post_json(&app, path, payload).await;
+            assert_eq!(status, StatusCode::OK, "{label} raw={raw}");
+            let captured = engine.take_last_params().expect("captured params");
+            assert_eq!(
+                captured.reasoning_effort.as_deref(),
+                Some("medium"),
+                "{label} must preserve medium reasoning effort"
+            );
+            let visual_count = captured
+                .messages
+                .iter()
+                .flat_map(|m| m.content.parts().iter())
+                .filter(|p| matches!(p, crate::engine::ContentPart::Visual(_)))
+                .count();
+            assert_eq!(visual_count, 1, "{label} must forward 1 visual part");
+        }
     }
 }

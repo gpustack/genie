@@ -1018,6 +1018,34 @@ mod tests {
     }
 
     #[test]
+    fn detect_output_format_routes_qwen4exp_gguf_shard_and_dir_to_qwen4() {
+        use crate::planner::tests::gguf_test_fixtures;
+
+        let dir = std::env::temp_dir().join(format!(
+            "genie-adapter-qwen4exp-gguf-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (shard1, _shard2, _bb, _ple) = gguf_test_fixtures::write_qwen4exp_split_ple_backbone(
+            &dir,
+            "Qwen3.8-Flash-Next-IQ1_M",
+            gguf_test_fixtures::GGML_TYPE_IQ1_M,
+            gguf_test_fixtures::GGML_TYPE_IQ4_NL,
+        );
+
+        assert_eq!(
+            detect_output_format(&shard1),
+            server::parsers::OutputFormat::Qwen4
+        );
+        assert_eq!(
+            detect_output_format(&dir),
+            server::parsers::OutputFormat::Qwen4
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn asr_error_maps_audio_and_engine_errors_to_exact_server_kinds() {
         let too_long =
             asr_error_to_engine_error(engine::AsrError::Audio(engine::AudioError::TooLong {

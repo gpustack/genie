@@ -52,7 +52,7 @@ pub enum OutputFormat {
     #[default]
     QwenXml,
     /// Qwen4 `<think>...</think>` reasoning and `<tool_call><function=...>...</tool_call>` XML
-    /// with native `off` / `low` / `high` / `xhigh` reasoning effort levels.
+    /// with native `off` / `low` / `medium` / `high` / `xhigh` reasoning effort levels.
     Qwen4,
     /// Hy4 `<think:opensource>...</think:opensource>` reasoning and
     /// `<tool_calls:opensource><tool_call:opensource>...` tool calls.
@@ -151,10 +151,11 @@ impl OutputFormat {
                 "high" | "xhigh" | "max" => Some((None, Some("xhigh"))),
                 _ => None,
             },
-            Self::Qwen4 => match raw {
+            Self::Qwen4 => match raw.trim().to_ascii_lowercase().as_str() {
                 "off" | "none" | "no_think" => Some((Some(false), Some("off"))),
                 "minimal" | "low" => Some((None, Some("low"))),
-                "medium" | "high" => Some((None, Some("high"))),
+                "medium" => Some((None, Some("medium"))),
+                "high" => Some((None, Some("high"))),
                 "xhigh" | "max" => Some((None, Some("xhigh"))),
                 _ => None,
             },
@@ -298,6 +299,9 @@ impl OutputFormat {
             Self::DeepSeekV4 => !reasoning_effort.is_some_and(|raw| {
                 matches!(self.normalize_reasoning_effort(raw), Some((Some(false), _)))
             }),
+            Self::Qwen4 => !reasoning_effort.is_some_and(|raw| {
+                matches!(self.normalize_reasoning_effort(raw), Some((Some(false), _)))
+            }),
             Self::MistralLarge5 => !matches!(reasoning_effort, Some("no_think" | "none" | "low")),
             _ => !matches!(reasoning_effort, Some("no_think" | "none")),
         }
@@ -316,7 +320,7 @@ impl FromStr for OutputFormat {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "qwen_xml" | "qwenxml" | "qwen3_5" | "qwen3.5" => Ok(Self::QwenXml),
-            "qwen4" => Ok(Self::Qwen4),
+            "qwen4" | "qwen4_moe" | "qwen4exp" => Ok(Self::Qwen4),
             "hy4_opensource" | "hy4opensource" | "hy4" => Ok(Self::Hy4Opensource),
             "minicpm5_xml" | "minicpm5xml" | "minicpm5" => Ok(Self::MiniCpm5Xml),
             "muse_glimmer" | "museglimmer" => Ok(Self::MuseGlimmer),
@@ -1060,6 +1064,14 @@ mod tests {
             Some((None, Some("low")))
         );
         assert_eq!(
+            format.normalize_reasoning_effort("medium"),
+            Some((None, Some("medium")))
+        );
+        assert_eq!(
+            format.normalize_anthropic_effort("medium"),
+            Some((None, Some("medium")))
+        );
+        assert_eq!(
             format.normalize_reasoning_effort("high"),
             Some((None, Some("high")))
         );
@@ -1072,6 +1084,16 @@ mod tests {
             Some((None, Some("xhigh")))
         );
         assert_eq!(format.normalize_reasoning_effort("bogus"), None);
+        assert!(format.request_starts_in_thinking(None, Some("medium")));
+        assert!(!format.request_starts_in_thinking(None, Some("off")));
+        assert_eq!(
+            "qwen4exp".parse::<OutputFormat>().unwrap(),
+            OutputFormat::Qwen4
+        );
+        assert_eq!(
+            "qwen4_moe".parse::<OutputFormat>().unwrap(),
+            OutputFormat::Qwen4
+        );
     }
 
     #[test]
@@ -1388,5 +1410,44 @@ mod tests {
                 "Anthropic MistralLarge5 must reject '{rejected}'"
             );
         }
+    }
+
+    #[test]
+    fn qwen4_reasoning_effort_is_case_insensitive_and_trimmed() {
+        let fmt = OutputFormat::Qwen4;
+        for (raw, expected) in [
+            ("Medium", (None, Some("medium"))),
+            (" MEDIUM ", (None, Some("medium"))),
+            ("OFF", (Some(false), Some("off"))),
+            (" off ", (Some(false), Some("off"))),
+            ("No_Think", (Some(false), Some("off"))),
+            ("NONE", (Some(false), Some("off"))),
+            (" Low ", (None, Some("low"))),
+            ("MINIMAL", (None, Some("low"))),
+            ("High", (None, Some("high"))),
+            ("XHIGH", (None, Some("xhigh"))),
+            (" Max ", (None, Some("xhigh"))),
+        ] {
+            assert_eq!(
+                fmt.normalize_reasoning_effort(raw),
+                Some(expected),
+                "Qwen4 normalize_reasoning_effort must accept '{raw}'"
+            );
+            assert_eq!(
+                fmt.normalize_anthropic_effort(raw),
+                Some(expected),
+                "Qwen4 normalize_anthropic_effort must accept '{raw}'"
+            );
+        }
+
+        assert!(fmt.request_starts_in_thinking(None, None));
+        assert!(fmt.request_starts_in_thinking(None, Some("Medium")));
+        assert!(fmt.request_starts_in_thinking(None, Some(" Low ")));
+        assert!(fmt.request_starts_in_thinking(None, Some("XHIGH")));
+        assert!(!fmt.request_starts_in_thinking(Some(false), Some("Medium")));
+        assert!(!fmt.request_starts_in_thinking(None, Some("OFF")));
+        assert!(!fmt.request_starts_in_thinking(None, Some(" off ")));
+        assert!(!fmt.request_starts_in_thinking(None, Some("No_Think")));
+        assert!(!fmt.request_starts_in_thinking(None, Some("NONE")));
     }
 }

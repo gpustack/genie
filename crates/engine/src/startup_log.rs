@@ -499,6 +499,26 @@ pub fn format_gguf_engram_summary(
     }
 }
 
+/// Format a single-line GGUF PLE summary distinctly separating backbone
+/// Shard 1 GPU UMA bytes from external NVMe PLE Shard 2 bytes and host
+/// `IQ4_NL` Clock-LRU cache budget.
+pub fn format_gguf_ple_summary(
+    backbone_uma_bytes: u64,
+    ple_nvme_bytes: u64,
+    ple_cache_bytes: usize,
+) -> String {
+    if ple_nvme_bytes > 0 {
+        format!(
+            "nvme-iq4_nl (backbone_uma={}, ple_nvme={}, lru_cache={})",
+            format_bytes(backbone_uma_bytes),
+            format_bytes(ple_nvme_bytes),
+            format_bytes(ple_cache_bytes as u64),
+        )
+    } else {
+        format!("off (backbone_uma={})", format_bytes(backbone_uma_bytes))
+    }
+}
+
 /// Inspect a checkpoint directory or GGUF path to derive a concise weight
 /// format label (`"q4g64"`, `"q4g64-dynamic"`, `"uzu-q4g64"`, `"gguf"`,
 /// `"bf16"`, etc.).
@@ -1143,5 +1163,53 @@ mod tests {
             off_rendered.contains(" | vision=off (reason=disabled (--no-vision)) | "),
             "missing disabled vision summary: {off_rendered}"
         );
+    }
+
+    #[test]
+    fn formats_qwen4exp_gguf_ple_and_mmproj_startup_banner() {
+        let ple = format_gguf_ple_summary(30 * GIB, 28 * GIB, 256 * MIB as usize);
+        let log = StartupEntryLog {
+            device: sample_device(),
+            model: ModelSummary {
+                model_type: qwen4::GGUF_ARCHITECTURE.to_string(),
+                topology: ModelTopology::SparseMoe,
+                context: 65536,
+                concurrency: 4,
+            },
+            precision: PrecisionSummary {
+                weight_format: "gguf".to_string(),
+                kv_format: "bf16".to_string(),
+                activation_format: "bf16".to_string(),
+            },
+            prefill_acceleration: PrefillAccelerationSummary::gpu_non_dense(),
+            experts: Some(ExpertResidencySummary::Resident),
+            ple: Some(ple),
+            speculative: SpeculativeSummary::Off {
+                reason: "no drafter".to_string(),
+            },
+            prefix_cache: PrefixCacheSummary::Off,
+        };
+        let rendered = log.format_with_vision(Some(&VisionSummary::Active {
+            precision: "bf16".to_string(),
+            resident_bytes: 907 * MIB,
+        }));
+        assert!(!rendered.contains('\n'), "{rendered}");
+        assert!(
+            rendered.contains("model=qwen4exp (sparse-moe, context=65536, concurrency=4)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "ple=nvme-iq4_nl (backbone_uma=30.0 GiB, ple_nvme=28.0 GiB, lru_cache=256.0 MiB)"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(" | vision=mmproj-bf16 (907.0 MiB) | "),
+            "{rendered}"
+        );
+
+        let ple_off = format_gguf_ple_summary(30 * GIB, 0, 0);
+        assert_eq!(ple_off, "off (backbone_uma=30.0 GiB)");
     }
 }

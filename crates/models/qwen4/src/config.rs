@@ -1869,6 +1869,26 @@ pub fn is_qwen4_gguf_architecture(arch: &str) -> bool {
     arch == GGUF_ARCHITECTURE
 }
 
+/// Lightweight read-only GGUF v2/v3 header probe confirming `path` is a
+/// primary `qwen4exp` backbone shard (`0` payload bytes read, does not require
+/// companion shards such as external PLE Shard 2 on disk).
+pub fn is_qwen4_gguf_backbone_header(path: impl AsRef<Path>) -> bool {
+    let Ok(file) = GgufFile::open(path) else {
+        return false;
+    };
+    let Ok(split_no) = file.split_no() else {
+        return false;
+    };
+    !file.is_ple_only()
+        && !file.is_mmproj()
+        && !file.is_speculator_draft()
+        && file.metadata_str("general.type") != Some("draft")
+        && file
+            .metadata_str("general.architecture")
+            .is_some_and(is_qwen4_gguf_architecture)
+        && split_no.unwrap_or(0) == 0
+}
+
 /// Fast architecture probe used by engine/CLI auto-detection.
 pub fn is_qwen4_directory(dir: &Path) -> bool {
     let Ok(raw) = fs::read_to_string(dir.join("config.json")) else {
@@ -2633,6 +2653,7 @@ mod tests {
     enum TestGgufKv {
         Str(&'static str, String),
         U32(&'static str, u32),
+        I32(&'static str, i32),
         U64(&'static str, u64),
         F32(&'static str, f32),
         Bool(&'static str, bool),
@@ -2659,6 +2680,11 @@ mod tests {
                 TestGgufKv::U32(k, v) => {
                     push_gguf_str(&mut out, k);
                     out.extend_from_slice(&4u32.to_le_bytes());
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                TestGgufKv::I32(k, v) => {
+                    push_gguf_str(&mut out, k);
+                    out.extend_from_slice(&5u32.to_le_bytes());
                     out.extend_from_slice(&v.to_le_bytes());
                 }
                 TestGgufKv::U64(k, v) => {
@@ -2995,5 +3021,160 @@ mod tests {
         }
         let file = GgufFile::from_bytes(&build_synthetic_gguf(&bad_schedule_lin, &[])).unwrap();
         assert!(Qwen4Config::from_gguf_file(&file).is_err());
+    }
+
+    #[test]
+    fn is_qwen4_gguf_backbone_header_handles_signed_split_no_and_sidecars() {
+        let dir =
+            std::env::temp_dir().join(format!("genie_qwen4_header_probe_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let write = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            fs::write(&p, bytes).unwrap();
+            p
+        };
+
+        // Primary qwen4exp shard (implicit split.no = 0).
+        let primary = write(
+            "primary.gguf",
+            &build_synthetic_gguf(
+                &[TestGgufKv::Str(
+                    "general.architecture",
+                    "qwen4exp".to_owned(),
+                )],
+                &[
+                    ("token_embd.weight", vec![4, 4]),
+                    ("output.weight", vec![4, 4]),
+                ],
+            ),
+        );
+        assert!(is_qwen4_gguf_backbone_header(&primary));
+
+        // Primary qwen4exp shard with explicit signed I32 split.no = 0.
+        let primary_i32_zero = write(
+            "primary_i32_zero.gguf",
+            &build_synthetic_gguf(
+                &[
+                    TestGgufKv::Str("general.architecture", "qwen4exp".to_owned()),
+                    TestGgufKv::I32("split.no", 0),
+                ],
+                &[
+                    ("token_embd.weight", vec![4, 4]),
+                    ("output.weight", vec![4, 4]),
+                ],
+            ),
+        );
+        assert!(is_qwen4_gguf_backbone_header(&primary_i32_zero));
+
+        // Secondary shard with signed I32 split.no = 1 must be rejected.
+        let secondary_i32 = write(
+            "secondary_i32.gguf",
+            &build_synthetic_gguf(
+                &[
+                    TestGgufKv::Str("general.architecture", "qwen4exp".to_owned()),
+                    TestGgufKv::I32("split.no", 1),
+                ],
+                &[
+                    ("blk.10.attn_q.weight", vec![4, 4]),
+                    ("blk.10.attn_k.weight", vec![4, 4]),
+                ],
+            ),
+        );
+        assert!(!is_qwen4_gguf_backbone_header(&secondary_i32));
+
+        // Negative signed split.no = -1 must fail closed.
+        let negative_split = write(
+            "negative_split.gguf",
+            &build_synthetic_gguf(
+                &[
+                    TestGgufKv::Str("general.architecture", "qwen4exp".to_owned()),
+                    TestGgufKv::I32("split.no", -1),
+                ],
+                &[
+                    ("token_embd.weight", vec![4, 4]),
+                    ("output.weight", vec![4, 4]),
+                ],
+            ),
+        );
+        assert!(!is_qwen4_gguf_backbone_header(&negative_split));
+
+        // Standalone PLE-only shard must be rejected.
+        let ple_only = write(
+            "ple_only.gguf",
+            &build_synthetic_gguf(
+                &[TestGgufKv::Str(
+                    "general.architecture",
+                    "qwen4exp".to_owned(),
+                )],
+                &[("per_layer_token_embd.weight", vec![4, 4])],
+            ),
+        );
+        assert!(!is_qwen4_gguf_backbone_header(&ple_only));
+
+        // mmproj sidecar must be rejected.
+        let mmproj = write(
+            "mmproj.gguf",
+            &build_synthetic_gguf(
+                &[
+                    TestGgufKv::Str("general.architecture", "qwen4exp".to_owned()),
+                    TestGgufKv::Str("general.type", "mmproj".to_owned()),
+                ],
+                &[
+                    ("v.patch_embd.weight", vec![4, 4]),
+                    ("mm.0.weight", vec![4, 4]),
+                ],
+            ),
+        );
+        assert!(!is_qwen4_gguf_backbone_header(&mmproj));
+
+        // Draft sidecar must be rejected.
+        let draft = write(
+            "draft.gguf",
+            &build_synthetic_gguf(
+                &[
+                    TestGgufKv::Str("general.architecture", "qwen4exp".to_owned()),
+                    TestGgufKv::Str("general.type", "draft".to_owned()),
+                ],
+                &[
+                    ("token_embd.weight", vec![4, 4]),
+                    ("output.weight", vec![4, 4]),
+                ],
+            ),
+        );
+        assert!(!is_qwen4_gguf_backbone_header(&draft));
+
+        // Non-qwen4exp architecture (deepseek41) must be rejected.
+        let ds = write(
+            "deepseek41.gguf",
+            &build_synthetic_gguf(
+                &[TestGgufKv::Str(
+                    "general.architecture",
+                    "deepseek41".to_owned(),
+                )],
+                &[
+                    ("token_embd.weight", vec![4, 4]),
+                    ("output.weight", vec![4, 4]),
+                ],
+            ),
+        );
+        assert!(!is_qwen4_gguf_backbone_header(&ds));
+
+        // Truncated header must fail closed.
+        let truncated_bytes = build_synthetic_gguf(
+            &[
+                TestGgufKv::Str("general.architecture", "qwen4exp".to_owned()),
+                TestGgufKv::I32("split.no", 1),
+            ],
+            &[("token_embd.weight", vec![4, 4])],
+        );
+        let truncated = write(
+            "truncated.gguf",
+            &truncated_bytes[..truncated_bytes.len() / 2],
+        );
+        assert!(!is_qwen4_gguf_backbone_header(&truncated));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
