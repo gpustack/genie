@@ -11,7 +11,11 @@
 
 use std::fmt;
 use std::mem::size_of;
+use std::path::Path;
 
+use blocks::gguf::{
+    inspect_mmproj_gguf, GgmlType, GgufError, GgufFile, GgufMetadataArray, GgufTensorInfo,
+};
 use metal::nn::loop_ops::{encode_add_f32, ADD_VEC4_F32_KERNEL};
 use metal::nn::{
     encode_bf16_matmul_tensor_epilogue, encode_f32_to_bf16, encode_vision_axial_rope,
@@ -29,15 +33,43 @@ use metal::nn::{
     VISION_SEG_ATTENTION_TENSOR_KERNELS,
 };
 
-use crate::config::Qwen4VisionConfig;
+use crate::config::{Qwen4ConfigError, Qwen4VisionConfig, QWEN3VL_MERGER_PROJECTOR_TYPE};
 use crate::hc::{buffer_from_f32, encode_gpu_linear, matmul_nt_cpu, read_buffer_f32};
-use crate::weights::{f32_to_bf16_rne, Dtype, GpuLinearWeight, Qwen4WeightError, Qwen4Weights};
+use crate::mmap::MappedShard;
+use crate::weights::{
+    bf16_to_f32, f16_to_f32, f32_to_bf16_rne, Dtype, GpuLinearWeight, Qwen4WeightError,
+    Qwen4Weights,
+};
 
 /// Scalar FP32 vector add kernel name used by `metal::nn::loop_ops::encode_add_f32`.
 const ADD_F32_KERNEL: &str = "add_f32";
 
 /// Default LayerNorm epsilon for the Qwen4 vision encoder.
 pub const VISION_NORM_EPS: f32 = 1e-6;
+
+fn deepstack_feature_rejection(file: &GgufFile) -> Option<&'static str> {
+    if let Some(val) = file.metadata("clip.vision.is_deepstack_layers") {
+        if let Some(GgufMetadataArray::Bool(flags)) = val.as_array() {
+            if flags.iter().any(|&enabled| enabled) {
+                return Some("Qwen4 does not support deepstack visual features");
+            }
+        }
+    }
+    if file
+        .tensors
+        .iter()
+        .any(|t| t.name.starts_with("v.deepstack."))
+    {
+        return Some("unexpected v.deepstack.* tensor in Qwen4 mmproj GGUF");
+    }
+    None
+}
+
+/// Return `true` when `file` declares or contains unsupported deepstack vision
+/// features (`clip.vision.is_deepstack_layers` or `v.deepstack.*` tensors).
+pub fn has_deepstack_features(file: &GgufFile) -> bool {
+    deepstack_feature_rejection(file).is_some()
+}
 
 /// Errors produced by vision geometry validation, weight loading, CPU reference,
 /// or Metal GPU execution.
@@ -47,6 +79,8 @@ pub enum Qwen4VisionError {
         context: &'static str,
         detail: String,
     },
+    Config(Qwen4ConfigError),
+    Gguf(GgufError),
     Weight(Qwen4WeightError),
     MetalVision(MetalVisionError),
     Gpu(GpuError),
@@ -58,6 +92,8 @@ impl fmt::Display for Qwen4VisionError {
             Self::InvalidShape { context, detail } => {
                 write!(f, "vision shape error in {context}: {detail}")
             }
+            Self::Config(err) => write!(f, "vision config error: {err}"),
+            Self::Gguf(err) => write!(f, "vision GGUF error: {err}"),
             Self::Weight(err) => write!(f, "vision weight error: {err}"),
             Self::MetalVision(err) => write!(f, "vision kernel error: {err}"),
             Self::Gpu(err) => write!(f, "vision GPU error: {err}"),
@@ -69,10 +105,24 @@ impl std::error::Error for Qwen4VisionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::InvalidShape { .. } => None,
+            Self::Config(err) => Some(err),
+            Self::Gguf(err) => Some(err),
             Self::Weight(err) => Some(err),
             Self::MetalVision(err) => Some(err),
             Self::Gpu(err) => Some(err),
         }
+    }
+}
+
+impl From<Qwen4ConfigError> for Qwen4VisionError {
+    fn from(err: Qwen4ConfigError) -> Self {
+        Self::Config(err)
+    }
+}
+
+impl From<GgufError> for Qwen4VisionError {
+    fn from(err: GgufError) -> Self {
+        Self::Gguf(err)
     }
 }
 
@@ -176,6 +226,67 @@ pub fn transpose_conv3d_channels_last_bf16(
                     }
                 }
             }
+        }
+    }
+    Ok(out)
+}
+
+/// Interleave `mmproj` Conv3D temporal slabs `v.patch_embd.weight` (`t = 0`,
+/// row-major `[O, C, H, W]`, GGML `ne = [W, H, C, O]`) and `v.patch_embd.weight.1`
+/// (`t = 1`, row-major `[O, C, H, W]`) per `(o, c)` into row-major
+/// `[O, C, 2, H, W]` (`[O, C * 2 * H * W]`) matching [`Qwen4VisionTower`]'s
+/// SafeTensors Conv3D layout without `(c, t)` channel scrambling.
+pub fn interleave_mmproj_conv3d_bf16(
+    out_channels: usize,
+    in_channels: usize,
+    patch_size: usize,
+    t0_bf16: &[u8],
+    t1_bf16: &[u8],
+) -> Result<Vec<u8>, Qwen4VisionError> {
+    let hw_bytes = patch_size
+        .checked_mul(patch_size)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| Qwen4VisionError::InvalidShape {
+            context: "interleave_mmproj_conv3d_bf16",
+            detail: "patch_size^2 * 2 overflow".to_owned(),
+        })?;
+    let slab_bytes = out_channels
+        .checked_mul(in_channels)
+        .and_then(|v| v.checked_mul(hw_bytes))
+        .ok_or_else(|| Qwen4VisionError::InvalidShape {
+            context: "interleave_mmproj_conv3d_bf16",
+            detail: "Conv3D slab byte length overflow".to_owned(),
+        })?;
+    if slab_bytes == 0 {
+        return Err(Qwen4VisionError::InvalidShape {
+            context: "interleave_mmproj_conv3d_bf16",
+            detail: "Conv3D dimensions must be non-zero".to_owned(),
+        });
+    }
+    if t0_bf16.len() != slab_bytes || t1_bf16.len() != slab_bytes {
+        return Err(Qwen4VisionError::InvalidShape {
+            context: "interleave_mmproj_conv3d_bf16",
+            detail: format!(
+                "expected {slab_bytes} bytes per temporal slab, got t0={} t1={}",
+                t0_bf16.len(),
+                t1_bf16.len()
+            ),
+        });
+    }
+    let total_bytes = slab_bytes
+        .checked_mul(2)
+        .ok_or_else(|| Qwen4VisionError::InvalidShape {
+            context: "interleave_mmproj_conv3d_bf16",
+            detail: "interleaved Conv3D byte length overflow".to_owned(),
+        })?;
+    let mut out = vec![0u8; total_bytes];
+    for o in 0..out_channels {
+        for c in 0..in_channels {
+            let src_off = (o * in_channels + c) * hw_bytes;
+            let dst_t0 = ((o * in_channels + c) * 2) * hw_bytes;
+            let dst_t1 = dst_t0 + hw_bytes;
+            out[dst_t0..dst_t0 + hw_bytes].copy_from_slice(&t0_bf16[src_off..src_off + hw_bytes]);
+            out[dst_t1..dst_t1 + hw_bytes].copy_from_slice(&t1_bf16[src_off..src_off + hw_bytes]);
         }
     }
     Ok(out)
@@ -817,6 +928,8 @@ struct VisionBlockGpuWeights {
 /// Metal GPU vision encoder for `qwen4_moe_vision`.
 pub struct Qwen4VisionTower {
     config: Qwen4VisionConfig,
+    norm_eps: f32,
+    resident_weight_bytes: usize,
     patch_weight: GpuLinearWeight,
     patch_bias: Buffer,
     pos_embed: Vec<f32>,
@@ -1135,38 +1248,345 @@ impl Qwen4VisionTower {
 
         let (_, m_fc1_bytes) = read_vision_bf16_bytes(weights, "merger.linear_fc1.weight")?;
         let (_, m_fc2_bytes) = read_vision_bf16_bytes(weights, "merger.linear_fc2.weight")?;
+        let merger_norm_weight =
+            buffer_from_f32(device, &read_vision_f32(weights, "merger.norm.weight")?)?;
+        let merger_norm_bias =
+            buffer_from_f32(device, &read_vision_f32(weights, "merger.norm.bias")?)?;
+        let merger_fc1_weight = GpuLinearWeight::Bf16 {
+            out_features: merger_width,
+            in_features: merger_width,
+            weight: device.buffer_from_bytes(&m_fc1_bytes)?,
+        };
+        let merger_fc1_bias =
+            buffer_from_f32(device, &read_vision_f32(weights, "merger.linear_fc1.bias")?)?;
+        let merger_fc2_weight = GpuLinearWeight::Bf16 {
+            out_features: config.out_hidden_size,
+            in_features: merger_width,
+            weight: device.buffer_from_bytes(&m_fc2_bytes)?,
+        };
+        let merger_fc2_bias =
+            buffer_from_f32(device, &read_vision_f32(weights, "merger.linear_fc2.bias")?)?;
+        let resident_weight_bytes = compute_vision_resident_bytes(
+            &patch_weight,
+            &patch_bias,
+            &blocks,
+            &merger_norm_weight,
+            &merger_norm_bias,
+            &merger_fc1_weight,
+            &merger_fc1_bias,
+            &merger_fc2_weight,
+            &merger_fc2_bias,
+        );
         Ok(Self {
             config: config.clone(),
+            norm_eps: VISION_NORM_EPS,
+            resident_weight_bytes,
             patch_weight,
             patch_bias,
             pos_embed,
             blocks,
-            merger_norm_weight: buffer_from_f32(
-                device,
-                &read_vision_f32(weights, "merger.norm.weight")?,
-            )?,
-            merger_norm_bias: buffer_from_f32(
-                device,
-                &read_vision_f32(weights, "merger.norm.bias")?,
-            )?,
-            merger_fc1_weight: GpuLinearWeight::Bf16 {
-                out_features: merger_width,
-                in_features: merger_width,
-                weight: device.buffer_from_bytes(&m_fc1_bytes)?,
-            },
-            merger_fc1_bias: buffer_from_f32(
-                device,
-                &read_vision_f32(weights, "merger.linear_fc1.bias")?,
-            )?,
-            merger_fc2_weight: GpuLinearWeight::Bf16 {
-                out_features: config.out_hidden_size,
-                in_features: merger_width,
-                weight: device.buffer_from_bytes(&m_fc2_bytes)?,
-            },
-            merger_fc2_bias: buffer_from_f32(
-                device,
-                &read_vision_f32(weights, "merger.linear_fc2.bias")?,
-            )?,
+            merger_norm_weight,
+            merger_norm_bias,
+            merger_fc1_weight,
+            merger_fc1_bias,
+            merger_fc2_weight,
+            merger_fc2_bias,
+        })
+    }
+
+    /// Load and upload a `qwen3vl_merger` `mmproj` GGUF vision projector
+    /// (`mmproj-Qwen3.8-Flash-Next-BF16.gguf`, 27-layer ViT, `BF16`/`F32` tensors,
+    /// split Conv3D `v.patch_embd.weight` + `.1`, `F32` `v.position_embd.weight`,
+    /// `deepstack = []`) directly into [`Qwen4VisionTower`].
+    pub fn from_mmproj_gguf(
+        device: &Device,
+        mmproj_path: impl AsRef<Path>,
+        expected_out_hidden_size: Option<usize>,
+    ) -> Result<Self, Qwen4VisionError> {
+        let path = mmproj_path.as_ref();
+        let metadata = inspect_mmproj_gguf(path)?;
+        if metadata.projector_type != QWEN3VL_MERGER_PROJECTOR_TYPE {
+            return Err(Qwen4VisionError::InvalidShape {
+                context: "Qwen4VisionTower::from_mmproj_gguf",
+                detail: format!(
+                    "expected clip.projector_type '{QWEN3VL_MERGER_PROJECTOR_TYPE}', got '{}'",
+                    metadata.projector_type
+                ),
+            });
+        }
+        if let Some(expected) = expected_out_hidden_size {
+            if metadata.projection_dim != expected {
+                return Err(Qwen4VisionError::InvalidShape {
+                    context: "Qwen4VisionTower::from_mmproj_gguf",
+                    detail: format!(
+                        "mmproj projection_dim ({}) != expected backbone hidden_size ({expected})",
+                        metadata.projection_dim
+                    ),
+                });
+            }
+        }
+        let file = GgufFile::open(path)?;
+
+        // Qwen4 / Qwen3.8-Flash-Next has `deepstack = []`; reject deepstack checkpoints cleanly.
+        if let Some(detail) = deepstack_feature_rejection(&file) {
+            return Err(Qwen4VisionError::InvalidShape {
+                context: "Qwen4VisionTower::from_mmproj_gguf",
+                detail: detail.to_owned(),
+            });
+        }
+
+        let hidden = metadata.embedding_length;
+        let inter = metadata.feed_forward_length;
+        let patch_size = metadata.patch_size;
+        let out_hidden = metadata.projection_dim;
+        let h_u64 = hidden as u64;
+        let inter_u64 = inter as u64;
+        let p_u64 = patch_size as u64;
+        let out_u64 = out_hidden as u64;
+
+        let patch_t0_info =
+            require_mmproj_tensor(&file, "v.patch_embd.weight", &[p_u64, p_u64, 3, h_u64])?;
+        let patch_t1_info =
+            require_mmproj_tensor(&file, "v.patch_embd.weight.1", &[p_u64, p_u64, 3, h_u64])?;
+        let patch_bias_info = require_mmproj_tensor(&file, "v.patch_embd.bias", &[h_u64])?;
+
+        let pos_info = file.tensor("v.position_embd.weight").ok_or_else(|| {
+            Qwen4WeightError::MissingTensor {
+                name: "v.position_embd.weight".to_owned(),
+            }
+        })?;
+        if pos_info.dims.len() != 2 || pos_info.dims[0] != h_u64 || pos_info.dims[1] == 0 {
+            return Err(Qwen4VisionError::InvalidShape {
+                context: "v.position_embd.weight",
+                detail: format!(
+                    "expected 2D dims [{h_u64}, num_position_embeddings], got {:?}",
+                    pos_info.dims
+                ),
+            });
+        }
+        let num_position_embeddings =
+            usize::try_from(pos_info.dims[1]).map_err(|_| Qwen4VisionError::InvalidShape {
+                context: "v.position_embd.weight",
+                detail: "num_position_embeddings overflows usize".to_owned(),
+            })?;
+
+        let config =
+            Qwen4VisionConfig::from_mmproj_metadata(&metadata, num_position_embeddings, 2, 3)?;
+        let patch_dim = config
+            .patch_dim()
+            .ok_or_else(|| Qwen4VisionError::InvalidShape {
+                context: "Qwen4VisionTower::from_mmproj_gguf",
+                detail: "patch_dim overflow".to_owned(),
+            })?;
+        let merge_area = config
+            .spatial_merge_size
+            .checked_mul(config.spatial_merge_size)
+            .ok_or_else(|| Qwen4VisionError::InvalidShape {
+                context: "Qwen4VisionTower::from_mmproj_gguf",
+                detail: "spatial_merge_size * spatial_merge_size overflow".to_owned(),
+            })?;
+        let merger_width =
+            merge_area
+                .checked_mul(hidden)
+                .ok_or_else(|| Qwen4VisionError::InvalidShape {
+                    context: "Qwen4VisionTower::from_mmproj_gguf",
+                    detail: "merge_area * hidden_size overflow".to_owned(),
+                })?;
+        let merger_u64 = merger_width as u64;
+
+        struct RawMmprojBlock<'a> {
+            ln1_w: &'a GgufTensorInfo,
+            ln1_b: &'a GgufTensorInfo,
+            qkv_w: &'a GgufTensorInfo,
+            qkv_b: &'a GgufTensorInfo,
+            out_w: &'a GgufTensorInfo,
+            out_b: &'a GgufTensorInfo,
+            ln2_w: &'a GgufTensorInfo,
+            ln2_b: &'a GgufTensorInfo,
+            fc1_w: &'a GgufTensorInfo,
+            fc1_b: &'a GgufTensorInfo,
+            fc2_w: &'a GgufTensorInfo,
+            fc2_b: &'a GgufTensorInfo,
+        }
+
+        let mut raw_blocks = Vec::with_capacity(config.depth);
+        for idx in 0..config.depth {
+            let p = format!("v.blk.{idx}");
+            raw_blocks.push(RawMmprojBlock {
+                ln1_w: require_mmproj_tensor(&file, &format!("{p}.ln1.weight"), &[h_u64])?,
+                ln1_b: require_mmproj_tensor(&file, &format!("{p}.ln1.bias"), &[h_u64])?,
+                qkv_w: require_mmproj_tensor(
+                    &file,
+                    &format!("{p}.attn_qkv.weight"),
+                    &[h_u64, 3 * h_u64],
+                )?,
+                qkv_b: require_mmproj_tensor(&file, &format!("{p}.attn_qkv.bias"), &[3 * h_u64])?,
+                out_w: require_mmproj_tensor(
+                    &file,
+                    &format!("{p}.attn_out.weight"),
+                    &[h_u64, h_u64],
+                )?,
+                out_b: require_mmproj_tensor(&file, &format!("{p}.attn_out.bias"), &[h_u64])?,
+                ln2_w: require_mmproj_tensor(&file, &format!("{p}.ln2.weight"), &[h_u64])?,
+                ln2_b: require_mmproj_tensor(&file, &format!("{p}.ln2.bias"), &[h_u64])?,
+                fc1_w: require_mmproj_tensor(
+                    &file,
+                    &format!("{p}.ffn_up.weight"),
+                    &[h_u64, inter_u64],
+                )?,
+                fc1_b: require_mmproj_tensor(&file, &format!("{p}.ffn_up.bias"), &[inter_u64])?,
+                fc2_w: require_mmproj_tensor(
+                    &file,
+                    &format!("{p}.ffn_down.weight"),
+                    &[inter_u64, h_u64],
+                )?,
+                fc2_b: require_mmproj_tensor(&file, &format!("{p}.ffn_down.bias"), &[h_u64])?,
+            });
+        }
+
+        let post_ln_w_info = require_mmproj_tensor(&file, "v.post_ln.weight", &[h_u64])?;
+        let post_ln_b_info = require_mmproj_tensor(&file, "v.post_ln.bias", &[h_u64])?;
+        let mm0_w_info = require_mmproj_tensor(&file, "mm.0.weight", &[merger_u64, merger_u64])?;
+        let mm0_b_info = require_mmproj_tensor(&file, "mm.0.bias", &[merger_u64])?;
+        let mm2_w_info = require_mmproj_tensor(&file, "mm.2.weight", &[merger_u64, out_u64])?;
+        let mm2_b_info = require_mmproj_tensor(&file, "mm.2.bias", &[out_u64])?;
+
+        let mapped = MappedShard::open(path).map_err(|source| Qwen4WeightError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        let shard_bytes = mapped.as_slice();
+
+        let patch_t0_bf16 = read_gguf_tensor_bf16_bytes(shard_bytes, patch_t0_info)?;
+        let patch_t1_bf16 = read_gguf_tensor_bf16_bytes(shard_bytes, patch_t1_info)?;
+        let patch_interleaved =
+            interleave_mmproj_conv3d_bf16(hidden, 3, patch_size, &patch_t0_bf16, &patch_t1_bf16)?;
+        let patch_weight = GpuLinearWeight::Bf16 {
+            out_features: hidden,
+            in_features: patch_dim,
+            weight: device.buffer_from_bytes(&patch_interleaved)?,
+        };
+        let patch_bias =
+            buffer_from_f32(device, &read_gguf_tensor_f32(shard_bytes, patch_bias_info)?)?;
+        let pos_embed = read_gguf_tensor_f32(shard_bytes, pos_info)?;
+
+        let arm_bytes = hidden * hidden * size_of::<u16>();
+        let bias_arm_bytes = hidden * size_of::<f32>();
+        let mut blocks = Vec::with_capacity(raw_blocks.len());
+        for raw in raw_blocks {
+            let qkv_bytes = read_gguf_tensor_bf16_bytes(shard_bytes, raw.qkv_w)?;
+            let qkv_bias_vals = read_gguf_tensor_f32(shard_bytes, raw.qkv_b)?;
+            let proj_bytes = read_gguf_tensor_bf16_bytes(shard_bytes, raw.out_w)?;
+            let fc1_bytes = read_gguf_tensor_bf16_bytes(shard_bytes, raw.fc1_w)?;
+            let fc2_bytes = read_gguf_tensor_bf16_bytes(shard_bytes, raw.fc2_w)?;
+
+            let qkv_weight_buf = device.buffer_from_bytes(&qkv_bytes)?;
+            let qkv_bias_buf = buffer_from_f32(device, &qkv_bias_vals)?;
+
+            blocks.push(VisionBlockGpuWeights {
+                norm1_weight: buffer_from_f32(
+                    device,
+                    &read_gguf_tensor_f32(shard_bytes, raw.ln1_w)?,
+                )?,
+                norm1_bias: buffer_from_f32(
+                    device,
+                    &read_gguf_tensor_f32(shard_bytes, raw.ln1_b)?,
+                )?,
+                q_weight: GpuLinearWeight::Bf16 {
+                    out_features: hidden,
+                    in_features: hidden,
+                    weight: device.buffer_view(&qkv_weight_buf, 0, arm_bytes)?,
+                },
+                k_weight: GpuLinearWeight::Bf16 {
+                    out_features: hidden,
+                    in_features: hidden,
+                    weight: device.buffer_view(&qkv_weight_buf, arm_bytes, arm_bytes)?,
+                },
+                v_weight: GpuLinearWeight::Bf16 {
+                    out_features: hidden,
+                    in_features: hidden,
+                    weight: device.buffer_view(&qkv_weight_buf, 2 * arm_bytes, arm_bytes)?,
+                },
+                q_bias: device.buffer_view(&qkv_bias_buf, 0, bias_arm_bytes)?,
+                k_bias: device.buffer_view(&qkv_bias_buf, bias_arm_bytes, bias_arm_bytes)?,
+                v_bias: device.buffer_view(&qkv_bias_buf, 2 * bias_arm_bytes, bias_arm_bytes)?,
+                qkv_weight: qkv_weight_buf,
+                qkv_bias: qkv_bias_buf,
+                proj_weight: GpuLinearWeight::Bf16 {
+                    out_features: hidden,
+                    in_features: hidden,
+                    weight: device.buffer_from_bytes(&proj_bytes)?,
+                },
+                proj_bias: buffer_from_f32(device, &read_gguf_tensor_f32(shard_bytes, raw.out_b)?)?,
+                norm2_weight: buffer_from_f32(
+                    device,
+                    &read_gguf_tensor_f32(shard_bytes, raw.ln2_w)?,
+                )?,
+                norm2_bias: buffer_from_f32(
+                    device,
+                    &read_gguf_tensor_f32(shard_bytes, raw.ln2_b)?,
+                )?,
+                fc1_weight: GpuLinearWeight::Bf16 {
+                    out_features: inter,
+                    in_features: hidden,
+                    weight: device.buffer_from_bytes(&fc1_bytes)?,
+                },
+                fc1_bias: buffer_from_f32(device, &read_gguf_tensor_f32(shard_bytes, raw.fc1_b)?)?,
+                fc2_weight: GpuLinearWeight::Bf16 {
+                    out_features: hidden,
+                    in_features: inter,
+                    weight: device.buffer_from_bytes(&fc2_bytes)?,
+                },
+                fc2_bias: buffer_from_f32(device, &read_gguf_tensor_f32(shard_bytes, raw.fc2_b)?)?,
+            });
+        }
+
+        let merger_norm_weight =
+            buffer_from_f32(device, &read_gguf_tensor_f32(shard_bytes, post_ln_w_info)?)?;
+        let merger_norm_bias =
+            buffer_from_f32(device, &read_gguf_tensor_f32(shard_bytes, post_ln_b_info)?)?;
+        let merger_fc1_weight = GpuLinearWeight::Bf16 {
+            out_features: merger_width,
+            in_features: merger_width,
+            weight: device
+                .buffer_from_bytes(&read_gguf_tensor_bf16_bytes(shard_bytes, mm0_w_info)?)?,
+        };
+        let merger_fc1_bias =
+            buffer_from_f32(device, &read_gguf_tensor_f32(shard_bytes, mm0_b_info)?)?;
+        let merger_fc2_weight = GpuLinearWeight::Bf16 {
+            out_features: out_hidden,
+            in_features: merger_width,
+            weight: device
+                .buffer_from_bytes(&read_gguf_tensor_bf16_bytes(shard_bytes, mm2_w_info)?)?,
+        };
+        let merger_fc2_bias =
+            buffer_from_f32(device, &read_gguf_tensor_f32(shard_bytes, mm2_b_info)?)?;
+        let resident_weight_bytes = compute_vision_resident_bytes(
+            &patch_weight,
+            &patch_bias,
+            &blocks,
+            &merger_norm_weight,
+            &merger_norm_bias,
+            &merger_fc1_weight,
+            &merger_fc1_bias,
+            &merger_fc2_weight,
+            &merger_fc2_bias,
+        );
+
+        Ok(Self {
+            config,
+            norm_eps: metadata.layer_norm_epsilon,
+            resident_weight_bytes,
+            patch_weight,
+            patch_bias,
+            pos_embed,
+            blocks,
+            merger_norm_weight,
+            merger_norm_bias,
+            merger_fc1_weight,
+            merger_fc1_bias,
+            merger_fc2_weight,
+            merger_fc2_bias,
         })
     }
 
@@ -1238,21 +1658,44 @@ impl Qwen4VisionTower {
             });
         }
 
+        let patch_weight = upload_bf16(hidden, patch_dim, &weights.patch_weight)?;
+        let patch_bias = buffer_from_f32(device, &weights.patch_bias)?;
+        let merger_norm_weight = buffer_from_f32(device, &weights.merger_norm_weight)?;
+        let merger_norm_bias = buffer_from_f32(device, &weights.merger_norm_bias)?;
+        let merger_fc1_weight =
+            upload_bf16(merger_width, merger_width, &weights.merger_fc1_weight)?;
+        let merger_fc1_bias = buffer_from_f32(device, &weights.merger_fc1_bias)?;
+        let merger_fc2_weight = upload_bf16(
+            config.out_hidden_size,
+            merger_width,
+            &weights.merger_fc2_weight,
+        )?;
+        let merger_fc2_bias = buffer_from_f32(device, &weights.merger_fc2_bias)?;
+        let resident_weight_bytes = compute_vision_resident_bytes(
+            &patch_weight,
+            &patch_bias,
+            &blocks,
+            &merger_norm_weight,
+            &merger_norm_bias,
+            &merger_fc1_weight,
+            &merger_fc1_bias,
+            &merger_fc2_weight,
+            &merger_fc2_bias,
+        );
+
         Ok(Self {
-            patch_weight: upload_bf16(hidden, patch_dim, &weights.patch_weight)?,
-            patch_bias: buffer_from_f32(device, &weights.patch_bias)?,
+            patch_weight,
+            patch_bias,
             pos_embed: weights.pos_embed.clone(),
             blocks,
-            merger_norm_weight: buffer_from_f32(device, &weights.merger_norm_weight)?,
-            merger_norm_bias: buffer_from_f32(device, &weights.merger_norm_bias)?,
-            merger_fc1_weight: upload_bf16(merger_width, merger_width, &weights.merger_fc1_weight)?,
-            merger_fc1_bias: buffer_from_f32(device, &weights.merger_fc1_bias)?,
-            merger_fc2_weight: upload_bf16(
-                config.out_hidden_size,
-                merger_width,
-                &weights.merger_fc2_weight,
-            )?,
-            merger_fc2_bias: buffer_from_f32(device, &weights.merger_fc2_bias)?,
+            merger_norm_weight,
+            merger_norm_bias,
+            merger_fc1_weight,
+            merger_fc1_bias,
+            merger_fc2_weight,
+            merger_fc2_bias,
+            norm_eps: VISION_NORM_EPS,
+            resident_weight_bytes,
             config,
         })
     }
@@ -1260,6 +1703,21 @@ impl Qwen4VisionTower {
     /// Vision tower configuration.
     pub fn config(&self) -> &Qwen4VisionConfig {
         &self.config
+    }
+
+    /// LayerNorm epsilon configured for this vision tower.
+    pub const fn norm_eps(&self) -> f32 {
+        self.norm_eps
+    }
+
+    /// Total GPU weight bytes resident for this vision tower.
+    pub const fn resident_weight_bytes(&self) -> usize {
+        self.resident_weight_bytes
+    }
+
+    /// Borrow the loaded FP32 learned positional embedding table (`[num_position_embeddings, hidden_size]`).
+    pub fn pos_embed(&self) -> &[f32] {
+        &self.pos_embed
     }
 
     fn validate_patch_inputs(
@@ -1537,7 +1995,7 @@ impl Qwen4VisionTower {
                     &block.norm1_weight,
                     &block.norm1_bias,
                     norm_buf,
-                    VISION_NORM_EPS,
+                    self.norm_eps,
                 )?;
                 encode_bf16_matmul_tensor_epilogue(
                     &enc,
@@ -1589,7 +2047,7 @@ impl Qwen4VisionTower {
                     &block.norm2_weight,
                     &block.norm2_bias,
                     norm_buf,
-                    VISION_NORM_EPS,
+                    self.norm_eps,
                 )?;
                 encode_bf16_matmul_tensor_epilogue(
                     &enc,
@@ -1624,7 +2082,7 @@ impl Qwen4VisionTower {
                     &self.merger_norm_weight,
                     &self.merger_norm_bias,
                     norm_buf,
-                    VISION_NORM_EPS,
+                    self.norm_eps,
                 )?;
             } else {
                 encode_vision_layer_norm(
@@ -1634,7 +2092,7 @@ impl Qwen4VisionTower {
                     &self.merger_norm_weight,
                     &self.merger_norm_bias,
                     proj_buf,
-                    VISION_NORM_EPS,
+                    self.norm_eps,
                 )?;
                 encode_f32_to_bf16(&enc, proj_buf, norm_buf, merged_rows, merger_width)?;
             }
@@ -1824,7 +2282,7 @@ impl Qwen4VisionTower {
                 &block.norm1_weight,
                 &block.norm1_bias,
                 norm_buf,
-                VISION_NORM_EPS,
+                self.norm_eps,
             )?;
 
             for (w, b, dst) in [
@@ -1875,7 +2333,7 @@ impl Qwen4VisionTower {
                 &block.norm2_weight,
                 &block.norm2_bias,
                 norm_buf,
-                VISION_NORM_EPS,
+                self.norm_eps,
             )?;
             encode_gpu_linear(
                 &enc,
@@ -1915,7 +2373,7 @@ impl Qwen4VisionTower {
             &self.merger_norm_weight,
             &self.merger_norm_bias,
             norm_buf,
-            VISION_NORM_EPS,
+            self.norm_eps,
         )?;
         encode_gpu_linear(
             &enc,
@@ -2001,6 +2459,178 @@ impl Qwen4VisionTower {
             &out_buf,
             merged_rows * self.config.out_hidden_size,
         )?)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_vision_resident_bytes(
+    patch_weight: &GpuLinearWeight,
+    patch_bias: &Buffer,
+    blocks: &[VisionBlockGpuWeights],
+    merger_norm_weight: &Buffer,
+    merger_norm_bias: &Buffer,
+    merger_fc1_weight: &GpuLinearWeight,
+    merger_fc1_bias: &Buffer,
+    merger_fc2_weight: &GpuLinearWeight,
+    merger_fc2_bias: &Buffer,
+) -> usize {
+    let w_bytes = |w: &GpuLinearWeight| bf16_weight_buffer(w).map_or(0, Buffer::len);
+    let mut total = w_bytes(patch_weight)
+        + patch_bias.len()
+        + merger_norm_weight.len()
+        + merger_norm_bias.len()
+        + w_bytes(merger_fc1_weight)
+        + merger_fc1_bias.len()
+        + w_bytes(merger_fc2_weight)
+        + merger_fc2_bias.len();
+    for b in blocks {
+        total += b.norm1_weight.len()
+            + b.norm1_bias.len()
+            + b.qkv_weight.len()
+            + b.qkv_bias.len()
+            + w_bytes(&b.proj_weight)
+            + b.proj_bias.len()
+            + b.norm2_weight.len()
+            + b.norm2_bias.len()
+            + w_bytes(&b.fc1_weight)
+            + b.fc1_bias.len()
+            + w_bytes(&b.fc2_weight)
+            + b.fc2_bias.len();
+    }
+    total
+}
+
+fn require_mmproj_tensor<'a>(
+    file: &'a GgufFile,
+    name: &str,
+    expected_dims: &[u64],
+) -> Result<&'a GgufTensorInfo, Qwen4VisionError> {
+    let info = file
+        .tensor(name)
+        .ok_or_else(|| Qwen4WeightError::MissingTensor {
+            name: name.to_owned(),
+        })?;
+    if info.dims.as_slice() != expected_dims {
+        return Err(Qwen4VisionError::InvalidShape {
+            context: "mmproj_tensor",
+            detail: format!(
+                "tensor '{name}' dims {:?} != expected {expected_dims:?}",
+                info.dims
+            ),
+        });
+    }
+    Ok(info)
+}
+
+fn gguf_tensor_slice<'a>(
+    shard_bytes: &'a [u8],
+    info: &GgufTensorInfo,
+) -> Result<&'a [u8], Qwen4VisionError> {
+    let start = usize::try_from(info.data_offset).map_err(|_| Qwen4VisionError::InvalidShape {
+        context: "gguf_tensor_slice",
+        detail: format!("tensor '{}' offset overflows usize", info.name),
+    })?;
+    let len = usize::try_from(info.byte_len).map_err(|_| Qwen4VisionError::InvalidShape {
+        context: "gguf_tensor_slice",
+        detail: format!("tensor '{}' byte_len overflows usize", info.name),
+    })?;
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| Qwen4VisionError::InvalidShape {
+            context: "gguf_tensor_slice",
+            detail: format!("tensor '{}' end offset overflows usize", info.name),
+        })?;
+    shard_bytes
+        .get(start..end)
+        .ok_or_else(|| Qwen4VisionError::InvalidShape {
+            context: "gguf_tensor_slice",
+            detail: format!(
+                "tensor '{}' span [{start}, {end}) exceeds file length {}",
+                info.name,
+                shard_bytes.len()
+            ),
+        })
+}
+
+fn read_gguf_tensor_f32(
+    shard_bytes: &[u8],
+    info: &GgufTensorInfo,
+) -> Result<Vec<f32>, Qwen4VisionError> {
+    let raw = gguf_tensor_slice(shard_bytes, info)?;
+    match info.ggml_type {
+        GgmlType::F32 => {
+            if !raw.len().is_multiple_of(4) {
+                return Err(Qwen4VisionError::InvalidShape {
+                    context: "read_gguf_tensor_f32",
+                    detail: format!(
+                        "F32 tensor '{}' byte length {} not divisible by 4",
+                        info.name,
+                        raw.len()
+                    ),
+                });
+            }
+            let mut out = Vec::with_capacity(raw.len() / 4);
+            for &chunk in raw.as_chunks::<4>().0 {
+                out.push(f32::from_le_bytes(chunk));
+            }
+            Ok(out)
+        }
+        GgmlType::Bf16 => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(Qwen4VisionError::InvalidShape {
+                    context: "read_gguf_tensor_f32",
+                    detail: format!(
+                        "BF16 tensor '{}' byte length {} not divisible by 2",
+                        info.name,
+                        raw.len()
+                    ),
+                });
+            }
+            let mut out = Vec::with_capacity(raw.len() / 2);
+            for &chunk in raw.as_chunks::<2>().0 {
+                out.push(bf16_to_f32(u16::from_le_bytes(chunk)));
+            }
+            Ok(out)
+        }
+        GgmlType::F16 => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(Qwen4VisionError::InvalidShape {
+                    context: "read_gguf_tensor_f32",
+                    detail: format!(
+                        "F16 tensor '{}' byte length {} not divisible by 2",
+                        info.name,
+                        raw.len()
+                    ),
+                });
+            }
+            let mut out = Vec::with_capacity(raw.len() / 2);
+            for &chunk in raw.as_chunks::<2>().0 {
+                out.push(f16_to_f32(u16::from_le_bytes(chunk)));
+            }
+            Ok(out)
+        }
+        other => Err(Qwen4VisionError::Gguf(GgufError::UnsupportedKernelType {
+            tensor: info.name.clone(),
+            ggml_type: other,
+        })),
+    }
+}
+
+fn read_gguf_tensor_bf16_bytes(
+    shard_bytes: &[u8],
+    info: &GgufTensorInfo,
+) -> Result<Vec<u8>, Qwen4VisionError> {
+    let raw = gguf_tensor_slice(shard_bytes, info)?;
+    match info.ggml_type {
+        GgmlType::Bf16 => Ok(raw.to_vec()),
+        GgmlType::F32 | GgmlType::F16 => {
+            let vals = read_gguf_tensor_f32(shard_bytes, info)?;
+            Ok(f32_slice_to_bf16_bytes(&vals))
+        }
+        other => Err(Qwen4VisionError::Gguf(GgufError::UnsupportedKernelType {
+            tensor: info.name.clone(),
+            ggml_type: other,
+        })),
     }
 }
 
@@ -2451,5 +3081,444 @@ mod tests {
             arena.clear();
             assert_eq!(arena.resident_bytes(), 0);
         }
+    }
+
+    #[test]
+    fn interleave_mmproj_conv3d_asymmetric_c3_t2_prevents_channel_scrambling() {
+        // Asymmetric (O = 5, C = 3, T = 2, H = 4, W = 4) ensures any (c, t) swap
+        // or flat [O, T, C, H, W] concatenation is caught immediately.
+        let o = 5usize;
+        let c = 3usize;
+        let t = 2usize;
+        let p = 4usize;
+        let mut expected_nchw = vec![0u8; o * c * t * p * p * 2];
+        let mut t0_slab = vec![0u8; o * c * p * p * 2];
+        let mut t1_slab = vec![0u8; o * c * p * p * 2];
+
+        for oi in 0..o {
+            for ci in 0..c {
+                for ti in 0..t {
+                    for hi in 0..p {
+                        for wi in 0..p {
+                            // Unique BF16 bit tag per (o, c, t, h, w)
+                            let unique_val = ((oi * 1000 + ci * 100 + ti * 50 + hi * 4 + wi)
+                                as f32)
+                                * 0.001_953_125;
+                            let bits = f32_to_bf16_rne(unique_val).to_le_bytes();
+                            let dst_nchw = ((((oi * c + ci) * t + ti) * p + hi) * p + wi) * 2;
+                            expected_nchw[dst_nchw..dst_nchw + 2].copy_from_slice(&bits);
+                            let dst_slab = (((oi * c + ci) * p + hi) * p + wi) * 2;
+                            if ti == 0 {
+                                t0_slab[dst_slab..dst_slab + 2].copy_from_slice(&bits);
+                            } else {
+                                t1_slab[dst_slab..dst_slab + 2].copy_from_slice(&bits);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let interleaved = interleave_mmproj_conv3d_bf16(o, c, p, &t0_slab, &t1_slab).unwrap();
+        assert_eq!(interleaved, expected_nchw);
+
+        // Negative control: naive per-output [O, T, C, H, W] concatenation scrambles (c, t).
+        let mut naive_otchw = vec![0u8; expected_nchw.len()];
+        let chw_bytes = c * p * p * 2;
+        for oi in 0..o {
+            naive_otchw[oi * 2 * chw_bytes..oi * 2 * chw_bytes + chw_bytes]
+                .copy_from_slice(&t0_slab[oi * chw_bytes..(oi + 1) * chw_bytes]);
+            naive_otchw[oi * 2 * chw_bytes + chw_bytes..(oi + 1) * 2 * chw_bytes]
+                .copy_from_slice(&t1_slab[oi * chw_bytes..(oi + 1) * chw_bytes]);
+        }
+        assert_ne!(interleaved, naive_otchw);
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn mmproj_qwen3vl_merger_gguf_loads_f32_pos_embed_and_matches_cpu_forward() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_ID: AtomicU64 = AtomicU64::new(0);
+
+        fn push_gguf_str(buf: &mut Vec<u8>, s: &str) {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+
+        fn f32_to_le_bytes(vals: &[f32]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        }
+
+        fn write_mmproj_gguf(
+            path: &Path,
+            cfg: &Qwen4VisionConfig,
+            weights: &Qwen4VisionCpuWeights,
+            projector_type: &str,
+            deepstack_flags: Option<&[bool]>,
+        ) {
+            let h = cfg.hidden_size;
+            let inter = cfg.intermediate_size;
+            let p = cfg.patch_size;
+            let c = cfg.in_channels;
+            let merge_w = cfg.spatial_merge_size * cfg.spatial_merge_size * h;
+            let out_h = cfg.out_hidden_size;
+            let side = cfg.pos_grid_side();
+            let image_size = (side * p) as u32;
+
+            // Split Conv3D [O, C, 2, P, P] into t=0 and t=1 [O, C, P, P] slabs (GGML ne [P, P, C, O]).
+            let hw = p * p;
+            let mut t0_f32 = vec![0.0f32; h * c * hw];
+            let mut t1_f32 = vec![0.0f32; h * c * hw];
+            for oi in 0..h {
+                for ci in 0..c {
+                    let src_t0 = ((oi * c + ci) * 2) * hw;
+                    let src_t1 = src_t0 + hw;
+                    let dst = (oi * c + ci) * hw;
+                    t0_f32[dst..dst + hw]
+                        .copy_from_slice(&weights.patch_weight[src_t0..src_t0 + hw]);
+                    t1_f32[dst..dst + hw]
+                        .copy_from_slice(&weights.patch_weight[src_t1..src_t1 + hw]);
+                }
+            }
+
+            // ggml_type: F32 = 0, BF16 = 30
+            let mut tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)> = vec![
+                (
+                    "v.patch_embd.weight".to_owned(),
+                    vec![p as u64, p as u64, c as u64, h as u64],
+                    30,
+                    f32_slice_to_bf16_bytes(&t0_f32),
+                ),
+                (
+                    "v.patch_embd.weight.1".to_owned(),
+                    vec![p as u64, p as u64, c as u64, h as u64],
+                    30,
+                    f32_slice_to_bf16_bytes(&t1_f32),
+                ),
+                (
+                    "v.patch_embd.bias".to_owned(),
+                    vec![h as u64],
+                    0,
+                    f32_to_le_bytes(&weights.patch_bias),
+                ),
+                // Deliberately store `v.position_embd.weight` in `F32` (matches real mmproj!)
+                (
+                    "v.position_embd.weight".to_owned(),
+                    vec![h as u64, cfg.num_position_embeddings as u64],
+                    0,
+                    f32_to_le_bytes(&weights.pos_embed),
+                ),
+            ];
+
+            for (i, b) in weights.blocks.iter().enumerate() {
+                let pfx = format!("v.blk.{i}");
+                tensors.push((
+                    format!("{pfx}.ln1.weight"),
+                    vec![h as u64],
+                    0,
+                    f32_to_le_bytes(&b.norm1_weight),
+                ));
+                tensors.push((
+                    format!("{pfx}.ln1.bias"),
+                    vec![h as u64],
+                    0,
+                    f32_to_le_bytes(&b.norm1_bias),
+                ));
+                tensors.push((
+                    format!("{pfx}.attn_qkv.weight"),
+                    vec![h as u64, (3 * h) as u64],
+                    30,
+                    f32_slice_to_bf16_bytes(&b.qkv_weight),
+                ));
+                tensors.push((
+                    format!("{pfx}.attn_qkv.bias"),
+                    vec![(3 * h) as u64],
+                    0,
+                    f32_to_le_bytes(&b.qkv_bias),
+                ));
+                tensors.push((
+                    format!("{pfx}.attn_out.weight"),
+                    vec![h as u64, h as u64],
+                    30,
+                    f32_slice_to_bf16_bytes(&b.proj_weight),
+                ));
+                tensors.push((
+                    format!("{pfx}.attn_out.bias"),
+                    vec![h as u64],
+                    0,
+                    f32_to_le_bytes(&b.proj_bias),
+                ));
+                tensors.push((
+                    format!("{pfx}.ln2.weight"),
+                    vec![h as u64],
+                    0,
+                    f32_to_le_bytes(&b.norm2_weight),
+                ));
+                tensors.push((
+                    format!("{pfx}.ln2.bias"),
+                    vec![h as u64],
+                    0,
+                    f32_to_le_bytes(&b.norm2_bias),
+                ));
+                tensors.push((
+                    format!("{pfx}.ffn_up.weight"),
+                    vec![h as u64, inter as u64],
+                    30,
+                    f32_slice_to_bf16_bytes(&b.fc1_weight),
+                ));
+                tensors.push((
+                    format!("{pfx}.ffn_up.bias"),
+                    vec![inter as u64],
+                    0,
+                    f32_to_le_bytes(&b.fc1_bias),
+                ));
+                tensors.push((
+                    format!("{pfx}.ffn_down.weight"),
+                    vec![inter as u64, h as u64],
+                    30,
+                    f32_slice_to_bf16_bytes(&b.fc2_weight),
+                ));
+                tensors.push((
+                    format!("{pfx}.ffn_down.bias"),
+                    vec![h as u64],
+                    0,
+                    f32_to_le_bytes(&b.fc2_bias),
+                ));
+            }
+
+            tensors.push((
+                "v.post_ln.weight".to_owned(),
+                vec![h as u64],
+                0,
+                f32_to_le_bytes(&weights.merger_norm_weight),
+            ));
+            tensors.push((
+                "v.post_ln.bias".to_owned(),
+                vec![h as u64],
+                0,
+                f32_to_le_bytes(&weights.merger_norm_bias),
+            ));
+            tensors.push((
+                "mm.0.weight".to_owned(),
+                vec![merge_w as u64, merge_w as u64],
+                30,
+                f32_slice_to_bf16_bytes(&weights.merger_fc1_weight),
+            ));
+            tensors.push((
+                "mm.0.bias".to_owned(),
+                vec![merge_w as u64],
+                0,
+                f32_to_le_bytes(&weights.merger_fc1_bias),
+            ));
+            tensors.push((
+                "mm.2.weight".to_owned(),
+                vec![merge_w as u64, out_h as u64],
+                30,
+                f32_slice_to_bf16_bytes(&weights.merger_fc2_weight),
+            ));
+            tensors.push((
+                "mm.2.bias".to_owned(),
+                vec![out_h as u64],
+                0,
+                f32_to_le_bytes(&weights.merger_fc2_bias),
+            ));
+
+            let kv_count = 15u64 + u64::from(deepstack_flags.is_some());
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"GGUF");
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+            buf.extend_from_slice(&kv_count.to_le_bytes());
+
+            let push_str_kv = |b: &mut Vec<u8>, k: &str, v: &str| {
+                push_gguf_str(b, k);
+                b.extend_from_slice(&8u32.to_le_bytes());
+                push_gguf_str(b, v);
+            };
+            let push_u32_kv = |b: &mut Vec<u8>, k: &str, v: u32| {
+                push_gguf_str(b, k);
+                b.extend_from_slice(&4u32.to_le_bytes());
+                b.extend_from_slice(&v.to_le_bytes());
+            };
+            let push_f32_kv = |b: &mut Vec<u8>, k: &str, v: f32| {
+                push_gguf_str(b, k);
+                b.extend_from_slice(&6u32.to_le_bytes());
+                b.extend_from_slice(&v.to_le_bytes());
+            };
+            let push_bool_kv = |b: &mut Vec<u8>, k: &str, v: bool| {
+                push_gguf_str(b, k);
+                b.extend_from_slice(&7u32.to_le_bytes());
+                b.push(u8::from(v));
+            };
+            let push_f32_arr = |b: &mut Vec<u8>, k: &str, arr: &[f32]| {
+                push_gguf_str(b, k);
+                b.extend_from_slice(&9u32.to_le_bytes());
+                b.extend_from_slice(&6u32.to_le_bytes());
+                b.extend_from_slice(&(arr.len() as u64).to_le_bytes());
+                for &x in arr {
+                    b.extend_from_slice(&x.to_le_bytes());
+                }
+            };
+
+            push_str_kv(&mut buf, "general.architecture", "clip");
+            push_str_kv(&mut buf, "general.type", "mmproj");
+            push_str_kv(&mut buf, "clip.projector_type", projector_type);
+            push_bool_kv(&mut buf, "clip.has_vision_encoder", true);
+            push_u32_kv(&mut buf, "clip.vision.embedding_length", h as u32);
+            push_u32_kv(&mut buf, "clip.vision.block_count", cfg.depth as u32);
+            push_u32_kv(
+                &mut buf,
+                "clip.vision.attention.head_count",
+                cfg.num_heads as u32,
+            );
+            push_u32_kv(&mut buf, "clip.vision.feed_forward_length", inter as u32);
+            push_u32_kv(&mut buf, "clip.vision.patch_size", p as u32);
+            push_u32_kv(&mut buf, "clip.vision.image_size", image_size);
+            push_f32_arr(&mut buf, "clip.vision.image_mean", &[0.5, 0.5, 0.5]);
+            push_f32_arr(&mut buf, "clip.vision.image_std", &[0.5, 0.5, 0.5]);
+            push_f32_kv(
+                &mut buf,
+                "clip.vision.attention.layer_norm_epsilon",
+                VISION_NORM_EPS,
+            );
+            push_u32_kv(
+                &mut buf,
+                "clip.vision.spatial_merge_size",
+                cfg.spatial_merge_size as u32,
+            );
+            push_u32_kv(&mut buf, "clip.vision.projection_dim", out_h as u32);
+            if let Some(flags) = deepstack_flags {
+                push_gguf_str(&mut buf, "clip.vision.is_deepstack_layers");
+                buf.extend_from_slice(&9u32.to_le_bytes());
+                buf.extend_from_slice(&7u32.to_le_bytes());
+                buf.extend_from_slice(&(flags.len() as u64).to_le_bytes());
+                for &fl in flags {
+                    buf.push(u8::from(fl));
+                }
+            }
+
+            let mut rel_off = 0u64;
+            let mut offsets = Vec::with_capacity(tensors.len());
+            for (name, dims, gtype, data) in &tensors {
+                push_gguf_str(&mut buf, name);
+                buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+                for &d in dims {
+                    buf.extend_from_slice(&d.to_le_bytes());
+                }
+                buf.extend_from_slice(&gtype.to_le_bytes());
+                buf.extend_from_slice(&rel_off.to_le_bytes());
+                offsets.push(rel_off);
+                rel_off += (data.len() as u64).next_multiple_of(32);
+            }
+
+            let hdr_pad = (32 - (buf.len() % 32)) % 32;
+            buf.resize(buf.len() + hdr_pad, 0);
+            let data_base = buf.len();
+            buf.resize(data_base + rel_off as usize, 0);
+            for ((_, _, _, data), off) in tensors.iter().zip(offsets) {
+                let dst = data_base + off as usize;
+                buf[dst..dst + data.len()].copy_from_slice(data);
+            }
+            std::fs::write(path, buf).unwrap();
+        }
+
+        let probe = Device::open(&[]).expect("open metal device");
+        let tier = HardwareTier::from_device(&probe);
+        let device = Device::open(&required_vision_kernels(tier)).expect("open vision device");
+
+        let cfg = tiny_vision_config();
+        let mut weights = tiny_vision_weights(&cfg);
+        // Inject sub-BF16 F32 precision in `pos_embed` to prove lossless F32 loading.
+        weights.pos_embed[0] = 0.123_456_79;
+        weights.pos_embed[1] = -0.987_654_3;
+
+        let id = TMP_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("qwen4-mmproj-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mmproj_path = dir.join("mmproj-qwen4-bf16.gguf");
+
+        write_mmproj_gguf(
+            &mmproj_path,
+            &cfg,
+            &weights,
+            QWEN3VL_MERGER_PROJECTOR_TYPE,
+            Some(&[false, false]),
+        );
+
+        let tower =
+            Qwen4VisionTower::from_mmproj_gguf(&device, &mmproj_path, Some(cfg.out_hidden_size))
+                .expect("load qwen3vl_merger mmproj GGUF");
+        assert_eq!(tower.config().depth, cfg.depth);
+        assert_eq!(tower.config().hidden_size, cfg.hidden_size);
+        assert_eq!(tower.config().out_hidden_size, cfg.out_hidden_size);
+        assert_eq!(tower.config().temporal_patch_size, 2);
+        assert_eq!(tower.config().spatial_merge_size, 2);
+        assert!(tower.resident_weight_bytes() > 0);
+        // Lossless F32 `v.position_embd.weight` check (0 ULP vs F32 source!)
+        assert_eq!(tower.pos_embed()[0].to_bits(), 0.123_456_79f32.to_bits());
+        assert_eq!(tower.pos_embed()[1].to_bits(), (-0.987_654_3f32).to_bits());
+
+        let grids = [VisionGrid::new(1, 4, 4, cfg.spatial_merge_size).unwrap()];
+        let patches = det_vec(grids[0].patch_rows() * cfg.patch_dim().unwrap(), 3100, 0.5);
+        let cpu_out = vision_forward_cpu(&cfg, &weights, &patches, &grids).unwrap();
+        let gpu_out = tower.encode_patches(&device, &patches, &grids).unwrap();
+        let diff = max_abs_diff(&gpu_out, &cpu_out);
+        assert!(
+            diff < 1e-2,
+            "mmproj qwen3vl_merger GPU vs CPU max_abs_diff = {diff}"
+        );
+
+        // Negative controls: mismatched out_hidden_size, wrong projector_type, non-empty deepstack.
+        assert!(Qwen4VisionTower::from_mmproj_gguf(&device, &mmproj_path, Some(9999)).is_err());
+
+        let bad_proj = dir.join("mmproj-bad-proj.gguf");
+        write_mmproj_gguf(&bad_proj, &cfg, &weights, "deepseek41v", None);
+        assert!(Qwen4VisionTower::from_mmproj_gguf(&device, &bad_proj, None).is_err());
+
+        let bad_ds = dir.join("mmproj-bad-deepstack.gguf");
+        write_mmproj_gguf(
+            &bad_ds,
+            &cfg,
+            &weights,
+            QWEN3VL_MERGER_PROJECTOR_TYPE,
+            Some(&[false, true]),
+        );
+        assert!(Qwen4VisionTower::from_mmproj_gguf(&device, &bad_ds, None).is_err());
+
+        // Negative control: overflowing `clip.vision.spatial_merge_size` returns typed error.
+        let bad_merge = dir.join("mmproj-bad-merge-overflow.gguf");
+        {
+            // Patch the valid mmproj file's `clip.vision.spatial_merge_size` KV from U32(2)
+            // to U64(1 << 32) so `spatial_merge_size * spatial_merge_size` overflows `usize`.
+            let valid_bytes = std::fs::read(&mmproj_path).unwrap();
+            let key = b"clip.vision.spatial_merge_size";
+            let key_pos = valid_bytes
+                .windows(key.len())
+                .position(|w| w == key)
+                .expect("locate spatial_merge_size key");
+            let val_type_pos = key_pos + key.len();
+            // Original layout: key bytes, u32(4 = U32), u32(2).
+            // Replace with u32(10 = U64), u64(1 << 32) (4 extra bytes, adjust data alignment if needed).
+            let mut bad_bytes = Vec::with_capacity(valid_bytes.len() + 32);
+            bad_bytes.extend_from_slice(&valid_bytes[..val_type_pos]);
+            bad_bytes.extend_from_slice(&10u32.to_le_bytes());
+            bad_bytes.extend_from_slice(&(1u64 << 32).to_le_bytes());
+            bad_bytes.extend_from_slice(&valid_bytes[val_type_pos + 8..]);
+            std::fs::write(&bad_merge, &bad_bytes).unwrap();
+        }
+        assert!(
+            matches!(
+                Qwen4VisionTower::from_mmproj_gguf(&device, &bad_merge, None),
+                Err(Qwen4VisionError::InvalidShape { ref detail, .. }) if detail.contains("overflow")
+            ),
+            "overflowing spatial_merge_size must fail with InvalidShape overflow"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

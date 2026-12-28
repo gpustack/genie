@@ -543,7 +543,10 @@ impl Engine {
                     crate::EngineOpenOptions::default(),
                 );
             }
-            if crate::qwen4_resident::is_qwen4_directory(directory) {
+            if crate::qwen4_resident::is_qwen4_path_with_auxiliary(
+                directory,
+                &config.extra_gguf_shards,
+            ) {
                 return crate::qwen4_resident::load_qwen4_with_pressure_and_options(
                     directory,
                     config,
@@ -627,7 +630,10 @@ impl Engine {
                     options,
                 );
             }
-            if crate::qwen4_resident::is_qwen4_directory(directory) {
+            if crate::qwen4_resident::is_qwen4_path_with_auxiliary(
+                directory,
+                &config.extra_gguf_shards,
+            ) {
                 return crate::qwen4_resident::load_qwen4_with_pressure_and_options(
                     directory,
                     config,
@@ -704,7 +710,10 @@ impl Engine {
                     crate::EngineOpenOptions::default(),
                 );
             }
-            if crate::qwen4_resident::is_qwen4_directory(directory) {
+            if crate::qwen4_resident::is_qwen4_path_with_auxiliary(
+                directory,
+                &config.extra_gguf_shards,
+            ) {
                 return crate::qwen4_resident::load_qwen4_with_pressure_and_options(
                     directory,
                     config,
@@ -788,7 +797,10 @@ impl Engine {
                         crate::EngineOpenOptions::default(),
                     );
                 }
-                if crate::qwen4_resident::is_qwen4_directory(directory) {
+                if crate::qwen4_resident::is_qwen4_path_with_auxiliary(
+                    directory,
+                    &config.extra_gguf_shards,
+                ) {
                     return crate::qwen4_resident::load_qwen4_with_pressure_and_options(
                         directory,
                         config,

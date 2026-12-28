@@ -326,14 +326,17 @@ def plan_arms(
             supported, vision_skip = detect_vision_capability(
                 engine, mpath, dry_run=config.dry_run
             )
-            if (
-                not supported
-                and engine in ("genie", "llama.cpp")
-                and _is_gguf_model_path(mpath, model)
-                and find_mmproj_sibling(mpath, model, dry_run=config.dry_run) is not None
-            ):
-                supported = True
-                vision_skip = None
+            if engine in ("genie", "llama.cpp") and _is_gguf_model_path(mpath, model):
+                has_mmproj = find_mmproj_sibling(mpath, model, dry_run=config.dry_run) is not None
+                if has_mmproj:
+                    supported = True
+                    vision_skip = None
+                else:
+                    supported = False
+                    vision_skip = (
+                        vision_skip
+                        or f"{engine} requires an mmproj GGUF beside {mpath.name} (none cached)"
+                    )
             if not supported:
                 arms.append(
                     BenchArm(
@@ -750,37 +753,46 @@ def server_command(
         and active_model.gguf_repo
         and not (model_path / "config.json").is_file()
     ):
+        include_pat = active_model.gguf_include or "*.gguf"
+        if "/" in include_pat:
+            subdir, file_glob = include_pat.split("/", 1)
+            if model_path.name == subdir:
+                include_pat = file_glob
         resolved_shard = find_gguf_shard1(
             model_path,
-            active_model.gguf_include or "*.gguf",
+            include_pat,
             ple_file=active_model.ple_file,
         )
-        if resolved_shard is None and active_model.gguf_include:
+        if resolved_shard is None and include_pat != "*.gguf":
             resolved_shard = find_gguf_shard1(
                 model_path, "*.gguf", ple_file=active_model.ple_file
             )
             if resolved_shard is not None:
                 print(
-                    f"[runner] warning: no GGUF matched {active_model.gguf_include!r} under "
+                    f"[runner] warning: no GGUF matched {include_pat!r} under "
                     f"{model_path}; falling back to {resolved_shard.name}"
                 )
         if resolved_shard is not None:
             model_path = resolved_shard
 
+    vision_requested = suites_require_vision(config.suites)
     ple_path = (
         find_ple_sibling(model_path, active_model, dry_run=config.dry_run)
         if name in ("genie", "llama.cpp")
         else None
     )
-    mmproj_path = (
-        find_mmproj_sibling(
+    if (
+        name in ("genie", "llama.cpp")
+        and _is_gguf_model_path(model_path, active_model)
+        and (vision_requested or not active_model.gate_vision_by_suite)
+    ):
+        mmproj_path = find_mmproj_sibling(
             model_path,
             active_model,
-            dry_run=config.dry_run and suites_require_vision(config.suites),
+            dry_run=config.dry_run and vision_requested,
         )
-        if name in ("genie", "llama.cpp") and _is_gguf_model_path(model_path, active_model)
-        else None
-    )
+    else:
+        mmproj_path = None
 
     if name == "genie":
         cmd = [
@@ -799,6 +811,8 @@ def server_command(
             cmd.extend(["--ple", str(ple_path)])
         if mmproj_path is not None:
             cmd.extend(["--mmproj", str(mmproj_path)])
+        elif active_model.gate_vision_by_suite and not vision_requested:
+            cmd.append("--no-vision")
         if dflash2:
             if draft_path is not None:
                 cmd.extend(["--speculative", str(draft_path)])
@@ -927,7 +941,11 @@ def server_command(
             cmd.extend(["-np", str(max_conc)])
         if mmproj_path is not None:
             cmd.extend(["--mmproj", str(mmproj_path)])
-        if ple_path is not None:
+        if active_model.has_split_ple_shard:
+            if ple_path is not None:
+                cmd.extend(["--ple", str(ple_path)])
+            cmd.extend(["-lm", "mmap", "--lazy-mode", "on", "--jinja"])
+        elif ple_path is not None:
             cmd.extend(["--ple", str(ple_path), "--lazy-mode", "auto"])
         if dflash2:
             if draft_path is None:

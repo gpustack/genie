@@ -301,6 +301,8 @@ class ModelSpec:
     # Explicit engine/architecture capability flags
     has_gdn_cached_state: bool = False
     is_sparse_moe: bool = False
+    has_split_ple_shard: bool = False
+    gate_vision_by_suite: bool = False
     supports_numeric_reasoning_effort: bool = False
     is_decision_model: bool = False
     is_asr_model: bool = False
@@ -820,6 +822,57 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
             if eng not in ("genie", "llama.cpp")
         ),
     ),
+    **{
+        key: ModelSpec(
+            key=key,
+            display_name=display_name,
+            gguf_repo=gguf_repo,
+            gguf_file="",
+            gguf_include=f"{variant}/*.gguf",
+            ple_file="",
+            mmproj_file="mmproj-Qwen3.8-Flash-Next-BF16.gguf",
+            mlx_repo="",
+            base_repo="Qwen/Qwen3.8-Flash-Next",
+            is_sparse_moe=True,
+            has_gdn_cached_state=True,
+            has_split_ple_shard=True,
+            gate_vision_by_suite=True,
+            unsupported_engines=tuple(
+                (
+                    eng,
+                    f"{eng} does not support qwen4exp GGUF architecture ({variant} + split-shard NVMe IQ4_NL PLE)",
+                )
+                for eng in ALL_ENGINES
+                if eng not in ("genie", "llama.cpp")
+            ),
+        )
+        for key, display_name, gguf_repo, variant in (
+            (
+                "qwen3.8-flash-next-coder-iq1m",
+                "Qwen3.8-Flash-Next-Coder (IQ1_M)",
+                "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF",
+                "IQ1_M",
+            ),
+            (
+                "qwen3.8-flash-next-iq3s",
+                "Qwen3.8-Flash-Next (IQ3_S)",
+                "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+                "IQ3_S",
+            ),
+            (
+                "qwen3.8-flash-next-iq3xxs",
+                "Qwen3.8-Flash-Next (IQ3_XXS)",
+                "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+                "IQ3_XXS",
+            ),
+            (
+                "qwen3.8-flash-next-iq2xs",
+                "Qwen3.8-Flash-Next (IQ2_XS)",
+                "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+                "IQ2_XS",
+            ),
+        )
+    },
 }
 
 

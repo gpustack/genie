@@ -151,7 +151,7 @@ pub use prefix_cache::{
     GdnCodec, NamespaceFacts, PrefixCache, PrefixCacheConfig, PrefixCacheError, ReuseTelemetry,
     COLD_SCOPE_METADATA_FILENAME,
 };
-pub use qwen4_resident::is_qwen4_directory;
+pub use qwen4_resident::{derive_qwen4_gguf_weights_key, is_qwen4_directory};
 pub use request::{
     prepare_visuals, prepare_visuals_with_limits, Content, ContentPart, GenerationRequest, Message,
     PlannedAsset, PreparedVisuals, RawFrame, Role, TextPart, Tool, ToolCall, ToolChoice,

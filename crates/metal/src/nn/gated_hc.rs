@@ -3260,7 +3260,7 @@ pub fn encode_hc_inject_scale_add_rmsnorm_bf16_rows(
         branch.span.start().is_multiple_of(16)
     };
     let vec4_ok = shape.hidden_size.is_multiple_of(4)
-        && shape.hidden_size <= 2048
+        && shape.hidden_size <= 4096
         && hyper_in.span.start().is_multiple_of(16)
         && branch_aligned
         && norm_weight.span.start().is_multiple_of(16)
@@ -4554,6 +4554,7 @@ pub fn encode_gdn_step_batched8_r1_f32(
     states: &[&Buffer],
     out: &Buffer,
 ) -> Result<(), GpuError> {
+    super::validate_gdn_key_heads(shape.key_heads)?;
     let num_lanes = row_indices.len();
     if shape.tokens != 1
         || num_lanes == 0
@@ -4620,7 +4621,7 @@ pub fn encode_gdn_step_batched8_r1_f32(
         value_heads: shape.value_heads as u32,
         value_dim: shape.value_dim as u32,
         key_dim: shape.state_width as u32,
-        key_heads: shape.key_heads as u32,
+        key_heads: super::encode_gdn_key_heads(shape.key_heads, shape.tiled_kv_heads),
         key_total: shape.key_total as u32,
         row_indices: lane_rows,
     };
@@ -6755,6 +6756,59 @@ metal_params! {
     }
 }
 
+/// Head and row geometry for batched deferred GDN recurrence dispatches
+/// ([`encode_gdn_step_deferred_batched8_with_shape`] and
+/// [`encode_gdn_step_tree_wy_deferred_batched8_with_shape`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GdnBatchedStepShape {
+    pub total_rows: usize,
+    pub value_heads: usize,
+    pub value_dim: usize,
+    pub key_dim: usize,
+    pub key_heads: usize,
+    /// When `true`, value head `vh` pairs with tiled key head `vh % key_heads`;
+    /// when `false` (default), grouped layout `vh / (value_heads / key_heads)`.
+    pub tiled_kv_heads: bool,
+}
+
+impl GdnBatchedStepShape {
+    /// Validate head and dimension geometry for batched deferred GDN recurrence.
+    pub fn new(
+        total_rows: usize,
+        value_heads: usize,
+        value_dim: usize,
+        key_dim: usize,
+        key_heads: usize,
+    ) -> Result<Self, GpuError> {
+        if value_heads == 0
+            || value_dim == 0
+            || key_dim == 0
+            || key_dim > 256
+            || key_heads == 0
+            || key_heads >= super::GDN_TILED_KV_FLAG as usize
+            || !value_heads.is_multiple_of(key_heads)
+        {
+            return Err(GpuError::Encode(
+                "gdn_step_deferred_batched8_f32 invalid head/dim geometry or lane count".to_owned(),
+            ));
+        }
+        Ok(Self {
+            total_rows,
+            value_heads,
+            value_dim,
+            key_dim,
+            key_heads,
+            tiled_kv_heads: false,
+        })
+    }
+
+    /// Select tiled (`vh % key_heads`) vs grouped (`vh / key_repeat`) KV head broadcast.
+    pub const fn with_tiled_kv_heads(mut self, tiled_kv_heads: bool) -> Self {
+        self.tiled_kv_heads = tiled_kv_heads;
+        self
+    }
+}
+
 /// Encode up to 8 concurrent speculative-verify GDN deferred step lanes over per-lane
 /// contiguous ping-pong slabs in one 3D dispatch.
 #[allow(clippy::too_many_arguments)]
@@ -6768,6 +6822,26 @@ pub fn encode_gdn_step_deferred_batched8(
     key_heads: usize,
     out: &Buffer,
 ) -> Result<(), GpuError> {
+    let shape = GdnBatchedStepShape::new(total_rows, value_heads, value_dim, key_dim, key_heads)?;
+    encode_gdn_step_deferred_batched8_with_shape(encoder, lanes, shape, out)
+}
+
+/// Shape-configured variant of [`encode_gdn_step_deferred_batched8`] supporting
+/// `shape.tiled_kv_heads`.
+pub fn encode_gdn_step_deferred_batched8_with_shape(
+    encoder: &Encoder<'_>,
+    lanes: &[GdnDeferredLaneArg<'_>],
+    shape: GdnBatchedStepShape,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    let GdnBatchedStepShape {
+        total_rows,
+        value_heads,
+        value_dim,
+        key_dim,
+        key_heads,
+        tiled_kv_heads,
+    } = shape;
     let num_lanes = lanes.len();
     if num_lanes == 0
         || num_lanes > MAX_GDN_BATCHED_DECODE_LANES
@@ -6776,6 +6850,7 @@ pub fn encode_gdn_step_deferred_batched8(
         || key_dim == 0
         || key_dim > 256
         || key_heads == 0
+        || key_heads >= super::GDN_TILED_KV_FLAG as usize
         || !value_heads.is_multiple_of(key_heads)
     {
         return Err(GpuError::Encode(
@@ -6859,7 +6934,7 @@ pub fn encode_gdn_step_deferred_batched8(
         value_heads: value_heads as u32,
         value_dim: value_dim as u32,
         key_dim: key_dim as u32,
-        key_heads: key_heads as u32,
+        key_heads: super::encode_gdn_key_heads(key_heads, tiled_kv_heads),
         key_total: key_total as u32,
         cur_slot_mask,
         pad0: 0,
@@ -7123,6 +7198,26 @@ pub fn encode_gdn_step_tree_wy_deferred_batched8(
     key_heads: usize,
     out: &Buffer,
 ) -> Result<(), GpuError> {
+    let shape = GdnBatchedStepShape::new(total_rows, value_heads, value_dim, key_dim, key_heads)?;
+    encode_gdn_step_tree_wy_deferred_batched8_with_shape(encoder, lanes, shape, out)
+}
+
+/// Shape-configured variant of [`encode_gdn_step_tree_wy_deferred_batched8`] supporting
+/// `shape.tiled_kv_heads`.
+pub fn encode_gdn_step_tree_wy_deferred_batched8_with_shape(
+    encoder: &Encoder<'_>,
+    lanes: &[GdnDeferredTreeLaneArg<'_>],
+    shape: GdnBatchedStepShape,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    let GdnBatchedStepShape {
+        total_rows,
+        value_heads,
+        value_dim,
+        key_dim,
+        key_heads,
+        tiled_kv_heads,
+    } = shape;
     let num_lanes = lanes.len();
     if num_lanes == 0
         || num_lanes > MAX_GDN_BATCHED_DECODE_LANES
@@ -7131,6 +7226,7 @@ pub fn encode_gdn_step_tree_wy_deferred_batched8(
         || !value_dim.is_multiple_of(32)
         || key_dim != 128
         || key_heads == 0
+        || key_heads >= super::GDN_TILED_KV_FLAG as usize
         || !value_heads.is_multiple_of(key_heads)
     {
         return Err(GpuError::Encode(
@@ -7235,7 +7331,7 @@ pub fn encode_gdn_step_tree_wy_deferred_batched8(
         value_heads: value_heads as u32,
         value_dim: value_dim as u32,
         key_dim: key_dim as u32,
-        key_heads: key_heads as u32,
+        key_heads: super::encode_gdn_key_heads(key_heads, tiled_kv_heads),
         key_total: key_total as u32,
         cur_slot_mask,
         tree_lane_mask,
@@ -7330,17 +7426,83 @@ metal_params! {
     }
 }
 
+/// Shape descriptor for single-dispatch TG-SRAM fused GDN speculative decode
+/// ([`encode_gdn_decode_deferred_f32_batched8_with_shape_into`] and
+/// [`encode_gdn_decode_tree_wy_deferred_f32_batched8_with_shape_into`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GdnDecodeDeferredShape {
+    pub schedule: GdnDecodeWarpSchedule,
+    pub total_rows: usize,
+    pub conv_dim: usize,
+    pub value_heads: usize,
+    pub key_heads: usize,
+    pub eps: f32,
+    /// When `true`, value head `vh` pairs with tiled key head `vh % key_heads`
+    /// and `shared_writer = (vh == key_head)`; when `false` (default), grouped layout
+    /// `vh / (value_heads / key_heads)` and `shared_writer = (vh == key_head * key_repeat)`.
+    pub tiled_kv_heads: bool,
+}
+
+impl GdnDecodeDeferredShape {
+    /// Validate geometry for single-dispatch TG-SRAM fused GDN speculative decode.
+    pub fn new(
+        schedule: GdnDecodeWarpSchedule,
+        total_rows: usize,
+        conv_dim: usize,
+        value_heads: usize,
+        key_heads: usize,
+        eps: f32,
+    ) -> Result<Self, GpuError> {
+        let key_total = key_heads.checked_mul(128).ok_or_else(|| {
+            GpuError::Encode("gdn_decode_deferred_f32_batched8 key_total overflow".to_owned())
+        })?;
+        let val_total = value_heads.checked_mul(128).ok_or_else(|| {
+            GpuError::Encode("gdn_decode_deferred_f32_batched8 val_total overflow".to_owned())
+        })?;
+        let expected_conv_dim = 2usize
+            .checked_mul(key_total)
+            .and_then(|v| v.checked_add(val_total))
+            .ok_or_else(|| {
+                GpuError::Encode("gdn_decode_deferred_f32_batched8 conv_dim overflow".to_owned())
+            })?;
+        if total_rows == 0
+            || total_rows > u16::MAX as usize
+            || key_heads == 0
+            || key_heads >= super::GDN_TILED_KV_FLAG as usize
+            || value_heads == 0
+            || !value_heads.is_multiple_of(key_heads)
+            || conv_dim != expected_conv_dim
+            || !conv_dim.is_multiple_of(4)
+            || !(eps.is_finite() && eps > 0.0)
+        {
+            return Err(GpuError::Encode(
+                "gdn_decode_deferred_f32_batched8 invalid shape, eps, or lane count".to_owned(),
+            ));
+        }
+        Ok(Self {
+            schedule,
+            total_rows,
+            conv_dim,
+            value_heads,
+            key_heads,
+            eps,
+            tiled_kv_heads: false,
+        })
+    }
+
+    /// Select tiled (`vh % key_heads`) vs grouped (`vh / key_repeat`) KV head broadcast.
+    pub const fn with_tiled_kv_heads(mut self, tiled_kv_heads: bool) -> Self {
+        self.tiled_kv_heads = tiled_kv_heads;
+        self
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_gdn_decode_deferred_batched8_common(
     encoder: &Encoder<'_>,
     lanes: &[GdnDecodeDeferredTreeLaneArg<'_>],
     is_tree_kernel: bool,
-    schedule: GdnDecodeWarpSchedule,
-    total_rows: usize,
-    conv_dim: usize,
-    v_heads: usize,
-    k_heads: usize,
-    eps: f32,
+    shape: GdnDecodeDeferredShape,
     qkv_f32: &Buffer,
     z_f32: &Buffer,
     a_f32: &Buffer,
@@ -7351,6 +7513,15 @@ fn encode_gdn_decode_deferred_batched8_common(
     norm_weight: &Buffer,
     out_half: &Buffer,
 ) -> Result<super::activation::RawF16Act, GpuError> {
+    let GdnDecodeDeferredShape {
+        schedule,
+        total_rows,
+        conv_dim,
+        value_heads: v_heads,
+        key_heads: k_heads,
+        eps,
+        tiled_kv_heads,
+    } = shape;
     let num_lanes = lanes.len();
     let key_total = k_heads.checked_mul(128).ok_or_else(|| {
         GpuError::Encode("gdn_decode_deferred_f32_batched8 key_total overflow".to_owned())
@@ -7369,6 +7540,7 @@ fn encode_gdn_decode_deferred_batched8_common(
         || total_rows == 0
         || total_rows > u16::MAX as usize
         || k_heads == 0
+        || k_heads >= super::GDN_TILED_KV_FLAG as usize
         || v_heads == 0
         || !v_heads.is_multiple_of(k_heads)
         || conv_dim != expected_conv_dim
@@ -7620,7 +7792,7 @@ fn encode_gdn_decode_deferred_batched8_common(
         num_lanes: num_lanes as u32,
         conv_dim: conv_dim as u32,
         value_heads: v_heads as u32,
-        key_heads: k_heads as u32,
+        key_heads: super::encode_gdn_key_heads(k_heads, tiled_kv_heads),
         cur_slot_mask,
         cur_conv_slot_mask,
         tree_lane_mask,
@@ -7675,6 +7847,40 @@ pub fn encode_gdn_decode_deferred_f32_batched8_into(
     norm_weight: &Buffer,
     out_half: &Buffer,
 ) -> Result<super::activation::RawF16Act, GpuError> {
+    let shape = GdnDecodeDeferredShape::new(schedule, total_rows, conv_dim, v_heads, k_heads, eps)?;
+    encode_gdn_decode_deferred_f32_batched8_with_shape_into(
+        encoder,
+        lanes,
+        shape,
+        qkv_f32,
+        z_f32,
+        a_f32,
+        b_f32,
+        conv_weight_bf16,
+        a_log,
+        dt_bias,
+        norm_weight,
+        out_half,
+    )
+}
+
+/// Shape-configured variant of [`encode_gdn_decode_deferred_f32_batched8_into`]
+/// supporting `shape.tiled_kv_heads`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gdn_decode_deferred_f32_batched8_with_shape_into(
+    encoder: &Encoder<'_>,
+    lanes: &[GdnDecodeDeferredLaneArg<'_>],
+    shape: GdnDecodeDeferredShape,
+    qkv_f32: &Buffer,
+    z_f32: &Buffer,
+    a_f32: &Buffer,
+    b_f32: &Buffer,
+    conv_weight_bf16: &Buffer,
+    a_log: &Buffer,
+    dt_bias: &Buffer,
+    norm_weight: &Buffer,
+    out_half: &Buffer,
+) -> Result<super::activation::RawF16Act, GpuError> {
     let mut wrapped: Vec<GdnDecodeDeferredTreeLaneArg<'_>> = Vec::with_capacity(lanes.len());
     for &lane in lanes {
         wrapped.push(GdnDecodeDeferredTreeLaneArg {
@@ -7687,12 +7893,7 @@ pub fn encode_gdn_decode_deferred_f32_batched8_into(
         encoder,
         &wrapped,
         false,
-        schedule,
-        total_rows,
-        conv_dim,
-        v_heads,
-        k_heads,
-        eps,
+        shape,
         qkv_f32,
         z_f32,
         a_f32,
@@ -7731,16 +7932,45 @@ pub fn encode_gdn_decode_tree_wy_deferred_f32_batched8_into(
     norm_weight: &Buffer,
     out_half: &Buffer,
 ) -> Result<super::activation::RawF16Act, GpuError> {
+    let shape = GdnDecodeDeferredShape::new(schedule, total_rows, conv_dim, v_heads, k_heads, eps)?;
+    encode_gdn_decode_tree_wy_deferred_f32_batched8_with_shape_into(
+        encoder,
+        lanes,
+        shape,
+        qkv_f32,
+        z_f32,
+        a_f32,
+        b_f32,
+        conv_weight_bf16,
+        a_log,
+        dt_bias,
+        norm_weight,
+        out_half,
+    )
+}
+
+/// Shape-configured variant of [`encode_gdn_decode_tree_wy_deferred_f32_batched8_into`]
+/// supporting `shape.tiled_kv_heads`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gdn_decode_tree_wy_deferred_f32_batched8_with_shape_into(
+    encoder: &Encoder<'_>,
+    lanes: &[GdnDecodeDeferredTreeLaneArg<'_>],
+    shape: GdnDecodeDeferredShape,
+    qkv_f32: &Buffer,
+    z_f32: &Buffer,
+    a_f32: &Buffer,
+    b_f32: &Buffer,
+    conv_weight_bf16: &Buffer,
+    a_log: &Buffer,
+    dt_bias: &Buffer,
+    norm_weight: &Buffer,
+    out_half: &Buffer,
+) -> Result<super::activation::RawF16Act, GpuError> {
     encode_gdn_decode_deferred_batched8_common(
         encoder,
         lanes,
         true,
-        schedule,
-        total_rows,
-        conv_dim,
-        v_heads,
-        k_heads,
-        eps,
+        shape,
         qkv_f32,
         z_f32,
         a_f32,
@@ -12414,6 +12644,812 @@ mod tests {
                     assert!(
                         err <= 2e-3 + 2e-3 * expected.abs(),
                         "bf16_router_shared_gate x_half mismatch (rows={rows}, E={num_experts}, K={in_features}, aligned16={aligned16}, idx={i}): got={got} expected={expected} err={err}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gated_hc_gdn_tiled_kv_heads_parity_and_shared_writer() {
+        let key_heads = 2usize;
+        let value_heads = 4usize;
+        let key_repeat = value_heads / key_heads;
+        let dk = 128usize;
+        let dv = 128usize;
+        let key_total = key_heads * dk;
+        let val_total = value_heads * dv;
+        let conv_dim = 2 * key_total + val_total;
+        let eps = 1e-6f32;
+
+        // Validation: bit-31 overflow rejected cleanly.
+        assert!(GdnBatchedStepShape::new(1, 1usize << 31, dv, dk, 1usize << 31).is_err());
+        assert!(GdnDecodeDeferredShape::new(
+            GdnDecodeWarpSchedule::Auto,
+            1,
+            conv_dim,
+            1usize << 31,
+            1usize << 31,
+            eps,
+        )
+        .is_err());
+
+        let Ok(dev) = Device::open(&[
+            GDN_STEP_BATCHED8_R1_KERNEL,
+            GDN_STEP_DEFERRED_BATCHED8_KERNEL,
+            GDN_STEP_TREE_WY_DEFERRED_BATCHED8_KERNEL,
+            GDN_DECODE_DEFERRED_F32_BATCHED8_SG8_KERNEL,
+            GDN_DECODE_DEFERRED_F32_BATCHED8_SG16_KERNEL,
+            GDN_DECODE_TREE_WY_DEFERRED_F32_BATCHED8_SG8_KERNEL,
+            GDN_DECODE_TREE_WY_DEFERRED_F32_BATCHED8_SG16_KERNEL,
+        ]) else {
+            return;
+        };
+
+        let tiled_to_grouped = |vh_t: usize| (vh_t % key_heads) * key_repeat + (vh_t / key_heads);
+        let mut seed = 0x55AA_33CC_7788_1122u64;
+        let mut next_f32 = |scale: f32| -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let bits = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+            (bits * 2.0 - 1.0) * scale
+        };
+        let f32_to_bf16 = |v: f32| -> u16 { (v.to_bits() >> 16) as u16 };
+        let write_u16_buf = |vals: &[u16]| {
+            let mut bytes = Vec::with_capacity(vals.len() * 2);
+            for &v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            dev.buffer_from_bytes(&bytes).unwrap()
+        };
+        let write_i32_buf = |vals: &[i32]| {
+            let mut bytes = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            dev.buffer_from_bytes(&bytes).unwrap()
+        };
+        let read_f16_as_f32 = |buf: &Buffer, count: usize| -> Vec<f32> {
+            let bytes = buf.read_range(0, count * 2).unwrap();
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| f16_bits_to_f32(u16::from_le_bytes(*c)))
+                .collect()
+        };
+
+        let permute_conv_rows = |rows: usize, src: &[f32]| -> Vec<f32> {
+            let mut dst = src.to_vec();
+            for r in 0..rows {
+                let s = &src[r * conv_dim..(r + 1) * conv_dim];
+                let d = &mut dst[r * conv_dim..(r + 1) * conv_dim];
+                for vh_t in 0..value_heads {
+                    let vh_g = tiled_to_grouped(vh_t);
+                    d[2 * key_total + vh_t * dv..2 * key_total + (vh_t + 1) * dv].copy_from_slice(
+                        &s[2 * key_total + vh_g * dv..2 * key_total + (vh_g + 1) * dv],
+                    );
+                }
+            }
+            dst
+        };
+        let permute_vh_rows = |rows: usize, src: &[f32]| -> Vec<f32> {
+            let mut dst = vec![0.0f32; src.len()];
+            for r in 0..rows {
+                for vh_t in 0..value_heads {
+                    dst[r * value_heads + vh_t] = src[r * value_heads + tiled_to_grouped(vh_t)];
+                }
+            }
+            dst
+        };
+        let permute_val_rows = |rows: usize, src: &[f32]| -> Vec<f32> {
+            let mut dst = vec![0.0f32; src.len()];
+            for r in 0..rows {
+                for vh_t in 0..value_heads {
+                    let vh_g = tiled_to_grouped(vh_t);
+                    dst[(r * value_heads + vh_t) * dv..(r * value_heads + vh_t + 1) * dv]
+                        .copy_from_slice(
+                            &src[(r * value_heads + vh_g) * dv..(r * value_heads + vh_g + 1) * dv],
+                        );
+                }
+            }
+            dst
+        };
+        let permute_state = |src: &[f32]| -> Vec<f32> {
+            let mut dst = vec![0.0f32; src.len()];
+            for vh_t in 0..value_heads {
+                let vh_g = tiled_to_grouped(vh_t);
+                dst[vh_t * dv * dk..(vh_t + 1) * dv * dk]
+                    .copy_from_slice(&src[vh_g * dv * dk..(vh_g + 1) * dv * dk]);
+            }
+            dst
+        };
+
+        // 1. `encode_gdn_step_batched8_r1_f32` (2 lanes).
+        {
+            let total_rows = 2usize;
+            let mut conv_g = vec![0.0f32; total_rows * conv_dim];
+            for r in 0..total_rows {
+                let row = &mut conv_g[r * conv_dim..(r + 1) * conv_dim];
+                for kh in 0..key_heads {
+                    let bias = if kh == 0 { 0.3 } else { -0.3 };
+                    for d in 0..dk {
+                        row[kh * dk + d] = (next_f32(0.2) + bias) * 0.1;
+                        row[key_total + kh * dk + d] = (next_f32(0.2) - bias) * 0.1;
+                    }
+                }
+                for vh in 0..value_heads {
+                    for d in 0..dv {
+                        row[2 * key_total + vh * dv + d] = next_f32(0.3) + (vh as f32) * 0.1;
+                    }
+                }
+            }
+            let g_g: Vec<f32> = (0..total_rows * value_heads)
+                .map(|i| 0.75 + 0.04 * (i % value_heads) as f32)
+                .collect();
+            let b_g: Vec<f32> = (0..total_rows * value_heads)
+                .map(|i| 0.2 + 0.1 * (i % value_heads) as f32)
+                .collect();
+            let s0_g: Vec<f32> = (0..value_heads * dv * dk).map(|_| next_f32(0.15)).collect();
+            let s1_g: Vec<f32> = (0..value_heads * dv * dk).map(|_| next_f32(0.15)).collect();
+
+            let conv_t = permute_conv_rows(total_rows, &conv_g);
+            let g_t = permute_vh_rows(total_rows, &g_g);
+            let b_t = permute_vh_rows(total_rows, &b_g);
+            let s0_t = permute_state(&s0_g);
+            let s1_t = permute_state(&s1_g);
+
+            let shape_g =
+                crate::nn::GdnStepShape::new(1, value_heads, dv, dk, key_heads, key_total).unwrap();
+            let shape_t = shape_g.with_tiled_kv_heads(true);
+
+            let buf_cg = write_f32_buf(&dev, &conv_g);
+            let buf_gg = write_f32_buf(&dev, &g_g);
+            let buf_bg = write_f32_buf(&dev, &b_g);
+            let buf_s0g = write_f32_buf(&dev, &s0_g);
+            let buf_s1g = write_f32_buf(&dev, &s1_g);
+            let buf_og = dev.buffer(total_rows * val_total * 4).unwrap();
+
+            let buf_ct = write_f32_buf(&dev, &conv_t);
+            let buf_gt = write_f32_buf(&dev, &g_t);
+            let buf_bt = write_f32_buf(&dev, &b_t);
+            let buf_s0t = write_f32_buf(&dev, &s0_t);
+            let buf_s1t = write_f32_buf(&dev, &s1_t);
+            let buf_ot = dev.buffer(total_rows * val_total * 4).unwrap();
+
+            let enc = dev.encode().unwrap();
+            encode_gdn_step_batched8_r1_f32(
+                &enc,
+                shape_g,
+                &[0, 1],
+                total_rows,
+                &buf_cg,
+                &buf_gg,
+                &buf_bg,
+                &[&buf_s0g, &buf_s1g],
+                &buf_og,
+            )
+            .unwrap();
+            encode_gdn_step_batched8_r1_f32(
+                &enc,
+                shape_t,
+                &[0, 1],
+                total_rows,
+                &buf_ct,
+                &buf_gt,
+                &buf_bt,
+                &[&buf_s0t, &buf_s1t],
+                &buf_ot,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            let out_g = buf_og.read_f32().unwrap();
+            let out_t = buf_ot.read_f32().unwrap();
+            let out_g_perm = permute_val_rows(total_rows, &out_g);
+            let max_out = out_t
+                .iter()
+                .zip(out_g_perm.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let max_s0 = buf_s0t
+                .read_f32()
+                .unwrap()
+                .iter()
+                .zip(permute_state(&buf_s0g.read_f32().unwrap()).iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let max_s1 = buf_s1t
+                .read_f32()
+                .unwrap()
+                .iter()
+                .zip(permute_state(&buf_s1g.read_f32().unwrap()).iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_out <= 1e-5 && max_s0 <= 1e-5 && max_s1 <= 1e-5,
+                "gdn_step_batched8_r1_f32 tiled parity failed: max_out={max_out}, max_s0={max_s0}, max_s1={max_s1}"
+            );
+        }
+
+        // 2. `encode_gdn_step_deferred_batched8_with_shape` and
+        //    `encode_gdn_step_tree_wy_deferred_batched8_with_shape`.
+        {
+            let cap_rows = 8usize;
+            let pending_tokens = 2usize;
+            let tokens = 4usize;
+            let slot_floats = cap_rows * (2 * conv_dim + 2 * value_heads);
+            let mut slab_g = vec![0.0f32; 2 * slot_floats];
+            let fill_slot = |slot: &mut [f32],
+                             rows: usize,
+                             next_f32: &mut dyn FnMut(f32) -> f32| {
+                let conv_off = cap_rows * conv_dim;
+                let g_off = 2 * cap_rows * conv_dim;
+                let beta_off = g_off + cap_rows * value_heads;
+                for r in 0..rows {
+                    {
+                        let row = &mut slot[conv_off + r * conv_dim..conv_off + (r + 1) * conv_dim];
+                        for kh in 0..key_heads {
+                            let bias = if kh == 0 { 0.25 } else { -0.25 };
+                            for d in 0..dk {
+                                row[kh * dk + d] = (next_f32(0.2) + bias) * 0.1;
+                                row[key_total + kh * dk + d] = (next_f32(0.2) - bias) * 0.1;
+                            }
+                        }
+                        for vh in 0..value_heads {
+                            for d in 0..dv {
+                                row[2 * key_total + vh * dv + d] =
+                                    next_f32(0.25) + (vh as f32 + 1.0) * 0.12;
+                            }
+                        }
+                    }
+                    for vh in 0..value_heads {
+                        slot[g_off + r * value_heads + vh] = 0.8 + 0.03 * vh as f32;
+                        slot[beta_off + r * value_heads + vh] = 0.25 + 0.08 * vh as f32;
+                    }
+                }
+            };
+            fill_slot(&mut slab_g[..slot_floats], pending_tokens, &mut next_f32);
+            fill_slot(&mut slab_g[slot_floats..], tokens, &mut next_f32);
+
+            let permute_slab = |src: &[f32]| -> Vec<f32> {
+                let mut dst = src.to_vec();
+                for s in 0..2 {
+                    let ss = &src[s * slot_floats..(s + 1) * slot_floats];
+                    let ds = &mut dst[s * slot_floats..(s + 1) * slot_floats];
+                    let conv_off = cap_rows * conv_dim;
+                    let g_off = 2 * cap_rows * conv_dim;
+                    let beta_off = g_off + cap_rows * value_heads;
+                    let pq = permute_conv_rows(cap_rows, &ss[..conv_off]);
+                    ds[..conv_off].copy_from_slice(&pq);
+                    let pc = permute_conv_rows(cap_rows, &ss[conv_off..g_off]);
+                    ds[conv_off..g_off].copy_from_slice(&pc);
+                    let pg = permute_vh_rows(cap_rows, &ss[g_off..beta_off]);
+                    ds[g_off..beta_off].copy_from_slice(&pg);
+                    let pb = permute_vh_rows(cap_rows, &ss[beta_off..]);
+                    ds[beta_off..].copy_from_slice(&pb);
+                }
+                dst
+            };
+            let slab_t = permute_slab(&slab_g);
+            let state_g: Vec<f32> = (0..value_heads * dv * dk).map(|_| next_f32(0.15)).collect();
+            let state_t = permute_state(&state_g);
+            let parents: [i32; 4] = [-1, 0, 0, 1];
+            let buf_parents = write_i32_buf(&parents);
+
+            let shape_g = GdnBatchedStepShape::new(tokens, value_heads, dv, dk, key_heads).unwrap();
+            let shape_t = shape_g.with_tiled_kv_heads(true);
+
+            // Linear deferred batched8
+            {
+                let b_slab_g = write_f32_buf(&dev, &slab_g);
+                let b_slab_t = write_f32_buf(&dev, &slab_t);
+                let b_sg = write_f32_buf(&dev, &state_g);
+                let b_st = write_f32_buf(&dev, &state_t);
+                let b_og = dev.buffer(tokens * val_total * 4).unwrap();
+                let b_ot = dev.buffer(tokens * val_total * 4).unwrap();
+                let lane_g = GdnDeferredLaneArg {
+                    row_offset: 0,
+                    tokens,
+                    pending_tokens,
+                    cap_rows,
+                    cur_slot: 0,
+                    conv_state: &b_slab_g,
+                    recurrent_state: &b_sg,
+                    pending_slab: &b_slab_g,
+                };
+                let lane_t = GdnDeferredLaneArg {
+                    conv_state: &b_slab_t,
+                    recurrent_state: &b_st,
+                    pending_slab: &b_slab_t,
+                    ..lane_g
+                };
+                let enc = dev.encode().unwrap();
+                encode_gdn_step_deferred_batched8_with_shape(&enc, &[lane_g], shape_g, &b_og)
+                    .unwrap();
+                encode_gdn_step_deferred_batched8_with_shape(&enc, &[lane_t], shape_t, &b_ot)
+                    .unwrap();
+                enc.finish().unwrap();
+                let max_out = b_ot
+                    .read_f32()
+                    .unwrap()
+                    .iter()
+                    .zip(permute_val_rows(tokens, &b_og.read_f32().unwrap()).iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                let max_st = b_st
+                    .read_f32()
+                    .unwrap()
+                    .iter()
+                    .zip(permute_state(&b_sg.read_f32().unwrap()).iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_out <= 1e-5 && max_st <= 1e-5,
+                    "gdn_step_deferred_batched8 tiled parity failed: max_out={max_out}, max_st={max_st}"
+                );
+            }
+
+            // Tree WY deferred batched8
+            {
+                let b_slab_g = write_f32_buf(&dev, &slab_g);
+                let b_slab_t = write_f32_buf(&dev, &slab_t);
+                let b_sg = write_f32_buf(&dev, &state_g);
+                let b_st = write_f32_buf(&dev, &state_t);
+                let b_og = dev.buffer(tokens * val_total * 4).unwrap();
+                let b_ot = dev.buffer(tokens * val_total * 4).unwrap();
+                let lane_g = GdnDeferredTreeLaneArg {
+                    lane: GdnDeferredLaneArg {
+                        row_offset: 0,
+                        tokens,
+                        pending_tokens,
+                        cap_rows,
+                        cur_slot: 0,
+                        conv_state: &b_slab_g,
+                        recurrent_state: &b_sg,
+                        pending_slab: &b_slab_g,
+                    },
+                    conv_idx: None,
+                    parents: Some(&buf_parents),
+                };
+                let lane_t = GdnDeferredTreeLaneArg {
+                    lane: GdnDeferredLaneArg {
+                        conv_state: &b_slab_t,
+                        recurrent_state: &b_st,
+                        pending_slab: &b_slab_t,
+                        ..lane_g.lane
+                    },
+                    conv_idx: None,
+                    parents: Some(&buf_parents),
+                };
+                let enc = dev.encode().unwrap();
+                encode_gdn_step_tree_wy_deferred_batched8_with_shape(
+                    &enc,
+                    &[lane_g],
+                    shape_g,
+                    &b_og,
+                )
+                .unwrap();
+                encode_gdn_step_tree_wy_deferred_batched8_with_shape(
+                    &enc,
+                    &[lane_t],
+                    shape_t,
+                    &b_ot,
+                )
+                .unwrap();
+                enc.finish().unwrap();
+                let max_out = b_ot
+                    .read_f32()
+                    .unwrap()
+                    .iter()
+                    .zip(permute_val_rows(tokens, &b_og.read_f32().unwrap()).iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                let max_st = b_st
+                    .read_f32()
+                    .unwrap()
+                    .iter()
+                    .zip(permute_state(&b_sg.read_f32().unwrap()).iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_out <= 1e-5 && max_st <= 1e-5,
+                    "gdn_step_tree_wy_deferred_batched8 tiled parity failed: max_out={max_out}, max_st={max_st}"
+                );
+            }
+        }
+
+        // 3. Single-dispatch fused `encode_gdn_decode_deferred_f32_batched8_with_shape_into` and
+        //    `encode_gdn_decode_tree_wy_deferred_f32_batched8_with_shape_into`: verifies both
+        //    Q/K head matching AND `shared_writer` conv_state & pending_slab writeback!
+        {
+            let cap_rows = 8usize;
+            let pending_tokens = 2usize;
+            let tokens = 4usize;
+            let slot_floats = cap_rows * (2 * conv_dim + 2 * value_heads);
+
+            let mut qkv_g = vec![0.0f32; tokens * conv_dim];
+            for r in 0..tokens {
+                let row = &mut qkv_g[r * conv_dim..(r + 1) * conv_dim];
+                for kh in 0..key_heads {
+                    let bias = if kh == 0 { 0.4 } else { -0.4 };
+                    for d in 0..dk {
+                        row[kh * dk + d] = next_f32(0.3) + bias;
+                        row[key_total + kh * dk + d] = next_f32(0.3) - bias;
+                    }
+                }
+                for vh in 0..value_heads {
+                    for d in 0..dv {
+                        row[2 * key_total + vh * dv + d] = next_f32(0.3) + (vh as f32) * 0.2;
+                    }
+                }
+            }
+            let z_g: Vec<f32> = (0..tokens * val_total).map(|_| next_f32(0.6)).collect();
+            let a_g: Vec<f32> = (0..tokens * value_heads).map(|_| next_f32(0.5)).collect();
+            let b_g: Vec<f32> = (0..tokens * value_heads).map(|_| next_f32(0.5)).collect();
+            let conv_w_g: Vec<u16> = (0..conv_dim * 4)
+                .map(|_| f32_to_bf16(next_f32(0.4)))
+                .collect();
+            let a_log_g: Vec<f32> = (0..value_heads).map(|vh| -2.0 + 0.3 * vh as f32).collect();
+            let dt_bias_g: Vec<f32> = (0..value_heads).map(|vh| -0.5 + 0.2 * vh as f32).collect();
+            let norm_w: Vec<f32> = (0..dv).map(|_| 1.0 + next_f32(0.2)).collect();
+
+            let conv_state_g: Vec<f32> = (0..2 * 3 * conv_dim).map(|_| next_f32(0.25)).collect();
+            let state_g: Vec<f32> = (0..value_heads * dv * dk).map(|_| next_f32(0.15)).collect();
+            let mut slab_g = vec![0.0f32; 2 * slot_floats];
+            // Populate pending slot 0 with distinct conv/g/beta values.
+            {
+                let conv_off = cap_rows * conv_dim;
+                let g_off = 2 * cap_rows * conv_dim;
+                let beta_off = g_off + cap_rows * value_heads;
+                for r in 0..pending_tokens {
+                    {
+                        let row =
+                            &mut slab_g[conv_off + r * conv_dim..conv_off + (r + 1) * conv_dim];
+                        for kh in 0..key_heads {
+                            let bias = if kh == 0 { 0.2 } else { -0.2 };
+                            for d in 0..dk {
+                                row[kh * dk + d] = (next_f32(0.2) + bias) * 0.1;
+                                row[key_total + kh * dk + d] = (next_f32(0.2) - bias) * 0.1;
+                            }
+                        }
+                        for vh in 0..value_heads {
+                            for d in 0..dv {
+                                row[2 * key_total + vh * dv + d] =
+                                    next_f32(0.2) + (vh as f32) * 0.1;
+                            }
+                        }
+                    }
+                    for vh in 0..value_heads {
+                        slab_g[g_off + r * value_heads + vh] = 0.8 + 0.03 * vh as f32;
+                        slab_g[beta_off + r * value_heads + vh] = 0.25 + 0.08 * vh as f32;
+                    }
+                }
+            }
+
+            // Build tiled-permuted equivalents.
+            let qkv_t = permute_conv_rows(tokens, &qkv_g);
+            let z_t = permute_val_rows(tokens, &z_g);
+            let a_t = permute_vh_rows(tokens, &a_g);
+            let b_t = permute_vh_rows(tokens, &b_g);
+            let a_log_t = permute_vh_rows(1, &a_log_g);
+            let dt_bias_t = permute_vh_rows(1, &dt_bias_g);
+            let mut conv_w_t = conv_w_g.clone();
+            for vh_t in 0..value_heads {
+                let vh_g = tiled_to_grouped(vh_t);
+                let src_c0 = (2 * key_total + vh_g * dv) * 4;
+                let dst_c0 = (2 * key_total + vh_t * dv) * 4;
+                conv_w_t[dst_c0..dst_c0 + dv * 4]
+                    .copy_from_slice(&conv_w_g[src_c0..src_c0 + dv * 4]);
+            }
+            let conv_state_t = permute_conv_rows(6, &conv_state_g);
+            let state_t = permute_state(&state_g);
+            let mut slab_t = slab_g.clone();
+            {
+                let conv_off = cap_rows * conv_dim;
+                let g_off = 2 * cap_rows * conv_dim;
+                let beta_off = g_off + cap_rows * value_heads;
+                let pq = permute_conv_rows(cap_rows, &slab_g[..conv_off]);
+                slab_t[..conv_off].copy_from_slice(&pq);
+                let pc = permute_conv_rows(cap_rows, &slab_g[conv_off..g_off]);
+                slab_t[conv_off..g_off].copy_from_slice(&pc);
+                let pg = permute_vh_rows(cap_rows, &slab_g[g_off..beta_off]);
+                slab_t[g_off..beta_off].copy_from_slice(&pg);
+                let pb = permute_vh_rows(cap_rows, &slab_g[beta_off..slot_floats]);
+                slab_t[beta_off..slot_floats].copy_from_slice(&pb);
+            }
+
+            let parents: [i32; 4] = [-1, 0, 0, 1];
+            let conv_idx: [i32; 16] = [
+                0, 1, 2, 3, // node 0: taps s0, s1, s2, qkv[0]
+                1, 2, 3, 4, // node 1: parent 0
+                1, 2, 3, 5, // node 2: parent 0
+                2, 3, 4, 6, // node 3: parent 1
+            ];
+            let buf_parents = write_i32_buf(&parents);
+            let buf_conv_idx = write_i32_buf(&conv_idx);
+            let buf_norm_w = write_f32_buf(&dev, &norm_w);
+
+            let buf_qkv_g = write_f32_buf(&dev, &qkv_g);
+            let buf_z_g = write_f32_buf(&dev, &z_g);
+            let buf_a_g = write_f32_buf(&dev, &a_g);
+            let buf_b_g = write_f32_buf(&dev, &b_g);
+            let buf_cw_g = write_u16_buf(&conv_w_g);
+            let buf_al_g = write_f32_buf(&dev, &a_log_g);
+            let buf_dt_g = write_f32_buf(&dev, &dt_bias_g);
+
+            let buf_qkv_t = write_f32_buf(&dev, &qkv_t);
+            let buf_z_t = write_f32_buf(&dev, &z_t);
+            let buf_a_t = write_f32_buf(&dev, &a_t);
+            let buf_b_t = write_f32_buf(&dev, &b_t);
+            let buf_cw_t = write_u16_buf(&conv_w_t);
+            let buf_al_t = write_f32_buf(&dev, &a_log_t);
+            let buf_dt_t = write_f32_buf(&dev, &dt_bias_t);
+
+            for is_tree in [false, true] {
+                for schedule in [GdnDecodeWarpSchedule::Sg8, GdnDecodeWarpSchedule::Sg16] {
+                    if schedule == GdnDecodeWarpSchedule::Sg16 {
+                        let sg16_kernel = if is_tree {
+                            GDN_DECODE_TREE_WY_DEFERRED_F32_BATCHED8_SG16_KERNEL
+                        } else {
+                            GDN_DECODE_DEFERRED_F32_BATCHED8_SG16_KERNEL
+                        };
+                        if dev.max_threads_per_threadgroup(sg16_kernel).unwrap_or(0) < 512 {
+                            continue;
+                        }
+                    }
+                    let shape_g = GdnDecodeDeferredShape::new(
+                        schedule,
+                        tokens,
+                        conv_dim,
+                        value_heads,
+                        key_heads,
+                        eps,
+                    )
+                    .unwrap();
+                    let shape_t = shape_g.with_tiled_kv_heads(true);
+
+                    let b_cs_g = write_f32_buf(&dev, &conv_state_g);
+                    let b_st_g = write_f32_buf(&dev, &state_g);
+                    let b_sl_g = write_f32_buf(&dev, &slab_g);
+                    let b_out_g = dev.buffer(tokens * val_total * 2).unwrap();
+
+                    let b_cs_t = write_f32_buf(&dev, &conv_state_t);
+                    let b_st_t = write_f32_buf(&dev, &state_t);
+                    let b_sl_t = write_f32_buf(&dev, &slab_t);
+                    let b_out_t = dev.buffer(tokens * val_total * 2).unwrap();
+
+                    // Negative control: grouped (`tiled=false`) on tiled inputs must diverge.
+                    let b_cs_neg = write_f32_buf(&dev, &conv_state_t);
+                    let b_st_neg = write_f32_buf(&dev, &state_t);
+                    let b_sl_neg = write_f32_buf(&dev, &slab_t);
+                    let b_out_neg = dev.buffer(tokens * val_total * 2).unwrap();
+
+                    let lane_g = GdnDecodeDeferredLaneArg {
+                        row_offset: 0,
+                        tokens,
+                        pending_tokens,
+                        cap_rows,
+                        cur_slot: 0,
+                        cur_conv_slot: 0,
+                        conv_state_slab: &b_cs_g,
+                        recurrent_state: &b_st_g,
+                        pending_slab: &b_sl_g,
+                    };
+                    let lane_t = GdnDecodeDeferredLaneArg {
+                        conv_state_slab: &b_cs_t,
+                        recurrent_state: &b_st_t,
+                        pending_slab: &b_sl_t,
+                        ..lane_g
+                    };
+                    let lane_neg = GdnDecodeDeferredLaneArg {
+                        conv_state_slab: &b_cs_neg,
+                        recurrent_state: &b_st_neg,
+                        pending_slab: &b_sl_neg,
+                        ..lane_g
+                    };
+
+                    let enc = dev.encode().unwrap();
+                    if is_tree {
+                        let tlane_g = GdnDecodeDeferredTreeLaneArg {
+                            lane: lane_g,
+                            conv_idx: Some(&buf_conv_idx),
+                            parents: Some(&buf_parents),
+                        };
+                        let tlane_t = GdnDecodeDeferredTreeLaneArg {
+                            lane: lane_t,
+                            conv_idx: Some(&buf_conv_idx),
+                            parents: Some(&buf_parents),
+                        };
+                        let tlane_neg = GdnDecodeDeferredTreeLaneArg {
+                            lane: lane_neg,
+                            conv_idx: Some(&buf_conv_idx),
+                            parents: Some(&buf_parents),
+                        };
+                        encode_gdn_decode_tree_wy_deferred_f32_batched8_with_shape_into(
+                            &enc,
+                            &[tlane_g],
+                            shape_g,
+                            &buf_qkv_g,
+                            &buf_z_g,
+                            &buf_a_g,
+                            &buf_b_g,
+                            &buf_cw_g,
+                            &buf_al_g,
+                            &buf_dt_g,
+                            &buf_norm_w,
+                            &b_out_g,
+                        )
+                        .unwrap();
+                        encode_gdn_decode_tree_wy_deferred_f32_batched8_with_shape_into(
+                            &enc,
+                            &[tlane_t],
+                            shape_t,
+                            &buf_qkv_t,
+                            &buf_z_t,
+                            &buf_a_t,
+                            &buf_b_t,
+                            &buf_cw_t,
+                            &buf_al_t,
+                            &buf_dt_t,
+                            &buf_norm_w,
+                            &b_out_t,
+                        )
+                        .unwrap();
+                        encode_gdn_decode_tree_wy_deferred_f32_batched8_with_shape_into(
+                            &enc,
+                            &[tlane_neg],
+                            shape_g,
+                            &buf_qkv_t,
+                            &buf_z_t,
+                            &buf_a_t,
+                            &buf_b_t,
+                            &buf_cw_t,
+                            &buf_al_t,
+                            &buf_dt_t,
+                            &buf_norm_w,
+                            &b_out_neg,
+                        )
+                        .unwrap();
+                    } else {
+                        encode_gdn_decode_deferred_f32_batched8_with_shape_into(
+                            &enc,
+                            &[lane_g],
+                            shape_g,
+                            &buf_qkv_g,
+                            &buf_z_g,
+                            &buf_a_g,
+                            &buf_b_g,
+                            &buf_cw_g,
+                            &buf_al_g,
+                            &buf_dt_g,
+                            &buf_norm_w,
+                            &b_out_g,
+                        )
+                        .unwrap();
+                        encode_gdn_decode_deferred_f32_batched8_with_shape_into(
+                            &enc,
+                            &[lane_t],
+                            shape_t,
+                            &buf_qkv_t,
+                            &buf_z_t,
+                            &buf_a_t,
+                            &buf_b_t,
+                            &buf_cw_t,
+                            &buf_al_t,
+                            &buf_dt_t,
+                            &buf_norm_w,
+                            &b_out_t,
+                        )
+                        .unwrap();
+                        encode_gdn_decode_deferred_f32_batched8_with_shape_into(
+                            &enc,
+                            &[lane_neg],
+                            shape_g,
+                            &buf_qkv_t,
+                            &buf_z_t,
+                            &buf_a_t,
+                            &buf_b_t,
+                            &buf_cw_t,
+                            &buf_al_t,
+                            &buf_dt_t,
+                            &buf_norm_w,
+                            &b_out_neg,
+                        )
+                        .unwrap();
+                    }
+                    enc.finish().unwrap();
+
+                    let out_g = read_f16_as_f32(&b_out_g, tokens * val_total);
+                    let out_t = read_f16_as_f32(&b_out_t, tokens * val_total);
+                    let out_neg = read_f16_as_f32(&b_out_neg, tokens * val_total);
+                    let out_g_perm = permute_val_rows(tokens, &out_g);
+                    let max_out = out_t
+                        .iter()
+                        .zip(out_g_perm.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    let max_st = b_st_t
+                        .read_f32()
+                        .unwrap()
+                        .iter()
+                        .zip(permute_state(&b_st_g.read_f32().unwrap()).iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    // Verify `shared_writer` wrote identical next conv_state (slot 1, Q/K + permuted V)
+                    // and next pending_slab (slot 1, Q/K + permuted V/g/beta)!
+                    let cs_g_after = b_cs_g.read_f32().unwrap();
+                    let cs_t_after = b_cs_t.read_f32().unwrap();
+                    let cs_g_perm = permute_conv_rows(6, &cs_g_after);
+                    let max_cs = cs_t_after
+                        .iter()
+                        .zip(cs_g_perm.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+
+                    let sl_g_after = b_sl_g.read_f32().unwrap();
+                    let sl_t_after = b_sl_t.read_f32().unwrap();
+                    let s1_g = &sl_g_after[slot_floats..];
+                    let s1_t = &sl_t_after[slot_floats..];
+                    let conv_off = cap_rows * conv_dim;
+                    let g_off = 2 * cap_rows * conv_dim;
+                    let beta_off = g_off + cap_rows * value_heads;
+                    let max_sl_qkv = s1_t[..tokens * conv_dim]
+                        .iter()
+                        .zip(permute_conv_rows(tokens, &s1_g[..tokens * conv_dim]).iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    let max_sl_conv = s1_t[conv_off..conv_off + tokens * conv_dim]
+                        .iter()
+                        .zip(
+                            permute_conv_rows(
+                                tokens,
+                                &s1_g[conv_off..conv_off + tokens * conv_dim],
+                            )
+                            .iter(),
+                        )
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    let max_sl_g = s1_t[g_off..g_off + tokens * value_heads]
+                        .iter()
+                        .zip(
+                            permute_vh_rows(tokens, &s1_g[g_off..g_off + tokens * value_heads])
+                                .iter(),
+                        )
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    let max_sl_b = s1_t[beta_off..beta_off + tokens * value_heads]
+                        .iter()
+                        .zip(
+                            permute_vh_rows(
+                                tokens,
+                                &s1_g[beta_off..beta_off + tokens * value_heads],
+                            )
+                            .iter(),
+                        )
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+
+                    assert!(
+                        max_out <= 1e-5
+                            && max_st <= 1e-5
+                            && max_cs <= 1e-5
+                            && max_sl_qkv <= 1e-5
+                            && max_sl_conv <= 1e-5
+                            && max_sl_g <= 1e-5
+                            && max_sl_b <= 1e-5,
+                        "fused gdn_decode(tree={is_tree}, sched={schedule:?}) tiled parity failed: \
+                         out={max_out} st={max_st} cs={max_cs} qkv={max_sl_qkv} conv={max_sl_conv} g={max_sl_g} b={max_sl_b}"
+                    );
+                    let neg_diff = out_t
+                        .iter()
+                        .zip(out_neg.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        neg_diff > 1e-3,
+                        "fused gdn_decode(tree={is_tree}, sched={schedule:?}) negative control failed: diff={neg_diff}"
                     );
                 }
             }

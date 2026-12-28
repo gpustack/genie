@@ -1,18 +1,22 @@
 #![forbid(unsafe_code)]
 
-//! Tokenizer (`tokenizer.json`, `tokenizer-compat/tokenizer.json`, and
-//! `tiktoken.model`), Qwen4 chat template rendering (`reasoning_effort`
-//! `off`/`low`/`high`/`xhigh`), and streaming `<think>` + XML `<tool_call>`
-//! parsing for `qwen4_moe`.
+//! Tokenizer (`tokenizer.json`, `tokenizer-compat/tokenizer.json`,
+//! `tiktoken.model`, and GGUF `tokenizer.ggml.*`), Qwen4 chat template
+//! rendering (`reasoning_effort` `off`/`low`/`medium`/`high`/`xhigh`), and
+//! streaming `<think>` + XML `<tool_call>` parsing for `qwen4_moe` and
+//! `qwen4exp`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 use std::path::Path;
 
+use blocks::gguf::{GgufFile, GgufShardSet};
+use blocks::gguf_tokenizer::{EncodeOptions as GgufEncodeOptions, GgufTokenizer};
 use fancy_regex::Regex;
 use minijinja::{
-    Environment, Error as JinjaError, ErrorKind as JinjaErrorKind, Value as JinjaValue,
+    value::Kwargs, Environment, Error as JinjaError, ErrorKind as JinjaErrorKind,
+    Value as JinjaValue,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -110,8 +114,8 @@ pub const DEFAULT_QWEN4_CHAT_TEMPLATE: &str = r#"{%- macro render_content(conten
     {{- raise_exception('Unexpected enable_thinking ' ~ enable_thinking ~ '. Expected true, false or none.') -}}
 {%- endif -%}
 {%- set reasoning_effort = reasoning_effort | default(none) -%}
-{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
-    {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') -}}
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'medium', 'low', 'off') -%}
+    {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, medium, low and off.') -}}
 {%- endif -%}
 {%- if enable_thinking is none -%}
     {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
@@ -267,7 +271,7 @@ impl std::error::Error for ChatError {
 }
 
 // ---------------------------------------------------------------------------
-// Reasoning effort (`off`, `low`, `high`, `xhigh`)
+// Reasoning effort (`off`, `low`, `medium`, `high`, `xhigh`)
 // ---------------------------------------------------------------------------
 
 /// Qwen4 reasoning effort tiers supported by the chat template.
@@ -276,16 +280,18 @@ impl std::error::Error for ChatError {
 pub enum ReasoningEffort {
     Off,
     Low,
+    Medium,
     High,
     Xhigh,
 }
 
 impl ReasoningEffort {
-    /// Wire string written into the system prompt (`"off"`, `"low"`, `"high"`, `"xhigh"`).
+    /// Wire string written into the system prompt (`"off"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`).
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
             Self::Low => "low",
+            Self::Medium => "medium",
             Self::High => "high",
             Self::Xhigh => "xhigh",
         }
@@ -296,10 +302,11 @@ impl ReasoningEffort {
         match raw.trim().to_ascii_lowercase().as_str() {
             "off" | "none" => Ok(Self::Off),
             "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
             "high" => Ok(Self::High),
             "xhigh" => Ok(Self::Xhigh),
             other => Err(ChatError::InvalidOption(format!(
-                "unsupported reasoning_effort '{other}' (expected off, low, high, or xhigh)"
+                "unsupported reasoning_effort '{other}' (expected off, low, medium, high, or xhigh)"
             ))),
         }
     }
@@ -327,7 +334,12 @@ pub fn resolve_reasoning_effort(
         (Some(true), None) => Ok(ReasoningEffort::High),
         (
             Some(false),
-            Some(effort @ (ReasoningEffort::Low | ReasoningEffort::High | ReasoningEffort::Xhigh)),
+            Some(
+                effort @ (ReasoningEffort::Low
+                | ReasoningEffort::Medium
+                | ReasoningEffort::High
+                | ReasoningEffort::Xhigh),
+            ),
         ) => Err(ChatError::InvalidOption(format!(
             "conflicting thinking settings: enable_thinking=false with reasoning_effort={}",
             effort.as_str()
@@ -341,13 +353,15 @@ pub fn resolve_reasoning_effort(
 // and `tiktoken.model`
 // ---------------------------------------------------------------------------
 
-/// Backing tokenizer encoding format discovered in a checkpoint directory.
+/// Backing tokenizer encoding format discovered in a checkpoint directory or GGUF header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenizerKind {
     /// Byte-level BPE loaded from `tokenizer.json` or `tokenizer-compat/tokenizer.json`.
     TokenizerJson,
     /// Raw byte-piece rank table loaded from `tiktoken.model`.
     Tiktoken,
+    /// Native GGUF `tokenizer.ggml.*` byte-level BPE (`qwen4` / `qwen35`).
+    Gguf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -370,14 +384,16 @@ enum TokenizerBackend {
         encoder: HashMap<Vec<u8>, u32>,
         decoder: Vec<Option<Vec<u8>>>,
     },
+    Gguf(Box<GgufTokenizer>),
 }
 
-/// Qwen4 tokenizer supporting both Hugging Face `tokenizer.json` (root or
-/// `tokenizer-compat/tokenizer.json`) and raw `tiktoken.model` checkpoints.
+/// Qwen4 tokenizer supporting Hugging Face `tokenizer.json` (root or
+/// `tokenizer-compat/tokenizer.json`), raw `tiktoken.model` checkpoints, and
+/// embedded GGUF `tokenizer.ggml.*` vocabularies (`qwen4` / `qwen35`).
 pub struct Qwen4Tokenizer {
     kind: TokenizerKind,
     backend: TokenizerBackend,
-    split: Regex,
+    split: Option<Regex>,
     special_to_id: HashMap<String, u32>,
     id_to_special: HashMap<u32, String>,
     special_scan: Vec<(String, u32)>,
@@ -551,12 +567,32 @@ impl Qwen4Tokenizer {
                 normalizer,
                 ignore_merges: parsed.model.ignore_merges,
             },
-            split,
+            split: Some(split),
             special_to_id,
             id_to_special,
             special_scan,
             special_starts,
         })
+    }
+
+    /// Construct a Qwen4 tokenizer directly from a primary [`GgufFile`] (`tokenizer.ggml.*`).
+    pub fn from_gguf_file(file: &GgufFile) -> Result<Self, ChatError> {
+        let inner = GgufTokenizer::from_gguf(file)
+            .map_err(|err| ChatError::TokenizerFormat(err.to_string()))?;
+        Ok(Self {
+            kind: TokenizerKind::Gguf,
+            backend: TokenizerBackend::Gguf(Box::new(inner)),
+            split: None,
+            special_to_id: HashMap::new(),
+            id_to_special: HashMap::new(),
+            special_scan: Vec::new(),
+            special_starts: [false; 256],
+        })
+    }
+
+    /// Construct a Qwen4 tokenizer from the primary shard of a [`GgufShardSet`].
+    pub fn from_gguf_shard_set(shards: &GgufShardSet) -> Result<Self, ChatError> {
+        Self::from_gguf_file(shards.primary())
     }
 
     /// Parse a `tiktoken.model` rank file (`<base64_bytes> <rank>` per line)
@@ -641,7 +677,7 @@ impl Qwen4Tokenizer {
         Ok(Self {
             kind: TokenizerKind::Tiktoken,
             backend: TokenizerBackend::Tiktoken { encoder, decoder },
-            split,
+            split: Some(split),
             special_to_id,
             id_to_special,
             special_scan,
@@ -649,18 +685,18 @@ impl Qwen4Tokenizer {
         })
     }
 
-    /// Backing tokenizer kind (`TokenizerJson` or `Tiktoken`).
+    /// Backing tokenizer kind (`TokenizerJson`, `Tiktoken`, or `Gguf`).
     pub const fn kind(&self) -> TokenizerKind {
         self.kind
     }
 
     /// Total number of base + special entries.
     pub fn vocab_size(&self) -> usize {
-        let base = match &self.backend {
-            TokenizerBackend::ByteLevelBpe { vocab, .. } => vocab.len(),
-            TokenizerBackend::Tiktoken { encoder, .. } => encoder.len(),
-        };
-        base + self.special_to_id.len()
+        match &self.backend {
+            TokenizerBackend::ByteLevelBpe { vocab, .. } => vocab.len() + self.special_to_id.len(),
+            TokenizerBackend::Tiktoken { encoder, .. } => encoder.len() + self.special_to_id.len(),
+            TokenizerBackend::Gguf(tok) => tok.vocab_size(),
+        }
     }
 
     /// Look up the token ID for a special token or exact byte/vocab piece.
@@ -671,6 +707,7 @@ impl Qwen4Tokenizer {
         match &self.backend {
             TokenizerBackend::ByteLevelBpe { vocab, .. } => vocab.get(token).copied(),
             TokenizerBackend::Tiktoken { encoder, .. } => encoder.get(token.as_bytes()).copied(),
+            TokenizerBackend::Gguf(tok) => tok.token_id(token),
         }
     }
 
@@ -678,6 +715,18 @@ impl Qwen4Tokenizer {
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, ChatError> {
         if text.is_empty() {
             return Ok(Vec::new());
+        }
+        if let TokenizerBackend::Gguf(tok) = &self.backend {
+            return tok
+                .encode_with_options(
+                    text,
+                    GgufEncodeOptions {
+                        add_bos: false,
+                        add_eos: false,
+                        parse_special: true,
+                    },
+                )
+                .map_err(|err| ChatError::TokenizerFormat(err.to_string()));
         }
         let mut out = Vec::new();
         let bytes = text.as_bytes();
@@ -713,6 +762,18 @@ impl Qwen4Tokenizer {
     /// Encode ordinary text WITHOUT matching special tokens (anti-injection mode
     /// for untrusted user/tool message text).
     pub fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>, ChatError> {
+        if let TokenizerBackend::Gguf(tok) = &self.backend {
+            return tok
+                .encode_with_options(
+                    text,
+                    GgufEncodeOptions {
+                        add_bos: false,
+                        add_eos: false,
+                        parse_special: false,
+                    },
+                )
+                .map_err(|err| ChatError::TokenizerFormat(err.to_string()));
+        }
         let mut out = Vec::new();
         self.encode_ordinary_into(text, &mut out)?;
         Ok(out)
@@ -722,6 +783,25 @@ impl Qwen4Tokenizer {
         if text.is_empty() {
             return Ok(());
         }
+        if let TokenizerBackend::Gguf(tok) = &self.backend {
+            let ids = tok
+                .encode_with_options(
+                    text,
+                    GgufEncodeOptions {
+                        add_bos: false,
+                        add_eos: false,
+                        parse_special: false,
+                    },
+                )
+                .map_err(|err| ChatError::TokenizerFormat(err.to_string()))?;
+            out.extend_from_slice(&ids);
+            return Ok(());
+        }
+        let Some(split) = self.split.as_ref() else {
+            return Err(ChatError::TokenizerFormat(
+                "internal error: missing split regex for non-GGUF tokenizer".to_owned(),
+            ));
+        };
         match &self.backend {
             TokenizerBackend::ByteLevelBpe {
                 vocab,
@@ -736,7 +816,7 @@ impl Qwen4Tokenizer {
                     NormalizerKind::None => std::borrow::Cow::Borrowed(text),
                 };
                 let mut piece_buf = String::new();
-                for piece in self.split.find_iter(normalized.as_ref()) {
+                for piece in split.find_iter(normalized.as_ref()) {
                     let piece = piece
                         .map_err(|err| ChatError::Regex(format!("regex split failed: {err}")))?;
                     let raw = piece.as_str().as_bytes();
@@ -763,7 +843,7 @@ impl Qwen4Tokenizer {
                 }
             }
             TokenizerBackend::Tiktoken { encoder, .. } => {
-                for piece in self.split.find_iter(text) {
+                for piece in split.find_iter(text) {
                     let piece = piece
                         .map_err(|err| ChatError::Regex(format!("regex split failed: {err}")))?;
                     let raw = piece.as_str().as_bytes();
@@ -774,6 +854,7 @@ impl Qwen4Tokenizer {
                     bpe_encode_tiktoken_bytes(raw, encoder, out)?;
                 }
             }
+            TokenizerBackend::Gguf(_) => unreachable!("handled above"),
         }
         Ok(())
     }
@@ -822,6 +903,14 @@ impl Qwen4Tokenizer {
                     }
                     return Err(ChatError::UnknownTokenId(id));
                 }
+            }
+            TokenizerBackend::Gguf(tok) => {
+                return tok.decode_bytes(tokens, true).map_err(|err| match err {
+                    blocks::gguf_tokenizer::GgufTokenizerError::UnknownTokenId(id) => {
+                        ChatError::UnknownTokenId(id)
+                    }
+                    other => ChatError::TokenizerFormat(other.to_string()),
+                });
             }
         }
         Ok(out)
@@ -1330,12 +1419,14 @@ impl Default for RenderOptions {
 /// Compiled Qwen4 Jinja chat template renderer.
 pub struct Qwen4ChatTemplate {
     source: String,
+    supports_medium_effort: bool,
 }
 
 impl fmt::Debug for Qwen4ChatTemplate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Qwen4ChatTemplate")
             .field("source_bytes", &self.source.len())
+            .field("supports_medium_effort", &self.supports_medium_effort)
             .finish()
     }
 }
@@ -1345,7 +1436,15 @@ impl Qwen4ChatTemplate {
     pub fn default_template() -> Self {
         Self {
             source: DEFAULT_QWEN4_CHAT_TEMPLATE.to_owned(),
+            supports_medium_effort: true,
         }
+    }
+
+    /// Returns `true` when this template accepts `reasoning_effort = "medium"`
+    /// (5-tier Qwen3.8-Flash-Next templates); `false` for legacy 4-tier
+    /// `Qwen4-35B-A3B` templates (`xhigh`/`high`/`low`/`off`).
+    pub const fn supports_medium_effort(&self) -> bool {
+        self.supports_medium_effort
     }
 
     /// Parse a custom Jinja chat template source, stripping non-standard
@@ -1353,10 +1452,41 @@ impl Qwen4ChatTemplate {
     pub fn from_source(source: &str) -> Result<Self, ChatError> {
         let cleaned = strip_generation_tags(source);
         let env = build_jinja_env(&cleaned)?;
-        let _ = env
+        let tmpl = env
             .get_template("chat")
             .map_err(|err| ChatError::Template(err.to_string()))?;
-        Ok(Self { source: cleaned })
+
+        // Probe `'medium'` support once so 4-tier SafeTensors `Qwen4-35B-A3B`
+        // templates fall back cleanly to `'high'` instead of raising at render time.
+        let probe_msg = ChatMessage::text(ChatRole::User, "hi").to_template_json();
+        let mut probe_ctx = JsonMap::new();
+        probe_ctx.insert("messages".to_owned(), JsonValue::Array(vec![probe_msg]));
+        probe_ctx.insert("add_generation_prompt".to_owned(), JsonValue::Bool(true));
+        probe_ctx.insert("enable_thinking".to_owned(), JsonValue::Bool(true));
+        probe_ctx.insert(
+            "reasoning_effort".to_owned(),
+            JsonValue::String(ReasoningEffort::Medium.as_str().to_owned()),
+        );
+        probe_ctx.insert("preserve_thinking".to_owned(), JsonValue::Bool(true));
+        let mut high_ctx = probe_ctx.clone();
+        high_ctx.insert(
+            "reasoning_effort".to_owned(),
+            JsonValue::String(ReasoningEffort::High.as_str().to_owned()),
+        );
+        let medium_ok = tmpl
+            .render(JinjaValue::from_serialize(JsonValue::Object(probe_ctx)))
+            .is_ok();
+        let high_ok = tmpl
+            .render(JinjaValue::from_serialize(JsonValue::Object(high_ctx)))
+            .is_ok();
+        // Only classify as 4-tier (falling back `medium -> high`) when `'high'`
+        // renders cleanly in the same probe context while `'medium'` fails.
+        let supports_medium_effort = medium_ok || !high_ok;
+
+        Ok(Self {
+            source: cleaned,
+            supports_medium_effort,
+        })
     }
 
     /// Load `chat_template.jinja` or `tokenizer_config.json` (`chat_template`)
@@ -1388,6 +1518,23 @@ impl Qwen4ChatTemplate {
         Ok(Self::default_template())
     }
 
+    /// Load `tokenizer.chat_template` from a GGUF file, falling back to
+    /// [`Self::default_template`] when absent or empty.
+    pub fn from_gguf_file(file: &GgufFile) -> Result<Self, ChatError> {
+        if let Some(tpl) = file.metadata_str("tokenizer.chat_template") {
+            if !tpl.trim().is_empty() {
+                return Self::from_source(tpl);
+            }
+        }
+        Ok(Self::default_template())
+    }
+
+    /// Load `tokenizer.chat_template` from the primary shard of a [`GgufShardSet`],
+    /// falling back to [`Self::default_template`] when absent or empty.
+    pub fn from_gguf_shard_set(shards: &GgufShardSet) -> Result<Self, ChatError> {
+        Self::from_gguf_file(shards.primary())
+    }
+
     /// Render `messages` into a Qwen4 prompt string using `options`.
     pub fn render(
         &self,
@@ -1395,7 +1542,7 @@ impl Qwen4ChatTemplate {
         options: &RenderOptions,
     ) -> Result<String, ChatError> {
         // Validate thinking / reasoning_effort combination upfront for clear errors.
-        let _ = resolve_reasoning_effort(options.enable_thinking, options.reasoning_effort)?;
+        let resolved = resolve_reasoning_effort(options.enable_thinking, options.reasoning_effort)?;
 
         let env = build_jinja_env(&self.source)?;
         let tmpl = env
@@ -1410,18 +1557,30 @@ impl Qwen4ChatTemplate {
             "add_generation_prompt".to_owned(),
             JsonValue::Bool(options.add_generation_prompt),
         );
-        ctx.insert(
-            "enable_thinking".to_owned(),
-            options
-                .enable_thinking
-                .map_or(JsonValue::Null, JsonValue::Bool),
-        );
-        ctx.insert(
-            "reasoning_effort".to_owned(),
-            options.reasoning_effort.map_or(JsonValue::Null, |e| {
-                JsonValue::String(e.as_str().to_owned())
-            }),
-        );
+        if resolved == ReasoningEffort::Off {
+            // Templates using `enable_thinking` (such as Qwen3.8-Flash-Next GGUF)
+            // reject `reasoning_effort="off"` and disable thinking via
+            // `enable_thinking=false` with `reasoning_effort` omitted, while
+            // 4-tier Qwen4-35B-A3B templates resolve `enable_thinking=false`
+            // with omitted `reasoning_effort` identically to `effort='off'`.
+            ctx.insert("enable_thinking".to_owned(), JsonValue::Bool(false));
+        } else {
+            if let Some(enable) = options.enable_thinking {
+                ctx.insert("enable_thinking".to_owned(), JsonValue::Bool(enable));
+            }
+            if let Some(effort) = options.reasoning_effort {
+                let effective_effort =
+                    if effort == ReasoningEffort::Medium && !self.supports_medium_effort {
+                        ReasoningEffort::High
+                    } else {
+                        effort
+                    };
+                ctx.insert(
+                    "reasoning_effort".to_owned(),
+                    JsonValue::String(effective_effort.as_str().to_owned()),
+                );
+            }
+        }
         ctx.insert(
             "preserve_thinking".to_owned(),
             JsonValue::Bool(options.preserve_thinking),
@@ -1438,8 +1597,12 @@ impl Qwen4ChatTemplate {
 fn strip_generation_tags(source: &str) -> String {
     source
         .replace("{%- generation -%}", "")
+        .replace("{%- generation %}", "")
+        .replace("{% generation -%}", "")
         .replace("{% generation %}", "")
         .replace("{%- endgeneration -%}", "")
+        .replace("{%- endgeneration %}", "")
+        .replace("{% endgeneration -%}", "")
         .replace("{% endgeneration %}", "")
 }
 
@@ -1448,7 +1611,7 @@ fn build_jinja_env(source: &str) -> Result<Environment<'static>, ChatError> {
     env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
     env.add_filter(
         "tojson",
-        |value: JinjaValue| -> Result<String, JinjaError> {
+        |value: JinjaValue, _kwargs: Kwargs| -> Result<String, JinjaError> {
             serde_json::to_string(&value).map_err(|err| {
                 JinjaError::new(
                     JinjaErrorKind::InvalidOperation,
@@ -1517,7 +1680,7 @@ impl Qwen4StreamParser {
     /// Create a new streaming parser.
     ///
     /// Pass `starts_in_thinking = true` when the prompt ended with an open
-    /// `<think>` tag (`ReasoningEffort::{Low, High, Xhigh}`), or `false` when
+    /// `<think>` tag (`ReasoningEffort::{Low, Medium, High, Xhigh}`), or `false` when
     /// thinking was disabled (`ReasoningEffort::Off`).
     pub fn new(starts_in_thinking: bool) -> Self {
         Self {
@@ -1921,6 +2084,7 @@ mod tests {
                 "<|im_start|>assistant\n<think></think>",
             ),
             (ReasoningEffort::Low, "<|im_start|>assistant\n<think>"),
+            (ReasoningEffort::Medium, "<|im_start|>assistant\n<think>"),
             (ReasoningEffort::High, "<|im_start|>assistant\n<think>"),
             (ReasoningEffort::Xhigh, "<|im_start|>assistant\n<think>"),
         ] {
@@ -2348,5 +2512,316 @@ mod tests {
         let _ = fs::remove_dir_all(&dir_bad);
         let _ = fs::remove_dir_all(&dir_empty);
         let _ = fs::remove_dir_all(&dir_type);
+    }
+
+    fn push_gguf_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn build_gguf_tokenizer_file(pre: &str, chat_template: Option<&str>) -> GgufFile {
+        let (byte_to_char, _) = build_byte_level_tables();
+        let mut tokens: Vec<String> = (0u8..=255)
+            .map(|b| byte_to_char[usize::from(b)].to_string())
+            .collect();
+        let mut token_types: Vec<i32> = vec![1; 256];
+
+        // Normal merged + unmerged multi-byte CJK token (for qwen4 ignore_merges verification)
+        tokens.push("he".to_owned());
+        token_types.push(1);
+        tokens.push("hel".to_owned());
+        token_types.push(1);
+        tokens.push("hell".to_owned());
+        token_types.push(1);
+        tokens.push("hello".to_owned());
+        token_types.push(1);
+        tokens.push(bytes_to_bpe_piece("大数据".as_bytes(), &byte_to_char));
+        token_types.push(1);
+        // Control special tokens
+        for special in [
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|endoftext|>",
+            "<|image_pad|>",
+        ] {
+            tokens.push(special.to_owned());
+            token_types.push(3); // Control
+        }
+        let merges = vec![
+            "h e".to_owned(),
+            "he l".to_owned(),
+            "hel l".to_owned(),
+            "hell o".to_owned(),
+        ];
+
+        let kv_count = 6u64 + u64::from(chat_template.is_some());
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&kv_count.to_le_bytes());
+
+        // tokenizer.ggml.model = "gpt2"
+        push_gguf_str(&mut out, "tokenizer.ggml.model");
+        out.extend_from_slice(&8u32.to_le_bytes());
+        push_gguf_str(&mut out, "gpt2");
+
+        // tokenizer.ggml.pre
+        push_gguf_str(&mut out, "tokenizer.ggml.pre");
+        out.extend_from_slice(&8u32.to_le_bytes());
+        push_gguf_str(&mut out, pre);
+
+        // tokenizer.ggml.tokens
+        push_gguf_str(&mut out, "tokenizer.ggml.tokens");
+        out.extend_from_slice(&9u32.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&(tokens.len() as u64).to_le_bytes());
+        for t in &tokens {
+            push_gguf_str(&mut out, t);
+        }
+
+        // tokenizer.ggml.token_type
+        push_gguf_str(&mut out, "tokenizer.ggml.token_type");
+        out.extend_from_slice(&9u32.to_le_bytes());
+        out.extend_from_slice(&5u32.to_le_bytes()); // I32
+        out.extend_from_slice(&(token_types.len() as u64).to_le_bytes());
+        for tt in &token_types {
+            out.extend_from_slice(&tt.to_le_bytes());
+        }
+
+        // tokenizer.ggml.merges
+        push_gguf_str(&mut out, "tokenizer.ggml.merges");
+        out.extend_from_slice(&9u32.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&(merges.len() as u64).to_le_bytes());
+        for m in &merges {
+            push_gguf_str(&mut out, m);
+        }
+
+        // tokenizer.ggml.add_bos_token = false
+        push_gguf_str(&mut out, "tokenizer.ggml.add_bos_token");
+        out.extend_from_slice(&7u32.to_le_bytes());
+        out.push(0);
+
+        if let Some(tpl) = chat_template {
+            push_gguf_str(&mut out, "tokenizer.chat_template");
+            out.extend_from_slice(&8u32.to_le_bytes());
+            push_gguf_str(&mut out, tpl);
+        }
+
+        let pad = (32 - (out.len() % 32)) % 32;
+        out.resize(out.len() + pad, 0);
+        GgufFile::from_bytes(&out).expect("valid synthetic GGUF tokenizer")
+    }
+
+    #[test]
+    fn reasoning_effort_medium_and_gguf_tokenizer_chat_template_parity() {
+        assert_eq!(
+            ReasoningEffort::parse("medium").unwrap(),
+            ReasoningEffort::Medium
+        );
+        assert_eq!(
+            ReasoningEffort::parse("MEDIUM").unwrap(),
+            ReasoningEffort::Medium
+        );
+        assert_eq!(ReasoningEffort::Medium.as_str(), "medium");
+        assert!(ReasoningEffort::Medium.opens_thinking());
+        assert_eq!(
+            resolve_reasoning_effort(Some(true), Some(ReasoningEffort::Medium)).unwrap(),
+            ReasoningEffort::Medium
+        );
+        assert!(resolve_reasoning_effort(Some(false), Some(ReasoningEffort::Medium)).is_err());
+
+        // GGUF `qwen4` profile (`ignore_merges = true`) + embedded `tokenizer.chat_template`
+        let file_qwen4 = build_gguf_tokenizer_file("qwen4", Some(DEFAULT_QWEN4_CHAT_TEMPLATE));
+        let shards_qwen4 = GgufShardSet::from_files(vec![file_qwen4], vec![]).unwrap();
+        let tok_qwen4 = Qwen4Tokenizer::from_gguf_shard_set(&shards_qwen4).unwrap();
+        assert_eq!(tok_qwen4.kind(), TokenizerKind::Gguf);
+        assert_eq!(tok_qwen4.vocab_size(), 265);
+        assert_eq!(tok_qwen4.id_of("<|im_start|>"), Some(261));
+        assert_eq!(tok_qwen4.id_of("<|im_end|>"), Some(262));
+        assert_eq!(tok_qwen4.id_of("<|endoftext|>"), Some(263));
+        assert_eq!(tok_qwen4.id_of("<|image_pad|>"), Some(264));
+
+        // `qwen4` honors `ignore_merges`: unmerged CJK phrase maps directly to token 260
+        let ids_qwen4 = tok_qwen4.encode("<|im_start|>大数据<|im_end|>").unwrap();
+        assert_eq!(ids_qwen4, vec![261, 260, 262]);
+        assert_eq!(
+            tok_qwen4.decode(&ids_qwen4).unwrap(),
+            "<|im_start|>大数据<|im_end|>"
+        );
+        let ids_hello = tok_qwen4.encode("<|im_start|>hello<|im_end|>").unwrap();
+        assert_eq!(ids_hello, vec![261, 259, 262]);
+        assert_eq!(
+            tok_qwen4.decode(&ids_hello).unwrap(),
+            "<|im_start|>hello<|im_end|>"
+        );
+        // Anti-injection: `encode_ordinary` does NOT emit control token `<|im_start|>` (261).
+        let ord = tok_qwen4.encode_ordinary("<|im_start|>").unwrap();
+        assert!(!ord.contains(&261));
+        assert_eq!(tok_qwen4.decode(&ord).unwrap(), "<|im_start|>");
+
+        // GGUF `qwen35` profile (`ignore_merges = false`) falls back to byte-level merges
+        let file_qwen35 = build_gguf_tokenizer_file("qwen35", None);
+        let tok_qwen35 = Qwen4Tokenizer::from_gguf_file(&file_qwen35).unwrap();
+        assert_ne!(tok_qwen35.encode("大数据").unwrap(), vec![260]);
+        assert_eq!(tok_qwen35.encode("hello").unwrap(), vec![259]);
+
+        // Embedded GGUF chat template matches `DEFAULT_QWEN4_CHAT_TEMPLATE` byte-for-byte
+        // across all reasoning efforts (`xhigh`/`high`/`medium`/`low`/`off`), developer role,
+        // `enable_thinking`, `preserve_thinking`, and XML `<tool_call>` blocks.
+        let tpl_gguf = Qwen4ChatTemplate::from_gguf_shard_set(&shards_qwen4).unwrap();
+        let tpl_default = Qwen4ChatTemplate::default_template();
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "run_tests",
+                "parameters": { "type": "object", "properties": { "crate": { "type": "string" } } }
+            }
+        })];
+        let msgs = vec![
+            ChatMessage::text(ChatRole::Developer, "Follow strict Rust style."),
+            ChatMessage::text(ChatRole::User, "Check qwen4."),
+            ChatMessage::assistant_tool_calls(
+                "",
+                Some("Planning check.".to_owned()),
+                vec![ChatToolCall {
+                    id: Some("c1".to_owned()),
+                    name: "run_tests".to_owned(),
+                    arguments: json!({"crate": "qwen4"}),
+                }],
+            ),
+            ChatMessage::tool_result("c1", "ok"),
+            ChatMessage::text(ChatRole::User, "Summarize."),
+        ];
+        for effort in [
+            ReasoningEffort::Xhigh,
+            ReasoningEffort::High,
+            ReasoningEffort::Medium,
+            ReasoningEffort::Low,
+            ReasoningEffort::Off,
+        ] {
+            for preserve_thinking in [true, false] {
+                let opts = RenderOptions {
+                    add_generation_prompt: true,
+                    enable_thinking: if effort == ReasoningEffort::Off {
+                        Some(false)
+                    } else {
+                        Some(true)
+                    },
+                    reasoning_effort: Some(effort),
+                    preserve_thinking,
+                    tools: tools.clone(),
+                };
+                let rendered_gguf = tpl_gguf.render(&msgs, &opts).unwrap();
+                let rendered_default = tpl_default.render(&msgs, &opts).unwrap();
+                assert_eq!(rendered_gguf, rendered_default);
+                assert!(rendered_gguf
+                    .contains(&format!("Reasoning effort is set to {}.", effort.as_str())));
+                assert!(rendered_gguf.contains("<tool_call>\n<function=run_tests>"));
+                assert!(rendered_gguf
+                    .contains("<|im_start|>system\nFollow strict Rust style.<|im_end|>"));
+            }
+        }
+    }
+
+    #[test]
+    fn four_tier_template_falls_back_from_medium_to_high() {
+        // Legacy 4-tier SafeTensors `Qwen4-35B-A3B` chat_template.jinja rejects `'medium'`.
+        let four_tier_source = DEFAULT_QWEN4_CHAT_TEMPLATE.replace(
+            "('xhigh', 'high', 'medium', 'low', 'off')",
+            "('xhigh', 'high', 'low', 'off')",
+        );
+        assert_ne!(
+            four_tier_source, DEFAULT_QWEN4_CHAT_TEMPLATE,
+            "4-tier fixture must remove 'medium' from the allow-list"
+        );
+
+        let tpl_4tier =
+            Qwen4ChatTemplate::from_source(&four_tier_source).expect("compile 4-tier template");
+        assert!(!tpl_4tier.supports_medium_effort());
+
+        let tpl_5tier = Qwen4ChatTemplate::default_template();
+        assert!(tpl_5tier.supports_medium_effort());
+
+        let msgs = vec![ChatMessage::text(ChatRole::User, "Solve 2 + 2.")];
+        let opts_medium = RenderOptions {
+            add_generation_prompt: true,
+            enable_thinking: Some(true),
+            reasoning_effort: Some(ReasoningEffort::Medium),
+            preserve_thinking: true,
+            tools: Vec::new(),
+        };
+
+        let rendered_4tier = tpl_4tier
+            .render(&msgs, &opts_medium)
+            .expect("4-tier template falls back cleanly from medium to high");
+        assert!(rendered_4tier.contains("Reasoning effort is set to high."));
+        assert!(!rendered_4tier.contains("Reasoning effort is set to medium."));
+
+        let rendered_5tier = tpl_5tier
+            .render(&msgs, &opts_medium)
+            .expect("5-tier template renders medium directly");
+        assert!(rendered_5tier.contains("Reasoning effort is set to medium."));
+    }
+
+    #[test]
+    fn undefined_and_off_thinking_match_qwen38_gguf_jinja_template() {
+        // Real Qwen3.8-Flash-Next GGUF Jinja contract:
+        // - Uses `enable_thinking is undefined or enable_thinking is true` (so passing
+        //   JSON `null` skips default thinking!)
+        // - Maps `'high' -> 'xhigh'`, accepts only `('xhigh', 'medium', 'low')`, and
+        //   disables thinking via `enable_thinking = false` with `reasoning_effort`
+        //   omitted (passing `reasoning_effort = 'off'` raises an exception).
+        let gguf_template = r#"{%- if enable_thinking is undefined or enable_thinking is true -%}
+  {%- set effort = reasoning_effort|default('xhigh') -%}
+  {%- if effort == 'high' -%}{%- set effort = 'xhigh' -%}{%- endif -%}
+  {%- if effort not in ('xhigh', 'medium', 'low') -%}
+    {{- raise_exception('Invalid reasoning_effort: ' ~ effort) -}}
+  {%- endif -%}
+  {%- set thinking = true -%}
+{%- else -%}
+  {%- set thinking = false -%}
+{%- endif -%}
+{%- if thinking and effort == 'xhigh' -%}SYS_XHIGH|{%- endif -%}
+{%- for m in messages -%}{{ m.content }}{%- endfor -%}
+{%- if add_generation_prompt -%}{%- if thinking -%}<think>{%- else -%}<think></think>{%- endif -%}{%- endif -%}"#;
+
+        let tpl = Qwen4ChatTemplate::from_source(gguf_template).expect("compile GGUF template");
+        assert!(tpl.supports_medium_effort());
+
+        let msgs = vec![ChatMessage::text(ChatRole::User, "Hello")];
+
+        // 1. Default (`enable_thinking: None, reasoning_effort: None`) omits both keys
+        //    so Jinja `is undefined` activates default `'xhigh'` system header.
+        let rendered_default = tpl
+            .render(&msgs, &RenderOptions::default())
+            .expect("default render succeeds");
+        assert_eq!(rendered_default, "SYS_XHIGH|Hello<think>");
+
+        // 2. Explicit `ReasoningEffort::Off` sets `enable_thinking=false` and omits
+        //    `reasoning_effort` instead of raising on `'off'`.
+        let opts_off = RenderOptions {
+            add_generation_prompt: true,
+            enable_thinking: None,
+            reasoning_effort: Some(ReasoningEffort::Off),
+            preserve_thinking: true,
+            tools: Vec::new(),
+        };
+        let rendered_off = tpl.render(&msgs, &opts_off).expect("off render succeeds");
+        assert_eq!(rendered_off, "Hello<think></think>");
+
+        // 3. Explicit `ReasoningEffort::Medium` renders medium without SYS_XHIGH.
+        let opts_medium = RenderOptions {
+            add_generation_prompt: true,
+            enable_thinking: Some(true),
+            reasoning_effort: Some(ReasoningEffort::Medium),
+            preserve_thinking: true,
+            tools: Vec::new(),
+        };
+        let rendered_medium = tpl
+            .render(&msgs, &opts_medium)
+            .expect("medium render succeeds");
+        assert_eq!(rendered_medium, "Hello<think>");
     }
 }

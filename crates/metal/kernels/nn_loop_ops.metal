@@ -4661,7 +4661,7 @@ kernel void q4_matmul_row_f32(device const float* x [[buffer(0)]],
     }
 }
 
-template <bool W_BF16, typename WT>
+template <bool W_BF16, bool WIDEN_SPLIT_K, typename WT>
 INK2_INLINE void ink2_dense_matmul_row_impl(device const float* x,
                                             device const WT* weight,
                                             device float* out,
@@ -4681,7 +4681,8 @@ INK2_INLINE void ink2_dense_matmul_row_impl(device const float* x,
     uint lane = tid & 31u;
     uint vec_end = in_features & ~3u;
 
-    bool split_k = (out_features < 256u) && (in_features >= 256u);
+    bool split_k = ((out_features < 256u) && (in_features >= 256u))
+                || (WIDEN_SPLIT_K && (out_features <= 512u) && (in_features >= 4096u));
     if (split_k) {
         uint n = group.x;
         if (n >= out_features) {
@@ -4722,6 +4723,76 @@ INK2_INLINE void ink2_dense_matmul_row_impl(device const float* x,
                 float sum = (shared_part[0u] + shared_part[1u])
                           + (shared_part[2u] + shared_part[3u]);
                 out[ulong(r0) * ulong(out_features) + ulong(n)] = sum;
+            }
+            return;
+        }
+
+        if (tile_rows <= 4u) {
+            const ulong stride = ulong(in_features);
+            device const float* x0 = x + ulong(r0 + 0u) * stride;
+            device const float* x1 = x + ulong(r0 + min(1u, tile_rows - 1u)) * stride;
+            device const float* x2 = x + ulong(r0 + min(2u, tile_rows - 1u)) * stride;
+            device const float* x3 = x + ulong(r0 + min(3u, tile_rows - 1u)) * stride;
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+            for (uint k = tid * 4u; k < vec_end; k += 512u) {
+                float4 wv;
+                if constexpr (W_BF16) {
+                    ushort4 wb = *reinterpret_cast<device const packed_ushort4*>(wrow + k);
+                    wv = as_type<float4>(uint4(wb) << 16u);
+                } else {
+                    wv = *reinterpret_cast<device const packed_float4*>(wrow + k);
+                }
+                {
+                    float4 prod = (*reinterpret_cast<device const packed_float4*>(x0 + k)) * wv;
+                    acc0 += (prod.x + prod.y) + (prod.z + prod.w);
+                }
+                if (1u < tile_rows) {
+                    float4 prod = (*reinterpret_cast<device const packed_float4*>(x1 + k)) * wv;
+                    acc1 += (prod.x + prod.y) + (prod.z + prod.w);
+                }
+                if (2u < tile_rows) {
+                    float4 prod = (*reinterpret_cast<device const packed_float4*>(x2 + k)) * wv;
+                    acc2 += (prod.x + prod.y) + (prod.z + prod.w);
+                }
+                if (3u < tile_rows) {
+                    float4 prod = (*reinterpret_cast<device const packed_float4*>(x3 + k)) * wv;
+                    acc3 += (prod.x + prod.y) + (prod.z + prod.w);
+                }
+            }
+            for (uint k = vec_end + tid; k < in_features; k += 128u) {
+                float wv;
+                if constexpr (W_BF16) {
+                    wv = ink2_bf16_to_f32(wrow[k]);
+                } else {
+                    wv = wrow[k];
+                }
+                acc0 = fma(x0[k], wv, acc0);
+                if (1u < tile_rows) acc1 = fma(x1[k], wv, acc1);
+                if (2u < tile_rows) acc2 = fma(x2[k], wv, acc2);
+                if (3u < tile_rows) acc3 = fma(x3[k], wv, acc3);
+            }
+            {
+                float s0 = simd_sum(acc0);
+                if (lane == 0u) shared_part[0u * INK2_ROW_SIMDGROUPS + sg] = s0;
+            }
+            if (1u < tile_rows) {
+                float s1 = simd_sum(acc1);
+                if (lane == 0u) shared_part[1u * INK2_ROW_SIMDGROUPS + sg] = s1;
+            }
+            if (2u < tile_rows) {
+                float s2 = simd_sum(acc2);
+                if (lane == 0u) shared_part[2u * INK2_ROW_SIMDGROUPS + sg] = s2;
+            }
+            if (3u < tile_rows) {
+                float s3 = simd_sum(acc3);
+                if (lane == 0u) shared_part[3u * INK2_ROW_SIMDGROUPS + sg] = s3;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u && lane < tile_rows) {
+                uint base = lane * INK2_ROW_SIMDGROUPS;
+                float sum = (shared_part[base + 0u] + shared_part[base + 1u])
+                          + (shared_part[base + 2u] + shared_part[base + 3u]);
+                out[ulong(r0 + lane) * ulong(out_features) + ulong(n)] = sum;
             }
             return;
         }
@@ -4834,6 +4905,93 @@ INK2_INLINE void ink2_dense_matmul_row_impl(device const float* x,
         if (lane == 0u) {
             out[ulong(r0) * ulong(out_features) + ulong(n)] = sum;
         }
+        return;
+    }
+
+    if (tile_rows <= 4u) {
+        const ulong stride = ulong(in_features);
+        device const float* x0 = x + ulong(r0 + 0u) * stride;
+        device const float* x1 = x + ulong(r0 + min(1u, tile_rows - 1u)) * stride;
+        device const float* x2 = x + ulong(r0 + min(2u, tile_rows - 1u)) * stride;
+        device const float* x3 = x + ulong(r0 + min(3u, tile_rows - 1u)) * stride;
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        uint k = lane * 4u;
+        for (; k + 128u < vec_end; k += 256u) {
+            float4 wv0, wv1;
+            if constexpr (W_BF16) {
+                ushort4 wb0 = *reinterpret_cast<device const packed_ushort4*>(wrow + k);
+                ushort4 wb1 = *reinterpret_cast<device const packed_ushort4*>(wrow + k + 128u);
+                wv0 = as_type<float4>(uint4(wb0) << 16u);
+                wv1 = as_type<float4>(uint4(wb1) << 16u);
+            } else {
+                wv0 = *reinterpret_cast<device const packed_float4*>(wrow + k);
+                wv1 = *reinterpret_cast<device const packed_float4*>(wrow + k + 128u);
+            }
+            {
+                float4 p0 = (*reinterpret_cast<device const packed_float4*>(x0 + k)) * wv0;
+                float4 p1 = (*reinterpret_cast<device const packed_float4*>(x0 + k + 128u)) * wv1;
+                acc0 += ((p0.x + p0.y) + (p0.z + p0.w)) + ((p1.x + p1.y) + (p1.z + p1.w));
+            }
+            if (1u < tile_rows) {
+                float4 p0 = (*reinterpret_cast<device const packed_float4*>(x1 + k)) * wv0;
+                float4 p1 = (*reinterpret_cast<device const packed_float4*>(x1 + k + 128u)) * wv1;
+                acc1 += ((p0.x + p0.y) + (p0.z + p0.w)) + ((p1.x + p1.y) + (p1.z + p1.w));
+            }
+            if (2u < tile_rows) {
+                float4 p0 = (*reinterpret_cast<device const packed_float4*>(x2 + k)) * wv0;
+                float4 p1 = (*reinterpret_cast<device const packed_float4*>(x2 + k + 128u)) * wv1;
+                acc2 += ((p0.x + p0.y) + (p0.z + p0.w)) + ((p1.x + p1.y) + (p1.z + p1.w));
+            }
+            if (3u < tile_rows) {
+                float4 p0 = (*reinterpret_cast<device const packed_float4*>(x3 + k)) * wv0;
+                float4 p1 = (*reinterpret_cast<device const packed_float4*>(x3 + k + 128u)) * wv1;
+                acc3 += ((p0.x + p0.y) + (p0.z + p0.w)) + ((p1.x + p1.y) + (p1.z + p1.w));
+            }
+        }
+        for (; k < vec_end; k += 128u) {
+            float4 wv;
+            if constexpr (W_BF16) {
+                ushort4 wb = *reinterpret_cast<device const packed_ushort4*>(wrow + k);
+                wv = as_type<float4>(uint4(wb) << 16u);
+            } else {
+                wv = *reinterpret_cast<device const packed_float4*>(wrow + k);
+            }
+            {
+                float4 prod = (*reinterpret_cast<device const packed_float4*>(x0 + k)) * wv;
+                acc0 += (prod.x + prod.y) + (prod.z + prod.w);
+            }
+            if (1u < tile_rows) {
+                float4 prod = (*reinterpret_cast<device const packed_float4*>(x1 + k)) * wv;
+                acc1 += (prod.x + prod.y) + (prod.z + prod.w);
+            }
+            if (2u < tile_rows) {
+                float4 prod = (*reinterpret_cast<device const packed_float4*>(x2 + k)) * wv;
+                acc2 += (prod.x + prod.y) + (prod.z + prod.w);
+            }
+            if (3u < tile_rows) {
+                float4 prod = (*reinterpret_cast<device const packed_float4*>(x3 + k)) * wv;
+                acc3 += (prod.x + prod.y) + (prod.z + prod.w);
+            }
+        }
+        for (uint kt = vec_end + lane; kt < in_features; kt += 32u) {
+            float wv;
+            if constexpr (W_BF16) {
+                wv = ink2_bf16_to_f32(wrow[kt]);
+            } else {
+                wv = wrow[kt];
+            }
+            acc0 = fma(x0[kt], wv, acc0);
+            if (1u < tile_rows) acc1 = fma(x1[kt], wv, acc1);
+            if (2u < tile_rows) acc2 = fma(x2[kt], wv, acc2);
+            if (3u < tile_rows) acc3 = fma(x3[kt], wv, acc3);
+        }
+        {
+            float s0 = simd_sum(acc0);
+            if (lane == 0u) out[ulong(r0 + 0u) * ulong(out_features) + ulong(n)] = s0;
+        }
+        if (1u < tile_rows) { float s1 = simd_sum(acc1); if (lane == 0u) out[ulong(r0 + 1u) * ulong(out_features) + ulong(n)] = s1; }
+        if (2u < tile_rows) { float s2 = simd_sum(acc2); if (lane == 0u) out[ulong(r0 + 2u) * ulong(out_features) + ulong(n)] = s2; }
+        if (3u < tile_rows) { float s3 = simd_sum(acc3); if (lane == 0u) out[ulong(r0 + 3u) * ulong(out_features) + ulong(n)] = s3; }
         return;
     }
 
@@ -5053,7 +5211,7 @@ kernel void bf16_matmul_row_f32(device const float* x [[buffer(0)]],
                                      uint2 group [[threadgroup_position_in_grid]],
                                      uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float shared_part[INK2_ROW_SIMDGROUPS * INK2_ROW_TILE];
-    ink2_dense_matmul_row_impl<true>(x, weight, out, dims, group, tid, shared_part);
+    ink2_dense_matmul_row_impl<true, true>(x, weight, out, dims, group, tid, shared_part);
 }
 
 kernel void f32_matmul_row(device const float* x [[buffer(0)]],
@@ -5063,7 +5221,7 @@ kernel void f32_matmul_row(device const float* x [[buffer(0)]],
                                     uint2 group [[threadgroup_position_in_grid]],
                                     uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float shared_part[INK2_ROW_SIMDGROUPS * INK2_ROW_TILE];
-    ink2_dense_matmul_row_impl<false>(x, weight, out, dims, group, tid, shared_part);
+    ink2_dense_matmul_row_impl<false, false>(x, weight, out, dims, group, tid, shared_part);
 }
 
 // Tiled `64 x 64` `simdgroup_half8x8` MMA for dense BF16 2D projections (`rows > 8`),
@@ -6884,7 +7042,7 @@ kernel void loop_down_bf16_batched_row_f32(device const float* x [[buffer(0)]],
     device const float* xg = x + ulong(g) * ulong(dims.x) * ulong(dims.z);
     device const ushort* wg = weight + ulong(g) * ulong(dims.y) * ulong(dims.z);
     device float* outg = out + ulong(g) * ulong(dims.x) * ulong(dims.y);
-    ink2_dense_matmul_row_impl<true>(xg, wg, outg, dims.xyz, group.xy, tid, shared_part);
+    ink2_dense_matmul_row_impl<true, false>(xg, wg, outg, dims.xyz, group.xy, tid, shared_part);
 }
 
 // High-occupancy 4-simdgroup split-K batched BF16 `down` projection reading `half`

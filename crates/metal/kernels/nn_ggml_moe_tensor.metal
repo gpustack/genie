@@ -1,21 +1,21 @@
-// Apple10+ Metal 4 `mpp::tensor_ops::matmul2d` grouped sub-2-bit GGML MoE
-// (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`) `gate_up` and `down` kernels
-// (`genie-tensor.metallib`).
+// Apple10+ Metal 4 `mpp::tensor_ops::matmul2d` grouped GGML MoE
+// (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`,
+// `IQ4_NL`, `Q2_0`, `MXFP4`) `gate_up` and `down` kernels (`genie-tensor.metallib`).
 //
 // Design invariants:
 // - Zero-copy GGUF residency: raw quantized weights reside in whole-shard or
 //   `MoeSlotPool` `RawSplit` buffers addressed via `device const uchar*` and
 //   64-bit `ulong` byte offsets (`base_byte_offset + ulong(eid) * expert_stride_bytes
 //   + ulong(row) * row_stride_bytes`). All loads are 2-byte-safe for `% 4 == 2`
-//   row strides (`IQ1_S 450 B`, `IQ2_XXS 594 B`, `IQ2_XS 666 B`, `IQ2_S 738 B`).
-// - `0 B` TG SRAM constant codebooks: all four 2-bit packed codebooks remain in
-//   Metal `constant` address space.
+//   row strides (`IQ1_S 450 B`, `IQ2_XXS 594 B`, `IQ2_XS 666 B`, `IQ2_S 738 B`,
+//   `IQ3_XXS 98 B`, `IQ3_S 110 B`, `IQ4_NL 90 B`, `Q2_0 54 B`).
+// - 3-regime K-stepper (`Block32`, `Block64`, `SuperBlock256`) supporting `K = 640`
+//   without truncation alongside 256-element super-block header hoisting.
+// - `0 B` TG SRAM constant codebooks: all codebooks remain in Metal `constant` space.
 // - Single `4 KiB` (`64 x 32` half) `w_tile` in TG SRAM (`static_tg_mem == 4096 B`),
 //   reused sequentially for `gate` and `up` in `gate_up`, paired with direct
 //   hardware `dextents<int32_t, 2>(32, blk_rows)` activation DMA so `0x7E00`
 //   NaN-poisoned tail rows never contaminate valid outputs.
-// - Super-block (`256`-element) header hoisting across the 8 contiguous `BK = 32`
-//   sub-blocks eliminates 7/8 redundant scale/header reloads per super-block.
 
 #include <metal_stdlib>
 #include <metal_tensor>
@@ -37,6 +37,11 @@ constant uint GGML_MOET_FMT_IQ1_M = 1u;
 constant uint GGML_MOET_FMT_IQ2_XXS = 2u;
 constant uint GGML_MOET_FMT_IQ2_XS = 3u;
 constant uint GGML_MOET_FMT_IQ2_S = 4u;
+constant uint GGML_MOET_FMT_IQ3_XXS = 5u;
+constant uint GGML_MOET_FMT_IQ3_S = 6u;
+constant uint GGML_MOET_FMT_IQ4_XS = 7u;
+constant uint GGML_MOET_FMT_IQ4_NL = 8u;
+constant uint GGML_MOET_FMT_Q2_0 = 9u;
 
 constant uint GGML_MOET_BN = 64u;
 constant uint GGML_MOET_BK = 32u;
@@ -380,6 +385,93 @@ static constant ushort GGML_IQ2S_GRID_2BIT[1024] = {
     0xaa22, 0xaa28, 0xaa88, 0xaaaa,
 };
 
+// `iq3xxs_grid[256]` (1.00 KiB in `constant` address space): 4 magnitude bytes per entry in LE order.
+static constant uint GGML_IQ3XXS_GRID[256] = {
+    0x04040404u, 0x04040414u, 0x04040424u, 0x04040c0cu, 0x04040c1cu, 0x04040c3eu, 0x04041404u, 0x04041414u,
+    0x04041c0cu, 0x04042414u, 0x04043e1cu, 0x04043e2cu, 0x040c040cu, 0x040c041cu, 0x040c0c04u, 0x040c0c14u,
+    0x040c140cu, 0x040c142cu, 0x040c1c04u, 0x040c1c14u, 0x040c240cu, 0x040c2c24u, 0x040c3e04u, 0x04140404u,
+    0x04140414u, 0x04140424u, 0x04140c0cu, 0x04141404u, 0x04141414u, 0x04141c0cu, 0x04141c1cu, 0x04141c3eu,
+    0x04142c0cu, 0x04142c3eu, 0x04143e2cu, 0x041c040cu, 0x041c043eu, 0x041c0c04u, 0x041c0c14u, 0x041c142cu,
+    0x041c3e04u, 0x04240c1cu, 0x04241c3eu, 0x04242424u, 0x04242c3eu, 0x04243e1cu, 0x04243e2cu, 0x042c040cu,
+    0x042c043eu, 0x042c1c14u, 0x042c2c14u, 0x04341c2cu, 0x04343424u, 0x043e0c04u, 0x043e0c24u, 0x043e0c34u,
+    0x043e241cu, 0x043e340cu, 0x0c04040cu, 0x0c04041cu, 0x0c040c04u, 0x0c040c14u, 0x0c04140cu, 0x0c04141cu,
+    0x0c041c04u, 0x0c041c14u, 0x0c041c24u, 0x0c04243eu, 0x0c042c04u, 0x0c0c0404u, 0x0c0c0414u, 0x0c0c0c0cu,
+    0x0c0c1404u, 0x0c0c1414u, 0x0c14040cu, 0x0c14041cu, 0x0c140c04u, 0x0c140c14u, 0x0c14140cu, 0x0c141c04u,
+    0x0c143e14u, 0x0c1c0404u, 0x0c1c0414u, 0x0c1c1404u, 0x0c1c1c0cu, 0x0c1c2434u, 0x0c1c3434u, 0x0c24040cu,
+    0x0c24042cu, 0x0c242c04u, 0x0c2c1404u, 0x0c2c1424u, 0x0c2c2434u, 0x0c2c3e0cu, 0x0c34042cu, 0x0c3e1414u,
+    0x0c3e2404u, 0x14040404u, 0x14040414u, 0x14040c0cu, 0x14040c1cu, 0x14041404u, 0x14041414u, 0x14041434u,
+    0x14041c0cu, 0x14042414u, 0x140c040cu, 0x140c041cu, 0x140c042cu, 0x140c0c04u, 0x140c0c14u, 0x140c140cu,
+    0x140c1c04u, 0x140c341cu, 0x140c343eu, 0x140c3e04u, 0x14140404u, 0x14140414u, 0x14140c0cu, 0x14140c3eu,
+    0x14141404u, 0x14141414u, 0x14141c3eu, 0x14142404u, 0x14142c2cu, 0x141c040cu, 0x141c0c04u, 0x141c0c24u,
+    0x141c3e04u, 0x141c3e24u, 0x14241c2cu, 0x14242c1cu, 0x142c041cu, 0x142c143eu, 0x142c240cu, 0x142c3e24u,
+    0x143e040cu, 0x143e041cu, 0x143e0c34u, 0x143e242cu, 0x1c04040cu, 0x1c040c04u, 0x1c040c14u, 0x1c04140cu,
+    0x1c04141cu, 0x1c042c04u, 0x1c04342cu, 0x1c043e14u, 0x1c0c0404u, 0x1c0c0414u, 0x1c0c1404u, 0x1c0c1c0cu,
+    0x1c0c2424u, 0x1c0c2434u, 0x1c14040cu, 0x1c14041cu, 0x1c140c04u, 0x1c14142cu, 0x1c142c14u, 0x1c143e14u,
+    0x1c1c0c0cu, 0x1c1c1c1cu, 0x1c241c04u, 0x1c24243eu, 0x1c243e14u, 0x1c2c0404u, 0x1c2c0434u, 0x1c2c1414u,
+    0x1c2c2c2cu, 0x1c340c24u, 0x1c341c34u, 0x1c34341cu, 0x1c3e1c1cu, 0x1c3e3404u, 0x24040424u, 0x24040c3eu,
+    0x24041c2cu, 0x24041c3eu, 0x24042c1cu, 0x24042c3eu, 0x240c3e24u, 0x24141404u, 0x24141c3eu, 0x24142404u,
+    0x24143404u, 0x24143434u, 0x241c043eu, 0x241c242cu, 0x24240424u, 0x24242c0cu, 0x24243424u, 0x242c142cu,
+    0x242c241cu, 0x242c3e04u, 0x243e042cu, 0x243e0c04u, 0x243e0c14u, 0x243e1c04u, 0x2c040c14u, 0x2c04240cu,
+    0x2c043e04u, 0x2c0c0404u, 0x2c0c0434u, 0x2c0c1434u, 0x2c0c2c2cu, 0x2c140c24u, 0x2c141c14u, 0x2c143e14u,
+    0x2c1c0414u, 0x2c1c2c1cu, 0x2c240c04u, 0x2c24141cu, 0x2c24143eu, 0x2c243e14u, 0x2c2c0414u, 0x2c2c1c0cu,
+    0x2c342c04u, 0x2c3e1424u, 0x2c3e2414u, 0x34041424u, 0x34042424u, 0x34042434u, 0x34043424u, 0x340c140cu,
+    0x340c340cu, 0x34140c3eu, 0x34143424u, 0x341c1c04u, 0x341c1c34u, 0x34242424u, 0x342c042cu, 0x342c2c14u,
+    0x34341c1cu, 0x343e041cu, 0x343e140cu, 0x3e04041cu, 0x3e04042cu, 0x3e04043eu, 0x3e040c04u, 0x3e041c14u,
+    0x3e042c14u, 0x3e0c1434u, 0x3e0c2404u, 0x3e140c14u, 0x3e14242cu, 0x3e142c14u, 0x3e1c0404u, 0x3e1c0c2cu,
+    0x3e1c1c1cu, 0x3e1c3404u, 0x3e24140cu, 0x3e24240cu, 0x3e2c0404u, 0x3e2c0414u, 0x3e2c1424u, 0x3e341c04u,
+};
+
+// Packed `iq3s_grid[512]` (1.00 KiB in `constant` address space): 4 odd nibbles `{1..15}` per entry.
+static constant ushort GGML_IQ3_S_GRID[512] = {
+    0x1111u, 0x1113u, 0x1115u, 0x111Bu, 0x111Fu, 0x1131u, 0x1133u, 0x1135u, 0x1139u, 0x113Du, 0x1151u, 0x1153u,
+    0x115Bu, 0x1177u, 0x1191u, 0x1195u, 0x119Bu, 0x119Fu, 0x11B3u, 0x11B7u, 0x11D1u, 0x11D5u, 0x11F3u, 0x11F9u,
+    0x11FFu, 0x1311u, 0x1313u, 0x1315u, 0x1319u, 0x1331u, 0x1333u, 0x133Bu, 0x1351u, 0x1357u, 0x135Fu, 0x1373u,
+    0x137Bu, 0x1399u, 0x13D3u, 0x13DBu, 0x13F5u, 0x1511u, 0x1513u, 0x151Bu, 0x151Fu, 0x1531u, 0x1537u, 0x153Du,
+    0x1553u, 0x155Bu, 0x1571u, 0x1579u, 0x1595u, 0x159Bu, 0x159Fu, 0x15B3u, 0x15B7u, 0x15F1u, 0x15F7u, 0x1717u,
+    0x1733u, 0x173Bu, 0x1751u, 0x1755u, 0x1773u, 0x1777u, 0x177Du, 0x1799u, 0x17B1u, 0x17B5u, 0x17DFu, 0x17F3u,
+    0x17FBu, 0x1911u, 0x1937u, 0x193Fu, 0x1953u, 0x1959u, 0x1975u, 0x1991u, 0x1997u, 0x19B3u, 0x19F1u, 0x1B15u,
+    0x1B19u, 0x1B51u, 0x1B55u, 0x1B5Du, 0x1B77u, 0x1B93u, 0x1B9Bu, 0x1B9Fu, 0x1BDDu, 0x1BF7u, 0x1D1Du, 0x1D33u,
+    0x1D37u, 0x1D73u, 0x1DB5u, 0x1DF3u, 0x1F11u, 0x1F15u, 0x1F19u, 0x1F51u, 0x1F55u, 0x1F5Du, 0x1F77u, 0x1FB1u,
+    0x1FB9u, 0x3111u, 0x3113u, 0x3115u, 0x3119u, 0x3131u, 0x3133u, 0x3137u, 0x313Bu, 0x313Fu, 0x3151u, 0x3155u,
+    0x3173u, 0x3179u, 0x317Du, 0x31B9u, 0x31BDu, 0x31D3u, 0x31F5u, 0x3311u, 0x3313u, 0x3317u, 0x331Du, 0x3331u,
+    0x3339u, 0x3353u, 0x3371u, 0x3377u, 0x3393u, 0x33B1u, 0x33B5u, 0x33F1u, 0x33FDu, 0x3511u, 0x3535u, 0x353Bu,
+    0x353Fu, 0x3551u, 0x3559u, 0x3575u, 0x3591u, 0x3597u, 0x35BBu, 0x35D1u, 0x35F5u, 0x3713u, 0x3719u, 0x371Fu,
+    0x3731u, 0x3737u, 0x3753u, 0x375Fu, 0x3771u, 0x3779u, 0x3793u, 0x37D5u, 0x37F1u, 0x3917u, 0x391Bu, 0x3935u,
+    0x3939u, 0x3973u, 0x3977u, 0x3995u, 0x399Du, 0x39B1u, 0x39B9u, 0x3B13u, 0x3B31u, 0x3B37u, 0x3B53u, 0x3B71u,
+    0x3B75u, 0x3BB3u, 0x3D51u, 0x3D59u, 0x3D5Fu, 0x3D99u, 0x3D9Du, 0x3F13u, 0x3F17u, 0x3F31u, 0x3F35u, 0x3F53u,
+    0x3F7Bu, 0x3F93u, 0x3FD5u, 0x3FF1u, 0x5111u, 0x5113u, 0x5117u, 0x511Bu, 0x511Fu, 0x5131u, 0x5135u, 0x5139u,
+    0x513Du, 0x5153u, 0x5157u, 0x515Fu, 0x5171u, 0x5175u, 0x5193u, 0x5197u, 0x519Bu, 0x51B1u, 0x51B5u, 0x51DFu,
+    0x51F1u, 0x51F7u, 0x51FBu, 0x5311u, 0x5315u, 0x5331u, 0x5337u, 0x533Fu, 0x5355u, 0x535Bu, 0x5373u, 0x5379u,
+    0x5395u, 0x53B3u, 0x5513u, 0x5519u, 0x551Fu, 0x5553u, 0x5557u, 0x5571u, 0x557Fu, 0x5593u, 0x55B7u, 0x55BFu,
+    0x55F3u, 0x55F9u, 0x5711u, 0x5715u, 0x571Bu, 0x5733u, 0x5755u, 0x5759u, 0x5773u, 0x5777u, 0x5795u, 0x57B1u,
+    0x57DDu, 0x5913u, 0x591Fu, 0x5951u, 0x5957u, 0x5975u, 0x597Bu, 0x5993u, 0x59F5u, 0x59FBu, 0x5B19u, 0x5B33u,
+    0x5B55u, 0x5B7Fu, 0x5B91u, 0x5BB7u, 0x5BF1u, 0x5D11u, 0x5D15u, 0x5D1Fu, 0x5D53u, 0x5DBBu, 0x5DD3u, 0x5F1Bu,
+    0x5F33u, 0x5F5Du, 0x5F71u, 0x5F97u, 0x5FB1u, 0x7115u, 0x7133u, 0x7137u, 0x713Bu, 0x713Fu, 0x7155u, 0x7173u,
+    0x7177u, 0x717Bu, 0x7195u, 0x7199u, 0x719Fu, 0x71B3u, 0x71D7u, 0x71F3u, 0x7313u, 0x7317u, 0x731Bu, 0x7339u,
+    0x7353u, 0x7357u, 0x7391u, 0x73D1u, 0x73F5u, 0x73FDu, 0x7511u, 0x7535u, 0x7551u, 0x7575u, 0x7579u, 0x75B1u,
+    0x7713u, 0x7731u, 0x7739u, 0x7753u, 0x7757u, 0x775Fu, 0x7771u, 0x7793u, 0x7797u, 0x779Fu, 0x77BBu, 0x77F7u,
+    0x7917u, 0x7933u, 0x793Du, 0x7955u, 0x7973u, 0x79B5u, 0x79D1u, 0x79D9u, 0x7B13u, 0x7B31u, 0x7B35u, 0x7B5Bu,
+    0x7B75u, 0x7B99u, 0x7BBDu, 0x7BF7u, 0x7D3Du, 0x7D93u, 0x7F13u, 0x7F17u, 0x7F51u, 0x7F55u, 0x7F7Bu, 0x9111u,
+    0x9119u, 0x9135u, 0x9151u, 0x9159u, 0x915Fu, 0x9175u, 0x9193u, 0x91B1u, 0x91F1u, 0x9315u, 0x931Fu, 0x9333u,
+    0x9337u, 0x9355u, 0x9371u, 0x937Bu, 0x9397u, 0x93B3u, 0x93BBu, 0x9513u, 0x9517u, 0x9531u, 0x953Bu, 0x9553u,
+    0x9577u, 0x9591u, 0x95BFu, 0x95D5u, 0x95F1u, 0x9719u, 0x9733u, 0x9737u, 0x9751u, 0x9755u, 0x9773u, 0x977Bu,
+    0x9911u, 0x9915u, 0x9959u, 0x997Fu, 0x9991u, 0x99F3u, 0x9B1Bu, 0x9B1Fu, 0x9B53u, 0x9BD5u, 0x9D37u, 0x9D79u,
+    0x9DD1u, 0x9F31u, 0x9F3Bu, 0x9F71u, 0x9F97u, 0x9FB3u, 0xB115u, 0xB131u, 0xB139u, 0xB155u, 0xB191u, 0xB199u,
+    0xB19Fu, 0xB1B5u, 0xB1DDu, 0xB1F9u, 0xB313u, 0xB317u, 0xB31Bu, 0xB335u, 0xB353u, 0xB375u, 0xB3F5u, 0xB511u,
+    0xB533u, 0xB557u, 0xB571u, 0xB57Du, 0xB5B7u, 0xB715u, 0xB71Fu, 0xB731u, 0xB75Fu, 0xB799u, 0xB7B3u, 0xB7DBu,
+    0xB7F7u, 0xB913u, 0xB919u, 0xB951u, 0xB975u, 0xB99Du, 0xBB35u, 0xBB5Du, 0xBBB3u, 0xBBB7u, 0xBD95u, 0xBF15u,
+    0xBF19u, 0xBF55u, 0xD133u, 0xD137u, 0xD13Bu, 0xD173u, 0xD177u, 0xD1D1u, 0xD311u, 0xD351u, 0xD35Fu, 0xD3D9u,
+    0xD535u, 0xD579u, 0xD595u, 0xD5BBu, 0xD5D5u, 0xD5F1u, 0xD711u, 0xD739u, 0xD753u, 0xD791u, 0xD95Bu, 0xD997u,
+    0xD9D5u, 0xDB11u, 0xDB17u, 0xDB79u, 0xDBD1u, 0xDD1Bu, 0xDD91u, 0xDF33u, 0xDF37u, 0xF111u, 0xF119u, 0xF11Fu,
+    0xF151u, 0xF155u, 0xF17Du, 0xF191u, 0xF1B9u, 0xF1D5u, 0xF315u, 0xF333u, 0xF359u, 0xF397u, 0xF39Bu, 0xF513u,
+    0xF519u, 0xF531u, 0xF53Du, 0xF553u, 0xF571u, 0xF5B3u, 0xF715u, 0xF775u, 0xF77Bu, 0xF7B7u, 0xF913u, 0xF91Bu,
+    0xF937u, 0xF951u, 0xF9B1u, 0xFB55u, 0xFB95u, 0xFD15u, 0xFD73u, 0xFF11u,
+};
+
+static constant char GGML_MOET_KVALUES_IQ4_NL[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+};
+
 struct GgmlMoeGateUpParams {
     ulong gate_base_byte_offset;
     ulong up_base_byte_offset;
@@ -505,6 +597,22 @@ GGML_MOET_INLINE void ggml_moet_store_iq1_octet(
     );
 }
 
+GGML_MOET_INLINE half4 ggml_moet_iq3xxs_quad(uint grid_u32, uint s4, float db) {
+    const float w0 = db * float((grid_u32 >> 0u) & 0xFFu) * (((s4 & 1u) != 0u) ? -1.0f : 1.0f);
+    const float w1 = db * float((grid_u32 >> 8u) & 0xFFu) * (((s4 & 2u) != 0u) ? -1.0f : 1.0f);
+    const float w2 = db * float((grid_u32 >> 16u) & 0xFFu) * (((s4 & 4u) != 0u) ? -1.0f : 1.0f);
+    const float w3 = db * float((grid_u32 >> 24u) & 0xFFu) * (((s4 & 8u) != 0u) ? -1.0f : 1.0f);
+    return half4(half(w0), half(w1), half(w2), half(w3));
+}
+
+GGML_MOET_INLINE half4 ggml_moet_iq3s_quad(uint grid_u16, uint s4, float db) {
+    const float w0 = db * float((grid_u16 >> 0u) & 0x0Fu) * (((s4 & 1u) != 0u) ? -1.0f : 1.0f);
+    const float w1 = db * float((grid_u16 >> 4u) & 0x0Fu) * (((s4 & 2u) != 0u) ? -1.0f : 1.0f);
+    const float w2 = db * float((grid_u16 >> 8u) & 0x0Fu) * (((s4 & 4u) != 0u) ? -1.0f : 1.0f);
+    const float w3 = db * float((grid_u16 >> 12u) & 0x0Fu) * (((s4 & 8u) != 0u) ? -1.0f : 1.0f);
+    return half4(half(w0), half(w1), half(w2), half(w3));
+}
+
 struct GgmlSbHeader {
     float d;
     ushort sc0;
@@ -534,6 +642,17 @@ GGML_MOET_INLINE GgmlSbHeader ggml_moet_load_sb_header(device const uchar* sb_pt
             | ((h.sc2 >> 4u) & 0x0f00u)
             | (h.sc3 & 0xf000u);
         h.d = float(as_type<half>(d_bits));
+    } else if constexpr (FORMAT == GGML_MOET_FMT_IQ3_S) {
+        h.d = float(*(device const half*)sb_ptr);
+        const packed_ushort2 sc = *(device const packed_ushort2*)(sb_ptr + 106u);
+        h.sc0 = sc[0];
+        h.sc1 = sc[1];
+    } else if constexpr (FORMAT == GGML_MOET_FMT_IQ4_XS) {
+        h.d = float(*(device const half*)sb_ptr);
+        h.sc0 = *(device const ushort*)(sb_ptr + 2u);
+        const packed_ushort2 sc_l = *(device const packed_ushort2*)(sb_ptr + 4u);
+        h.sc1 = sc_l[0];
+        h.sc2 = sc_l[1];
     } else {
         h.d = float(*(device const half*)sb_ptr);
     }
@@ -602,7 +721,7 @@ GGML_MOET_INLINE void ggml_moet_stage_sub32(
         const uint signs1 = ggml_moet_iq2xs_signs(q1 >> 9u);
         ggml_moet_store_iq2_octet(p0, signs0, dl, w_dst);
         ggml_moet_store_iq2_octet(p1, signs1, dl, w_dst + 2u);
-    } else {
+    } else if constexpr (FORMAT == GGML_MOET_FMT_IQ2_S) {
         const uint sc4 = (uint(sb_ptr[74u + ib32]) >> (4u * half16)) & 0x0fu;
         const float dl = hdr.d * (0.5f + float(sc4)) * 0.25f;
         const uint qh_byte = uint(sb_ptr[66u + ib32]);
@@ -614,6 +733,75 @@ GGML_MOET_INLINE void ggml_moet_stage_sub32(
         const uint p1 = uint(GGML_IQ2S_GRID_2BIT[idx1]);
         ggml_moet_store_iq2_octet(p0, signs0, dl, w_dst);
         ggml_moet_store_iq2_octet(p1, signs1, dl, w_dst + 2u);
+    } else if constexpr (FORMAT == GGML_MOET_FMT_IQ3_XXS) {
+        const packed_ushort2 s_words = *(device const packed_ushort2*)(sb_ptr + 66u + 4u * ib32);
+        const uint aux32 = uint(s_words[0]) | (uint(s_words[1]) << 16u);
+        const float db = hdr.d * (0.5f + float(aux32 >> 28u)) * 0.5f;
+        const uint signs0 = ggml_moet_iq2xs_signs((aux32 >> (7u * g0)) & 127u);
+        const uint signs1 = ggml_moet_iq2xs_signs((aux32 >> (7u * g1)) & 127u);
+        const packed_uchar4 q4 = *(device const packed_uchar4*)(sb_ptr + 2u + 8u * ib32 + 2u * g0);
+        w_dst[0] = ggml_moet_iq3xxs_quad(GGML_IQ3XXS_GRID[uint(q4[0])], signs0 & 0x0Fu, db);
+        w_dst[1] = ggml_moet_iq3xxs_quad(GGML_IQ3XXS_GRID[uint(q4[1])], signs0 >> 4u, db);
+        w_dst[2] = ggml_moet_iq3xxs_quad(GGML_IQ3XXS_GRID[uint(q4[2])], signs1 & 0x0Fu, db);
+        w_dst[3] = ggml_moet_iq3xxs_quad(GGML_IQ3XXS_GRID[uint(q4[3])], signs1 >> 4u, db);
+    } else if constexpr (FORMAT == GGML_MOET_FMT_IQ3_S) {
+        const ushort sc_word = (ib32 < 4u) ? hdr.sc0 : hdr.sc1;
+        const uint sc4 = (uint(sc_word) >> (4u * (ib32 & 3u))) & 0x0Fu;
+        const float db = hdr.d * float(1u + 2u * sc4);
+        const uint qh_b = uint(sb_ptr[66u + ib32]);
+        const uint q_base = half16 * 4u;
+        const packed_uchar4 q4 = *(device const packed_uchar4*)(sb_ptr + 2u + 8u * ib32 + q_base);
+        const uint s0 = uint(sb_ptr[74u + 4u * ib32 + g0]);
+        const uint s1 = uint(sb_ptr[74u + 4u * ib32 + g1]);
+        const uint i0 = uint(q4[0]) | (((qh_b >> (q_base + 0u)) & 1u) << 8u);
+        const uint i1 = uint(q4[1]) | (((qh_b >> (q_base + 1u)) & 1u) << 8u);
+        const uint i2 = uint(q4[2]) | (((qh_b >> (q_base + 2u)) & 1u) << 8u);
+        const uint i3 = uint(q4[3]) | (((qh_b >> (q_base + 3u)) & 1u) << 8u);
+        w_dst[0] = ggml_moet_iq3s_quad(uint(GGML_IQ3_S_GRID[i0]), s0 & 0x0Fu, db);
+        w_dst[1] = ggml_moet_iq3s_quad(uint(GGML_IQ3_S_GRID[i1]), s0 >> 4u, db);
+        w_dst[2] = ggml_moet_iq3s_quad(uint(GGML_IQ3_S_GRID[i2]), s1 & 0x0Fu, db);
+        w_dst[3] = ggml_moet_iq3s_quad(uint(GGML_IQ3_S_GRID[i3]), s1 >> 4u, db);
+    } else if constexpr (FORMAT == GGML_MOET_FMT_IQ4_XS) {
+        const ushort sc_l_word = (ib32 < 4u) ? hdr.sc1 : hdr.sc2;
+        const uint sc_l4 = (uint(sc_l_word) >> (4u * (ib32 & 3u))) & 0x0Fu;
+        const uint ls = sc_l4 | (((uint(hdr.sc0) >> (2u * ib32)) & 3u) << 4u);
+        const float dl = hdr.d * float(int(ls) - 32);
+        const uint sh = half16 * 4u;
+        device const packed_uchar4* qs4 = (device const packed_uchar4*)(sb_ptr + 8u + 16u * ib32);
+        #pragma unroll
+        for (uint u = 0u; u < 4u; ++u) {
+            const packed_uchar4 v = qs4[u];
+            w_dst[u] = half4(float4(
+                float(GGML_MOET_KVALUES_IQ4_NL[(v[0] >> sh) & 0x0Fu]),
+                float(GGML_MOET_KVALUES_IQ4_NL[(v[1] >> sh) & 0x0Fu]),
+                float(GGML_MOET_KVALUES_IQ4_NL[(v[2] >> sh) & 0x0Fu]),
+                float(GGML_MOET_KVALUES_IQ4_NL[(v[3] >> sh) & 0x0Fu])) * dl);
+        }
+    } else if constexpr (FORMAT == GGML_MOET_FMT_IQ4_NL) {
+        const uint sh = half16 * 4u;
+        device const packed_uchar4* qs4 = (device const packed_uchar4*)(sb_ptr + 2u);
+        #pragma unroll
+        for (uint u = 0u; u < 4u; ++u) {
+            const packed_uchar4 v = qs4[u];
+            w_dst[u] = half4(float4(
+                float(GGML_MOET_KVALUES_IQ4_NL[(v[0] >> sh) & 0x0Fu]),
+                float(GGML_MOET_KVALUES_IQ4_NL[(v[1] >> sh) & 0x0Fu]),
+                float(GGML_MOET_KVALUES_IQ4_NL[(v[2] >> sh) & 0x0Fu]),
+                float(GGML_MOET_KVALUES_IQ4_NL[(v[3] >> sh) & 0x0Fu])) * hdr.d);
+        }
+    } else {
+        // GGML_MOET_FMT_Q2_0 (`Block64`, `ib32 in {0, 1}`, 4 bytes/thread -> 16 weights)
+        const packed_uchar4 q4 =
+            *(device const packed_uchar4*)(sb_ptr + 2u + 8u * ib32 + 4u * half16);
+        #pragma unroll
+        for (uint u = 0u; u < 4u; ++u) {
+            const uchar v = q4[u];
+            w_dst[u] = half4(float4(
+                float(int((v >> 0u) & 3u) - 1),
+                float(int((v >> 2u) & 3u) - 1),
+                float(int((v >> 4u) & 3u) - 1),
+                float(int((v >> 6u) & 3u) - 1)) * hdr.d);
+        }
     }
 }
 
@@ -622,7 +810,7 @@ GGML_MOET_INLINE void ggml_moet_stage_sub32(
 //    `BN = 64`, `BK = 32`, `4 KiB` `w_tile` TG SRAM, `execution_simdgroups<4>`)
 // ===========================================================================
 
-template <uint FORMAT, uint BLOCK_BYTES, uint BM>
+template <uint FORMAT, uint BLOCK_BYTES, uint BLOCK_SHIFT, uint BM>
 GGML_MOET_INLINE void run_ggml_moe_grouped_gate_up_tensor(
     device const half* x_grouped_half,
     device const uchar* gate_weights,
@@ -664,7 +852,9 @@ GGML_MOET_INLINE void run_ggml_moe_grouped_gate_up_tensor(
     device const uchar* up_col =
         valid_col ? (up_weights + p.up_base_byte_offset + exp_off + col_off) : up_weights;
 
-    const uint num_sb = p.hidden_size >> 8u;
+    const uint num_blocks = p.hidden_size >> BLOCK_SHIFT;
+    constexpr uint SUB32_PER_BLK = 1u << (BLOCK_SHIFT - 5u);
+    constexpr ulong BLK_ELEMS = 1ul << BLOCK_SHIFT;
 
     constexpr auto desc = matmul2d_descriptor(
         int(BM),
@@ -696,24 +886,24 @@ GGML_MOET_INLINE void run_ggml_moe_grouped_gate_up_tensor(
             acc_up[i] = 0.0f;
         }
 
-        for (uint sb = 0u; sb < num_sb; ++sb) {
-            device const uchar* sb_gate = gate_col + ulong(sb) * ulong(BLOCK_BYTES);
-            device const uchar* sb_up = up_col + ulong(sb) * ulong(BLOCK_BYTES);
+        for (uint blk = 0u; blk < num_blocks; ++blk) {
+            device const uchar* sb_gate = gate_col + ulong(blk) * ulong(BLOCK_BYTES);
+            device const uchar* sb_up = up_col + ulong(blk) * ulong(BLOCK_BYTES);
             GgmlSbHeader hdr_gate = {};
             GgmlSbHeader hdr_up = {};
             if (valid_col) {
                 hdr_gate = ggml_moet_load_sb_header<FORMAT>(sb_gate);
                 hdr_up = ggml_moet_load_sb_header<FORMAT>(sb_up);
             }
-            const ulong sb_k_base = ulong(sb) * 256ul;
+            const ulong blk_k_base = ulong(blk) * BLK_ELEMS;
 
-            for (uint ib32 = 0u; ib32 < 8u; ++ib32) {
+            for (uint ib32 = 0u; ib32 < SUB32_PER_BLK; ++ib32) {
                 if (valid_col) {
                     ggml_moet_stage_sub32<FORMAT>(sb_gate, hdr_gate, ib32, half16, w_dst);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-                auto lop = tensor(x_tile + sb_k_base + ulong(ib32 * GGML_MOET_BK),
+                auto lop = tensor(x_tile + blk_k_base + ulong(ib32 * GGML_MOET_BK),
                                   dextents<int32_t, 2>(int(GGML_MOET_BK), int(blk_rows)),
                                   array<int, 2>({1, int(p.hidden_size)}));
                 auto rop = tensor(w_tile,
@@ -755,7 +945,7 @@ GGML_MOET_INLINE void run_ggml_moe_grouped_gate_up_tensor(
 //    `BN = 64`, `BK = 32`, `4 KiB` `w_tile` TG SRAM, `execution_simdgroups<4>`)
 // ===========================================================================
 
-template <uint FORMAT, uint BLOCK_BYTES, uint BM>
+template <uint FORMAT, uint BLOCK_BYTES, uint BLOCK_SHIFT, uint BM>
 GGML_MOET_INLINE void run_ggml_moe_grouped_down_tensor(
     device const half* inter_half,
     device const uchar* down_weights,
@@ -795,7 +985,9 @@ GGML_MOET_INLINE void run_ggml_moe_grouped_down_tensor(
     device const uchar* down_col =
         valid_col ? (down_weights + p.base_byte_offset + exp_off + col_off) : down_weights;
 
-    const uint num_sb = p.intermediate_size >> 8u;
+    const uint num_blocks = p.intermediate_size >> BLOCK_SHIFT;
+    constexpr uint SUB32_PER_BLK = 1u << (BLOCK_SHIFT - 5u);
+    constexpr ulong BLK_ELEMS = 1ul << BLOCK_SHIFT;
 
     constexpr auto desc = matmul2d_descriptor(
         int(BM),
@@ -825,21 +1017,21 @@ GGML_MOET_INLINE void run_ggml_moe_grouped_down_tensor(
             acc[i] = 0.0f;
         }
 
-        for (uint sb = 0u; sb < num_sb; ++sb) {
-            device const uchar* sb_down = down_col + ulong(sb) * ulong(BLOCK_BYTES);
+        for (uint blk = 0u; blk < num_blocks; ++blk) {
+            device const uchar* sb_down = down_col + ulong(blk) * ulong(BLOCK_BYTES);
             GgmlSbHeader hdr = {};
             if (valid_col) {
                 hdr = ggml_moet_load_sb_header<FORMAT>(sb_down);
             }
-            const ulong sb_k_base = ulong(sb) * 256ul;
+            const ulong blk_k_base = ulong(blk) * BLK_ELEMS;
 
-            for (uint ib32 = 0u; ib32 < 8u; ++ib32) {
+            for (uint ib32 = 0u; ib32 < SUB32_PER_BLK; ++ib32) {
                 if (valid_col) {
                     ggml_moet_stage_sub32<FORMAT>(sb_down, hdr, ib32, half16, w_dst);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-                auto lop = tensor(x_tile + sb_k_base + ulong(ib32 * GGML_MOET_BK),
+                auto lop = tensor(x_tile + blk_k_base + ulong(ib32 * GGML_MOET_BK),
                                   dextents<int32_t, 2>(int(GGML_MOET_BK), int(blk_rows)),
                                   array<int, 2>({1, int(p.intermediate_size)}));
                 auto rop = tensor(w_tile,
@@ -866,7 +1058,7 @@ GGML_MOET_INLINE void run_ggml_moe_grouped_down_tensor(
     }
 }
 
-#define INSTANTIATE_GGML_MOE_TENSOR(SUFFIX, FMT, BLK_B) \
+#define INSTANTIATE_GGML_MOE_TENSOR(SUFFIX, FMT, BLK_B, BLK_SHIFT) \
 kernel void ggml_moe_grouped_gate_up_##SUFFIX##_f16_tensor_m64( \
     device const half* x_grouped_half [[buffer(0)]], \
     device const uchar* gate_weights [[buffer(1)]], \
@@ -878,7 +1070,7 @@ kernel void ggml_moe_grouped_gate_up_##SUFFIX##_f16_tensor_m64( \
     uint tid [[thread_index_in_threadgroup]] \
 ) { \
     alignas(16) threadgroup half w_tile[GGML_MOET_BN * GGML_MOET_BK]; \
-    run_ggml_moe_grouped_gate_up_tensor<FMT, BLK_B, 32u>( \
+    run_ggml_moe_grouped_gate_up_tensor<FMT, BLK_B, BLK_SHIFT, 32u>( \
         x_grouped_half, gate_weights, up_weights, tile_descs, inter_half, p, w_tile, tg_pos, tid \
     ); \
 } \
@@ -893,16 +1085,21 @@ kernel void ggml_moe_grouped_down_##SUFFIX##_f16_tensor_m64( \
     uint tid [[thread_index_in_threadgroup]] \
 ) { \
     alignas(16) threadgroup half w_tile[GGML_MOET_BN * GGML_MOET_BK]; \
-    run_ggml_moe_grouped_down_tensor<FMT, BLK_B, 64u>( \
+    run_ggml_moe_grouped_down_tensor<FMT, BLK_B, BLK_SHIFT, 64u>( \
         inter_half, down_weights, tile_descs, grouped_weights, expert_y, p, w_tile, tg_pos, tid \
     ); \
 }
 
-INSTANTIATE_GGML_MOE_TENSOR(iq1s, GGML_MOET_FMT_IQ1_S, 50u)
-INSTANTIATE_GGML_MOE_TENSOR(iq1m, GGML_MOET_FMT_IQ1_M, 56u)
-INSTANTIATE_GGML_MOE_TENSOR(iq2xxs, GGML_MOET_FMT_IQ2_XXS, 66u)
-INSTANTIATE_GGML_MOE_TENSOR(iq2xs, GGML_MOET_FMT_IQ2_XS, 74u)
-INSTANTIATE_GGML_MOE_TENSOR(iq2s, GGML_MOET_FMT_IQ2_S, 82u)
+INSTANTIATE_GGML_MOE_TENSOR(iq1s, GGML_MOET_FMT_IQ1_S, 50u, 8u)
+INSTANTIATE_GGML_MOE_TENSOR(iq1m, GGML_MOET_FMT_IQ1_M, 56u, 8u)
+INSTANTIATE_GGML_MOE_TENSOR(iq2xxs, GGML_MOET_FMT_IQ2_XXS, 66u, 8u)
+INSTANTIATE_GGML_MOE_TENSOR(iq2xs, GGML_MOET_FMT_IQ2_XS, 74u, 8u)
+INSTANTIATE_GGML_MOE_TENSOR(iq2s, GGML_MOET_FMT_IQ2_S, 82u, 8u)
+INSTANTIATE_GGML_MOE_TENSOR(iq3xxs, GGML_MOET_FMT_IQ3_XXS, 98u, 8u)
+INSTANTIATE_GGML_MOE_TENSOR(iq3s, GGML_MOET_FMT_IQ3_S, 110u, 8u)
+INSTANTIATE_GGML_MOE_TENSOR(iq4xs, GGML_MOET_FMT_IQ4_XS, 136u, 8u)
+INSTANTIATE_GGML_MOE_TENSOR(iq4nl, GGML_MOET_FMT_IQ4_NL, 18u, 5u)
+INSTANTIATE_GGML_MOE_TENSOR(q2_0, GGML_MOET_FMT_Q2_0, 18u, 6u)
 
 // ===========================================================================
 // 3. Dedicated BK = 32 Apple10+ Metal 4 `matmul2d` GGML Interleaved MXFP4

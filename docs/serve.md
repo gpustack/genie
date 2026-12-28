@@ -37,8 +37,10 @@ genie <subcommand> --help
 Before downloading or launching a model, inspect what configuration fits your Mac's Unified Memory (UMA) without downloading any weight files:
 
 ```sh
-# Preview recommended config & max context matrix for a remote HF repo or local GGUF shards:
+# Preview recommended config & max context matrix for a remote HF repo (SafeTensors or GGUF) or local GGUF shards:
 genie plan --model-hf gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic
+genie plan --model-hf ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF
+genie plan --model-hf ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:IQ3_XXS
 genie plan gpustack/MiniCPM5-15B-A2.5B-MLX-5bit-dynamic
 genie plan --model /path/to/IQ1_M/DeepSeek-V4.1-Flash-1214-IQ1_M-00001-of-00005.gguf \
   --ple /path/to/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf \
@@ -49,9 +51,9 @@ genie plan --model-hf gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic --kv-format int8 -
 genie plan --model-hf gpustack/MiniCPM5-15B-A2.5B-MLX-5bit-dynamic --json
 ```
 
-- **Zero-download remote inspection & GGUF v3 metadata planning**: For uncached `--model-hf` specs, `genie plan` fetches only `config.json`, file sizes, and tiny `.safetensors` headers over HTTP byte-range requests (separating GPU-resident weights from disk-backed PLE/Engram tables or streamable MoE routed experts). GGUF-only `--model-hf` repos fail fast with `hf download` + `--model <shard-1.gguf> [--ple <engram.gguf>] [--mmproj <mmproj.gguf>]` instructions. For local GGUF v3 checkpoints (`deepseek41`), `genie plan` parses split-shard headers directly without `config.json`, separating GPU UMA backbone weights (plus any explicit or auto-discovered `deepseek41v` `mmproj` projector bytes, unless `--no-vision` is passed, and compatible `dspark-*.gguf` drafter bytes unless `--no-speculative` is passed or omitted by the physical UMA gate when `MoeSlotPool` would shrink below one verify working set) (`model.resident_weight_bytes`) from external NVMe `per_layer_token_embd.weight` Engram bytes (`model.engram_nvme_bytes`) and per-lane SWA/KV/indexer budgets (`recommended.session_state_bytes`).
+- **Zero-download remote inspection & GGUF v3 metadata planning**: For uncached `--model-hf` specs, `genie plan` fetches only `config.json`, file sizes, and tiny `.safetensors` headers — or, for GGUF-only repos (`<owner>/<repo>[:<variant>][/<subdir>][@<revision>]`), bounded HTTP Range GGUF v3 headers (`0` payload bytes fetched) — separating GPU-resident backbone bytes, `mmproj` projector bytes, and external NVMe PLE/Engram Shard bytes (and streamable MoE routed experts). For local GGUF v3 checkpoints (`deepseek41` and `qwen4exp`), `genie plan` parses split-shard headers directly without `config.json`, separating GPU UMA backbone weights (plus any explicit or auto-discovered `deepseek41v` or `qwen3vl_merger` `mmproj` projector bytes, unless `--no-vision` is passed, and compatible `dspark-*.gguf` drafter bytes unless `--no-speculative` is passed or omitted by the physical UMA gate when `MoeSlotPool` would shrink below one verify working set) (`model.resident_weight_bytes`) from external NVMe `per_layer_token_embd.weight` PLE/Engram bytes (`model.engram_nvme_bytes`) and per-lane SWA/KV/indexer budgets (`recommended.session_state_bytes`).
 - **Strict OS headroom reserve**: The planner budgets against `min(working_set, 75% × total_UMA) − max(10% × total_UMA, 2 GiB) − 512 MiB` so macOS and other desktop apps always keep `>= 35%` of total UMA free.
-- **Wave-First Default-Lazy MoE streaming**: Across all seven sparse MoE architectures (`inkling2_loop`, `hy_v4_flash`, `clover_moe`, `qwen4_moe` / `Clef-2`, `minicpm5_moe`, `deepseek41` GGUF, and `mistral_large5` / `NemoChonk-Nano-95B-A7B-Preview`), `plan`, `serve`, `start`, `attach`, and `generate` share one joint UMA solver that evaluates `(waves, context, kv_format, activation_format, cached_state_format, concurrency)` against physical MoE working-set bounds (`B_moe_min`, coupon-collector `B_moe_sustain`, and `W_prefill = max_l ceil(E_l / S_l)`), allocating a demand-paged `MoeSlotPool` under macOS's `60%` anonymous VM ceiling with zero cold expert reads during `open()`. When headroom covers all routed experts, Identity-Slot Mode (`slot = expert_id`) faults experts lazily and promotes each layer in-place (`0` copies) to the zero-indirection `FullResident` fast path once populated. Under `--max-loaded-models >= 2`, each model keeps its full single-model optimal plan rather than statically halving budgets: models co-reside automatically whenever their combined footprints fit safe UMA (for example a 35B MoE alongside an ASR/decision model, or two MoE models with explicit `GENIE_EXPERT_CACHE_BYTES` caps), and `ModelManager` cleanly evicts idle models on demand when waking another large model exceeds safe UMA. Pass `--no-expert-streaming` (`GENIE_NO_EXPERT_STREAMING=1`) as the sole opt-out for eager `FullResident` loading, or set `GENIE_EXPERT_CACHE_BYTES` for an explicit pool cap (cannot be combined with `--no-expert-streaming`).
+- **Wave-First Default-Lazy MoE streaming**: Across all seven sparse MoE architectures (`inkling2_loop`, `hy_v4_flash`, `clover_moe`, `qwen4_moe` / `qwen4exp` GGUF / `Clef-2`, `minicpm5_moe`, `deepseek41` GGUF, and `mistral_large5` / `NemoChonk-Nano-95B-A7B-Preview`), `plan`, `serve`, `start`, `attach`, and `generate` share one joint UMA solver that evaluates `(waves, context, kv_format, activation_format, cached_state_format, concurrency)` against physical MoE working-set bounds (`B_moe_min`, coupon-collector `B_moe_sustain`, and `W_prefill = max_l ceil(E_l / S_l)`), allocating a demand-paged `MoeSlotPool` under macOS's `60%` anonymous VM ceiling with zero cold expert reads during `open()`. When headroom covers all routed experts, Identity-Slot Mode (`slot = expert_id`) faults experts lazily and promotes each layer in-place (`0` copies) to the zero-indirection `FullResident` fast path once populated; for `Auto` GGUF checkpoints whose full backbone fits UMA (and `device.max_buffer_length()`), Genie promotes directly to 100%-fit zero-copy `MAP_PRIVATE` `FullResident` with zero anonymous `MoeSlotPool` duplication while keeping `RawSplit` streaming active whenever `slots < num_experts`. Under `--max-loaded-models >= 2`, each model keeps its full single-model optimal plan rather than statically halving budgets: models co-reside automatically whenever their combined footprints fit safe UMA (for example a 35B MoE alongside an ASR/decision model, or two MoE models with explicit `GENIE_EXPERT_CACHE_BYTES` caps), and `ModelManager` cleanly evicts idle models on demand when waking another large model exceeds safe UMA. Pass `--no-expert-streaming` (`GENIE_NO_EXPERT_STREAMING=1`) as the sole opt-out for eager `FullResident` loading, or set `GENIE_EXPERT_CACHE_BYTES` for an explicit pool cap (cannot be combined with `--no-expert-streaming`).
 - **Automatic runtime planning on `serve` / `start` / `attach`**: Whenever `--context`, `--kv-format`, `--activation-format`, `--cached-state-format`, or `--concurrency` are omitted, Genie automatically solves them for the host Mac—preferring `bf16` KV + `bf16` activations + `exact` cached GDN state at the model's target context (up to `256K` for generative models, or `64K` default target context for non-autoregressive `decision` models while retaining full native `--context` up to `max_position_embeddings`), and stepping down concurrency or KV/state precision only when UMA is tight. For `decision` checkpoints (such as `Cloudflare/clef-flash` and `Cloudflare/clef-2`), `genie plan` automatically budgets `joint_head.safetensors` locally and remotely, applies zero decode/speculator reserves, and selects `auto` activations (`W4A8`/`PlanarQ5 W5A8` on trunk projections with exact `FP16` activations on sensitivity-promoted `Q6`/`Q8` layers) on Apple10+. Any explicitly passed CLI flag or `GENIE_*` environment variable is strictly honored as a hard constraint.
 
 ## Local Models, Prefix Caches & Live Status (`genie model` / `cache` / `ps`)
@@ -89,13 +91,37 @@ genie ps --args
 genie ps --args qwen4
 ```
 
-- `genie model` (`genie model ls` / `list`) inspects `$HF_HUB_CACHE` / `$HF_HOME/hub` / `~/.cache/huggingface/hub` and `~/.cache/genie/models`, reporting disk usage, model name, architecture, quantization, bundled speculator status (including compatible GGUF DSpark sidecars), readiness, size, and cache source.
+- `genie model` (`genie model ls` / `list`) inspects `$HF_HUB_CACHE` / `$HF_HOME/hub` / `~/.cache/huggingface/hub` and `~/.cache/genie/models`, reporting disk usage, model name, architecture, quantization, vision capability (`+vision` badge, including `qwen4exp` and `deepseek41` checkpoints with compatible `mmproj`), bundled speculator status (including compatible GGUF DSpark sidecars), readiness, size, and cache source.
 - `genie model <name>` renders a `tree -h`-style file hierarchy for a locally cached model (accepting the full `owner/repo` name or a unique repo-name suffix), recursively expanding subdirectories and dereferencing Hugging Face Hub blob symlinks so real weight sizes are shown.
-- `genie model pull --model-hf <owner/repo[/subdir][@rev]> [--speculative-hf <owner/repo[/subdir][@rev]>]` pre-downloads a model (and optional drafter) directly into the standard Hugging Face Hub cache (`$HF_HUB_CACHE` / `$HF_HOME/hub` / `~/.cache/huggingface/hub`) via `hf-hub`/Xet without opening a Metal device or starting a server, rendering a live progress bar on interactive terminals and honoring `GENIE_MODEL_HF`, `GENIE_SPECULATIVE_HF`, and standard `HF_*` environment variables. Pressing Ctrl-C cleanly stops the transfer while keeping resumable `.incomplete` blobs in the cache.
+- `genie model pull --model-hf <owner/repo[:variant][/subdir][@rev]> [--speculative-hf <owner/repo[/subdir][@rev]>]` pre-downloads a model (including GGUF repos with optional `:variant` selection) and optional drafter directly into the standard Hugging Face Hub cache (`$HF_HUB_CACHE` / `$HF_HOME/hub` / `~/.cache/huggingface/hub`) via `hf-hub`/Xet without opening a Metal device or starting a server, rendering a live progress bar on interactive terminals and honoring `GENIE_MODEL_HF`, `GENIE_SPECULATIVE_HF`, and standard `HF_*` environment variables. Pressing Ctrl-C cleanly stops the transfer while keeping resumable `.incomplete` blobs in the cache.
 - `genie model rm (<name>... | --all) [-y|--yes] [--control-socket <path>]` deletes selected (or all) cached models and prunes unreferenced shared HF blobs while strictly preserving `datasets--*` and other cached models. It refuses to delete models or drafters referenced by a running Genie service or `attached-models.json` and prompts for confirmation unless `-y` / `--yes` is passed.
 - `genie cache` (defaults to `genie cache ls` / `list`) accepts `[-w|--watch] [--interval <duration>] [--prefix-cache-cold-dir <path>]` to inspect `~/.cache/genie/prefix-cache` (or the active LaunchAgent / `--prefix-cache-cold-dir` directory), showing each scoped prefix cache's short ID, model label, entry count, chunk count, disk usage, and last update time (with optional live refresh until Ctrl-C).
 - `genie cache rm (<id|model>... | --all) [-y|--yes] [--prefix-cache-cold-dir <path>] [--control-socket <path>]` removes selected (or all) SSD cold-tier prefix caches. It accepts a full cache ID, unique ID prefix, or unique model label, refuses removal while a loaded model actively holds the cache directory, and prompts for confirmation unless `-y` / `--yes` is passed.
 - `genie ps [-w|--watch] [--interval <duration>] [--control-socket <path>]` shows an `htop`-style dashboard with live CPU/GPU/UMA/SSD meters, active LaunchAgent / foreground `genie serve` processes, and every attached model with its kind (`generation` / `decision` / `transcription`) and live wake state (`loaded` / `loading` / `sleeping`). Use `genie ps --args [model]` (mutually exclusive with `-w`/`--watch`) to print ready-to-copy `genie attach ... --replace` commands so you can inspect, tweak flags, and re-apply a model's configuration cleanly.
+
+### Downloading Specific GGUF Quant Variants (`--model-hf`)
+
+Every model-loading command (`genie plan`, `genie model pull`, `genie serve`, `genie start`, `genie attach`, `genie generate`, and `genie eval-ppl`, as well as `GENIE_MODEL_HF`) accepts Hugging Face GGUF specifications in the form `<owner>/<repo>[:<variant>][/<subdir>][@<revision>]`:
+
+```sh
+# Single-quant GGUF repo — omit :variant to auto-select the sole build
+genie plan --model-hf ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF
+genie model pull --model-hf ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF
+
+# Multi-quant subdirectory repo (for example IQ3_S/, IQ3_XXS/, IQ2_XS/) — pick one with :variant (case-insensitive)
+genie plan --model-hf ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:IQ3_XXS
+genie serve --model-hf ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:IQ3_XXS --context 131072
+
+# Multi-quant flat repo (multiple quant files in the repo root) — pick one with :variant
+genie attach --served-model-name deepseek41 --model-hf ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF:IQ1_S
+
+# Combine :variant with a pinned Git revision (@<rev>) or text-only download (--no-vision skips mmproj)
+genie model pull --model-hf ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:IQ2_XS@main --no-vision
+```
+
+- **Auto-select vs explicit `:variant`**: If a GGUF repo contains a single quant build, omitting `:variant` selects it automatically. If a repo contains multiple quant builds (either one subdirectory per quant or multiple flat quant files in the root), omitting `:variant` prints the available quant variants and exits without downloading any weights; pass `:<variant>` (case-insensitive, e.g. `:IQ3_XXS` or `:iq1_s`) or a `/subdir` path to select one.
+- **Selective shard & sidecar downloads**: Genie inspects the repository file tree first and downloads **only** the selected variant's backbone shards (`00001-of-0000N`..`N`), any required shared PLE/Engram shard (`*Engram*.gguf` / split PLE shard), and the highest-precision compatible `mmproj` projector (`BF16 > Q8_0`, skipped when `--no-vision` is passed). Other quant builds and unrelated drafter GGUFs in the same repository are never downloaded.
+- **Multi-variant coexistence & offline reuse**: Multiple `:variant` builds from the same Hugging Face repository coexist in `$HF_HUB_CACHE` and can be attached concurrently under distinct `--served-model-name` entries without colliding. Once cached, `HF_HUB_OFFLINE=1` reuses the exact requested variant locally without network access.
 
 ## Shell Completion (`genie completion`)
 
@@ -177,11 +203,17 @@ Start the OpenAI- and Anthropic-compatible HTTP server empty (for dynamic `genie
 
 ```sh
 genie serve [options]
-genie serve --model <directory-or-gguf> [--ple <engram.gguf>] [--mmproj <mmproj.gguf> | --no-vision] [options]
-genie serve --model-hf <owner/repo[/subdir][@rev]> [options]
+genie serve --model <directory-or-gguf> [--ple <engram-or-ple.gguf>] [--mmproj <mmproj.gguf> | --no-vision] [options]
+genie serve --model-hf <owner/repo[:variant][/subdir][@rev]> [options]
 ```
 
-`--model-hf` and `--speculative-hf` download files into the standard Hugging Face Hub cache (`$HF_HUB_CACHE`, `$HF_HOME/hub`, or `~/.cache/huggingface/hub`) via `hf-hub` (with Xet chunk-deduplicated transfer), sharing cached blobs and snapshots with `hf`, `mlx-lm`, `mlx-vlm`, and `transformers`. When `/<subdir>` is specified, only files under that subdirectory are downloaded. Standard Hugging Face environment variables (`HF_TOKEN`, `HF_HOME`, `HF_HUB_CACHE`, `HF_ENDPOINT`, `HF_HUB_OFFLINE`) and `~/.cache/huggingface/token` are honored automatically. GGUF-only HF repos (without `config.json`) fail fast with `hf download` + `--model <shard-1.gguf> [--ple <engram.gguf>]` instructions.
+`--model-hf` and `--speculative-hf` download files into the standard Hugging Face Hub cache (`$HF_HUB_CACHE`, `$HF_HOME/hub`, or `~/.cache/huggingface/hub`) via `hf-hub` (with Xet chunk-deduplicated transfer), sharing cached blobs and snapshots with `hf`, `mlx-lm`, `mlx-vlm`, and `transformers`. When `/<subdir>` is specified, only files under that subdirectory are downloaded. Standard Hugging Face environment variables (`HF_TOKEN`, `HF_HOME`, `HF_HUB_CACHE`, `HF_ENDPOINT`, `HF_HUB_OFFLINE`) and `~/.cache/huggingface/token` are honored automatically.
+
+For GGUF-only Hugging Face repositories, `--model-hf <owner>/<repo>[:<variant>][/<subdir>][@<revision>]` resolves variants natively from the repository file tree across `plan`, `model pull`, `generate`, `serve`, `start`, and `attach`:
+
+- **Single-variant repos** (for example `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF`) auto-select their sole quant variant without `:variant`.
+- **Multi-variant repos** (subdirectory-per-quant such as `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:IQ3_XXS`, or flat multi-quant such as `ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF:IQ1_S`) download only that variant's split shards plus compatible root PLE/Engram and `mmproj` files.
+- **Ambiguous or unknown variants** fail fast with `0 B` downloaded, printing every selectable `:VARIANT` and its total size in GiB.
 
 `<directory-or-gguf>` must be either:
 
@@ -199,9 +231,9 @@ All byte-size flags (`--kv-pool-bytes`, `--prefix-cache-hot-bytes`, `--prefix-ca
 | --- | --- | --- |
 | `--model <dir-or-gguf>` | optional (empty boot when omitted) | Local model directory or `.gguf` backbone shard file preloaded at startup (auto-discovers split shards and sibling/parent PLE; mutually exclusive with `--model-hf`) |
 | `--gguf-shard <path>` / `--ple <path>` | auto-discovered if unambiguous | Repeatable auxiliary GGUF shard (`--ple` is an alias for `--gguf-shard`; env: `GENIE_GGUF_SHARDS` colon/comma-separated, `GENIE_PLE` single path; canonicalized by `genie start` / `genie attach`) |
-| `--mmproj <path>` | header-verified auto-discovery (`BF16 > Q8_0`) | Explicit multimodal vision projector GGUF file (`deepseek41v` `BF16` or `Q8_0`; env: `GENIE_MMPROJ`; mutually exclusive with `--no-vision`; canonicalized by `genie start` / `genie attach`) |
+| `--mmproj <path>` | header-verified auto-discovery (`BF16 > Q8_0`) | Explicit multimodal vision projector GGUF file (`deepseek41v` `BF16`/`Q8_0` or `qwen3vl_merger` `BF16`; env: `GENIE_MMPROJ`; mutually exclusive with `--no-vision`; canonicalized by `genie start` / `genie attach`) |
 | `--no-vision` | off | Disable multimodal vision projector loading and auto-discovery for zero vision UMA overhead (`env: GENIE_NO_VISION=1`; mutually exclusive with `--mmproj`) |
-| `--model-hf <owner/repo[/subdir][@rev]>` | optional (empty boot when omitted) | Download/reuse a model (or single subdirectory) from Hugging Face Hub in the standard HF cache (env: `GENIE_MODEL_HF`; mutually exclusive with `--model`) |
+| `--model-hf <owner/repo[:variant][/subdir][@rev]>` | optional (empty boot when omitted) | Download/reuse a SafeTensors or GGUF model (with optional `:variant` or `/subdir`) from Hugging Face Hub in the standard HF cache (env: `GENIE_MODEL_HF`; mutually exclusive with `--model`) |
 | `--served-model-name <name>` | `genie` | Model identifier advertised by `/v1/models` and matched on OpenAI and Anthropic requests (env: `GENIE_SERVED_MODEL_NAME`) |
 | `--host <addr>` | `0.0.0.0` | Bind address |
 | `--port <n>` | `8000` | Bind port |
@@ -408,6 +440,23 @@ Accepted top-level fields:
   - `tools` (array of `{"type": "function", "function": {"name", "description"?, "parameters"?}}`).
   - `tool_choice` (`"none"`, `"auto"`, `"required"`, or `{"type": "function", "function": {"name": "..."}}`).
   - `enable_thinking` (boolean), `reasoning_effort` (`"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`, plus `"no_think"` on `hy_v4_flash`, and numeric integers `1..=100` plus disable values `0` / `"0"` / `"off"` / `"none"` / `"no_think"` on `deepseek41`; `muse_glimmer` maps `low`/`medium`/`high`/`xhigh` to `Reasoning strength: {8, 32, 256, 512}.`), `thinking_budget` (non-negative integer; `0` disables thinking / closes immediately; on `muse_glimmer` closes an open `to=self` segment cleanly with `<|eom|><|start|>assistant to=user<|message|>`), `preserve_thinking` (boolean; `false` strips `reasoning_content` from prior assistant turns), and `chat_template_kwargs` (`{"enable_thinking"?: bool, "preserve_thinking"?: bool, "reasoning_effort"?: int|str}`; conflicting explicit values return `400`).
+
+#### `Qwen3.8-Flash-Next` (`qwen4exp` GGUF + Split NVMe PLE + Vision `mmproj`) Notes
+
+```sh
+# Pull and serve directly from Hugging Face Hub (single-variant auto-select or explicit :variant)
+genie serve --model-hf ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF --context 131072 --concurrency 2
+genie serve --model-hf ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:IQ3_XXS --context 131072 --concurrency 2
+
+# Or serve a local 2-shard GGUF build (auto-discovers split-PLE Shard 2 and root mmproj; --ple / --no-vision override)
+genie serve --served-model-name qwen3.8-flash-next \
+  --model ./Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF/IQ1_M/Qwen3.8-Flash-Next-IQ1_M-00001-of-00002.gguf \
+  --context 131072 --concurrency 2
+```
+
+- **Zero-copy Shard 1 + auto-discovered split-PLE Shard 2**: Shard 1 (`29.6–54.8 GB` across `Coder IQ1_M` and unpruned `IQ3_S`/`IQ3_XXS`/`IQ2_XS`) maps via `16 KiB` page-aligned `MAP_PRIVATE` zero-copy `mmap`, promoting fitting `Auto` GGUF builds directly to 100%-fit `FullResident` (guarded by `device.max_buffer_length()`) with zero anonymous `MoeSlotPool` duplication while keeping `RawSplit` NVMe MoE streaming active whenever `slots < num_experts`. Split Shard 2 (`per_layer_token_embd.weight`, `28.8 GB`, `IQ4_NL`) is automatically partitioned out of GPU UMA and streamed from NVMe SSD through a bounded compressed `90 B/row` host Clock-LRU with async read-ahead (overridable via `--ple <path.gguf>`).
+- **Auto-discovered `qwen3vl_merger` vision (`mmproj`)**: Automatically discovers and verifies `mmproj-Qwen3.8-Flash-Next-BF16.gguf` (`clip.projector_type == "qwen3vl_merger"`, 27-layer ViT) in the shard or parent directory, showing the `+vision` badge in `genie model ls` and supporting static image inputs across OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and `genie generate --image`. Pass `--no-vision` for text-only startup with zero vision UMA overhead and isolated Cold Tier prefix namespaces.
+- **Reasoning effort & XML tool calls**: Supports `ReasoningEffort::Medium` (`"medium"`) alongside `low`/`high`/`xhigh`/`off`, embedded GGUF Jinja chat templates, `<think>...</think>` reasoning blocks, and Qwen XML `<tool_call>` parsing.
 
 #### `DeepSeek-V4.1-Flash` (`deepseek41` GGUF + NVMe Engram + Vision `mmproj`) Notes
 
@@ -646,17 +695,17 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 Run greedy single-prompt text continuation on stdout (progress logs go to stderr):
 
 ```sh
-genie generate --model <dir-or-gguf> [--ple <engram.gguf>] [--mmproj <mmproj.gguf> | --no-vision] --prompt <text> [--max-tokens <n>] [--context <n|auto>]
-genie generate --model-hf <owner/repo[/subdir][@rev]> --prompt <text> [--max-tokens <n>] [--context <n|auto>]
+genie generate --model <dir-or-gguf> [--ple <engram-or-ple.gguf>] [--mmproj <mmproj.gguf> | --no-vision] --prompt <text> [--max-tokens <n>] [--context <n|auto>]
+genie generate --model-hf <owner/repo[:variant][/subdir][@rev]> --prompt <text> [--max-tokens <n>] [--context <n|auto>]
 ```
 
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--model <dir-or-gguf>` | required (or `--model-hf`) | Local model directory or `.gguf` backbone shard file (auto-discovers split shards & PLE; mutually exclusive with `--model-hf`) |
 | `--gguf-shard <path>` / `--ple <path>` | auto-discovered if unambiguous | Repeatable auxiliary GGUF shard (`--ple` is an alias for `--gguf-shard`; env: `GENIE_GGUF_SHARDS`, `GENIE_PLE`) |
-| `--mmproj <path>` | header-verified auto-discovery (`BF16 > Q8_0`) | Explicit multimodal vision projector GGUF file (`deepseek41v` `BF16` or `Q8_0`; env: `GENIE_MMPROJ`; mutually exclusive with `--no-vision`) |
+| `--mmproj <path>` | header-verified auto-discovery (`BF16 > Q8_0`) | Explicit multimodal vision projector GGUF file (`deepseek41v` `BF16`/`Q8_0` or `qwen3vl_merger` `BF16`; env: `GENIE_MMPROJ`; mutually exclusive with `--no-vision`) |
 | `--no-vision` | off | Disable multimodal vision projector loading and auto-discovery (`env: GENIE_NO_VISION=1`; mutually exclusive with `--mmproj`) |
-| `--model-hf <owner/repo[/subdir][@rev]>` | required (or `--model`) | Download/reuse a model (or single subdirectory) from Hugging Face Hub in the standard HF cache (env: `GENIE_MODEL_HF`) |
+| `--model-hf <owner/repo[:variant][/subdir][@rev]>` | required (or `--model`) | Download/reuse a SafeTensors or GGUF model (with optional `:variant` or `/subdir`) from Hugging Face Hub in the standard HF cache (env: `GENIE_MODEL_HF`) |
 | `--reasoning-effort <lvl>` | model default (`75` on `deepseek41`) | Thinking/reasoning effort (`1..=100`, `0`/`off`/`none`/`no_think`, or `low`/`medium`/`high`/`xhigh`/`max`; env: `GENIE_REASONING_EFFORT`) |
 | `--speculative <dir-or-gguf>` / `--draft-model <dir-or-gguf>` | `<model>/speculator/`, `<model>/dfly/`, or sibling `dspark-*.gguf` if present | Explicit local drafter checkpoint directory or DSpark `.gguf` file (mutually exclusive with `--speculative-hf`) |
 | `--speculative-hf <owner/repo[/subdir][@rev]>` | unset | Download/reuse a safetensors drafter from Hugging Face Hub in the standard HF cache (env: `GENIE_SPECULATIVE_HF`) |
@@ -680,7 +729,7 @@ Example:
 genie generate --model /path/to/converted-model --prompt "The quick brown fox" --max-tokens 32
 ```
 
-Passing `--image` on `hy_v4_flash` or `deepseek41` (`DeepSeek-V4.1-Flash` with an explicit or auto-discovered `deepseek41v` `mmproj` GGUF) runs native static-image multimodal inference (with `--frames` refused). On other architectures or when `--frames` is passed, `genie generate` plans the visual inputs from file headers (`<= 16` images, `<= 64` sampled frames, `<= 8192` merged tokens), prints the plan to stderr, and exits refusing inference because their visual inference runs through `genie serve`. Passing a non-autoregressive `decision` checkpoint (containing `joint_head_config.json` + `joint_head.safetensors`) to `genie generate` is refused immediately with guidance to serve it via `genie serve` and `POST /v1/systemone`. Passing a `cohere_asr_v2` transcription checkpoint to `genie generate` is refused immediately with guidance to use `genie transcribe` or `genie serve`.
+Passing `--image` on `hy_v4_flash`, `deepseek41` (`DeepSeek-V4.1-Flash` with `deepseek41v` `mmproj` GGUF), or `qwen4exp` (`Qwen3.8-Flash-Next` with `qwen3vl_merger` `mmproj` GGUF) runs native static-image multimodal inference (with `--frames` refused). On other architectures or when `--frames` is passed, `genie generate` plans the visual inputs from file headers (`<= 16` images, `<= 64` sampled frames, `<= 8192` merged tokens), prints the plan to stderr, and exits refusing inference because their visual inference runs through `genie serve`. Passing a non-autoregressive `decision` checkpoint (containing `joint_head_config.json` + `joint_head.safetensors`) to `genie generate` is refused immediately with guidance to serve it via `genie serve` and `POST /v1/systemone`. Passing a `cohere_asr_v2` transcription checkpoint to `genie generate` is refused immediately with guidance to use `genie transcribe` or `genie serve`.
 
 ## `genie transcribe`
 

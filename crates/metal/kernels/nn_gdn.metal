@@ -9,6 +9,9 @@
 
 using namespace metal;
 
+constant uint GDN_TILED_KV_FLAG = 0x80000000u;
+constant uint GDN_KEY_HEADS_MASK = 0x7FFFFFFFu;
+
 inline float gdn_bf16_to_f32(ushort bits) {
     return as_type<float>(uint(bits) << 16);
 }
@@ -352,13 +355,11 @@ kernel void gdn_step(device const float* conv [[buffer(0)]],   // [tokens, q | k
     uint value_heads = cfg.y;
     uint key_dim = cfg.z;
     uint value_dim = cfg.w;
-    uint key_heads = cfg2.x;
+    const uint raw_key_heads = cfg2.x;
+    const bool tiled_kv = (raw_key_heads & GDN_TILED_KV_FLAG) != 0u;
+    const uint key_heads = raw_key_heads & GDN_KEY_HEADS_MASK;
     uint key_total = cfg2.w;
-    if (value_heads % key_heads != 0) {
-        return;
-    }
-
-    if (value_heads % key_heads != 0) {
+    if (key_heads == 0u || value_heads % key_heads != 0u) {
         return;
     }
 
@@ -398,7 +399,7 @@ kernel void gdn_step(device const float* conv [[buffer(0)]],   // [tokens, q | k
         }
 
         uint key_repeat = value_heads / key_heads;
-        uint key_head = head / key_repeat;
+        uint key_head = tiled_kv ? (head % key_heads) : (head / key_repeat);
         uint value_total = value_heads * value_dim;
         device float* srow0 = state + (head * value_dim + value_head + 0) * key_dim;
         device float* srow1 = state + (head * value_dim + value_head + 1) * key_dim;
@@ -504,7 +505,7 @@ kernel void gdn_step(device const float* conv [[buffer(0)]],   // [tokens, q | k
     }
 
     uint key_repeat = value_heads / key_heads;
-    uint key_head = head / key_repeat;
+    uint key_head = tiled_kv ? (head % key_heads) : (head / key_repeat);
     device float* srow = state + (head * value_dim + value_head) * key_dim;
 
     uint value_total = value_heads * value_dim;
@@ -945,10 +946,12 @@ kernel void gdn_step_deferred(device const float* pending_conv [[buffer(0)]], //
     uint value_heads = cfg.y;
     uint key_dim = cfg.z;
     uint value_dim = cfg.w;
-    uint key_heads = cfg2.x;
+    const uint raw_key_heads = cfg2.x;
+    const bool tiled_kv = (raw_key_heads & GDN_TILED_KV_FLAG) != 0u;
+    const uint key_heads = raw_key_heads & GDN_KEY_HEADS_MASK;
     uint pending_tokens = cfg2.y;
     uint key_total = cfg2.w;
-    if (value_heads % key_heads != 0) {
+    if (key_heads == 0u || value_heads % key_heads != 0u) {
         return;
     }
 
@@ -965,7 +968,7 @@ kernel void gdn_step_deferred(device const float* pending_conv [[buffer(0)]], //
         }
 
         uint key_repeat = value_heads / key_heads;
-        uint key_head = head / key_repeat;
+        uint key_head = tiled_kv ? (head % key_heads) : (head / key_repeat);
         uint value_total = value_heads * value_dim;
         uint row_stride = 2 * key_total + value_total;
         device float* srow0 = state + (head * value_dim + value_head + 0) * key_dim;
@@ -1122,7 +1125,7 @@ kernel void gdn_step_deferred(device const float* pending_conv [[buffer(0)]], //
     }
 
     uint key_repeat = value_heads / key_heads;
-    uint key_head = head / key_repeat;
+    uint key_head = tiled_kv ? (head % key_heads) : (head / key_repeat);
     device float* srow = state + (head * value_dim + value_head) * key_dim;
     uint value_total = value_heads * value_dim;
     uint row_stride = 2 * key_total + value_total;
@@ -1332,10 +1335,12 @@ inline void gdn_step_tree_deferred_impl(
     uint value_heads = cfg.y;
     uint key_dim = cfg.z;
     uint value_dim = cfg.w;
-    uint key_heads = cfg2.x;
+    const uint raw_key_heads = cfg2.x;
+    const bool tiled_kv = (raw_key_heads & GDN_TILED_KV_FLAG) != 0u;
+    const uint key_heads = raw_key_heads & GDN_KEY_HEADS_MASK;
     uint pending_tokens = cfg2.y;
     uint key_total = cfg2.w;
-    if (value_heads % key_heads != 0u || tokens > MAX_W) {
+    if (key_heads == 0u || value_heads % key_heads != 0u || tokens > MAX_W) {
         return;
     }
 
@@ -1351,7 +1356,7 @@ inline void gdn_step_tree_deferred_impl(
         }
 
         uint key_repeat = value_heads / key_heads;
-        uint key_head = head / key_repeat;
+        uint key_head = tiled_kv ? (head % key_heads) : (head / key_repeat);
         uint value_total = value_heads * value_dim;
         uint row_stride = 2u * key_total + value_total;
         device float* srow = state + (ulong(head) * value_dim + value_head) * key_dim;
@@ -1464,7 +1469,7 @@ inline void gdn_step_tree_deferred_impl(
     }
 
     uint key_repeat = value_heads / key_heads;
-    uint key_head = head / key_repeat;
+    uint key_head = tiled_kv ? (head % key_heads) : (head / key_repeat);
     device float* srow = state + (ulong(head) * value_dim + value_head) * key_dim;
     uint value_total = value_heads * value_dim;
     uint row_stride = 2u * key_total + value_total;
@@ -1897,13 +1902,15 @@ inline void gdn_wy_prep_impl(device const float* conv,
     const uint value_heads = cfg.y;
     const uint key_dim = cfg.z;
     const uint value_dim = cfg.w;
-    const uint key_heads = cfg2.x;
+    const uint raw_key_heads = cfg2.x;
+    const bool tiled_kv = (raw_key_heads & GDN_TILED_KV_FLAG) != 0u;
+    const uint key_heads = raw_key_heads & GDN_KEY_HEADS_MASK;
     const uint num_chunks = cfg2.y;
     const uint key_total = cfg2.w;
 
     const uint key_head = group.x;
     const uint c_idx = group.y;
-    if (key_head >= key_heads || c_idx >= num_chunks || value_heads % key_heads != 0u) {
+    if (key_heads == 0u || key_head >= key_heads || c_idx >= num_chunks || value_heads % key_heads != 0u) {
         return;
     }
 
@@ -1934,7 +1941,7 @@ inline void gdn_wy_prep_impl(device const float* conv,
     }
 
     for (uint rep = 0u; rep < key_repeat; ++rep) {
-        const uint head = key_head * key_repeat + rep;
+        const uint head = tiled_kv ? (rep * key_heads + key_head) : (key_head * key_repeat + rep);
         if (tid < C) {
             if (tid < valid_rows) {
                 const ulong g_idx = ulong(t_base + tid) * ulong(value_heads) + ulong(head);
@@ -1997,7 +2004,7 @@ inline void gdn_wy_prep_impl(device const float* conv,
     }
 
     for (uint rep = 0u; rep < key_repeat; ++rep) {
-        const uint head = key_head * key_repeat + rep;
+        const uint head = tiled_kv ? (rep * key_heads + key_head) : (key_head * key_repeat + rep);
 
         if (tid < C) {
             if (tid < valid_rows) {
@@ -2376,14 +2383,14 @@ kernel void gdn_wy_scan_c32(
     const uint tokens = cfg.x;
     const uint value_heads = cfg.y;
     const uint value_dim = cfg.w;
-    const uint key_heads = cfg2.x;
+    const uint key_heads = cfg2.x & GDN_KEY_HEADS_MASK;
     const uint num_chunks = cfg2.y;
 
     const uint head = group.x;
     const uint sg = tid >> 5u;
     const uint lane = tid & 31u;
     const uint v_sg = group.y * GDN_WY_BV + sg * 8u;
-    if (head >= value_heads || v_sg >= value_dim || value_heads % key_heads != 0u) {
+    if (key_heads == 0u || head >= value_heads || v_sg >= value_dim || value_heads % key_heads != 0u) {
         return;
     }
 
@@ -2532,14 +2539,14 @@ kernel void gdn_wy_scan_c64(
     const uint tokens = cfg.x;
     const uint value_heads = cfg.y;
     const uint value_dim = cfg.w;
-    const uint key_heads = cfg2.x;
+    const uint key_heads = cfg2.x & GDN_KEY_HEADS_MASK;
     const uint num_chunks = cfg2.y;
 
     const uint head = group.x;
     const uint sg = tid >> 5u;
     const uint lane = tid & 31u;
     const uint v_sg = group.y * GDN_WY_BV + sg * 8u;
-    if (head >= value_heads || v_sg >= value_dim || value_heads % key_heads != 0u) {
+    if (key_heads == 0u || head >= value_heads || v_sg >= value_dim || value_heads % key_heads != 0u) {
         return;
     }
 
@@ -2679,14 +2686,14 @@ inline void gdn_wy_scan_generic_impl(device const float* wy_w,
     const uint value_heads = cfg.y;
     const uint key_dim = cfg.z;
     const uint value_dim = cfg.w;
-    const uint key_heads = cfg2.x;
+    const uint key_heads = cfg2.x & GDN_KEY_HEADS_MASK;
     const uint num_chunks = cfg2.y;
 
     const uint head = group.x;
     const uint sg = tid >> 5u;
     const uint lane = tid & 31u;
     const uint v_sg = group.y * GDN_WY_BV + sg * 8u;
-    if (head >= value_heads || v_sg >= value_dim || value_heads % key_heads != 0u) {
+    if (key_heads == 0u || head >= value_heads || v_sg >= value_dim || value_heads % key_heads != 0u) {
         return;
     }
 
@@ -2882,7 +2889,9 @@ inline void gdn_scan_prefill_f32_d128_impl(
 
     const uint tokens = cfg.x;
     const uint value_heads = cfg.y;
-    const uint key_heads = cfg.z;
+    const uint raw_key_heads = cfg.z;
+    const bool tiled_kv = (raw_key_heads & GDN_TILED_KV_FLAG) != 0u;
+    const uint key_heads = raw_key_heads & GDN_KEY_HEADS_MASK;
     const uint ckpt_row = cfg.w;
     if (tokens == 0u || key_heads == 0u || (value_heads % key_heads) != 0u) {
         return;
@@ -2893,7 +2902,7 @@ inline void gdn_scan_prefill_f32_d128_impl(
         return;
     }
     const uint key_repeat = value_heads / key_heads;
-    const uint kh = vh / key_repeat;
+    const uint kh = tiled_kv ? (vh % key_heads) : (vh / key_repeat);
     const uint row_base = (group % GROUPS_PER_HEAD) * ROWS;
     const uint row = uint(sg) * (32u / LANES_PER_ROW) + (uint(lane) / LANES_PER_ROW);
     const uint col = (uint(lane) % LANES_PER_ROW) * COLS;
@@ -3285,12 +3294,15 @@ inline __attribute__((always_inline)) void bd_gdn_local_memory_impl(
     const uint vh = tgid.x;
     const uint dv_base = tgid.y * 16u;
     const uint batch_lane = tgid.z;
+    const uint raw_key_heads = p.key_heads;
+    const bool tiled_kv = (raw_key_heads & GDN_TILED_KV_FLAG) != 0u;
+    const uint key_heads = raw_key_heads & GDN_KEY_HEADS_MASK;
     if (vh >= p.value_heads
         || dv_base >= p.value_dim
         || batch_lane >= p.num_lanes
-        || p.key_heads == 0u
+        || key_heads == 0u
         || p.value_heads == 0u
-        || (p.value_heads % p.key_heads) != 0u
+        || (p.value_heads % key_heads) != 0u
         || p.key_dim == 0u
         || p.key_dim > 128u
         || p.block_len == 0u
@@ -3317,9 +3329,9 @@ inline __attribute__((always_inline)) void bd_gdn_local_memory_impl(
         return;
     }
 
-    const uint gqa_ratio = p.value_heads / p.key_heads;
-    const uint kh = vh / gqa_ratio;
-    const uint key_total = p.key_heads * p.key_dim;
+    const uint gqa_ratio = p.value_heads / key_heads;
+    const uint kh = tiled_kv ? (vh % key_heads) : (vh / gqa_ratio);
+    const uint key_total = key_heads * p.key_dim;
     const uint valid_count = max(popcount(mask), 1u);
     const float l_scale = logit_scale[vh];
     const float l_hist =

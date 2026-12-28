@@ -249,6 +249,11 @@ fn service_target(uid: u32, label: &str) -> String {
 }
 
 /// Absolutize `raw` against `cwd` if relative; canonicalize when the path exists.
+///
+/// For symlinked files (such as Hugging Face Hub `snapshots/<sha>/.../*.gguf`
+/// pointers into `blobs/<hash>`), canonicalize only the parent directory so the
+/// symlink filename, `.gguf` extension, and sibling split-shard directory stay
+/// intact.
 pub fn absolutize_path(raw: &str, cwd: &Path) -> String {
     let path = PathBuf::from(raw);
     let abs = if path.is_absolute() {
@@ -256,6 +261,17 @@ pub fn absolutize_path(raw: &str, cwd: &Path) -> String {
     } else {
         cwd.join(path)
     };
+    if abs
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+        && abs.is_file()
+    {
+        if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) {
+            let canon_parent =
+                std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            return canon_parent.join(name).to_string_lossy().into_owned();
+        }
+    }
     std::fs::canonicalize(&abs)
         .unwrap_or(abs)
         .to_string_lossy()
@@ -1312,5 +1328,39 @@ PID\tStatus\tLabel
         assert_eq!(format_ps_table(&after), "no genie services running");
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn absolutize_path_preserves_symlinked_gguf_filename() {
+        let root =
+            std::env::temp_dir().join(format!("genie-launchd-symlink-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let blobs_dir = root.join("blobs");
+        let snap_dir = root.join("snapshots").join("deadbeef").join("IQ1_M");
+        std::fs::create_dir_all(&blobs_dir).unwrap();
+        std::fs::create_dir_all(&snap_dir).unwrap();
+
+        let blob = blobs_dir.join("0123456789abcdef");
+        std::fs::write(&blob, b"GGUF").unwrap();
+        let shard = snap_dir.join("model-00001-of-00002.gguf");
+        std::os::unix::fs::symlink("../../../blobs/0123456789abcdef", &shard).unwrap();
+
+        let resolved = absolutize_path("snapshots/deadbeef/IQ1_M/model-00001-of-00002.gguf", &root);
+        let resolved_path = PathBuf::from(&resolved);
+        assert_eq!(
+            resolved_path.file_name().and_then(|n| n.to_str()),
+            Some("model-00001-of-00002.gguf"),
+            "symlinked .gguf filename must not dereference to blobs/<hash>: {resolved}"
+        );
+        assert_eq!(
+            resolved_path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+            Some("IQ1_M"),
+            "sibling shard directory must stay intact: {resolved}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

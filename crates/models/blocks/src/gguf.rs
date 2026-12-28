@@ -53,6 +53,7 @@ const CLIP_VISION_IMAGE_MEAN_KEY: &str = "clip.vision.image_mean";
 const CLIP_VISION_IMAGE_STD_KEY: &str = "clip.vision.image_std";
 const CLIP_VISION_LAYER_NORM_EPSILON_KEY: &str = "clip.vision.attention.layer_norm_epsilon";
 const CLIP_VISION_PROJECTOR_SCALE_FACTOR_KEY: &str = "clip.vision.projector.scale_factor";
+const CLIP_VISION_SPATIAL_MERGE_SIZE_KEY: &str = "clip.vision.spatial_merge_size";
 const CLIP_VISION_PROJECTION_DIM_KEY: &str = "clip.vision.projection_dim";
 const CLIP_USE_SILU_KEY: &str = "clip.use_silu";
 const SPLIT_NO_KEY: &str = "split.no";
@@ -1413,22 +1414,45 @@ impl GgufShardSet {
         let first = GgufFile::open(first_path)?;
         let backbone_paths = resolve_split_paths_from_first(first_path, &first)?;
 
+        let mut aux_files = Vec::with_capacity(auxiliary_shards.len());
+        for aux_path in auxiliary_shards {
+            aux_files.push(GgufFile::open(aux_path)?);
+        }
+        let has_explicit_ple = aux_files.iter().any(GgufFile::is_ple_only);
+        let declared_tensors = first.split_tensors_count()?;
+
         let mut backbone_files = Vec::with_capacity(backbone_paths.len());
+        let mut loaded_tensors = first.tensor_count() as u64;
         backbone_files.push(first);
         for (idx, shard_path) in backbone_paths.iter().enumerate().skip(1) {
             if !shard_path.is_file() {
+                let is_last_shard = idx + 1 == backbone_paths.len();
+                let loaded_has_ple = backbone_files
+                    .iter()
+                    .any(|s| s.tensor(PLE_TENSOR_NAME).is_some());
+                let trailing_ple_satisfied = is_trailing_ple_satisfied(
+                    is_last_shard,
+                    has_explicit_ple,
+                    loaded_has_ple,
+                    declared_tensors,
+                    loaded_tensors,
+                );
+                if trailing_ple_satisfied {
+                    break;
+                }
                 return Err(GgufError::MissingShard {
                     expected_index: idx,
                     expected_count: backbone_paths.len(),
                     path: shard_path.clone(),
                 });
             }
-            backbone_files.push(GgufFile::open(shard_path)?);
-        }
-
-        let mut aux_files = Vec::with_capacity(auxiliary_shards.len());
-        for aux_path in auxiliary_shards {
-            aux_files.push(GgufFile::open(aux_path)?);
+            let shard = GgufFile::open(shard_path)?;
+            loaded_tensors = loaded_tensors
+                .checked_add(shard.tensor_count() as u64)
+                .ok_or(GgufError::SizeOverflow {
+                    context: "backbone tensor count",
+                })?;
+            backbone_files.push(shard);
         }
 
         Self::from_files(backbone_files, aux_files)
@@ -1465,6 +1489,27 @@ impl GgufShardSet {
         let primary = &backbone_shards[0];
         let declared_split_count = primary.split_count()?.unwrap_or(1);
         let declared_tensors = primary.split_tensors_count()?;
+        let has_explicit_ple = auxiliary_shards.iter().any(GgufFile::is_ple_only);
+
+        let mut split_tensor_total = 0u64;
+        for shard in &backbone_shards {
+            split_tensor_total = split_tensor_total
+                .checked_add(shard.tensor_count() as u64)
+                .ok_or(GgufError::SizeOverflow {
+                    context: "backbone tensor count",
+                })?;
+        }
+        let loaded_has_ple = backbone_shards
+            .iter()
+            .any(|s| s.tensor(PLE_TENSOR_NAME).is_some());
+        let trailing_ple_satisfied = is_trailing_ple_satisfied(
+            declared_split_count > 1
+                && backbone_shards.len() + 1 == usize::from(declared_split_count),
+            has_explicit_ple,
+            loaded_has_ple,
+            declared_tensors,
+            split_tensor_total,
+        );
 
         if declared_split_count > 1 {
             let first_no = primary.split_no()?;
@@ -1475,7 +1520,8 @@ impl GgufShardSet {
                     actual: first_no,
                 });
             }
-            if backbone_shards.len() != usize::from(declared_split_count) {
+            if !trailing_ple_satisfied && backbone_shards.len() != usize::from(declared_split_count)
+            {
                 return Err(GgufError::SplitCountMismatch {
                     expected: usize::from(declared_split_count),
                     actual: backbone_shards.len(),
@@ -1520,26 +1566,53 @@ impl GgufShardSet {
             }
         }
 
-        let backbone_shard_count = backbone_shards.len();
-        let mut backbone_tensor_total = 0u64;
-        for shard in &backbone_shards {
-            backbone_tensor_total = backbone_tensor_total
-                .checked_add(shard.tensor_count() as u64)
-                .ok_or(GgufError::SizeOverflow {
-                    context: "backbone tensor count",
-                })?;
-        }
-        if let Some(expected_tensors) = declared_tensors {
-            if backbone_tensor_total != expected_tensors {
-                return Err(GgufError::TensorCountMismatch {
-                    expected: expected_tensors,
-                    actual: backbone_tensor_total,
-                });
+        if !trailing_ple_satisfied {
+            if let Some(expected_tensors) = declared_tensors {
+                if split_tensor_total != expected_tensors {
+                    return Err(GgufError::TensorCountMismatch {
+                        expected: expected_tensors,
+                        actual: split_tensor_total,
+                    });
+                }
             }
         }
 
-        let mut shards = Vec::with_capacity(backbone_shard_count + auxiliary_shards.len());
-        shards.extend(backbone_shards);
+        // Partition non-primary PLE-only split shards out of `backbone_shards()`
+        // after validating `split.*` metadata over the full split set.
+        let mut kept_backbone = Vec::with_capacity(backbone_shards.len());
+        let mut split_ple_shards = Vec::new();
+        for (pos, shard) in backbone_shards.into_iter().enumerate() {
+            if pos > 0 && shard.is_ple_only() {
+                split_ple_shards.push(shard);
+            } else {
+                kept_backbone.push(shard);
+            }
+        }
+
+        // Reject duplicate PLE definitions within the split set before any
+        // explicit `--ple` override is applied.
+        if split_ple_shards.len() > 1
+            || (!split_ple_shards.is_empty()
+                && kept_backbone
+                    .iter()
+                    .any(|s| s.tensor(PLE_TENSOR_NAME).is_some()))
+        {
+            return Err(GgufError::DuplicateTensor(PLE_TENSOR_NAME.to_string()));
+        }
+
+        let backbone_shard_count = kept_backbone.len();
+        let active_split_ple_len = if has_explicit_ple {
+            0
+        } else {
+            split_ple_shards.len()
+        };
+        let mut shards = Vec::with_capacity(
+            backbone_shard_count + active_split_ple_len + auxiliary_shards.len(),
+        );
+        shards.extend(kept_backbone);
+        if !has_explicit_ple {
+            shards.extend(split_ple_shards);
+        }
         shards.extend(auxiliary_shards);
 
         let mut tensors: HashMap<String, GgufShardTensor> = HashMap::new();
@@ -1682,6 +1755,15 @@ pub fn is_dspark_filename_hint(name: &str) -> bool {
 /// Discover all shards of a GGUF model (backbone split shards plus optional
 /// parent-root PLE-only shard) starting from either a `.gguf` file or a directory.
 pub fn discover_gguf_shards(path: impl AsRef<Path>) -> Result<DiscoveredGgufShards, GgufError> {
+    discover_gguf_shards_with_auxiliary(path, &[])
+}
+
+/// Discover all shards of a GGUF model starting from either a `.gguf` file or a
+/// directory, honoring explicit auxiliary shards (such as `--ple <ple.gguf>`).
+pub fn discover_gguf_shards_with_auxiliary(
+    path: impl AsRef<Path>,
+    auxiliary_shards: &[PathBuf],
+) -> Result<DiscoveredGgufShards, GgufError> {
     let input = path.as_ref();
     if input.is_dir() {
         let mut gguf_files = list_gguf_files(input)?;
@@ -1717,7 +1799,7 @@ pub fn discover_gguf_shards(path: impl AsRef<Path>) -> Result<DiscoveredGgufShar
             0 => Err(GgufError::NoBackboneFound {
                 dir: input.to_path_buf(),
             }),
-            1 => discover_from_file(&backbone_entrypoints[0]),
+            1 => discover_from_file(&backbone_entrypoints[0], auxiliary_shards),
             _ => Err(GgufError::AmbiguousBackbone {
                 dir: input.to_path_buf(),
                 candidates: backbone_entrypoints,
@@ -1725,23 +1807,90 @@ pub fn discover_gguf_shards(path: impl AsRef<Path>) -> Result<DiscoveredGgufShar
         };
     }
 
-    discover_from_file(input)
+    discover_from_file(input, auxiliary_shards)
 }
 
-fn discover_from_file(file_path: &Path) -> Result<DiscoveredGgufShards, GgufError> {
+fn is_trailing_ple_satisfied(
+    is_last_shard: bool,
+    has_explicit_ple: bool,
+    loaded_has_ple: bool,
+    declared_tensors: Option<u64>,
+    loaded_tensors: u64,
+) -> bool {
+    is_last_shard
+        && has_explicit_ple
+        && !loaded_has_ple
+        && declared_tensors.is_some()
+        && declared_tensors == loaded_tensors.checked_add(1)
+}
+
+fn discover_from_file(
+    file_path: &Path,
+    auxiliary_shards: &[PathBuf],
+) -> Result<DiscoveredGgufShards, GgufError> {
     let first = GgufFile::open(file_path)?;
-    let backbone_shards = resolve_split_paths_from_first(file_path, &first)?;
-    for (idx, shard_path) in backbone_shards.iter().enumerate().skip(1) {
-        if !shard_path.is_file() {
-            return Err(GgufError::MissingShard {
-                expected_index: idx,
-                expected_count: backbone_shards.len(),
-                path: shard_path.clone(),
-            });
+    let resolved_shards = resolve_split_paths_from_first(file_path, &first)?;
+
+    let mut has_explicit_ple = false;
+    for aux_path in auxiliary_shards {
+        let aux = GgufFile::open(aux_path).map_err(|err| match err {
+            GgufError::Io { message, .. } => GgufError::Io {
+                path: Some(aux_path.to_path_buf()),
+                message: format!("explicit auxiliary shard: {message}"),
+            },
+            other => other,
+        })?;
+        if aux.is_ple_only() {
+            has_explicit_ple = true;
+            break;
         }
     }
 
-    let ple_shard = discover_unambiguous_ple_shard(file_path, &backbone_shards)?;
+    let declared_tensors = first.split_tensors_count()?;
+    let mut loaded_tensors = first.tensor_count() as u64;
+    let mut loaded_has_ple = first.tensor(PLE_TENSOR_NAME).is_some();
+    let mut has_split_ple = false;
+    let mut backbone_shards = Vec::with_capacity(resolved_shards.len());
+    backbone_shards.push(resolved_shards[0].clone());
+
+    for (idx, shard_path) in resolved_shards.iter().enumerate().skip(1) {
+        if !shard_path.is_file() {
+            let is_last_shard = idx + 1 == resolved_shards.len();
+            if is_trailing_ple_satisfied(
+                is_last_shard,
+                has_explicit_ple,
+                loaded_has_ple,
+                declared_tensors,
+                loaded_tensors,
+            ) {
+                break;
+            }
+            return Err(GgufError::MissingShard {
+                expected_index: idx,
+                expected_count: resolved_shards.len(),
+                path: shard_path.clone(),
+            });
+        }
+        let shard = GgufFile::open(shard_path)?;
+        loaded_tensors = loaded_tensors
+            .checked_add(shard.tensor_count() as u64)
+            .ok_or(GgufError::SizeOverflow {
+                context: "backbone tensor count",
+            })?;
+        if shard.tensor(PLE_TENSOR_NAME).is_some() {
+            loaded_has_ple = true;
+        }
+        if shard.is_ple_only() {
+            has_split_ple = true;
+        }
+        backbone_shards.push(shard_path.clone());
+    }
+
+    let ple_shard = if has_explicit_ple || has_split_ple {
+        None
+    } else {
+        discover_unambiguous_ple_shard(file_path, &backbone_shards)?
+    };
     Ok(DiscoveredGgufShards {
         backbone_shards,
         ple_shard,
@@ -2343,8 +2492,18 @@ pub fn inspect_mmproj_gguf(path: impl AsRef<Path>) -> Result<MmprojHeaderMetadat
     let image_mean = req_mmproj_rgb_f32(&file, CLIP_VISION_IMAGE_MEAN_KEY, false)?;
     let image_std = req_mmproj_rgb_f32(&file, CLIP_VISION_IMAGE_STD_KEY, true)?;
     let layer_norm_epsilon = req_mmproj_positive_f32(&file, CLIP_VISION_LAYER_NORM_EPSILON_KEY)?;
-    let projector_scale_factor =
-        req_mmproj_positive_usize(&file, CLIP_VISION_PROJECTOR_SCALE_FACTOR_KEY)?;
+    let projector_scale_factor = if file
+        .metadata(CLIP_VISION_PROJECTOR_SCALE_FACTOR_KEY)
+        .is_some()
+    {
+        req_mmproj_positive_usize(&file, CLIP_VISION_PROJECTOR_SCALE_FACTOR_KEY)?
+    } else if file.metadata(CLIP_VISION_SPATIAL_MERGE_SIZE_KEY).is_some() {
+        req_mmproj_positive_usize(&file, CLIP_VISION_SPATIAL_MERGE_SIZE_KEY)?
+    } else {
+        return Err(GgufError::MissingMetadataKey(
+            CLIP_VISION_PROJECTOR_SCALE_FACTOR_KEY.to_string(),
+        ));
+    };
     let projection_dim = req_mmproj_positive_usize(&file, CLIP_VISION_PROJECTION_DIM_KEY)?;
     let use_silu = opt_mmproj_bool(&file, CLIP_USE_SILU_KEY, false)?;
 
@@ -2352,6 +2511,18 @@ pub fn inspect_mmproj_gguf(path: impl AsRef<Path>) -> Result<MmprojHeaderMetadat
     let mut has_q8_0 = false;
     for tensor in &file.tensors {
         if tensor.dims.len() == 2 && tensor.name.ends_with(".weight") {
+            if is_mmproj_non_matrix_2d_tensor(&tensor.name) {
+                match tensor.ggml_type {
+                    GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 => {}
+                    other => {
+                        return Err(GgufError::UnsupportedKernelType {
+                            tensor: tensor.name.clone(),
+                            ggml_type: other,
+                        });
+                    }
+                }
+                continue;
+            }
             matrix_count += 1;
             match tensor.ggml_type {
                 GgmlType::Bf16 => {}
@@ -2851,6 +3022,13 @@ fn parse_non_negative_usize_array(
         }
     }
     Ok(out)
+}
+
+fn is_mmproj_non_matrix_2d_tensor(name: &str) -> bool {
+    matches!(
+        name,
+        "v.position_embd.weight" | "v.class_position_embd.weight" | "v.rope_freqs.weight"
+    )
 }
 
 fn req_mmproj_str<'a>(file: &'a GgufFile, key: &str) -> Result<&'a str, GgufError> {

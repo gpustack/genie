@@ -182,23 +182,27 @@ pub use gated_hc::{
     encode_capture_compact_tree_rows_batched8, encode_dilated_conv1d_silu_add,
     encode_dilated_conv1d_silu_add_tree, encode_gated_broadcast_mul,
     encode_gdn_compact_tree_pending_batched30, encode_gdn_decode_deferred_f32_batched8_into,
+    encode_gdn_decode_deferred_f32_batched8_with_shape_into,
     encode_gdn_decode_prep_bf16_batched8_f32, encode_gdn_decode_prep_bf16_strided_f32,
     encode_gdn_decode_prep_f32, encode_gdn_decode_tree_wy_deferred_f32_batched8_into,
+    encode_gdn_decode_tree_wy_deferred_f32_batched8_with_shape_into,
     encode_gdn_deferred_prep_bf16_batched8, encode_gdn_deferred_prep_f32_batched8,
     encode_gdn_deferred_prep_tree_bf16, encode_gdn_deferred_prep_tree_f32_batched8,
     encode_gdn_norm_sigmoid_f32, encode_gdn_norm_sigmoid_to_f16,
     encode_gdn_norm_sigmoid_to_f16_into, encode_gdn_step_batched8_r1_f32,
-    encode_gdn_step_deferred_batched8, encode_gdn_step_tree_wy_deferred_batched8,
-    encode_grouped_rmsnorm, encode_hc_down_inject_q4_g64_r1, encode_hc_down_inject_q8_g64_r1,
-    encode_hc_gated_mix, encode_hc_gated_mix_bf16_to_f16_g64,
-    encode_hc_gated_mix_bf16_to_f16_g64_into, encode_hc_gated_mix_to_f16_g64,
-    encode_hc_gated_mix_to_f16_g64_into, encode_hc_inject_gate, encode_hc_inject_scale_add,
-    encode_hc_inject_scale_add_bf16_rows, encode_hc_inject_scale_add_rmsnorm,
-    encode_hc_inject_scale_add_rmsnorm_bf16_rows, encode_hc_inject_scale_add_rmsnorm_f16,
-    encode_hc_inject_scale_add_rmsnorm_f16_g64, encode_hc_inject_scale_add_rmsnorm_f16_g64_into,
-    encode_hc_inject_scale_add_rmsnorm_f16_into, encode_hc_mxu_g64_r1, encode_hc_silu_scale,
-    encode_hc_split_silu_inject_gate, encode_hc_split_silu_inject_to_f16_g64,
-    encode_hc_split_silu_inject_to_f16_g64_into, encode_hc_split_silu_inject_to_f16_g64_splitk,
+    encode_gdn_step_deferred_batched8, encode_gdn_step_deferred_batched8_with_shape,
+    encode_gdn_step_tree_wy_deferred_batched8,
+    encode_gdn_step_tree_wy_deferred_batched8_with_shape, encode_grouped_rmsnorm,
+    encode_hc_down_inject_q4_g64_r1, encode_hc_down_inject_q8_g64_r1, encode_hc_gated_mix,
+    encode_hc_gated_mix_bf16_to_f16_g64, encode_hc_gated_mix_bf16_to_f16_g64_into,
+    encode_hc_gated_mix_to_f16_g64, encode_hc_gated_mix_to_f16_g64_into, encode_hc_inject_gate,
+    encode_hc_inject_scale_add, encode_hc_inject_scale_add_bf16_rows,
+    encode_hc_inject_scale_add_rmsnorm, encode_hc_inject_scale_add_rmsnorm_bf16_rows,
+    encode_hc_inject_scale_add_rmsnorm_f16, encode_hc_inject_scale_add_rmsnorm_f16_g64,
+    encode_hc_inject_scale_add_rmsnorm_f16_g64_into, encode_hc_inject_scale_add_rmsnorm_f16_into,
+    encode_hc_mxu_g64_r1, encode_hc_silu_scale, encode_hc_split_silu_inject_gate,
+    encode_hc_split_silu_inject_to_f16_g64, encode_hc_split_silu_inject_to_f16_g64_into,
+    encode_hc_split_silu_inject_to_f16_g64_splitk,
     encode_hc_split_silu_inject_to_f16_g64_splitk_into, encode_hc_split_silu_inject_to_f16_splitk,
     encode_hc_split_silu_inject_to_f16_splitk_into, encode_hc_up_gated_mix_q4_g64_r1,
     encode_hc_up_gated_mix_q8_g64_r1, encode_ngram_hash_splitmix64_u32, encode_qsa_compact_tree_kv,
@@ -215,13 +219,14 @@ pub use gated_hc::{
     BlockIndexerScoreShape, BlockIndexerTopkLane, BlockIndexerTopkShape, BlockPoolMeanShape,
     BlockSparseGqaDirectShape, BlockSparseGqaShape, BlockSparseTreeBufR8Batched8Config,
     BlockSparseTreeBufR8Lane, BlockSparseTreeR8Batched8Workspace, CaptureCompactTreeLane,
-    DilatedConvShape, GatedBroadcastMulShape, GdnCompactTreeSlabArg, GdnDecodeDeferredLaneArg,
-    GdnDecodeDeferredTreeLaneArg, GdnDecodePrepShape, GdnDecodeWarpSchedule, GdnDeferredLaneArg,
-    GdnDeferredTreeLaneArg, GroupedRmsNormShape, HcGatedMixShape, HcInjectRmsNormShape,
-    HcSplitSiluInjectShape, HcUpGatedMixQ4Shape, HcUpGatedMixQ8Shape, NgramHashLaneDesc,
-    NgramHashShape, QsaCompactTreeKvLayerArg, QsaDecodePrepShape, QsaMultirowLaneArg,
-    RowCacheAffineBits, RowCacheAffineG64Format, RowCacheGatherAffineG64Shape,
-    RowCacheGatherQ4G64Shape, RowCacheScaleDtype, StridedUnaryScaleShape, TreeVerifyPrepShape,
+    DilatedConvShape, GatedBroadcastMulShape, GdnBatchedStepShape, GdnCompactTreeSlabArg,
+    GdnDecodeDeferredLaneArg, GdnDecodeDeferredShape, GdnDecodeDeferredTreeLaneArg,
+    GdnDecodePrepShape, GdnDecodeWarpSchedule, GdnDeferredLaneArg, GdnDeferredTreeLaneArg,
+    GroupedRmsNormShape, HcGatedMixShape, HcInjectRmsNormShape, HcSplitSiluInjectShape,
+    HcUpGatedMixQ4Shape, HcUpGatedMixQ8Shape, NgramHashLaneDesc, NgramHashShape,
+    QsaCompactTreeKvLayerArg, QsaDecodePrepShape, QsaMultirowLaneArg, RowCacheAffineBits,
+    RowCacheAffineG64Format, RowCacheGatherAffineG64Shape, RowCacheGatherQ4G64Shape,
+    RowCacheScaleDtype, StridedUnaryScaleShape, TreeVerifyPrepShape,
     BF16_ROUTER_SHARED_GATE_F16X_KERNEL, BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL,
     BLOCK_INDEXER_Q_F32_MROPE_BF16_BATCHED8_KERNEL, BLOCK_INDEXER_Q_F32_RMSNORM_MROPE_BF16_KERNEL,
     BLOCK_INDEXER_Q_RMSNORM_MROPE_BF16_KERNEL, BLOCK_INDEXER_SCORE_BF16_BATCHED8_KERNEL,
@@ -286,23 +291,62 @@ pub use gdp::{
 };
 pub use ggml_linear::{
     encode_ggml_dequant_f16_panel, encode_ggml_embed_gather, encode_ggml_f32_to_f16,
-    encode_ggml_linear, encode_ggml_linear_f16, encode_ggml_linear_f16_metal3,
-    encode_ggml_linear_tensor_f16, encode_ggml_q5_k_grouped_gemv, encode_ggml_q5_k_grouped_gemv_r1,
-    ggml_panel_cols, GgmlDequantParams, GgmlEmbedParams, GgmlLinearBackend, GgmlLinearParams,
+    encode_ggml_gate_up_swiglu, encode_ggml_gate_up_swiglu_f16, encode_ggml_linear,
+    encode_ggml_linear_f16, encode_ggml_linear_f16_metal3, encode_ggml_linear_tensor_f16,
+    encode_ggml_q5_k_grouped_gemv, encode_ggml_q5_k_grouped_gemv_r1, ggml_panel_cols,
+    required_ggml_gate_up_swiglu_kernels, supports_ggml_gate_up_swiglu_pair, GgmlDequantParams,
+    GgmlEmbedParams, GgmlGateUpSwigluParams, GgmlLinearBackend, GgmlLinearParams,
     GgmlLinearScratch, GgmlLinearShape, GgmlTensorTileM, GgmlWeight, GgmlWeightFormat,
-    GGML_DEQUANT_KERNELS, GGML_DEQUANT_KERNEL_STEM, GGML_LINEAR_KERNELS, GGML_LINEAR_KERNEL_STEM,
-    GGML_LINEAR_TENSOR_KERNELS, GGML_LINEAR_TENSOR_KERNEL_STEM, GGML_MAX_PANEL_BYTES,
-    GGML_MAX_PANEL_COLS, GGML_Q5_K_BLOCK_BYTES, GGML_Q5_K_BLOCK_ELEMS,
+    GGML_DEQUANT_KERNELS, GGML_DEQUANT_KERNEL_STEM, GGML_GATE_UP_SWIGLU_ACT_CLAMPED,
+    GGML_GATE_UP_SWIGLU_ACT_PRE_CLAMPED, GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+    GGML_GATE_UP_SWIGLU_IQ3_S_F16_SKINNY_R8_KERNEL, GGML_GATE_UP_SWIGLU_IQ3_S_F32_GEMV_R1_KERNEL,
+    GGML_GATE_UP_SWIGLU_IQ4_NL_F32_GEMV_R1_KERNEL, GGML_GATE_UP_SWIGLU_IQ4_XS_F16_SKINNY_R8_KERNEL,
+    GGML_GATE_UP_SWIGLU_IQ4_XS_F32_GEMV_R1_KERNEL, GGML_GATE_UP_SWIGLU_KERNELS,
+    GGML_GATE_UP_SWIGLU_Q2_0_F32_GEMV_R1_KERNEL, GGML_GATE_UP_SWIGLU_Q4_K_F16_SKINNY_R8_KERNEL,
+    GGML_GATE_UP_SWIGLU_Q4_K_F32_GEMV_R1_KERNEL, GGML_GATE_UP_SWIGLU_Q5_K_F16_SKINNY_R8_KERNEL,
+    GGML_GATE_UP_SWIGLU_Q5_K_F32_GEMV_R1_KERNEL, GGML_GATE_UP_SWIGLU_Q6_K_F16_SKINNY_R8_KERNEL,
+    GGML_GATE_UP_SWIGLU_Q6_K_F32_GEMV_R1_KERNEL, GGML_GATE_UP_SWIGLU_Q8_0_F32_GEMV_R1_KERNEL,
+    GGML_GATE_UP_SWIGLU_SB256_MIXED_F16_SKINNY_R8_KERNEL,
+    GGML_GATE_UP_SWIGLU_SB256_MIXED_F32_GEMV_R1_KERNEL, GGML_IQ3_S_BLOCK_BYTES,
+    GGML_IQ3_S_BLOCK_ELEMS, GGML_IQ3_S_DEQUANT_F16_TILED_KERNEL,
+    GGML_IQ3_S_EMBED_GATHER_F32_KERNEL, GGML_IQ3_S_F16_MATMUL_M64_KERNEL,
+    GGML_IQ3_S_F16_MATMUL_TENSOR_M16_KERNEL, GGML_IQ3_S_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_IQ3_S_F16_MATMUL_TENSOR_M64_KERNEL, GGML_IQ3_S_F16_SKINNY_R8_KERNEL,
+    GGML_IQ3_S_F32_GEMV_R1_KERNEL, GGML_IQ4_NL_BLOCK_BYTES, GGML_IQ4_NL_BLOCK_ELEMS,
+    GGML_IQ4_NL_DEQUANT_F16_TILED_KERNEL, GGML_IQ4_NL_EMBED_GATHER_F32_KERNEL,
+    GGML_IQ4_NL_F16_MATMUL_M64_KERNEL, GGML_IQ4_NL_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_IQ4_NL_F16_MATMUL_TENSOR_M32_KERNEL, GGML_IQ4_NL_F16_MATMUL_TENSOR_M64_KERNEL,
+    GGML_IQ4_NL_F16_SKINNY_R8_KERNEL, GGML_IQ4_NL_F32_GEMV_R1_KERNEL,
+    GGML_IQ4_NL_F32_GEMV_R4_KERNEL, GGML_IQ4_XS_BLOCK_BYTES, GGML_IQ4_XS_BLOCK_ELEMS,
+    GGML_IQ4_XS_DEQUANT_F16_TILED_KERNEL, GGML_IQ4_XS_EMBED_GATHER_F32_KERNEL,
+    GGML_IQ4_XS_F16_MATMUL_M64_KERNEL, GGML_IQ4_XS_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_IQ4_XS_F16_MATMUL_TENSOR_M32_KERNEL, GGML_IQ4_XS_F16_MATMUL_TENSOR_M64_KERNEL,
+    GGML_IQ4_XS_F16_SKINNY_R8_KERNEL, GGML_IQ4_XS_F32_GEMV_R1_KERNEL, GGML_LINEAR_KERNELS,
+    GGML_LINEAR_KERNEL_STEM, GGML_LINEAR_TENSOR_KERNELS, GGML_LINEAR_TENSOR_KERNEL_STEM,
+    GGML_MAX_PANEL_BYTES, GGML_MAX_PANEL_COLS, GGML_Q2_0_BLOCK_BYTES, GGML_Q2_0_BLOCK_ELEMS,
+    GGML_Q2_0_DEQUANT_F16_TILED_KERNEL, GGML_Q2_0_EMBED_GATHER_F32_KERNEL,
+    GGML_Q2_0_F16_MATMUL_M64_KERNEL, GGML_Q2_0_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_Q2_0_F16_MATMUL_TENSOR_M32_KERNEL, GGML_Q2_0_F16_MATMUL_TENSOR_M64_KERNEL,
+    GGML_Q2_0_F16_SKINNY_R8_KERNEL, GGML_Q2_0_F32_GEMV_R1_KERNEL, GGML_Q2_0_F32_GEMV_R4_KERNEL,
+    GGML_Q4_K_BLOCK_BYTES, GGML_Q4_K_BLOCK_ELEMS, GGML_Q4_K_DEQUANT_F16_TILED_KERNEL,
+    GGML_Q4_K_EMBED_GATHER_F32_KERNEL, GGML_Q4_K_F16_MATMUL_M64_KERNEL,
+    GGML_Q4_K_F16_MATMUL_TENSOR_M16_KERNEL, GGML_Q4_K_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_Q4_K_F16_MATMUL_TENSOR_M64_KERNEL, GGML_Q4_K_F16_SKINNY_R8_KERNEL,
+    GGML_Q4_K_F32_GEMV_R1_KERNEL, GGML_Q5_K_BLOCK_BYTES, GGML_Q5_K_BLOCK_ELEMS,
     GGML_Q5_K_DEQUANT_F16_TILED_KERNEL, GGML_Q5_K_EMBED_GATHER_F32_KERNEL,
     GGML_Q5_K_F16_MATMUL_M64_KERNEL, GGML_Q5_K_F16_MATMUL_TENSOR_M16_KERNEL,
     GGML_Q5_K_F16_MATMUL_TENSOR_M32_KERNEL, GGML_Q5_K_F16_MATMUL_TENSOR_M64_KERNEL,
     GGML_Q5_K_F16_SKINNY_R8_KERNEL, GGML_Q5_K_F32_GEMV_R1_KERNEL, GGML_Q5_K_F32_GEMV_R4_KERNEL,
-    GGML_Q8_0_BLOCK_BYTES, GGML_Q8_0_BLOCK_ELEMS, GGML_Q8_0_DEQUANT_F16_TILED_KERNEL,
-    GGML_Q8_0_EMBED_GATHER_F32_KERNEL, GGML_Q8_0_F16_MATMUL_M64_KERNEL,
-    GGML_Q8_0_F16_MATMUL_TENSOR_M16_KERNEL, GGML_Q8_0_F16_MATMUL_TENSOR_M32_KERNEL,
-    GGML_Q8_0_F16_MATMUL_TENSOR_M64_KERNEL, GGML_Q8_0_F16_SKINNY_R8_KERNEL,
-    GGML_Q8_0_F32_GEMV_R1_KERNEL, GGML_Q8_0_F32_GEMV_R4_KERNEL, GGML_TILED_DEQUANT_MIN_ROWS,
-    GGML_TILE_COLS,
+    GGML_Q6_K_BLOCK_BYTES, GGML_Q6_K_BLOCK_ELEMS, GGML_Q6_K_DEQUANT_F16_TILED_KERNEL,
+    GGML_Q6_K_EMBED_GATHER_F32_KERNEL, GGML_Q6_K_F16_MATMUL_M64_KERNEL,
+    GGML_Q6_K_F16_MATMUL_TENSOR_M16_KERNEL, GGML_Q6_K_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_Q6_K_F16_MATMUL_TENSOR_M64_KERNEL, GGML_Q6_K_F16_SKINNY_R8_KERNEL,
+    GGML_Q6_K_F32_GEMV_R1_KERNEL, GGML_Q8_0_BLOCK_BYTES, GGML_Q8_0_BLOCK_ELEMS,
+    GGML_Q8_0_DEQUANT_F16_TILED_KERNEL, GGML_Q8_0_EMBED_GATHER_F32_KERNEL,
+    GGML_Q8_0_F16_MATMUL_M64_KERNEL, GGML_Q8_0_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_Q8_0_F16_MATMUL_TENSOR_M32_KERNEL, GGML_Q8_0_F16_MATMUL_TENSOR_M64_KERNEL,
+    GGML_Q8_0_F16_SKINNY_R8_KERNEL, GGML_Q8_0_F32_GEMV_R1_KERNEL, GGML_Q8_0_F32_GEMV_R4_KERNEL,
+    GGML_TILED_DEQUANT_MIN_ROWS, GGML_TILE_COLS,
 };
 pub use hc_bf16::{
     encode_gdn_norm_sigmoid_to_bf16_into, encode_grouped_rmsnorm_bf16_into,
@@ -534,7 +578,9 @@ pub use keepalive::{
     ActiveWorkGuard, KEEPALIVE_COMMAND_BUFFER_LABEL, KEEPALIVE_INTERVAL, KEEPALIVE_KERNEL,
     KEEPALIVE_MIN_BUFFER_BYTES,
 };
-pub use loop_ops::required_loop_ops_kernels;
+pub use loop_ops::{
+    encode_bf16_matmul_f32_mma_r8, required_loop_ops_kernels, BF16_MATMUL_F32_MMA_R8_KERNEL,
+};
 pub use moe::{
     encode_moe_block_coreset_mask, encode_moe_route_remap_plan_e512,
     encode_moe_route_remap_plan_e512_ws, MoeBlockCoresetLaunch, MoeRouteRemapPlanParams,
@@ -16377,6 +16423,26 @@ pub const GDN_MULTIROW_ROWS_PER_GROUP: usize =
 /// The threads one four-row schedule threadgroup holds.
 pub const GDN_MULTIROW_LANES: usize = GDN_MULTIROW_SIMDGROUPS * GDN_LANES;
 
+/// High-bit flag packed into the Metal `key_heads` `uint` parameter slot to select
+/// tiled KV head broadcast (`kh = vh % key_heads`) over grouped (`kh = vh / key_repeat`).
+pub(crate) const GDN_TILED_KV_FLAG: u32 = 0x8000_0000;
+
+/// Validate that a GDN `key_heads` count fits in the unflagged `31`-bit range (`1..2^31`).
+pub(crate) fn validate_gdn_key_heads(key_heads: usize) -> Result<(), GpuError> {
+    if key_heads == 0 || key_heads >= GDN_TILED_KV_FLAG as usize {
+        return Err(GpuError::Encode(format!(
+            "gdn key_heads ({key_heads}) must be in 1..{}",
+            GDN_TILED_KV_FLAG
+        )));
+    }
+    Ok(())
+}
+
+/// Pack validated `key_heads` and `tiled_kv_heads` into the Metal constant-buffer `u32`.
+pub(crate) const fn encode_gdn_key_heads(key_heads: usize, tiled_kv_heads: bool) -> u32 {
+    (key_heads as u32) | if tiled_kv_heads { GDN_TILED_KV_FLAG } else { 0 }
+}
+
 /// The shape of one gated delta recurrence.
 ///
 /// The recurrence is over one layer's state: `value_heads` value heads, each
@@ -16395,6 +16461,10 @@ pub struct GdnStepShape {
     pub key_heads: usize,
     /// How wide the key block of one convolution row is.
     pub key_total: usize,
+    /// When `true`, value head `vh` pairs with tiled key head `vh % key_heads`
+    /// (`[key_repeat, key_heads, dv]`); when `false` (default), grouped layout
+    /// `vh / (value_heads / key_heads)` (`[key_heads, key_repeat, dv]`).
+    pub tiled_kv_heads: bool,
 }
 
 impl GdnStepShape {
@@ -16427,6 +16497,7 @@ impl GdnStepShape {
                 "a gated delta recurrence needs every dimension to be non-zero".to_owned(),
             ));
         }
+        validate_gdn_key_heads(key_heads)?;
         if !value_heads.is_multiple_of(key_heads) {
             return Err(GpuError::Encode(format!(
                 "a gated delta recurrence needs the value heads ({value_heads}) to be a whole \
@@ -16440,7 +16511,14 @@ impl GdnStepShape {
             state_width,
             key_heads,
             key_total,
+            tiled_kv_heads: false,
         })
+    }
+
+    /// Select tiled (`vh % key_heads`) vs grouped (`vh / key_repeat`) KV head broadcast.
+    pub const fn with_tiled_kv_heads(mut self, tiled_kv_heads: bool) -> Self {
+        self.tiled_kv_heads = tiled_kv_heads;
+        self
     }
 
     /// How many state rows the layer holds.
@@ -16466,7 +16544,7 @@ impl GdnStepShape {
     /// The `cfg2` argument the kernel takes.
     pub fn config2(&self) -> [u32; 4] {
         [
-            self.key_heads as u32,
+            encode_gdn_key_heads(self.key_heads, self.tiled_kv_heads),
             self.state_width as u32,
             self.value_dim as u32,
             self.key_total as u32,
@@ -16520,6 +16598,7 @@ pub fn encode_gdn_step(
     state: &Buffer,
     out: &Buffer,
 ) -> Result<(), GpuError> {
+    validate_gdn_key_heads(shape.key_heads)?;
     encoder.bind(0, conv);
     encoder.bind(1, g);
     encoder.bind(2, beta);
@@ -16579,6 +16658,9 @@ pub struct GdnDeferredShape {
     pub key_heads: usize,
     /// Total key width (`key_heads * state_width`).
     pub key_total: usize,
+    /// When `true`, value head `vh` pairs with tiled key head `vh % key_heads`;
+    /// when `false` (default), grouped layout `vh / (value_heads / key_heads)`.
+    pub tiled_kv_heads: bool,
 }
 
 impl GdnDeferredShape {
@@ -16603,6 +16685,7 @@ impl GdnDeferredShape {
                     .to_owned(),
             ));
         }
+        validate_gdn_key_heads(key_heads)?;
         if pending_tokens == 0 && tokens == 0 {
             return Err(GpuError::Encode(
                 "a deferred gated delta recurrence needs pending_tokens or tokens to be non-zero"
@@ -16629,7 +16712,14 @@ impl GdnDeferredShape {
             state_width,
             key_heads,
             key_total,
+            tiled_kv_heads: false,
         })
+    }
+
+    /// Select tiled (`vh % key_heads`) vs grouped (`vh / key_repeat`) KV head broadcast.
+    pub const fn with_tiled_kv_heads(mut self, tiled_kv_heads: bool) -> Self {
+        self.tiled_kv_heads = tiled_kv_heads;
+        self
     }
 
     /// State rows per layer (`value_heads * value_dim`).
@@ -16650,7 +16740,7 @@ impl GdnDeferredShape {
     /// `cfg2` slot: `(key_heads, pending_tokens, value_dim, key_total)`.
     pub fn config2(&self) -> [u32; 4] {
         [
-            self.key_heads as u32,
+            encode_gdn_key_heads(self.key_heads, self.tiled_kv_heads),
             self.pending_tokens as u32,
             self.value_dim as u32,
             self.key_total as u32,
@@ -16695,6 +16785,7 @@ pub fn encode_gdn_step_deferred(
     state: &Buffer,
     out: &Buffer,
 ) -> Result<(), GpuError> {
+    validate_gdn_key_heads(shape.key_heads)?;
     encoder.bind(0, pending_conv);
     encoder.bind(1, pending_g);
     encoder.bind(2, pending_beta);
@@ -16991,6 +17082,9 @@ pub struct GdnTreeDeferredShape {
     pub key_heads: usize,
     /// Total key width (`key_heads * state_width`).
     pub key_total: usize,
+    /// When `true`, value head `vh` pairs with tiled key head `vh % key_heads`;
+    /// when `false` (default), grouped layout `vh / (value_heads / key_heads)`.
+    pub tiled_kv_heads: bool,
 }
 
 impl GdnTreeDeferredShape {
@@ -17026,7 +17120,14 @@ impl GdnTreeDeferredShape {
             state_width: inner.state_width,
             key_heads: inner.key_heads,
             key_total: inner.key_total,
+            tiled_kv_heads: false,
         })
+    }
+
+    /// Select tiled (`vh % key_heads`) vs grouped (`vh / key_repeat`) KV head broadcast.
+    pub const fn with_tiled_kv_heads(mut self, tiled_kv_heads: bool) -> Self {
+        self.tiled_kv_heads = tiled_kv_heads;
+        self
     }
 
     /// State rows per layer (`value_heads * value_dim`).
@@ -17047,7 +17148,7 @@ impl GdnTreeDeferredShape {
     /// `cfg2` slot: `(key_heads, pending_tokens, value_dim, key_total)`.
     pub fn config2(&self) -> [u32; 4] {
         [
-            self.key_heads as u32,
+            encode_gdn_key_heads(self.key_heads, self.tiled_kv_heads),
             self.pending_tokens as u32,
             self.value_dim as u32,
             self.key_total as u32,
@@ -17089,6 +17190,7 @@ pub fn encode_gdn_step_tree_deferred(
     state: &Buffer,
     out: &Buffer,
 ) -> Result<(), GpuError> {
+    validate_gdn_key_heads(shape.key_heads)?;
     if shape.tokens > 0 && parent.len() < shape.tokens * 4 {
         return Err(GpuError::Encode(format!(
             "gdn_step_tree_deferred parent buffer too small: need {} bytes, got {}",
@@ -17277,6 +17379,7 @@ pub fn encode_gdn_scan_prefill_f32_d128(
     if shape.state_width != 128
         || shape.value_dim != 128
         || shape.key_heads == 0
+        || shape.key_heads >= GDN_TILED_KV_FLAG as usize
         || !shape.value_heads.is_multiple_of(shape.key_heads)
     {
         return Err(GpuError::Encode(
@@ -17302,7 +17405,7 @@ pub fn encode_gdn_scan_prefill_f32_d128(
         [
             shape.tokens as u32,
             shape.value_heads as u32,
-            shape.key_heads as u32,
+            encode_gdn_key_heads(shape.key_heads, shape.tiled_kv_heads),
             ckpt_row as u32,
         ],
     );
@@ -17558,11 +17661,12 @@ pub fn encode_gdn_wy_prefill_chunk(
         )));
     }
 
+    validate_gdn_key_heads(shape.key_heads)?;
     let c = chunk.len();
     let num_chunks = shape.tokens.div_ceil(c);
     let cfg = shape.config();
     let cfg2 = [
-        shape.key_heads as u32,
+        encode_gdn_key_heads(shape.key_heads, shape.tiled_kv_heads),
         num_chunks as u32,
         conv_stride as u32,
         shape.key_total as u32,
@@ -25602,6 +25706,356 @@ mod affine_q6_q8_binding_tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn gdn_tiled_kv_heads_parity_and_negative_control() {
+        let key_heads = 2usize;
+        let value_heads = 4usize;
+        let key_repeat = value_heads / key_heads;
+        let dk = 128usize;
+        let dv = 128usize;
+        let key_total = key_heads * dk;
+        let value_total = value_heads * dv;
+        let conv_stride = 2 * key_total + value_total;
+
+        // Validation: bit-31 overflow must be rejected cleanly.
+        assert!(GdnStepShape::new(1, 1usize << 31, dv, dk, 1usize << 31, key_total).is_err());
+        assert!(
+            GdnDeferredShape::new(0, 1, 1usize << 31, dv, dk, 1usize << 31, key_total).is_err()
+        );
+        assert!(
+            GdnTreeDeferredShape::new(0, 1, 1usize << 31, dv, dk, 1usize << 31, key_total).is_err()
+        );
+
+        let Ok(dev) = Device::open(&[
+            GDN_STEP_KERNEL,
+            GDN_STEP_DEFERRED_KERNEL,
+            GDN_STEP_TREE_DEFERRED_KERNEL,
+            GDN_WY_PREP_C32_KERNEL,
+            GDN_WY_SCAN_C32_KERNEL,
+            GDN_WY_PREP_C64_KERNEL,
+            GDN_WY_SCAN_C64_KERNEL,
+            GDN_SCAN_PREFILL_F32_D128_KERNEL,
+        ]) else {
+            return;
+        };
+
+        let tiled_to_grouped = |vh_tiled: usize| -> usize {
+            let kh = vh_tiled % key_heads;
+            let rep = vh_tiled / key_heads;
+            kh * key_repeat + rep
+        };
+        let mut seed = 0x1357_9BDF_2468_ACE0u64;
+        let mut next_f32 = |scale: f32| -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let bits = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+            (bits * 2.0 - 1.0) * scale
+        };
+
+        let make_inputs = |tokens: usize, next_f32: &mut dyn FnMut(f32) -> f32| {
+            let mut conv_g = vec![0.0f32; tokens * conv_stride];
+            for t in 0..tokens {
+                let row = &mut conv_g[t * conv_stride..(t + 1) * conv_stride];
+                // Distinct Q and K per key head so grouping vs tiling visibly diverges.
+                for kh in 0..key_heads {
+                    let bias = if kh == 0 { 0.25f32 } else { -0.25f32 };
+                    for d in 0..dk {
+                        row[kh * dk + d] = (next_f32(0.2) + bias) * 0.1;
+                        row[key_total + kh * dk + d] = (next_f32(0.2) - bias) * 0.1;
+                    }
+                }
+                for vh in 0..value_heads {
+                    let vbias = (vh as f32 + 1.0) * 0.15;
+                    for d in 0..dv {
+                        row[2 * key_total + vh * dv + d] = next_f32(0.25) + vbias;
+                    }
+                }
+            }
+            let mut g_g = vec![0.0f32; tokens * value_heads];
+            let mut beta_g = vec![0.0f32; tokens * value_heads];
+            for t in 0..tokens {
+                for vh in 0..value_heads {
+                    g_g[t * value_heads + vh] = 0.75 + 0.05 * (vh as f32) + next_f32(0.02);
+                    beta_g[t * value_heads + vh] = 0.25 + 0.1 * (vh as f32) + next_f32(0.02);
+                }
+            }
+            let mut state_g = vec![0.0f32; value_heads * dv * dk];
+            for v in &mut state_g {
+                *v = next_f32(0.15);
+            }
+
+            let mut conv_t = conv_g.clone();
+            let mut g_t = vec![0.0f32; g_g.len()];
+            let mut beta_t = vec![0.0f32; beta_g.len()];
+            let mut state_t = vec![0.0f32; state_g.len()];
+            for t in 0..tokens {
+                let src_row = &conv_g[t * conv_stride..(t + 1) * conv_stride];
+                let dst_row = &mut conv_t[t * conv_stride..(t + 1) * conv_stride];
+                for vh_t in 0..value_heads {
+                    let vh_g = tiled_to_grouped(vh_t);
+                    dst_row[2 * key_total + vh_t * dv..2 * key_total + (vh_t + 1) * dv]
+                        .copy_from_slice(
+                            &src_row[2 * key_total + vh_g * dv..2 * key_total + (vh_g + 1) * dv],
+                        );
+                    g_t[t * value_heads + vh_t] = g_g[t * value_heads + vh_g];
+                    beta_t[t * value_heads + vh_t] = beta_g[t * value_heads + vh_g];
+                }
+            }
+            for vh_t in 0..value_heads {
+                let vh_g = tiled_to_grouped(vh_t);
+                state_t[vh_t * dv * dk..(vh_t + 1) * dv * dk]
+                    .copy_from_slice(&state_g[vh_g * dv * dk..(vh_g + 1) * dv * dk]);
+            }
+            (conv_g, g_g, beta_g, state_g, conv_t, g_t, beta_t, state_t)
+        };
+
+        let assert_permuted_parity = |label: &str,
+                                      tokens: usize,
+                                      out_g: &[f32],
+                                      state_g: &[f32],
+                                      out_t: &[f32],
+                                      state_t: &[f32]| {
+            let mut max_out = 0.0f32;
+            for t in 0..tokens {
+                for vh_t in 0..value_heads {
+                    let vh_g = tiled_to_grouped(vh_t);
+                    for d in 0..dv {
+                        let a = out_t[(t * value_heads + vh_t) * dv + d];
+                        let b = out_g[(t * value_heads + vh_g) * dv + d];
+                        max_out = max_out.max((a - b).abs());
+                    }
+                }
+            }
+            let mut max_st = 0.0f32;
+            for vh_t in 0..value_heads {
+                let vh_g = tiled_to_grouped(vh_t);
+                for i in 0..(dv * dk) {
+                    let a = state_t[vh_t * dv * dk + i];
+                    let b = state_g[vh_g * dv * dk + i];
+                    max_st = max_st.max((a - b).abs());
+                }
+            }
+            assert!(
+                max_out <= 1e-5 && max_st <= 1e-5,
+                "{label}: tiled vs grouped parity failed (max_out={max_out}, max_st={max_st})"
+            );
+        };
+
+        let buf_f32 = |vals: &[f32]| {
+            let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_ne_bytes()).collect();
+            dev.buffer_from_bytes(&bytes).unwrap()
+        };
+
+        // 1. `encode_gdn_step` (single-token `T = 1` + multi-token `T = 4`).
+        for tokens in [1usize, 4usize] {
+            let (conv_g, g_g, beta_g, state_g, conv_t, g_t, beta_t, state_t) =
+                make_inputs(tokens, &mut next_f32);
+            let shape_g =
+                GdnStepShape::new(tokens, value_heads, dv, dk, key_heads, key_total).unwrap();
+            let shape_t = shape_g.with_tiled_kv_heads(true);
+
+            let b_cg = buf_f32(&conv_g);
+            let b_gg = buf_f32(&g_g);
+            let b_bg = buf_f32(&beta_g);
+            let b_sg = buf_f32(&state_g);
+            let b_og = dev.buffer(tokens * value_total * 4).unwrap();
+
+            let b_ct = buf_f32(&conv_t);
+            let b_gt = buf_f32(&g_t);
+            let b_bt = buf_f32(&beta_t);
+            let b_st = buf_f32(&state_t);
+            let b_ot = dev.buffer(tokens * value_total * 4).unwrap();
+
+            // Negative control: running grouped (`tiled=false`) on tiled inputs must diverge.
+            let b_s_neg = buf_f32(&state_t);
+            let b_o_neg = dev.buffer(tokens * value_total * 4).unwrap();
+
+            let enc = dev.encode().unwrap();
+            encode_gdn_step(&enc, shape_g, &b_cg, &b_gg, &b_bg, &b_sg, &b_og).unwrap();
+            encode_gdn_step(&enc, shape_t, &b_ct, &b_gt, &b_bt, &b_st, &b_ot).unwrap();
+            encode_gdn_step(&enc, shape_g, &b_ct, &b_gt, &b_bt, &b_s_neg, &b_o_neg).unwrap();
+            enc.finish().unwrap();
+
+            let out_g = b_og.read_f32().unwrap();
+            let out_t = b_ot.read_f32().unwrap();
+            let out_neg = b_o_neg.read_f32().unwrap();
+            assert_permuted_parity(
+                &format!("encode_gdn_step(T={tokens})"),
+                tokens,
+                &out_g,
+                &b_sg.read_f32().unwrap(),
+                &out_t,
+                &b_st.read_f32().unwrap(),
+            );
+            let neg_diff = out_t
+                .iter()
+                .zip(out_neg.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                neg_diff > 1e-3,
+                "negative control failed for encode_gdn_step(T={tokens}): tiled vs grouped diff={neg_diff}"
+            );
+        }
+
+        // 2. `encode_gdn_wy_prefill` (C32 & C64) and `encode_gdn_scan_prefill_f32_d128`.
+        {
+            let tokens = 40usize;
+            let (conv_g, g_g, beta_g, state_g, conv_t, g_t, beta_t, state_t) =
+                make_inputs(tokens, &mut next_f32);
+            let shape_g =
+                GdnStepShape::new(tokens, value_heads, dv, dk, key_heads, key_total).unwrap();
+            let shape_t = shape_g.with_tiled_kv_heads(true);
+            let ws_bytes =
+                gdn_wy_workspace_bytes(tokens, value_heads, dv, dk, key_heads, key_total).unwrap();
+            let b_ws = dev.buffer(ws_bytes).unwrap();
+            let b_cg = buf_f32(&conv_g);
+            let b_gg = buf_f32(&g_g);
+            let b_bg = buf_f32(&beta_g);
+            let b_ct = buf_f32(&conv_t);
+            let b_gt = buf_f32(&g_t);
+            let b_bt = buf_f32(&beta_t);
+
+            for chunk in [GdnWyChunk::C32, GdnWyChunk::C64] {
+                let b_sg = buf_f32(&state_g);
+                let b_og = dev.buffer(tokens * value_total * 4).unwrap();
+                let b_st = buf_f32(&state_t);
+                let b_ot = dev.buffer(tokens * value_total * 4).unwrap();
+                let enc = dev.encode().unwrap();
+                encode_gdn_wy_prefill_chunk(
+                    &enc, shape_g, chunk, &b_cg, &b_gg, &b_bg, &b_sg, &b_og, &b_ws,
+                )
+                .unwrap();
+                encode_gdn_wy_prefill_chunk(
+                    &enc, shape_t, chunk, &b_ct, &b_gt, &b_bt, &b_st, &b_ot, &b_ws,
+                )
+                .unwrap();
+                enc.finish().unwrap();
+                assert_permuted_parity(
+                    &format!("encode_gdn_wy_prefill({chunk:?})"),
+                    tokens,
+                    &b_og.read_f32().unwrap(),
+                    &b_sg.read_f32().unwrap(),
+                    &b_ot.read_f32().unwrap(),
+                    &b_st.read_f32().unwrap(),
+                );
+            }
+
+            let b_sg = buf_f32(&state_g);
+            let b_og = dev.buffer(tokens * value_total * 4).unwrap();
+            let b_st = buf_f32(&state_t);
+            let b_ot = dev.buffer(tokens * value_total * 4).unwrap();
+            let enc = dev.encode().unwrap();
+            encode_gdn_scan_prefill_f32_d128(
+                &enc, shape_g, &b_cg, &b_gg, &b_bg, &b_sg, &b_og, None,
+            )
+            .unwrap();
+            encode_gdn_scan_prefill_f32_d128(
+                &enc, shape_t, &b_ct, &b_gt, &b_bt, &b_st, &b_ot, None,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+            assert_permuted_parity(
+                "encode_gdn_scan_prefill_f32_d128",
+                tokens,
+                &b_og.read_f32().unwrap(),
+                &b_sg.read_f32().unwrap(),
+                &b_ot.read_f32().unwrap(),
+                &b_st.read_f32().unwrap(),
+            );
+        }
+
+        // 3. `encode_gdn_step_deferred` & `encode_gdn_step_tree_deferred`.
+        {
+            let pending = 2usize;
+            let tokens = 5usize;
+            let (pconv_g, pg_g, pbeta_g, state_g, pconv_t, pg_t, pbeta_t, state_t) =
+                make_inputs(pending, &mut next_f32);
+            let (conv_g, g_g, beta_g, _, conv_t, g_t, beta_t, _) =
+                make_inputs(tokens, &mut next_f32);
+            let parents: [i32; 5] = [-1, 0, 0, 1, 2];
+            let pbytes: Vec<u8> = parents.iter().flat_map(|v| v.to_ne_bytes()).collect();
+            let b_parent = dev.buffer_from_bytes(&pbytes).unwrap();
+
+            let b_pcg = buf_f32(&pconv_g);
+            let b_pgg = buf_f32(&pg_g);
+            let b_pbg = buf_f32(&pbeta_g);
+            let b_cg = buf_f32(&conv_g);
+            let b_gg = buf_f32(&g_g);
+            let b_bg = buf_f32(&beta_g);
+            let b_pct = buf_f32(&pconv_t);
+            let b_pgt = buf_f32(&pg_t);
+            let b_pbt = buf_f32(&pbeta_t);
+            let b_ct = buf_f32(&conv_t);
+            let b_gt = buf_f32(&g_t);
+            let b_bt = buf_f32(&beta_t);
+
+            // `encode_gdn_step_deferred`
+            let def_g =
+                GdnDeferredShape::new(pending, tokens, value_heads, dv, dk, key_heads, key_total)
+                    .unwrap();
+            let def_t = def_g.with_tiled_kv_heads(true);
+            let b_sg = buf_f32(&state_g);
+            let b_og = dev.buffer(tokens * value_total * 4).unwrap();
+            let b_st = buf_f32(&state_t);
+            let b_ot = dev.buffer(tokens * value_total * 4).unwrap();
+            let enc = dev.encode().unwrap();
+            encode_gdn_step_deferred(
+                &enc, def_g, &b_pcg, &b_pgg, &b_pbg, &b_cg, &b_gg, &b_bg, &b_sg, &b_og,
+            )
+            .unwrap();
+            encode_gdn_step_deferred(
+                &enc, def_t, &b_pct, &b_pgt, &b_pbt, &b_ct, &b_gt, &b_bt, &b_st, &b_ot,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+            assert_permuted_parity(
+                "encode_gdn_step_deferred",
+                tokens,
+                &b_og.read_f32().unwrap(),
+                &b_sg.read_f32().unwrap(),
+                &b_ot.read_f32().unwrap(),
+                &b_st.read_f32().unwrap(),
+            );
+
+            // `encode_gdn_step_tree_deferred` (exercises WY tree on Apple10 or tree deferred on Apple8)
+            let tree_g = GdnTreeDeferredShape::new(
+                pending,
+                tokens,
+                value_heads,
+                dv,
+                dk,
+                key_heads,
+                key_total,
+            )
+            .unwrap();
+            let tree_t = tree_g.with_tiled_kv_heads(true);
+            let b_sg = buf_f32(&state_g);
+            let b_og = dev.buffer(tokens * value_total * 4).unwrap();
+            let b_st = buf_f32(&state_t);
+            let b_ot = dev.buffer(tokens * value_total * 4).unwrap();
+            let enc = dev.encode().unwrap();
+            encode_gdn_step_tree_deferred(
+                &enc, tree_g, &b_pcg, &b_pgg, &b_pbg, &b_cg, &b_gg, &b_bg, &b_parent, &b_sg, &b_og,
+            )
+            .unwrap();
+            encode_gdn_step_tree_deferred(
+                &enc, tree_t, &b_pct, &b_pgt, &b_pbt, &b_ct, &b_gt, &b_bt, &b_parent, &b_st, &b_ot,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+            assert_permuted_parity(
+                "encode_gdn_step_tree_deferred",
+                tokens,
+                &b_og.read_f32().unwrap(),
+                &b_sg.read_f32().unwrap(),
+                &b_ot.read_f32().unwrap(),
+                &b_st.read_f32().unwrap(),
+            );
         }
     }
 }

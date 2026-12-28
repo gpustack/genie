@@ -3862,8 +3862,13 @@ pub fn encode_q4_matmul_row_f32(
     encoder.dispatch_threadgroups("q4_matmul_row_f32", gx, gy, 128)
 }
 
+/// Shared host/MSL `split_k` predicate for `bf16_matmul_row_f32`.
+const fn dense_matmul_row_uses_split_k(output: usize, input: usize) -> bool {
+    (output < 256 && input >= 256) || (output <= 512 && input >= 4096)
+}
+
 /// Dispatch `bf16_matmul_row_f32` directly (exact FP32 accumulation with
-/// 4-way intra-TG split-K when `output < 256 && input >= 256`).
+/// 4-way intra-TG split-K when `(output < 256 && input >= 256) || (output <= 512 && input >= 4096)`).
 pub fn encode_bf16_matmul_row_f32(
     encoder: &Encoder<'_>,
     rows: usize,
@@ -3897,9 +3902,49 @@ pub fn encode_bf16_matmul_row_f32(
     encoder.bind(1, weight);
     encoder.bind(2, out);
     encoder.set_u32x3(3, [rows as u32, output as u32, input as u32]);
-    let split_k = output < 256 && input >= 256;
+    let split_k = dense_matmul_row_uses_split_k(output, input);
     let gx = if split_k { output } else { output.div_ceil(4) };
     encoder.dispatch_threadgroups("bf16_matmul_row_f32", gx, rows.div_ceil(8), 128)
+}
+
+/// Dispatch `bf16_matmul_f32_mma_r8` directly (`8 x 32 x 32` exact-FP32-input
+/// `simdgroup_matrix<float, 8, 8>` MMA, `5,760 B` TG SRAM = `5` TGs/core on Apple8).
+pub fn encode_bf16_matmul_f32_mma_r8(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    output: usize,
+    input: usize,
+    x: &Buffer,
+    weight: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    if rows == 0 || output == 0 || input == 0 {
+        return Err(GpuError::Encode(
+            "BF16 projection dimensions must be non-zero".into(),
+        ));
+    }
+    check_buf_bytes(x, checked_f32_bytes(rows, input, "BF16 x")?, "BF16 x")?;
+    check_buf_bytes(
+        weight,
+        checked_bf16_bytes(output, input, "BF16 weight")?,
+        "BF16 weight",
+    )?;
+    check_buf_bytes(
+        out,
+        checked_f32_bytes(rows, output, "BF16 out")?,
+        "BF16 out",
+    )?;
+
+    encoder.bind(0, x);
+    encoder.bind(1, weight);
+    encoder.bind(2, out);
+    encoder.set_u32x3(3, [rows as u32, output as u32, input as u32]);
+    encoder.dispatch_threadgroups(
+        BF16_MATMUL_F32_MMA_R8_KERNEL,
+        output.div_ceil(32),
+        rows.div_ceil(8),
+        128,
+    )
 }
 
 /// Dispatch dense `BF16` 2D projection (`bf16_matmul_row_f32` for `rows <= 8`,

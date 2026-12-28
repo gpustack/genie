@@ -13710,7 +13710,8 @@ pub const GGML_MOE_SCAN_M64_KERNEL: &str = "ggml_moe_scan_m64";
 pub const GGML_MOE_SCAN_M64_E512_KERNEL: &str = "ggml_moe_scan_m64_e512";
 
 const GGML_IQ_SUPERBLOCK_ELEMS: usize = 256;
-const GGML_MXFP4_BLOCK_ELEMS: usize = 32;
+const GGML_Q2_0_BLOCK_ELEMS: usize = 64;
+const GGML_BLOCK32_ELEMS: usize = 32;
 
 /// Supported GGML quantized weight formats for sparse MoE experts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13720,21 +13721,47 @@ pub enum GgmlMoeFormat {
     Iq2Xxs,
     Iq2Xs,
     Iq2S,
+    Iq3Xxs,
+    Iq3S,
+    Iq4Xs,
+    Iq4Nl,
+    Q2_0,
     Mxfp4,
 }
 
 impl GgmlMoeFormat {
-    /// Elements per GGML quantization block (`256` for IQ1/IQ2, `32` for `Mxfp4`).
+    /// Every supported GGML MoE format in canonical order.
+    pub const ALL: [GgmlMoeFormat; 11] = [
+        Self::Iq1S,
+        Self::Iq1M,
+        Self::Iq2Xxs,
+        Self::Iq2Xs,
+        Self::Iq2S,
+        Self::Iq3Xxs,
+        Self::Iq3S,
+        Self::Iq4Xs,
+        Self::Iq4Nl,
+        Self::Q2_0,
+        Self::Mxfp4,
+    ];
+
+    /// Elements per GGML quantization block (`256` super-block, `64` for `Q2_0`, `32` for `IQ4_NL`/`MXFP4`).
     pub const fn block_elems(self) -> usize {
         match self {
-            Self::Iq1S | Self::Iq1M | Self::Iq2Xxs | Self::Iq2Xs | Self::Iq2S => {
-                GGML_IQ_SUPERBLOCK_ELEMS
-            }
-            Self::Mxfp4 => GGML_MXFP4_BLOCK_ELEMS,
+            Self::Iq1S
+            | Self::Iq1M
+            | Self::Iq2Xxs
+            | Self::Iq2Xs
+            | Self::Iq2S
+            | Self::Iq3Xxs
+            | Self::Iq3S
+            | Self::Iq4Xs => GGML_IQ_SUPERBLOCK_ELEMS,
+            Self::Q2_0 => GGML_Q2_0_BLOCK_ELEMS,
+            Self::Iq4Nl | Self::Mxfp4 => GGML_BLOCK32_ELEMS,
         }
     }
 
-    /// Bytes per GGML quantization block (`50..=82` for 256-elem IQ1/IQ2, `17` for 32-elem `Mxfp4`).
+    /// Bytes per GGML quantization block.
     pub const fn block_bytes(self) -> usize {
         match self {
             Self::Iq1S => 50,
@@ -13742,6 +13769,11 @@ impl GgmlMoeFormat {
             Self::Iq2Xxs => 66,
             Self::Iq2Xs => 74,
             Self::Iq2S => 82,
+            Self::Iq3Xxs => 98,
+            Self::Iq3S => 110,
+            Self::Iq4Xs => 136,
+            Self::Iq4Nl => 18,
+            Self::Q2_0 => 18,
             Self::Mxfp4 => 17,
         }
     }
@@ -13749,7 +13781,16 @@ impl GgmlMoeFormat {
     /// Minimum required byte alignment for base offsets, row strides, and expert strides.
     pub const fn min_alignment(self) -> usize {
         match self {
-            Self::Iq1S | Self::Iq1M | Self::Iq2Xxs | Self::Iq2Xs | Self::Iq2S => 2,
+            Self::Iq1S
+            | Self::Iq1M
+            | Self::Iq2Xxs
+            | Self::Iq2Xs
+            | Self::Iq2S
+            | Self::Iq3Xxs
+            | Self::Iq3S
+            | Self::Iq4Xs
+            | Self::Iq4Nl
+            | Self::Q2_0 => 2,
             Self::Mxfp4 => 1,
         }
     }
@@ -13775,6 +13816,11 @@ impl GgmlMoeFormat {
             Self::Iq2Xxs => "ggml_moe_gemv_gate_up_iq2xxs_f32_r16",
             Self::Iq2Xs => "ggml_moe_gemv_gate_up_iq2xs_f32_r16",
             Self::Iq2S => "ggml_moe_gemv_gate_up_iq2s_f32_r16",
+            Self::Iq3Xxs => "ggml_moe_gemv_gate_up_iq3xxs_f32_r16",
+            Self::Iq3S => "ggml_moe_gemv_gate_up_iq3s_f32_r16",
+            Self::Iq4Xs => "ggml_moe_gemv_gate_up_iq4xs_f32_r16",
+            Self::Iq4Nl => "ggml_moe_gemv_gate_up_iq4nl_f32_r16",
+            Self::Q2_0 => "ggml_moe_gemv_gate_up_q2_0_f32_r16",
             Self::Mxfp4 => "ggml_moe_gemv_gate_up_mxfp4_f32_r16",
         }
     }
@@ -13787,6 +13833,11 @@ impl GgmlMoeFormat {
             Self::Iq2Xxs => "ggml_moe_gemv_down_iq2xxs_f32_r16",
             Self::Iq2Xs => "ggml_moe_gemv_down_iq2xs_f32_r16",
             Self::Iq2S => "ggml_moe_gemv_down_iq2s_f32_r16",
+            Self::Iq3Xxs => "ggml_moe_gemv_down_iq3xxs_f32_r16",
+            Self::Iq3S => "ggml_moe_gemv_down_iq3s_f32_r16",
+            Self::Iq4Xs => "ggml_moe_gemv_down_iq4xs_f32_r16",
+            Self::Iq4Nl => "ggml_moe_gemv_down_iq4nl_f32_r16",
+            Self::Q2_0 => "ggml_moe_gemv_down_q2_0_f32_r16",
             Self::Mxfp4 => "ggml_moe_gemv_down_mxfp4_f32_r16",
         }
     }
@@ -13799,6 +13850,11 @@ impl GgmlMoeFormat {
             Self::Iq2Xxs => "ggml_moe_grouped_gate_up_iq2xxs_f16_bk32_constlut_m64",
             Self::Iq2Xs => "ggml_moe_grouped_gate_up_iq2xs_f16_bk32_constlut_m64",
             Self::Iq2S => "ggml_moe_grouped_gate_up_iq2s_f16_bk32_constlut_m64",
+            Self::Iq3Xxs => "ggml_moe_grouped_gate_up_iq3xxs_f16_bk32_constlut_m64",
+            Self::Iq3S => "ggml_moe_grouped_gate_up_iq3s_f16_bk32_constlut_m64",
+            Self::Iq4Xs => "ggml_moe_grouped_gate_up_iq4xs_f16_bk32_constlut_m64",
+            Self::Iq4Nl => "ggml_moe_grouped_gate_up_iq4nl_f16_bk32_constlut_m64",
+            Self::Q2_0 => "ggml_moe_grouped_gate_up_q2_0_f16_bk32_constlut_m64",
             Self::Mxfp4 => "ggml_moe_grouped_gate_up_mxfp4_f16_bk32_constlut_m64",
         }
     }
@@ -13811,6 +13867,11 @@ impl GgmlMoeFormat {
             Self::Iq2Xxs => "ggml_moe_grouped_down_iq2xxs_f16_bk32_constlut_m64",
             Self::Iq2Xs => "ggml_moe_grouped_down_iq2xs_f16_bk32_constlut_m64",
             Self::Iq2S => "ggml_moe_grouped_down_iq2s_f16_bk32_constlut_m64",
+            Self::Iq3Xxs => "ggml_moe_grouped_down_iq3xxs_f16_bk32_constlut_m64",
+            Self::Iq3S => "ggml_moe_grouped_down_iq3s_f16_bk32_constlut_m64",
+            Self::Iq4Xs => "ggml_moe_grouped_down_iq4xs_f16_bk32_constlut_m64",
+            Self::Iq4Nl => "ggml_moe_grouped_down_iq4nl_f16_bk32_constlut_m64",
+            Self::Q2_0 => "ggml_moe_grouped_down_q2_0_f16_bk32_constlut_m64",
             Self::Mxfp4 => "ggml_moe_grouped_down_mxfp4_f16_bk32_constlut_m64",
         }
     }
@@ -13823,6 +13884,11 @@ impl GgmlMoeFormat {
             Self::Iq2Xxs => "ggml_moe_grouped_gate_up_iq2xxs_f16_tensor_m64",
             Self::Iq2Xs => "ggml_moe_grouped_gate_up_iq2xs_f16_tensor_m64",
             Self::Iq2S => "ggml_moe_grouped_gate_up_iq2s_f16_tensor_m64",
+            Self::Iq3Xxs => "ggml_moe_grouped_gate_up_iq3xxs_f16_tensor_m64",
+            Self::Iq3S => "ggml_moe_grouped_gate_up_iq3s_f16_tensor_m64",
+            Self::Iq4Xs => "ggml_moe_grouped_gate_up_iq4xs_f16_tensor_m64",
+            Self::Iq4Nl => "ggml_moe_grouped_gate_up_iq4nl_f16_tensor_m64",
+            Self::Q2_0 => "ggml_moe_grouped_gate_up_q2_0_f16_tensor_m64",
             Self::Mxfp4 => "ggml_moe_grouped_gate_up_mxfp4_f16_tensor_m64",
         }
     }
@@ -13835,6 +13901,11 @@ impl GgmlMoeFormat {
             Self::Iq2Xxs => "ggml_moe_grouped_down_iq2xxs_f16_tensor_m64",
             Self::Iq2Xs => "ggml_moe_grouped_down_iq2xs_f16_tensor_m64",
             Self::Iq2S => "ggml_moe_grouped_down_iq2s_f16_tensor_m64",
+            Self::Iq3Xxs => "ggml_moe_grouped_down_iq3xxs_f16_tensor_m64",
+            Self::Iq3S => "ggml_moe_grouped_down_iq3s_f16_tensor_m64",
+            Self::Iq4Xs => "ggml_moe_grouped_down_iq4xs_f16_tensor_m64",
+            Self::Iq4Nl => "ggml_moe_grouped_down_iq4nl_f16_tensor_m64",
+            Self::Q2_0 => "ggml_moe_grouped_down_q2_0_f16_tensor_m64",
             Self::Mxfp4 => "ggml_moe_grouped_down_mxfp4_f16_tensor_m64",
         }
     }
@@ -14185,14 +14256,18 @@ fn validate_ggml_moe_launch(
     hidden_size: usize,
     intermediate_size: usize,
     activation: MoeActivationKind,
+    is_wave: bool,
 ) -> Result<ValidatedGgmlMoeParams, GpuError> {
+    // On wave dispatches (`is_wave == true`), `num_experts` is `slot_count`
+    // (the remapped active-slot capacity, which may legitimately be `< top_k`;
+    // callers pre-remap `topk_ids` into `0..slot_count` with `SLOT_ABSENT = u32::MAX`).
     if num_tokens == 0
         || num_tokens > ws.max_tokens()
         || num_experts == 0
         || num_experts > MAX_MOE_EXPERTS
         || top_k == 0
         || top_k > super::loop_ops::MAX_MOE_TOPK
-        || top_k > num_experts
+        || (!is_wave && top_k > num_experts)
         || hidden_size == 0
         || intermediate_size == 0
     {
@@ -14238,6 +14313,46 @@ fn validate_ggml_moe_launch(
         &ws.expert_y,
         checked_f32_bytes(total_assign, hidden_size, "ggml expert_y")?,
         "ggml expert_y",
+    )?;
+    check_buf_bytes(
+        &ws.active_experts,
+        checked_f32_bytes(num_experts, 1, "ggml active_experts")?,
+        "ggml active_experts",
+    )?;
+    check_buf_bytes(
+        &ws.expert_offsets,
+        checked_f32_bytes(num_experts + 1, 1, "ggml expert_offsets")?,
+        "ggml expert_offsets",
+    )?;
+    check_buf_bytes(
+        &ws.expert_counts,
+        checked_f32_bytes(num_experts, 1, "ggml expert_counts")?,
+        "ggml expert_counts",
+    )?;
+    let grouped_u32_bytes = checked_f32_bytes(total_assign, 1, "ggml grouped")?;
+    check_buf_bytes(&ws.grouped_tokens, grouped_u32_bytes, "ggml grouped_tokens")?;
+    check_buf_bytes(
+        &ws.grouped_weights,
+        grouped_u32_bytes,
+        "ggml grouped_weights",
+    )?;
+    check_buf_bytes(
+        &ws.assign_to_grouped,
+        grouped_u32_bytes,
+        "ggml assign_to_grouped",
+    )?;
+    let min_tiles_64 = (total_assign / 64) + num_experts + 1;
+    check_buf_bytes(
+        &ws.tiles_64,
+        min_tiles_64
+            .checked_mul(std::mem::size_of::<[u32; 4]>())
+            .ok_or_else(|| GpuError::Encode("ggml tiles_64 byte overflow".into()))?,
+        "ggml tiles_64",
+    )?;
+    check_buf_bytes(
+        &ws.indirect_args,
+        6 * std::mem::size_of::<u32>(),
+        "ggml indirect_args",
     )?;
 
     let gate_up = GgmlMoeGateUpParams {
@@ -14392,6 +14507,7 @@ pub fn encode_ggml_moe_indirect_gemv(
         hidden_size,
         intermediate_size,
         activation,
+        false,
     )?;
 
     let w13_gx = intermediate_size.div_ceil(8);
@@ -14439,7 +14555,7 @@ pub fn encode_ggml_moe_indirect_gemv(
     encode_moe_combine_epilogue(encoder, ws, num_tokens, hidden_size, top_k, false, epilogue)
 }
 
-/// Encode GGML IQ1/IQ2 Grouped MoE for batched/prefill tokens.
+/// Encode GGML Grouped MoE for batched/prefill tokens.
 ///
 /// Routes additively to Apple10+ Metal 4 `matmul2d` (`nn_ggml_moe_tensor.metal`)
 /// when `encoder.supports_ggml_moe_tensor()` is true, and falls back unchanged
@@ -14480,7 +14596,7 @@ pub fn encode_ggml_moe_grouped_hmma(
     )
 }
 
-/// Encode GGML IQ1/IQ2 Grouped HMMA MoE strictly using the universal Metal 3.1
+/// Encode GGML Grouped HMMA MoE strictly using the universal Metal 3.1
 /// `bk32_constlut_m64` kernels (for Apple7–Apple9 and same-process Apple10
 /// Roofline comparisons against Metal 4 `matmul2d`).
 #[allow(clippy::too_many_arguments)]
@@ -14549,6 +14665,7 @@ fn encode_ggml_moe_grouped_inner(
         hidden_size,
         intermediate_size,
         activation,
+        false,
     )?;
     if !use_tensor {
         check_buf_bytes(
@@ -14812,6 +14929,12 @@ pub fn encode_ggml_moe_indirect_gemv_wave(
     if wave_assign == 0 {
         return Ok(());
     }
+    if wave_assign > num_tokens.saturating_mul(top_k) {
+        return Err(GpuError::Encode(format!(
+            "ggml_moe_indirect_gemv_wave wave_assign ({wave_assign}) exceeds num_tokens * top_k ({})",
+            num_tokens.saturating_mul(top_k)
+        )));
+    }
     if num_tokens > MAX_MOE_INDIRECT_GEMV_TOKENS {
         return Err(GpuError::Encode(format!(
             "ggml_moe_indirect_gemv_wave supports num_tokens <= {MAX_MOE_INDIRECT_GEMV_TOKENS}, got {num_tokens}"
@@ -14829,6 +14952,7 @@ pub fn encode_ggml_moe_indirect_gemv_wave(
         hidden_size,
         intermediate_size,
         activation,
+        true,
     )?;
     check_buf_bytes(
         topk_ids_buf,
@@ -14933,6 +15057,7 @@ pub fn encode_ggml_moe_grouped_hmma_wave(
         hidden_size,
         intermediate_size,
         activation,
+        true,
     )?;
     check_buf_bytes(
         topk_ids_buf,

@@ -1,13 +1,19 @@
 //! Shipped Metal kernel verification suites and negative controls for:
-//! 1. `ggml_dense_linear`: GGML `Q8_0` & `Q5_K` dense linear (`_r1` GEMV, `_r8` skinny,
-//!    `_m64` direct HMMA, `N`-paneled `dequant_f16_tiled` -> `f16_matmul_mma_tiled`),
-//!    unaligned `N`, `% 4 == 2` row strides (`Q8_0` `K = 288`), non-zero `u64` offsets,
-//!    and embedding gather.
-//! 2. `ggml_moe_iq_and_router`: GGML 384-expert MoE (`IQ1_S`, `IQ1_M`, `IQ2_XXS`,
-//!    `IQ2_XS`, `IQ2_S`) indirect GEMV (`_r16`), grouped HMMA (`bk32_constlut_m64`
-//!    asserting `<= 9,216 B` static TG SRAM), `% 4 == 2` `K = 2304` row strides,
-//!    `> 4 GiB` / high-32-bit `ulong` offset validation, `PreClampedSwiGlu(10.0)` vs
-//!    `ClampedSwiGlu(10.0)`, and `SqrtSoftplus` + `noaux_tc` (`1e-20f`) router parity.
+//! 1. `ggml_dense_linear`: GGML `Q8_0`, `Q5_K`, `Q6_K`, `Q4_K`, `IQ4_XS`, `IQ4_NL`,
+//!    `IQ3_S`, and `Q2_0` dense linear (`_r1` GEMV, `_r4` / `grid.y = rows`, `_r8`
+//!    skinny, `_m64` direct HMMA, `N`-paneled `dequant_f16_tiled` ->
+//!    `f16_matmul_mma_tiled`, Apple10 Metal 4 `matmul2d`), golden `llama.cpp`
+//!    `fd36a77cf` dequant parity, unaligned `N = 324`, `% 4 == 2` row strides
+//!    (`K in {64, 96, 160, 192, 256, 288, 640, 768}`), live `> 4 GiB` `u64` offsets,
+//!    `0x7E00` NaN-tail isolation, PSO occupancy/SRAM checks, and embedding gather.
+//! 2. `ggml_moe_iq_and_router`: GGML MoE across all 11 `GgmlMoeFormat`s (`IQ1_S`,
+//!    `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `IQ4_NL`,
+//!    `Q2_0`, `MXFP4`) indirect GEMV (`_r16`), grouped HMMA (`bk32_constlut_m64`
+//!    `<= 5,760 B`), Apple10 Metal 4 `tensor_m64` (`<= 4,096 B`), `H = 2560,
+//!    inter = 640, top_k = 10` mixed-precision `down`, `RawSplit` streamed waves,
+//!    `% 4 == 2` row strides, `> 4 GiB` `u64` offsets, `0x7E00` NaN-tail &
+//!    NaN-preserving `SwiGLU`, `PreClampedSwiGlu(10.0)` vs `ClampedSwiGlu(10.0)`,
+//!    `SqrtSoftplus` + `noaux_tc` (`1e-20f`) router parity, and all 66 MoE PSOs.
 //! 3. `hybrid_kv_twolevel_dsa_mhc_engram`: Forward+inverse YaRN RoPE round-trip,
 //!    ratio-2 gated KV compression + odd-token carry, simultaneous SWA-128 +
 //!    compressed KV + FP32 `attn_sinks` + grouped linear + `[T, G, D]` transpose,
@@ -47,7 +53,7 @@ use metal::nn::mla::{
 use metal::nn::moe::{
     encode_ggml_moe, encode_ggml_moe_grouped_hmma, encode_ggml_moe_grouped_hmma_metal3,
     encode_ggml_moe_grouped_hmma_wave, encode_ggml_moe_indirect_gemv,
-    encode_ggml_moe_route_and_plan_4b_small, encode_moe_combine_canonical,
+    encode_ggml_moe_route_and_plan_4b_small, encode_ggml_moe_wave, encode_moe_combine_canonical,
     encode_moe_indirect_gemv_w13_with_epilogue, encode_pre_clamped_swiglu,
     required_ggml_moe_kernels, GgmlMoeFormat, GgmlMoeRouterLaunch, GgmlMoeWeightSlice,
     MoeCombineEpilogue, MoeW13Weights,
@@ -56,11 +62,22 @@ use metal::nn::moe_pool::MoeStreamWorkspace;
 use metal::nn::relpos_prefill::MoeTensorPrefillScratch;
 use metal::nn::{
     encode_ggml_dequant_f16_panel, encode_ggml_embed_gather, encode_ggml_f32_to_f16,
-    encode_ggml_linear, encode_ggml_linear_f16_metal3, encode_ggml_linear_tensor_f16,
-    ggml_panel_cols, required_ggml_embed_kernels, required_ggml_linear_kernels, Buffer, Device,
-    GgmlLinearBackend, GgmlLinearScratch, GgmlLinearShape, GgmlTensorTileM, GgmlWeight,
-    GgmlWeightFormat, HardwareTier, GGML_LINEAR_TENSOR_KERNELS, GGML_Q5_K_BLOCK_BYTES,
-    GGML_Q5_K_BLOCK_ELEMS, GGML_Q8_0_BLOCK_BYTES, GGML_Q8_0_BLOCK_ELEMS, GGML_TILE_COLS,
+    encode_ggml_gate_up_swiglu, encode_ggml_linear, encode_ggml_linear_f16_metal3,
+    encode_ggml_linear_tensor_f16, ggml_panel_cols, required_ggml_embed_kernels,
+    required_ggml_linear_kernels, Buffer, Device, GgmlLinearBackend, GgmlLinearScratch,
+    GgmlLinearShape, GgmlTensorTileM, GgmlWeight, GgmlWeightFormat, HardwareTier,
+    GGML_DEQUANT_KERNELS, GGML_GATE_UP_SWIGLU_ACT_CLAMPED, GGML_GATE_UP_SWIGLU_ACT_PRE_CLAMPED,
+    GGML_GATE_UP_SWIGLU_ACT_SWIGLU, GGML_GATE_UP_SWIGLU_IQ3_S_F16_SKINNY_R8_KERNEL,
+    GGML_GATE_UP_SWIGLU_IQ4_XS_F16_SKINNY_R8_KERNEL, GGML_GATE_UP_SWIGLU_Q4_K_F16_SKINNY_R8_KERNEL,
+    GGML_GATE_UP_SWIGLU_Q5_K_F16_SKINNY_R8_KERNEL, GGML_GATE_UP_SWIGLU_Q6_K_F16_SKINNY_R8_KERNEL,
+    GGML_IQ3_S_BLOCK_BYTES, GGML_IQ3_S_BLOCK_ELEMS, GGML_IQ3_S_F16_SKINNY_R8_KERNEL,
+    GGML_IQ4_NL_BLOCK_BYTES, GGML_IQ4_NL_BLOCK_ELEMS, GGML_IQ4_XS_BLOCK_BYTES,
+    GGML_IQ4_XS_BLOCK_ELEMS, GGML_IQ4_XS_F16_SKINNY_R8_KERNEL, GGML_LINEAR_KERNELS,
+    GGML_LINEAR_TENSOR_KERNELS, GGML_Q2_0_BLOCK_BYTES, GGML_Q2_0_BLOCK_ELEMS,
+    GGML_Q4_K_BLOCK_BYTES, GGML_Q4_K_BLOCK_ELEMS, GGML_Q4_K_F16_SKINNY_R8_KERNEL,
+    GGML_Q5_K_BLOCK_BYTES, GGML_Q5_K_BLOCK_ELEMS, GGML_Q5_K_F16_SKINNY_R8_KERNEL,
+    GGML_Q6_K_BLOCK_BYTES, GGML_Q6_K_BLOCK_ELEMS, GGML_Q6_K_F16_SKINNY_R8_KERNEL,
+    GGML_Q8_0_BLOCK_BYTES, GGML_Q8_0_BLOCK_ELEMS, GGML_TILE_COLS,
 };
 
 use super::{check_parity, f32_bytes, gpu_err, open_device, prng_f32, u16_bytes, SuiteOutcome};
@@ -291,8 +308,308 @@ fn dot_slice_f64(a: &[f64], b: &[f64]) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
-// Suite 1: ggml_dense_linear (Q8_0 & Q5_K linear, dequant, embed)
+// Shared GGML LUTs
 // ---------------------------------------------------------------------------
+
+const KVALUES_IQ4_NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
+#[rustfmt::skip]
+const IQ3_S_GRID: [u16; 512] = [
+    0x1111, 0x1113, 0x1115, 0x111B, 0x111F, 0x1131, 0x1133, 0x1135, 0x1139, 0x113D, 0x1151, 0x1153,
+    0x115B, 0x1177, 0x1191, 0x1195, 0x119B, 0x119F, 0x11B3, 0x11B7, 0x11D1, 0x11D5, 0x11F3, 0x11F9,
+    0x11FF, 0x1311, 0x1313, 0x1315, 0x1319, 0x1331, 0x1333, 0x133B, 0x1351, 0x1357, 0x135F, 0x1373,
+    0x137B, 0x1399, 0x13D3, 0x13DB, 0x13F5, 0x1511, 0x1513, 0x151B, 0x151F, 0x1531, 0x1537, 0x153D,
+    0x1553, 0x155B, 0x1571, 0x1579, 0x1595, 0x159B, 0x159F, 0x15B3, 0x15B7, 0x15F1, 0x15F7, 0x1717,
+    0x1733, 0x173B, 0x1751, 0x1755, 0x1773, 0x1777, 0x177D, 0x1799, 0x17B1, 0x17B5, 0x17DF, 0x17F3,
+    0x17FB, 0x1911, 0x1937, 0x193F, 0x1953, 0x1959, 0x1975, 0x1991, 0x1997, 0x19B3, 0x19F1, 0x1B15,
+    0x1B19, 0x1B51, 0x1B55, 0x1B5D, 0x1B77, 0x1B93, 0x1B9B, 0x1B9F, 0x1BDD, 0x1BF7, 0x1D1D, 0x1D33,
+    0x1D37, 0x1D73, 0x1DB5, 0x1DF3, 0x1F11, 0x1F15, 0x1F19, 0x1F51, 0x1F55, 0x1F5D, 0x1F77, 0x1FB1,
+    0x1FB9, 0x3111, 0x3113, 0x3115, 0x3119, 0x3131, 0x3133, 0x3137, 0x313B, 0x313F, 0x3151, 0x3155,
+    0x3173, 0x3179, 0x317D, 0x31B9, 0x31BD, 0x31D3, 0x31F5, 0x3311, 0x3313, 0x3317, 0x331D, 0x3331,
+    0x3339, 0x3353, 0x3371, 0x3377, 0x3393, 0x33B1, 0x33B5, 0x33F1, 0x33FD, 0x3511, 0x3535, 0x353B,
+    0x353F, 0x3551, 0x3559, 0x3575, 0x3591, 0x3597, 0x35BB, 0x35D1, 0x35F5, 0x3713, 0x3719, 0x371F,
+    0x3731, 0x3737, 0x3753, 0x375F, 0x3771, 0x3779, 0x3793, 0x37D5, 0x37F1, 0x3917, 0x391B, 0x3935,
+    0x3939, 0x3973, 0x3977, 0x3995, 0x399D, 0x39B1, 0x39B9, 0x3B13, 0x3B31, 0x3B37, 0x3B53, 0x3B71,
+    0x3B75, 0x3BB3, 0x3D51, 0x3D59, 0x3D5F, 0x3D99, 0x3D9D, 0x3F13, 0x3F17, 0x3F31, 0x3F35, 0x3F53,
+    0x3F7B, 0x3F93, 0x3FD5, 0x3FF1, 0x5111, 0x5113, 0x5117, 0x511B, 0x511F, 0x5131, 0x5135, 0x5139,
+    0x513D, 0x5153, 0x5157, 0x515F, 0x5171, 0x5175, 0x5193, 0x5197, 0x519B, 0x51B1, 0x51B5, 0x51DF,
+    0x51F1, 0x51F7, 0x51FB, 0x5311, 0x5315, 0x5331, 0x5337, 0x533F, 0x5355, 0x535B, 0x5373, 0x5379,
+    0x5395, 0x53B3, 0x5513, 0x5519, 0x551F, 0x5553, 0x5557, 0x5571, 0x557F, 0x5593, 0x55B7, 0x55BF,
+    0x55F3, 0x55F9, 0x5711, 0x5715, 0x571B, 0x5733, 0x5755, 0x5759, 0x5773, 0x5777, 0x5795, 0x57B1,
+    0x57DD, 0x5913, 0x591F, 0x5951, 0x5957, 0x5975, 0x597B, 0x5993, 0x59F5, 0x59FB, 0x5B19, 0x5B33,
+    0x5B55, 0x5B7F, 0x5B91, 0x5BB7, 0x5BF1, 0x5D11, 0x5D15, 0x5D1F, 0x5D53, 0x5DBB, 0x5DD3, 0x5F1B,
+    0x5F33, 0x5F5D, 0x5F71, 0x5F97, 0x5FB1, 0x7115, 0x7133, 0x7137, 0x713B, 0x713F, 0x7155, 0x7173,
+    0x7177, 0x717B, 0x7195, 0x7199, 0x719F, 0x71B3, 0x71D7, 0x71F3, 0x7313, 0x7317, 0x731B, 0x7339,
+    0x7353, 0x7357, 0x7391, 0x73D1, 0x73F5, 0x73FD, 0x7511, 0x7535, 0x7551, 0x7575, 0x7579, 0x75B1,
+    0x7713, 0x7731, 0x7739, 0x7753, 0x7757, 0x775F, 0x7771, 0x7793, 0x7797, 0x779F, 0x77BB, 0x77F7,
+    0x7917, 0x7933, 0x793D, 0x7955, 0x7973, 0x79B5, 0x79D1, 0x79D9, 0x7B13, 0x7B31, 0x7B35, 0x7B5B,
+    0x7B75, 0x7B99, 0x7BBD, 0x7BF7, 0x7D3D, 0x7D93, 0x7F13, 0x7F17, 0x7F51, 0x7F55, 0x7F7B, 0x9111,
+    0x9119, 0x9135, 0x9151, 0x9159, 0x915F, 0x9175, 0x9193, 0x91B1, 0x91F1, 0x9315, 0x931F, 0x9333,
+    0x9337, 0x9355, 0x9371, 0x937B, 0x9397, 0x93B3, 0x93BB, 0x9513, 0x9517, 0x9531, 0x953B, 0x9553,
+    0x9577, 0x9591, 0x95BF, 0x95D5, 0x95F1, 0x9719, 0x9733, 0x9737, 0x9751, 0x9755, 0x9773, 0x977B,
+    0x9911, 0x9915, 0x9959, 0x997F, 0x9991, 0x99F3, 0x9B1B, 0x9B1F, 0x9B53, 0x9BD5, 0x9D37, 0x9D79,
+    0x9DD1, 0x9F31, 0x9F3B, 0x9F71, 0x9F97, 0x9FB3, 0xB115, 0xB131, 0xB139, 0xB155, 0xB191, 0xB199,
+    0xB19F, 0xB1B5, 0xB1DD, 0xB1F9, 0xB313, 0xB317, 0xB31B, 0xB335, 0xB353, 0xB375, 0xB3F5, 0xB511,
+    0xB533, 0xB557, 0xB571, 0xB57D, 0xB5B7, 0xB715, 0xB71F, 0xB731, 0xB75F, 0xB799, 0xB7B3, 0xB7DB,
+    0xB7F7, 0xB913, 0xB919, 0xB951, 0xB975, 0xB99D, 0xBB35, 0xBB5D, 0xBBB3, 0xBBB7, 0xBD95, 0xBF15,
+    0xBF19, 0xBF55, 0xD133, 0xD137, 0xD13B, 0xD173, 0xD177, 0xD1D1, 0xD311, 0xD351, 0xD35F, 0xD3D9,
+    0xD535, 0xD579, 0xD595, 0xD5BB, 0xD5D5, 0xD5F1, 0xD711, 0xD739, 0xD753, 0xD791, 0xD95B, 0xD997,
+    0xD9D5, 0xDB11, 0xDB17, 0xDB79, 0xDBD1, 0xDD1B, 0xDD91, 0xDF33, 0xDF37, 0xF111, 0xF119, 0xF11F,
+    0xF151, 0xF155, 0xF17D, 0xF191, 0xF1B9, 0xF1D5, 0xF315, 0xF333, 0xF359, 0xF397, 0xF39B, 0xF513,
+    0xF519, 0xF531, 0xF53D, 0xF553, 0xF571, 0xF5B3, 0xF715, 0xF775, 0xF77B, 0xF7B7, 0xF913, 0xF91B,
+    0xF937, 0xF951, 0xF9B1, 0xFB55, 0xFB95, 0xFD15, 0xFD73, 0xFF11,
+];
+
+// ---------------------------------------------------------------------------
+// Suite 1: ggml_dense_linear (All 8 dense & embed GGML formats)
+// ---------------------------------------------------------------------------
+
+#[rustfmt::skip]
+const GOLDEN_DENSE_Q6_K_BYTES: [u8; 210] = [
+    0x3D, 0x2E, 0xF1, 0x5F, 0xE1, 0x76, 0xED, 0x43, 0x8F, 0x1E, 0x52, 0xAE, 0xB3, 0x52, 0x9B, 0x3E,
+    0xBB, 0x81, 0xB3, 0x34, 0xBF, 0x06, 0x69, 0xB3, 0x01, 0x52, 0x00, 0xDC, 0x72, 0xF9, 0x4C, 0xCA,
+    0x18, 0xAF, 0x96, 0x94, 0xA6, 0x28, 0xF4, 0x0D, 0x5E, 0x35, 0x96, 0x0F, 0x9A, 0x69, 0xA3, 0x07,
+    0x03, 0x95, 0x83, 0xDD, 0x71, 0x5C, 0x49, 0x1E, 0xBF, 0x67, 0xD8, 0x07, 0x68, 0xD2, 0x12, 0x07,
+    0x67, 0x22, 0x86, 0xCD, 0x2B, 0x16, 0x2B, 0xF6, 0x64, 0xF6, 0xA1, 0xA5, 0x87, 0x5A, 0x95, 0xDB,
+    0xC1, 0xBC, 0x8C, 0x7A, 0xCC, 0xBA, 0x3D, 0x87, 0x48, 0xD4, 0x25, 0x33, 0x90, 0x1F, 0x25, 0x8F,
+    0x73, 0x04, 0xCD, 0xE9, 0x06, 0x16, 0x92, 0x7C, 0x1D, 0x53, 0xF1, 0x0E, 0x35, 0xF6, 0x5B, 0x91,
+    0x10, 0x9F, 0xF2, 0x6E, 0xE9, 0xE0, 0xCA, 0xB0, 0x3D, 0x5A, 0xE5, 0x48, 0x62, 0x79, 0x2A, 0x99,
+    0x6C, 0x74, 0x5B, 0x4C, 0x1D, 0x4B, 0x29, 0x4F, 0xD2, 0x81, 0x76, 0x39, 0x6B, 0x73, 0xFD, 0x3C,
+    0x0B, 0x84, 0x60, 0x7B, 0x28, 0xAF, 0x66, 0xD0, 0x4A, 0x25, 0x01, 0x47, 0xC8, 0x47, 0x7F, 0xF7,
+    0x01, 0xA1, 0x3A, 0x19, 0xBC, 0xF8, 0x12, 0xA1, 0xA0, 0x40, 0xC9, 0xB7, 0x89, 0xC3, 0x3A, 0x20,
+    0xA5, 0x9E, 0x98, 0xC6, 0x2B, 0x4A, 0x38, 0x13, 0x99, 0xF2, 0xA1, 0x28, 0x5B, 0x58, 0x32, 0x6C,
+    0xF0, 0xAD, 0xD2, 0xFA, 0xB0, 0xEC, 0xDD, 0x03, 0x09, 0xCD, 0x9C, 0xE3, 0x73, 0x10, 0x77, 0xE4,
+    0x66, 0xA2,
+];
+
+#[rustfmt::skip]
+const GOLDEN_DENSE_Q6_K_F32_BITS: [u32; 256] = [
+    0xC0732400, 0xC0665800, 0x40598C00, 0xC0598C00, 0xC03FF400, 0x408CC400, 0xBF199000, 0x40732400,
+    0x403FF400, 0xBECCC000, 0x3ECCC000, 0xBECCC000, 0x40732400, 0x40665800, 0xBF7FF000, 0xC0665800,
+    0x41E00B98, 0xC2009E5C, 0xC1F0A428, 0x41A5F5A0, 0xC18D10C8, 0x41B68E30, 0x41155D10, 0xC1F0A428,
+    0x3F84C480, 0xC16857E0, 0xC184C480, 0x41E857E0, 0xC1F8F070, 0x41CF7308, 0x41E857E0, 0x41D7BF50,
+    0x415CBF00, 0xBF132A00, 0x405CBF00, 0x4137F480, 0x414A59C0, 0x40932A00, 0x40132A00, 0x41855E10,
+    0xC1258F40, 0xC17856E0, 0xC0B7F480, 0x4109F760, 0x40B7F480, 0xC1538C60, 0x412EC1E0, 0x41538C60,
+    0x3E665800, 0xBF532600, 0xC00B2A80, 0x3F798A00, 0x3D999000, 0x40065E00, 0xBF065E00, 0xBFACC200,
+    0x3F8FF700, 0xBF2CC200, 0xBFE65800, 0xBF2CC200, 0x3F199000, 0xBF865E00, 0x3FACC200, 0xBF2CC200,
+    0x403FF400, 0x418FF700, 0xBF7FF000, 0xC1D7F280, 0xBFFFF000, 0xC1C7F380, 0x415FF200, 0xC1DFF200,
+    0xC0FFF000, 0xC1F7F080, 0x41A7F580, 0x41CFF300, 0x412FF500, 0x41A7F580, 0x41C7F380, 0x4197F680,
+    0xC0A7F580, 0xC0BFF400, 0x402FF500, 0x4097F680, 0x402FF500, 0x00000000, 0x3FBFF400, 0xBF9FF600,
+    0xC0FFF000, 0x3F9FF600, 0xC0FFF000, 0xC097F680, 0xC0C7F380, 0xC087F780, 0x409FF600, 0x40DFF200,
+    0xC0D1F2E0, 0xC027F580, 0xC043F3C0, 0xC043F3C0, 0xC119F660, 0xC0C3F3C0, 0xC0EDF120, 0xC0DFF200,
+    0x4112F6D0, 0x3FA7F580, 0xC043F3C0, 0xC15FF200, 0xC043F3C0, 0xC08BF740, 0x4135F4A0, 0xC15FF200,
+    0x3F999000, 0xBEACC200, 0x3E999000, 0x3DE65800, 0x3F6FF100, 0xBE3FF400, 0x3EE65800, 0xBF232900,
+    0x3E3FF400, 0x3F798A00, 0x3F365B00, 0x3F199000, 0xBF532600, 0x3DE65800, 0x3F0FF700, 0xBF199000,
+    0x3F819180, 0x3FC98D00, 0xBF2CC200, 0x3EACC200, 0x401729C0, 0x403B2780, 0xBF9E5C80, 0x3F8FF700,
+    0x40498D00, 0x403B2780, 0x3FD7F280, 0xC01729C0, 0x3F819180, 0xC03B2780, 0xBF0FF700, 0x401729C0,
+    0xC118F670, 0x40F4BD80, 0xC14BF340, 0x40CBF340, 0x418EC3E0, 0x40CBF340, 0xC141C0B0, 0x416A8AF0,
+    0xC0A32900, 0x40232900, 0xC0E05860, 0xC193DD28, 0x41232900, 0xC12D5B90, 0x404BF340, 0xC12D5B90,
+    0xC210F6F0, 0xC20BF740, 0x4181F7E0, 0x4133F4C0, 0x41DBF240, 0x40EFF100, 0xC215F6A0, 0xC1C7F380,
+    0xC1BDF420, 0xC210F6F0, 0x3F9FF600, 0xC01FF600, 0x40C7F380, 0xC201F7E0, 0x415BF240, 0xC21AF650,
+    0xC0B98E00, 0x4133C190, 0x3F398E00, 0xBF398E00, 0x4050BFC0, 0x00000000, 0x4067F180, 0xC1398E00,
+    0x4096C360, 0xC0FF2340, 0xC11C8FD0, 0x40398E00, 0x3F398E00, 0x4050BFC0, 0xC0FF2340, 0x4110F6F0,
+    0x421576A8, 0xC037F480, 0xC209F760, 0x40B7F480, 0xC1CEF310, 0xC1C373C8, 0x41A0F5F0, 0xC1AC7538,
+    0xC109F760, 0x41C373C8, 0x41FCF030, 0xC21576A8, 0x4209F760, 0x421B364C, 0xC20FB704, 0xC19576A8,
+    0xC0199000, 0x3F7FF000, 0x3FCCC000, 0x409FF600, 0xC0199000, 0x40865E00, 0xC0732400, 0x3FCCC000,
+    0x40199000, 0xC0B98E00, 0xBECCC000, 0xBF199000, 0x3FB32800, 0x403FF400, 0xC0665800, 0xBFCCC000,
+    0x4214B6B4, 0x80000000, 0x41EDF120, 0x41D625D0, 0x80000000, 0xC1CA4028, 0x4208D10C, 0xC1268F30,
+    0xBFBE5A80, 0x4182DE38, 0xC23867AC, 0x80000000, 0xC08EC3E0, 0xC23867AC, 0x42209C5C, 0x4208D10C,
+    0x3EB32800, 0x40498D00, 0x40A7F580, 0x40F65700, 0xC0C98D00, 0xBF332800, 0xC0DFF200, 0xC0EB2480,
+    0x3F865E00, 0x40EB2480, 0x409CC300, 0xC11CC300, 0xC05FF200, 0xC0498D00, 0xC127F580, 0xC01CC300,
+];
+
+#[rustfmt::skip]
+const GOLDEN_DENSE_Q4_K_BYTES: [u8; 144] = [
+    0x7B, 0x24, 0x7B, 0x20, 0x33, 0x18, 0x6D, 0x08, 0x14, 0xCC, 0x4B, 0x63, 0xC9, 0x7F, 0x2A, 0x18,
+    0xB7, 0xBD, 0xF0, 0x3F, 0xA6, 0x0D, 0x3E, 0xA4, 0xD9, 0x30, 0x9E, 0x84, 0x3E, 0xB7, 0xC5, 0x26,
+    0xE6, 0x3E, 0x60, 0x19, 0x0A, 0xB9, 0xBD, 0xB6, 0x8E, 0x68, 0xF4, 0x19, 0x92, 0x5E, 0x9C, 0x43,
+    0xF1, 0x70, 0xBD, 0xCC, 0x96, 0x6E, 0xCC, 0xB8, 0xF2, 0xF9, 0x0A, 0x0C, 0x2C, 0xF6, 0x26, 0x71,
+    0xAD, 0x8E, 0x57, 0x61, 0x37, 0x7D, 0x4F, 0x4A, 0xD4, 0x52, 0xAF, 0xFF, 0x6E, 0x9A, 0xA2, 0xD6,
+    0x16, 0xBE, 0xF9, 0xF6, 0x0C, 0x01, 0x41, 0x74, 0xF3, 0xB6, 0x52, 0x67, 0x39, 0x6B, 0x27, 0x2F,
+    0xFB, 0xC9, 0x97, 0x18, 0xDF, 0x19, 0x4E, 0x7C, 0xB0, 0x89, 0xE5, 0x99, 0x62, 0xB6, 0x78, 0x3F,
+    0x3E, 0xA5, 0x87, 0x46, 0x82, 0x5F, 0xB1, 0xCA, 0x37, 0x2D, 0x19, 0xA5, 0x35, 0x8A, 0x65, 0x4D,
+    0x54, 0x5A, 0xB3, 0x39, 0x34, 0x1A, 0x29, 0x07, 0x58, 0x74, 0x58, 0xD1, 0xD8, 0x3F, 0xD3, 0x7B,
+];
+
+#[rustfmt::skip]
+const GOLDEN_DENSE_Q4_K_F32_BITS: [u32; 256] = [
+    0x40C25720, 0x4136DBF0, 0xBE333800, 0x41536C10, 0x40A5C700, 0x4136DBF0, 0x41452400, 0x40594D80,
+    0x40FB7760, 0xBE333800, 0x41452400, 0x40594D80, 0x41452400, 0x40C25720, 0x408936E0, 0x40A5C700,
+    0x40A5C700, 0x41452400, 0xBE333800, 0x40FB7760, 0x410C03C0, 0x40FB7760, 0x4136DBF0, 0x40A5C700,
+    0x41452400, 0x40DEE740, 0x40594D80, 0x40FB7760, 0x3FCE1A00, 0x41452400, 0x412893E0, 0x40202D40,
+    0x40907EC0, 0x40907EC0, 0x40C642C0, 0x3F93DB00, 0x40830DC0, 0xBDD71000, 0x3F93DB00, 0x40830DC0,
+    0x40AB60C0, 0x3F93DB00, 0x406B3980, 0x40505780, 0x3F93DB00, 0x40907EC0, 0x409DEFC0, 0x3F3C2E00,
+    0x40B8D1C0, 0x3F93DB00, 0x401A9380, 0x3EA14C00, 0xBDD71000, 0x40907EC0, 0x40907EC0, 0x40907EC0,
+    0x40505780, 0x401A9380, 0x40C642C0, 0x3EA14C00, 0x406B3980, 0x3FFF6300, 0x406B3980, 0x3FC99F00,
+    0x3F30FA80, 0xBDC52400, 0x412246E8, 0x4115ACF8, 0x409422B0, 0x412EE0D8, 0x4115ACF8, 0x40C68A70,
+    0x3FBD4CC0, 0x40DFBE50, 0x40F8F230, 0x4115ACF8, 0x4115ACF8, 0x409422B0, 0x409422B0, 0x3F30FA80,
+    0x412246E8, 0x412EE0D8, 0x40AD5690, 0x3F30FA80, 0x40AD5690, 0x412246E8, 0x413B7AC8, 0x40F8F230,
+    0x404375E0, 0x3FBD4CC0, 0x413B7AC8, 0x413B7AC8, 0x412EE0D8, 0x40F8F230, 0x3FBD4CC0, 0x409422B0,
+    0x3FE59FC0, 0x3F2C7F80, 0x3F9DEFC0, 0x3FAFDBC0, 0x3F742F80, 0x3F08A780, 0x3FAFDBC0, 0x3F9DEFC0,
+    0x3FE59FC0, 0x3FE59FC0, 0xBE9CD100, 0xBE9CD100, 0xBCD71000, 0x3FE59FC0, 0xBCD71000, 0x3F2C7F80,
+    0x3F8C03C0, 0x3F505780, 0x3EC99F00, 0x3F08A780, 0x3DE8FC00, 0x3F2C7F80, 0x3E81EF00, 0x3E81EF00,
+    0x3FC1C7C0, 0x3EC99F00, 0x3F8C03C0, 0x3FE59FC0, 0x3F08A780, 0x3F742F80, 0x3F8C03C0, 0x3FC1C7C0,
+    0x3F571000, 0x40066A00, 0x3FA80480, 0x3F571000, 0x3FE48100, 0x3D571000, 0x3D571000, 0x3F066A00,
+    0x3EBC2E00, 0x3F571000, 0x3E571000, 0x3F7F6300, 0x3FA80480, 0x3FD05780, 0x3F7F6300, 0x40107EC0,
+    0x3FD05780, 0x3FA80480, 0x3F7F6300, 0x3F93DB00, 0x40107EC0, 0x3FA80480, 0x40066A00, 0x3FE48100,
+    0xBDD71000, 0x3FA80480, 0x3F2EBD00, 0x3FA80480, 0x3E571000, 0x3F571000, 0x3F93DB00, 0x40107EC0,
+    0xBE600600, 0x401A0420, 0x405D3920, 0x405D3920, 0xBEF66D00, 0xBEF66D00, 0x3F119D80, 0x3FAD9E40,
+    0x405D3920, 0x401A0420, 0x3F54D280, 0x3F8C03C0, 0x3E9CD100, 0x3F8C03C0, 0x3D333800, 0x3D333800,
+    0x405D3920, 0x402AD160, 0x3FF0D340, 0xBE600600, 0x403B9EA0, 0xBE600600, 0x3F119D80, 0x3FAD9E40,
+    0x401A0420, 0x3FCF38C0, 0x404C6BE0, 0x3FF0D340, 0x3F8C03C0, 0x401A0420, 0x3FAD9E40, 0x3E9CD100,
+    0x40C6D220, 0x400788C0, 0x4041C7C0, 0x4024A840, 0x3F40A900, 0x40D561E0, 0x3E985600, 0x408C9320,
+    0x4041C7C0, 0x40B84260, 0x407C06C0, 0x400788C0, 0x400788C0, 0x408C9320, 0x400788C0, 0x40B84260,
+    0x3FD4D280, 0x408C9320, 0x3F9A9380, 0x407C06C0, 0x3FD4D280, 0x408C9320, 0x407C06C0, 0x4041C7C0,
+    0x405EE740, 0x3FD4D280, 0x405EE740, 0x3E985600, 0x405EE740, 0x40D561E0, 0x3F9A9380, 0x409B22E0,
+    0x3E8AE500, 0x3FA02D40, 0x3F78AA80, 0x3ED29500, 0x3F78AA80, 0x3F0D2280, 0x3FB21940, 0x3FC40540,
+    0x3E8AE500, 0x3E066A00, 0xBC0F6000, 0x3FA02D40, 0x3E8AE500, 0x3F78AA80, 0x3F30FA80, 0x3ED29500,
+    0x3F0D2280, 0x3F0D2280, 0x3FB21940, 0x3E8AE500, 0x3E8AE500, 0xBC0F6000, 0x3E066A00, 0xBE185600,
+    0x3F0D2280, 0x3F54D280, 0x3F0D2280, 0x3FD5F140, 0x3FD5F140, 0x3E8AE500, 0x3FD5F140, 0x3F54D280,
+];
+
+#[rustfmt::skip]
+const GOLDEN_DENSE_IQ4_XS_BYTES: [u8; 136] = [
+    0x66, 0x1E, 0x4D, 0xAD, 0x61, 0x9E, 0x27, 0x35, 0x68, 0xAB, 0xAD, 0xCA, 0x3E, 0x68, 0x89, 0xE7,
+    0x4D, 0xF4, 0xAF, 0x96, 0xA6, 0xA7, 0xB1, 0xBF, 0xA5, 0x93, 0xFA, 0x2E, 0x4F, 0xFF, 0x51, 0xCA,
+    0xBC, 0x8C, 0x8D, 0x5E, 0xB9, 0x95, 0x6D, 0x47, 0xAF, 0x64, 0x15, 0x3B, 0x2B, 0x8C, 0xEA, 0xBD,
+    0x53, 0xFA, 0x48, 0x7A, 0x05, 0x70, 0x32, 0xFE, 0x44, 0xF5, 0xD0, 0xBC, 0x89, 0xB7, 0xBD, 0xAA,
+    0xF5, 0xC2, 0xFE, 0x5C, 0x20, 0x3B, 0x6E, 0x4B, 0xC9, 0x38, 0xE0, 0xF1, 0xCD, 0xE5, 0xBD, 0x21,
+    0xAA, 0x37, 0xCC, 0x73, 0xD6, 0xB8, 0x6E, 0x77, 0x42, 0x37, 0xE8, 0xFE, 0x9C, 0x04, 0x4F, 0x0C,
+    0x17, 0x98, 0x26, 0xFE, 0x18, 0x9F, 0x8E, 0xD7, 0x15, 0x32, 0x84, 0x59, 0xB1, 0x43, 0x50, 0xD5,
+    0xFA, 0x96, 0x45, 0x06, 0x3D, 0x39, 0xC4, 0x64, 0x97, 0x74, 0xA2, 0xF2, 0x02, 0x36, 0xCD, 0x91,
+    0xA8, 0x04, 0x81, 0x49, 0xA1, 0x2F, 0xCB, 0xC0,
+];
+
+#[rustfmt::skip]
+const GOLDEN_DENSE_IQ4_XS_F32_BITS: [u32; 256] = [
+    0xBDBFF400, 0xC063F1C0, 0xC0CEF310, 0xC015F6A0, 0xC10577A8, 0xBDBFF400, 0xBF9BF640, 0x3F6FF100,
+    0xC0CEF310, 0x4092F6D0, 0xC1297568, 0x4003F7C0, 0x4003F7C0, 0x3F6FF100, 0x411BF640, 0xC1297568,
+    0x4003F7C0, 0xC015F6A0, 0xC015F6A0, 0xC09EF610, 0x40C2F3D0, 0x4003F7C0, 0xBDBFF400, 0xC10577A8,
+    0x4092F6D0, 0xC1297568, 0xC015F6A0, 0xBF9BF640, 0xC015F6A0, 0xC015F6A0, 0xC063F1C0, 0xC063F1C0,
+    0xC099F660, 0xC10EF710, 0x405BF240, 0x4143C090, 0x41788A10, 0x41788A10, 0xC164BE80, 0x405BF240,
+    0x40E924A0, 0x40E924A0, 0x4117C350, 0x4143C090, 0x3FE4BE80, 0xC099F660, 0x4117C350, 0xBFAFF500,
+    0x405BF240, 0x3FE4BE80, 0x41788A10, 0xC1368E30, 0xC0D78C20, 0x41788A10, 0xC099F660, 0x40E924A0,
+    0x40A728C0, 0x3E0CC400, 0x3E0CC400, 0xC099F660, 0x40A728C0, 0x3FE4BE80, 0xC0418D80, 0xC0D78C20,
+    0xC14B59B0, 0x40B05B60, 0x407BF040, 0xC088C440, 0xC088C440, 0xC0BEC0E0, 0xC033F4C0, 0xC0F856E0,
+    0x40E9F160, 0xC033F4C0, 0xBDE65800, 0xC033F4C0, 0x407BF040, 0x41648B50, 0x41155D10, 0xC1202930,
+    0xC033F4C0, 0x401E5C80, 0x413B2780, 0x40E9F160, 0x41155D10, 0xBDE65800, 0xC1202930, 0xC088C440,
+    0x407BF040, 0xC14B59B0, 0x40B05B60, 0x3F8FF700, 0x41648B50, 0x3F8FF700, 0x40E9F160, 0xC14B59B0,
+    0x40092AA0, 0x3FC3F3C0, 0x40B1C1B0, 0xC0145D20, 0xBF119080, 0x3EDFF200, 0xC0412720, 0xBF8BF740,
+    0x3FC3F3C0, 0x406857E0, 0xC07923A0, 0xC0145D20, 0x40B1C1B0, 0xBFD4BF80, 0xC07923A0, 0xBFD4BF80,
+    0x40092AA0, 0xC09E2950, 0xC0412720, 0xBFD4BF80, 0xBD332800, 0xBFD4BF80, 0xBFD4BF80, 0xBF8BF740,
+    0xC09E2950, 0xC0145D20, 0xC09E2950, 0x3FC3F3C0, 0x406857E0, 0x4035F4A0, 0x3F765700, 0x40092AA0,
+    0xBF3B2780, 0xBD665800, 0x40E48B50, 0x40BB2780, 0xC07856E0, 0x3FFBF040, 0xC07856E0, 0x40BB2780,
+    0xBFB3F4C0, 0x3F0FF700, 0xC03EC0E0, 0x4069F160, 0x3F9E5C80, 0xBD665800, 0xC0A02930, 0x3F0FF700,
+    0xC03EC0E0, 0x4069F160, 0xC0A02930, 0xC0CB59B0, 0xC03EC0E0, 0xC0A02930, 0xC008C440, 0x40955D10,
+    0xBFB3F4C0, 0x4069F160, 0xC03EC0E0, 0x3F0FF700, 0xC07856E0, 0xC008C440, 0x3F9E5C80, 0x3F0FF700,
+    0xC1155D10, 0xBF8FF700, 0x3DE65800, 0x41202930, 0x40BEC0E0, 0xC0B05B60, 0x414B59B0, 0x40BEC0E0,
+    0xBF8FF700, 0x3DE65800, 0xC01E5C80, 0x41202930, 0x3DE65800, 0x414B59B0, 0x41202930, 0xBF8FF700,
+    0xC0B05B60, 0xC0E9F160, 0x41202930, 0x414B59B0, 0x3FBB2780, 0xC1648B50, 0xC0B05B60, 0xC1648B50,
+    0xC13B2780, 0x3FBB2780, 0xC1155D10, 0x414B59B0, 0xC13B2780, 0x3FBB2780, 0x3DE65800, 0x40F856E0,
+    0xBF8BF740, 0xC025F5A0, 0xBFC3F3C0, 0x3ECFF300, 0xC04FF300, 0xC001F7E0, 0xC07DF020, 0xBF8BF740,
+    0x3F47F380, 0xBF2FF500, 0xBF8BF740, 0xBF2FF500, 0x4009F760, 0x3ECFF300, 0xBFC3F3C0, 0xBFC3F3C0,
+    0xC04FF300, 0xC001F7E0, 0x3CFFF000, 0xBF8BF740, 0x3F97F680, 0xBFC3F3C0, 0xBF8BF740, 0x4009F760,
+    0x4061F1E0, 0x3ECFF300, 0xBFC3F3C0, 0xC07DF020, 0xC001F7E0, 0xC001F7E0, 0x3FD3F2C0, 0xBF2FF500,
+    0xBE3FF400, 0xBF6B2480, 0xBFC726C0, 0xBFC726C0, 0xBFC726C0, 0xBED32600, 0x3FA58F40, 0xBFF98A00,
+    0x3C999000, 0xBF6B2480, 0xBFF98A00, 0x3E798A00, 0xBFF98A00, 0x40079120, 0x3F365B00, 0xC0185CE0,
+    0x3E798A00, 0xBE3FF400, 0x3EEFF100, 0x40079120, 0xC0185CE0, 0xBF9BF640, 0x3F7E5680, 0x3E798A00,
+    0x3EEFF100, 0xC0185CE0, 0x3C999000, 0xBF6B2480, 0x3EEFF100, 0xBFC726C0, 0x3F7E5680, 0x3F7E5680,
+];
+
+#[rustfmt::skip]
+const GOLDEN_DENSE_IQ4_NL_BYTES: [u8; 36] = [
+    0xAE, 0x1F, 0xF0, 0xE1, 0xD2, 0xC3, 0xB4, 0xA5, 0x96, 0x87, 0x78, 0x69, 0x5A, 0x4B, 0x3C, 0x2D,
+    0x1E, 0x0F, 0x1F, 0x9D, 0x78, 0x6D, 0x9E, 0x24, 0x4D, 0x91, 0xB5, 0x43, 0x7E, 0xE7, 0x51, 0x08,
+    0xD0, 0x1B, 0x6D, 0xEE,
+];
+
+#[rustfmt::skip]
+const GOLDEN_DENSE_IQ4_NL_F32_BITS: [u32; 64] = [
+    0xBF73D480, 0xBF47AC00, 0xBF1F5A80, 0xBEF99700, 0xBEBC2700, 0xBE866500, 0xBE28F400, 0xBD999800,
+    0x3BF5C000, 0x3DC7AC00, 0x3E3FFE00, 0x3E91EA00, 0x3ECB8300, 0x3F047980, 0x3F2ADF80, 0x3F58F380,
+    0x3F58F380, 0x3F2ADF80, 0x3F047980, 0x3ECB8300, 0x3E91EA00, 0x3E3FFE00, 0x3DC7AC00, 0x3BF5C000,
+    0xBD999800, 0xBE28F400, 0xBE866500, 0xBEBC2700, 0xBEF99700, 0xBF1F5A80, 0xBF47AC00, 0xBF73D480,
+    0xBBA3E000, 0xBEB0AD80, 0xBEE3E380, 0x3E7AEF00, 0xBEB0AD80, 0x3F052600, 0x3E333D00, 0x3EA66F80,
+    0xBEE3E380, 0x3D4CD800, 0x3F052600, 0xBBA3E000, 0x3F229840, 0xBE429A00, 0xBEB0AD80, 0xBEE3E380,
+    0x3D4CD800, 0x3DE15400, 0xBD852600, 0x3ED48680, 0x3E7AEF00, 0xBD852600, 0xBE429A00, 0x3E7AEF00,
+    0x3D4CD800, 0xBEE3E380, 0x3E333D00, 0x3F229840, 0xBEB0AD80, 0x3F052600, 0x3DE15400, 0xBEE3E380,
+];
+
+#[rustfmt::skip]
+const GOLDEN_DENSE_IQ3_S_BYTES: [u8; 110] = [
+    0x66, 0x1A, 0x08, 0xE2, 0x78, 0x6A, 0x8E, 0x65, 0x05, 0x89, 0x4C, 0x1A, 0x67, 0xDE, 0x2E, 0x4C,
+    0x78, 0x18, 0x8C, 0x60, 0x50, 0xBD, 0x8E, 0x8A, 0x89, 0x09, 0x68, 0x24, 0x29, 0x31, 0x11, 0x80,
+    0x8B, 0x25, 0x13, 0x4B, 0x55, 0x51, 0x38, 0x20, 0x15, 0xD7, 0x25, 0x65, 0xE3, 0x5F, 0x8B, 0x0C,
+    0xA6, 0x70, 0xCA, 0x64, 0x1A, 0x2A, 0x11, 0x11, 0x71, 0x1E, 0xCA, 0x67, 0xC6, 0xE9, 0x33, 0x78,
+    0xB9, 0x9E, 0x4A, 0xD8, 0xB3, 0x54, 0x2E, 0xDD, 0xFE, 0x75, 0xE4, 0x34, 0x57, 0x82, 0xF0, 0x5A,
+    0xBC, 0xEE, 0x87, 0xBB, 0x63, 0xED, 0x94, 0x97, 0xEF, 0xE3, 0x15, 0x3B, 0x7E, 0xD1, 0x5F, 0xD5,
+    0x89, 0xFA, 0xAD, 0xA2, 0xE5, 0x88, 0xC0, 0x91, 0x30, 0xA4, 0xD4, 0x4C, 0x07, 0x2E,
+];
+
+#[rustfmt::skip]
+const GOLDEN_DENSE_IQ3_S_F32_BITS: [u32; 256] = [
+    0x3E819180, 0x3DACC200, 0xBCE65800, 0x3CE65800, 0x3EBB2780, 0xBE498D00, 0xBCE65800, 0xBED7F280,
+    0x3DACC200, 0x3E498D00, 0xBCE65800, 0x3DACC200, 0xBCE65800, 0xBE498D00, 0x3DACC200, 0x3E819180,
+    0xBE0FF700, 0xBDACC200, 0xBE0FF700, 0x3DACC200, 0xBE0FF700, 0x3CE65800, 0xBED7F280, 0x3CE65800,
+    0x3E9E5C80, 0xBED7F280, 0x3E819180, 0x3E0FF700, 0x3CE65800, 0x3E9E5C80, 0x3DACC200, 0xBDACC200,
+    0x3E819180, 0x3ED7F280, 0x3F425A40, 0x3DACC200, 0xBE819180, 0xBDACC200, 0xBE819180, 0xBDACC200,
+    0x3DACC200, 0xBED7F280, 0x3FA1F5E0, 0xBDACC200, 0xBF425A40, 0x3DACC200, 0xBDACC200, 0x3FA1F5E0,
+    0x3DACC200, 0x3F425A40, 0xBE819180, 0xBF1729C0, 0xBE819180, 0xBED7F280, 0x3F425A40, 0xBDACC200,
+    0x3DACC200, 0xBFA1F5E0, 0xBED7F280, 0xBF425A40, 0x3DACC200, 0xBF6D8AC0, 0xBFA1F5E0, 0xBED7F280,
+    0xBD9FF600, 0xBF81F7E0, 0xBF81F7E0, 0x3F33F4C0, 0x3F95F6A0, 0x3EC7F380, 0x3D9FF600, 0xBF33F4C0,
+    0xBF0BF740, 0xBF33F4C0, 0x3F33F4C0, 0xBD9FF600, 0xBD9FF600, 0xBE6FF100, 0x3F95F6A0, 0xBE6FF100,
+    0xBF5BF240, 0xBE6FF100, 0x3F95F6A0, 0x3F33F4C0, 0x3F0BF740, 0xBE6FF100, 0xBF81F7E0, 0x3F33F4C0,
+    0xBD9FF600, 0x3F5BF240, 0xBE6FF100, 0xBE6FF100, 0x3F95F6A0, 0xBF0BF740, 0xBF5BF240, 0xBEC7F380,
+    0x3E0FF700, 0x3E0FF700, 0xBED7F280, 0x3CE65800, 0xBE9E5C80, 0x3E498D00, 0x3DACC200, 0xBCE65800,
+    0xBE498D00, 0xBCE65800, 0xBDACC200, 0x3E498D00, 0xBE9E5C80, 0x3E0FF700, 0x3E0FF700, 0xBCE65800,
+    0xBE9E5C80, 0xBE9E5C80, 0xBEBB2780, 0xBE0FF700, 0x3DACC200, 0xBCE65800, 0xBDACC200, 0xBDACC200,
+    0xBE819180, 0xBE498D00, 0x3EBB2780, 0x3E819180, 0x3E819180, 0xBE819180, 0xBDACC200, 0xBCE65800,
+    0xBEA7F580, 0x3F03F7C0, 0xBD3FF400, 0x3D3FF400, 0xBED7F280, 0x3F1BF640, 0x3ED7F280, 0x3EA7F580,
+    0xBE0FF700, 0xBED7F280, 0x3F1BF640, 0xBEA7F580, 0xBED7F280, 0xBED7F280, 0x3F03F7C0, 0x3EA7F580,
+    0x3EA7F580, 0xBF03F7C0, 0xBE6FF100, 0xBD3FF400, 0xBEA7F580, 0xBEA7F580, 0xBD3FF400, 0x3EA7F580,
+    0xBE6FF100, 0x3F1BF640, 0x3D3FF400, 0x3D3FF400, 0xBF33F4C0, 0x3F1BF640, 0xBD3FF400, 0xBE6FF100,
+    0xBC199000, 0xBD0CC400, 0xBB4CC000, 0xBCB32800, 0xBC7FF000, 0x3B4CC000, 0xBD3FF400, 0x3B4CC000,
+    0xBB4CC000, 0x3CE65800, 0xBB4CC000, 0x3D3FF400, 0xBCE65800, 0x3C7FF000, 0xBB4CC000, 0xBCE65800,
+    0xBCE65800, 0x3CB32800, 0x3D265C00, 0xBCE65800, 0x3D0CC400, 0x3C7FF000, 0x3B4CC000, 0xBB4CC000,
+    0x3B4CC000, 0xBCB32800, 0x3C7FF000, 0xBD0CC400, 0xBCB32800, 0xBB4CC000, 0xBC7FF000, 0xBCE65800,
+    0xBEE7F180, 0x3E8B2A80, 0xBDB98E00, 0xBEE7F180, 0x3DB98E00, 0xBFADF520, 0x3DB98E00, 0xBF50BFC0,
+    0x3E8B2A80, 0xBE8B2A80, 0x3DB98E00, 0x3F225C40, 0x3F7F2340, 0xBDB98E00, 0x3E8B2A80, 0xBF225C40,
+    0xBF7F2340, 0x3F7F2340, 0xBF96C360, 0x3EE7F180, 0x3F7F2340, 0xBF7F2340, 0xBF96C360, 0xBEE7F180,
+    0x3DB98E00, 0x3E8B2A80, 0x3EE7F180, 0xBF50BFC0, 0x3EE7F180, 0x3EE7F180, 0x3DB98E00, 0xBF225C40,
+    0x3D9FF600, 0x3E0FF700, 0x3D9FF600, 0x3E4FF300, 0x3C7FF000, 0x3D9FF600, 0xBE6FF100, 0xBC7FF000,
+    0xBE6FF100, 0x3D9FF600, 0x3D3FF400, 0x3E4FF300, 0xBD3FF400, 0x3D9FF600, 0x3D9FF600, 0xBD9FF600,
+    0x3D9FF600, 0x3D3FF400, 0x3D9FF600, 0x3DDFF200, 0xBC7FF000, 0xBE6FF100, 0x3D9FF600, 0x3E0FF700,
+    0x3DDFF200, 0x3E2FF500, 0xBE2FF500, 0x3E2FF500, 0x3D3FF400, 0xBD9FF600, 0x3DDFF200, 0xBD3FF400,
+];
+
+#[rustfmt::skip]
+const GOLDEN_DENSE_Q2_0_BYTES: [u8; 36] = [
+    0x00, 0x2C, 0xE4, 0xF5, 0xC6, 0xD7, 0xA0, 0xB1, 0x82, 0x93, 0x6C, 0x7D, 0x4E, 0x5F, 0x28, 0x39,
+    0x0A, 0x1B, 0x00, 0xA8, 0x46, 0x53, 0xB3, 0xD5, 0xBC, 0xCA, 0x9B, 0x9E, 0x37, 0xBF, 0x9F, 0x55,
+    0x33, 0xAC, 0x65, 0x00,
+];
+
+#[rustfmt::skip]
+const GOLDEN_DENSE_Q2_0_F32_BITS: [u32; 128] = [
+    0xBD800000, 0x00000000, 0x3D800000, 0x3E000000, 0x00000000, 0x00000000, 0x3E000000, 0x3E000000,
+    0x3D800000, 0x00000000, 0xBD800000, 0x3E000000, 0x3E000000, 0x00000000, 0x00000000, 0x3E000000,
+    0xBD800000, 0xBD800000, 0x3D800000, 0x3D800000, 0x00000000, 0xBD800000, 0x3E000000, 0x3D800000,
+    0x3D800000, 0xBD800000, 0xBD800000, 0x3D800000, 0x3E000000, 0xBD800000, 0x00000000, 0x3D800000,
+    0xBD800000, 0x3E000000, 0x3D800000, 0x00000000, 0x00000000, 0x3E000000, 0x3E000000, 0x00000000,
+    0x3D800000, 0x3E000000, 0xBD800000, 0x00000000, 0x3E000000, 0x3E000000, 0x00000000, 0x00000000,
+    0xBD800000, 0x3D800000, 0x3D800000, 0xBD800000, 0x00000000, 0x3D800000, 0x3E000000, 0xBD800000,
+    0x3D800000, 0x3D800000, 0xBD800000, 0xBD800000, 0x3E000000, 0x3D800000, 0x00000000, 0xBD800000,
+    0xBD000000, 0x80000000, 0x3D000000, 0x80000000, 0xBD800000, 0x3D000000, 0x80000000, 0x80000000,
+    0xBD800000, 0x3D000000, 0xBD800000, 0xBD000000, 0x80000000, 0x80000000, 0x80000000, 0xBD800000,
+    0x3D000000, 0xBD800000, 0xBD800000, 0xBD000000, 0xBD000000, 0xBD000000, 0x3D000000, 0xBD800000,
+    0xBD800000, 0xBD000000, 0x80000000, 0xBD000000, 0xBD000000, 0xBD800000, 0x80000000, 0xBD000000,
+    0xBD800000, 0x80000000, 0xBD800000, 0x3D000000, 0xBD800000, 0xBD800000, 0xBD800000, 0xBD000000,
+    0xBD800000, 0xBD800000, 0x80000000, 0xBD000000, 0x80000000, 0x80000000, 0x80000000, 0x80000000,
+    0xBD800000, 0x3D000000, 0xBD800000, 0x3D000000, 0x3D000000, 0xBD800000, 0xBD000000, 0xBD000000,
+    0x80000000, 0x80000000, 0xBD000000, 0x80000000, 0x3D000000, 0x3D000000, 0x3D000000, 0x3D000000,
+];
 
 fn get_scale_min_k4(j: usize, scales: &[u8; 12]) -> (u8, u8) {
     if j < 4 {
@@ -351,6 +668,162 @@ fn build_q5_k_bytes(rows: usize, k: usize, prefix_bytes: usize, seed: u64) -> Ve
     buf
 }
 
+fn build_q6_k_bytes(rows: usize, k: usize, prefix_bytes: usize, seed: u64) -> Vec<u8> {
+    let num_sb = k / GGML_Q6_K_BLOCK_ELEMS;
+    let row_bytes = num_sb * GGML_Q6_K_BLOCK_BYTES;
+    let mut buf = vec![0x66u8; prefix_bytes + rows * row_bytes];
+    let mut rng = SplitMix64::new(seed);
+    for r in 0..rows {
+        for sb in 0..num_sb {
+            let off = prefix_bytes + r * row_bytes + sb * GGML_Q6_K_BLOCK_BYTES;
+            for i in 0..128 {
+                buf[off + i] = (rng.next_u32() & 0xff) as u8;
+            }
+            for i in 0..64 {
+                buf[off + 128 + i] = (rng.next_u32() & 0xff) as u8;
+            }
+            for i in 0..16 {
+                let sc = ((rng.next_u32() % 41) as i32 - 20) as i8;
+                buf[off + 192 + i] = sc as u8;
+            }
+            let raw_d = ((rng.next_u32() % 21) as i32 - 10) as f32 * 0.0005;
+            let d_val = if raw_d == 0.0 { 0.001 } else { raw_d };
+            buf[off + 208..off + 210].copy_from_slice(&f32_to_f16_rne(d_val).to_le_bytes());
+        }
+    }
+    buf
+}
+
+fn build_q4_k_bytes(rows: usize, k: usize, prefix_bytes: usize, seed: u64) -> Vec<u8> {
+    let num_sb = k / GGML_Q4_K_BLOCK_ELEMS;
+    let row_bytes = num_sb * GGML_Q4_K_BLOCK_BYTES;
+    let mut buf = vec![0x44u8; prefix_bytes + rows * row_bytes];
+    let mut rng = SplitMix64::new(seed);
+    for r in 0..rows {
+        for sb in 0..num_sb {
+            let off = prefix_bytes + r * row_bytes + sb * GGML_Q4_K_BLOCK_BYTES;
+            let d_val = 0.0004 + ((rng.next_u32() % 15) as f32) * 0.0001;
+            let dmin_val = 0.0002 + ((rng.next_u32() % 13) as f32) * 0.0001;
+            buf[off..off + 2].copy_from_slice(&f32_to_f16_rne(d_val).to_le_bytes());
+            buf[off + 2..off + 4].copy_from_slice(&f32_to_f16_rne(dmin_val).to_le_bytes());
+            for s in 0..12 {
+                buf[off + 4 + s] = (rng.next_u32() & 0xff) as u8;
+            }
+            for i in 0..128 {
+                buf[off + 16 + i] = (rng.next_u32() & 0xff) as u8;
+            }
+        }
+    }
+    buf
+}
+
+fn build_iq4_xs_bytes(rows: usize, k: usize, prefix_bytes: usize, seed: u64) -> Vec<u8> {
+    let num_sb = k / GGML_IQ4_XS_BLOCK_ELEMS;
+    let row_bytes = num_sb * GGML_IQ4_XS_BLOCK_BYTES;
+    let mut buf = vec![0x4Au8; prefix_bytes + rows * row_bytes];
+    let mut rng = SplitMix64::new(seed);
+    for r in 0..rows {
+        for sb in 0..num_sb {
+            let off = prefix_bytes + r * row_bytes + sb * GGML_IQ4_XS_BLOCK_BYTES;
+            let d_val = 0.00015 + ((rng.next_u32() % 9) as f32) * 0.00005;
+            buf[off..off + 2].copy_from_slice(&f32_to_f16_rne(d_val).to_le_bytes());
+            let scales_h = (rng.next_u32() & 0xffff) as u16;
+            buf[off + 2..off + 4].copy_from_slice(&scales_h.to_le_bytes());
+            for i in 0..4 {
+                buf[off + 4 + i] = (rng.next_u32() & 0xff) as u8;
+            }
+            for i in 0..128 {
+                buf[off + 8 + i] = (rng.next_u32() & 0xff) as u8;
+            }
+        }
+    }
+    buf
+}
+
+fn build_iq4_nl_bytes(rows: usize, k: usize, prefix_bytes: usize, seed: u64) -> Vec<u8> {
+    let num_blocks = k / GGML_IQ4_NL_BLOCK_ELEMS;
+    let row_bytes = num_blocks * GGML_IQ4_NL_BLOCK_BYTES;
+    let mut buf = vec![0x4Eu8; prefix_bytes + rows * row_bytes];
+    let mut rng = SplitMix64::new(seed);
+    for r in 0..rows {
+        for b in 0..num_blocks {
+            let off = prefix_bytes + r * row_bytes + b * GGML_IQ4_NL_BLOCK_BYTES;
+            let raw_d = ((rng.next_u32() % 21) as i32 - 10) as f32 * 0.0004;
+            let d_val = if raw_d == 0.0 { 0.0008 } else { raw_d };
+            buf[off..off + 2].copy_from_slice(&f32_to_f16_rne(d_val).to_le_bytes());
+            for i in 0..16 {
+                buf[off + 2 + i] = (rng.next_u32() & 0xff) as u8;
+            }
+        }
+    }
+    buf
+}
+
+fn build_iq3_s_bytes(rows: usize, k: usize, prefix_bytes: usize, seed: u64) -> Vec<u8> {
+    let num_sb = k / GGML_IQ3_S_BLOCK_ELEMS;
+    let row_bytes = num_sb * GGML_IQ3_S_BLOCK_BYTES;
+    let mut buf = vec![0x35u8; prefix_bytes + rows * row_bytes];
+    let mut rng = SplitMix64::new(seed);
+    for r in 0..rows {
+        for sb in 0..num_sb {
+            let off = prefix_bytes + r * row_bytes + sb * GGML_IQ3_S_BLOCK_BYTES;
+            let d_val = 0.0004 + ((rng.next_u32() % 11) as f32) * 0.0001;
+            buf[off..off + 2].copy_from_slice(&f32_to_f16_rne(d_val).to_le_bytes());
+            for i in 0..64 {
+                buf[off + 2 + i] = (rng.next_u32() & 0xff) as u8;
+            }
+            for i in 0..8 {
+                buf[off + 66 + i] = (rng.next_u32() & 0xff) as u8;
+            }
+            for i in 0..32 {
+                buf[off + 74 + i] = (rng.next_u32() & 0xff) as u8;
+            }
+            for i in 0..4 {
+                buf[off + 106 + i] = (rng.next_u32() & 0xff) as u8;
+            }
+        }
+    }
+    buf
+}
+
+fn build_q2_0_bytes(rows: usize, k: usize, prefix_bytes: usize, seed: u64) -> Vec<u8> {
+    let num_blocks = k / GGML_Q2_0_BLOCK_ELEMS;
+    let row_bytes = num_blocks * GGML_Q2_0_BLOCK_BYTES;
+    let mut buf = vec![0x20u8; prefix_bytes + rows * row_bytes];
+    let mut rng = SplitMix64::new(seed);
+    for r in 0..rows {
+        for b in 0..num_blocks {
+            let off = prefix_bytes + r * row_bytes + b * GGML_Q2_0_BLOCK_BYTES;
+            let raw_d = ((rng.next_u32() % 41) as i32 - 20) as f32 * 0.005;
+            let d_val = if raw_d == 0.0 { 0.01 } else { raw_d };
+            buf[off..off + 2].copy_from_slice(&f32_to_f16_rne(d_val).to_le_bytes());
+            for i in 0..16 {
+                buf[off + 2 + i] = (rng.next_u32() & 0xff) as u8;
+            }
+        }
+    }
+    buf
+}
+
+fn build_ggml_dense_bytes(
+    format: GgmlWeightFormat,
+    rows: usize,
+    k: usize,
+    prefix_bytes: usize,
+    seed: u64,
+) -> Vec<u8> {
+    match format {
+        GgmlWeightFormat::Q8_0 => build_q8_0_bytes(rows, k, prefix_bytes, seed),
+        GgmlWeightFormat::Q5K => build_q5_k_bytes(rows, k, prefix_bytes, seed),
+        GgmlWeightFormat::Q6K => build_q6_k_bytes(rows, k, prefix_bytes, seed),
+        GgmlWeightFormat::Q4K => build_q4_k_bytes(rows, k, prefix_bytes, seed),
+        GgmlWeightFormat::Iq4Xs => build_iq4_xs_bytes(rows, k, prefix_bytes, seed),
+        GgmlWeightFormat::Iq4Nl => build_iq4_nl_bytes(rows, k, prefix_bytes, seed),
+        GgmlWeightFormat::Iq3S => build_iq3_s_bytes(rows, k, prefix_bytes, seed),
+        GgmlWeightFormat::Q2_0 => build_q2_0_bytes(rows, k, prefix_bytes, seed),
+    }
+}
+
 fn dequant_q8_0_row_f64(bytes: &[u8], base_off: usize, row: usize, k: usize) -> Vec<f64> {
     let num_blocks = k / GGML_Q8_0_BLOCK_ELEMS;
     let row_bytes = num_blocks * GGML_Q8_0_BLOCK_BYTES;
@@ -398,6 +871,160 @@ fn dequant_q5_k_row_f64(bytes: &[u8], base_off: usize, row: usize, k: usize) -> 
     out
 }
 
+fn dequant_q6_k_row_f64(bytes: &[u8], base_off: usize, row: usize, k: usize) -> Vec<f64> {
+    let num_sb = k / GGML_Q6_K_BLOCK_ELEMS;
+    let row_bytes = num_sb * GGML_Q6_K_BLOCK_BYTES;
+    let mut out = vec![0.0f64; k];
+    for sb in 0..num_sb {
+        let off = base_off + row * row_bytes + sb * GGML_Q6_K_BLOCK_BYTES;
+        let d = f16_to_f64(u16::from_le_bytes([bytes[off + 208], bytes[off + 209]]));
+        for h in 0..2 {
+            let ql = &bytes[off + h * 64..off + h * 64 + 64];
+            let qh = &bytes[off + 128 + h * 32..off + 128 + h * 32 + 32];
+            let sc = &bytes[off + 192 + h * 8..off + 192 + h * 8 + 8];
+            for l in 0..32 {
+                let is = l / 16;
+                let q1 = (((ql[l] & 0x0f) | ((qh[l] & 3) << 4)) as i8) - 32;
+                let q2 = (((ql[l + 32] & 0x0f) | (((qh[l] >> 2) & 3) << 4)) as i8) - 32;
+                let q3 = (((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i8) - 32;
+                let q4 = (((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i8) - 32;
+                let base = sb * 256 + h * 128 + l;
+                out[base] = d * f64::from(sc[is] as i8) * f64::from(q1);
+                out[base + 32] = d * f64::from(sc[is + 2] as i8) * f64::from(q2);
+                out[base + 64] = d * f64::from(sc[is + 4] as i8) * f64::from(q3);
+                out[base + 96] = d * f64::from(sc[is + 6] as i8) * f64::from(q4);
+            }
+        }
+    }
+    out
+}
+
+fn dequant_q4_k_row_f64(bytes: &[u8], base_off: usize, row: usize, k: usize) -> Vec<f64> {
+    let num_sb = k / GGML_Q4_K_BLOCK_ELEMS;
+    let row_bytes = num_sb * GGML_Q4_K_BLOCK_BYTES;
+    let mut out = vec![0.0f64; k];
+    for sb in 0..num_sb {
+        let off = base_off + row * row_bytes + sb * GGML_Q4_K_BLOCK_BYTES;
+        let d = f16_to_f64(u16::from_le_bytes([bytes[off], bytes[off + 1]]));
+        let dmin = f16_to_f64(u16::from_le_bytes([bytes[off + 2], bytes[off + 3]]));
+        let mut scales = [0u8; 12];
+        scales.copy_from_slice(&bytes[off + 4..off + 16]);
+        let qs = &bytes[off + 16..off + 144];
+        for is in 0..8 {
+            let (sc, m) = get_scale_min_k4(is, &scales);
+            let dl = d * f64::from(sc);
+            let ml = dmin * f64::from(m);
+            let p = is / 2;
+            let is_hi = is & 1;
+            for l in 0..32 {
+                let q = if is_hi == 0 {
+                    qs[p * 32 + l] & 0x0f
+                } else {
+                    qs[p * 32 + l] >> 4
+                };
+                out[sb * 256 + is * 32 + l] = dl * f64::from(q) - ml;
+            }
+        }
+    }
+    out
+}
+
+fn dequant_iq4_xs_row_f64(bytes: &[u8], base_off: usize, row: usize, k: usize) -> Vec<f64> {
+    let num_sb = k / GGML_IQ4_XS_BLOCK_ELEMS;
+    let row_bytes = num_sb * GGML_IQ4_XS_BLOCK_BYTES;
+    let mut out = vec![0.0f64; k];
+    for sb in 0..num_sb {
+        let off = base_off + row * row_bytes + sb * GGML_IQ4_XS_BLOCK_BYTES;
+        let d = f16_to_f64(u16::from_le_bytes([bytes[off], bytes[off + 1]]));
+        let scales_h = u16::from_le_bytes([bytes[off + 2], bytes[off + 3]]);
+        let scales_l = &bytes[off + 4..off + 8];
+        let qs = &bytes[off + 8..off + 136];
+        for ib in 0..8 {
+            let ls = i32::from((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0f)
+                | (i32::from((scales_h >> (2 * ib)) & 3) << 4);
+            let dl = d * f64::from(ls - 32);
+            for j in 0..16 {
+                let b = qs[ib * 16 + j];
+                out[sb * 256 + ib * 32 + j] = dl * f64::from(KVALUES_IQ4_NL[usize::from(b & 0x0f)]);
+                out[sb * 256 + ib * 32 + j + 16] =
+                    dl * f64::from(KVALUES_IQ4_NL[usize::from(b >> 4)]);
+            }
+        }
+    }
+    out
+}
+
+fn dequant_iq4_nl_row_f64(bytes: &[u8], base_off: usize, row: usize, k: usize) -> Vec<f64> {
+    let num_blocks = k / GGML_IQ4_NL_BLOCK_ELEMS;
+    let row_bytes = num_blocks * GGML_IQ4_NL_BLOCK_BYTES;
+    let mut out = vec![0.0f64; k];
+    for blk in 0..num_blocks {
+        let off = base_off + row * row_bytes + blk * GGML_IQ4_NL_BLOCK_BYTES;
+        let d = f16_to_f64(u16::from_le_bytes([bytes[off], bytes[off + 1]]));
+        let qs = &bytes[off + 2..off + 18];
+        for j in 0..16 {
+            out[blk * 32 + j] = d * f64::from(KVALUES_IQ4_NL[usize::from(qs[j] & 0x0f)]);
+            out[blk * 32 + j + 16] = d * f64::from(KVALUES_IQ4_NL[usize::from(qs[j] >> 4)]);
+        }
+    }
+    out
+}
+
+fn dequant_iq3_s_row_f64(bytes: &[u8], base_off: usize, row: usize, k: usize) -> Vec<f64> {
+    let num_sb = k / GGML_IQ3_S_BLOCK_ELEMS;
+    let row_bytes = num_sb * GGML_IQ3_S_BLOCK_BYTES;
+    let mut out = vec![0.0f64; k];
+    for sb in 0..num_sb {
+        let off = base_off + row * row_bytes + sb * GGML_IQ3_S_BLOCK_BYTES;
+        let d = f16_to_f64(u16::from_le_bytes([bytes[off], bytes[off + 1]]));
+        let qs = &bytes[off + 2..off + 66];
+        let qh = &bytes[off + 66..off + 74];
+        let signs = &bytes[off + 74..off + 106];
+        let scales = &bytes[off + 106..off + 110];
+        for ib32 in 0..8 {
+            let sc_byte = scales[ib32 / 2];
+            let sc4 = if ib32 % 2 == 0 {
+                sc_byte & 0x0f
+            } else {
+                sc_byte >> 4
+            };
+            let db = d * f64::from(1 + 2 * i32::from(sc4));
+            for q in 0..8 {
+                let idx = usize::from(qs[ib32 * 8 + q]) | (usize::from((qh[ib32] >> q) & 1) << 8);
+                let g = IQ3_S_GRID[idx];
+                let sbyte = signs[ib32 * 4 + q / 2];
+                let s_shift = (q & 1) * 4;
+                for j in 0..4 {
+                    let val = f64::from((g >> (4 * j)) & 0x0f);
+                    let sgn = if ((sbyte >> (s_shift + j)) & 1) != 0 {
+                        -1.0f64
+                    } else {
+                        1.0f64
+                    };
+                    out[sb * 256 + ib32 * 32 + q * 4 + j] = db * val * sgn;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn dequant_q2_0_row_f64(bytes: &[u8], base_off: usize, row: usize, k: usize) -> Vec<f64> {
+    let num_blocks = k / GGML_Q2_0_BLOCK_ELEMS;
+    let row_bytes = num_blocks * GGML_Q2_0_BLOCK_BYTES;
+    let mut out = vec![0.0f64; k];
+    for blk in 0..num_blocks {
+        let off = base_off + row * row_bytes + blk * GGML_Q2_0_BLOCK_BYTES;
+        let d = f16_to_f64(u16::from_le_bytes([bytes[off], bytes[off + 1]]));
+        let qs = &bytes[off + 2..off + 18];
+        for j in 0..64 {
+            let q = i32::from((qs[j / 4] >> ((j % 4) * 2)) & 3);
+            out[blk * 64 + j] = f64::from(q - 1) * d;
+        }
+    }
+    out
+}
+
 fn dequant_ggml_dense_row_f64(
     format: GgmlWeightFormat,
     bytes: &[u8],
@@ -408,6 +1035,86 @@ fn dequant_ggml_dense_row_f64(
     match format {
         GgmlWeightFormat::Q8_0 => dequant_q8_0_row_f64(bytes, base_off, row, k),
         GgmlWeightFormat::Q5K => dequant_q5_k_row_f64(bytes, base_off, row, k),
+        GgmlWeightFormat::Q6K => dequant_q6_k_row_f64(bytes, base_off, row, k),
+        GgmlWeightFormat::Q4K => dequant_q4_k_row_f64(bytes, base_off, row, k),
+        GgmlWeightFormat::Iq4Xs => dequant_iq4_xs_row_f64(bytes, base_off, row, k),
+        GgmlWeightFormat::Iq4Nl => dequant_iq4_nl_row_f64(bytes, base_off, row, k),
+        GgmlWeightFormat::Iq3S => dequant_iq3_s_row_f64(bytes, base_off, row, k),
+        GgmlWeightFormat::Q2_0 => dequant_q2_0_row_f64(bytes, base_off, row, k),
+    }
+}
+
+fn expected_dense_metal3_backend(format: GgmlWeightFormat, rows: usize) -> GgmlLinearBackend {
+    use GgmlLinearBackend as B;
+    use GgmlWeightFormat as F;
+    match (format, rows) {
+        (F::Q8_0, 1) => B::Q8_0GemvR1,
+        (F::Q8_0, 2..=4) => B::Q8_0GemvR4,
+        (F::Q8_0, 5..=8) => B::Q8_0SkinnyR8,
+        (F::Q8_0, 9..=319) => B::Q8_0MatmulM64,
+        (F::Q8_0, _) => B::Q8_0TiledF16,
+        (F::Q5K, 1) => B::Q5KGemvR1,
+        (F::Q5K, 2..=8) => B::Q5KSkinnyR8,
+        (F::Q5K, 9..=319) => B::Q5KMatmulM64,
+        (F::Q5K, _) => B::Q5KTiledF16,
+        (F::Q6K, 1) => B::Q6KGemvR1,
+        (F::Q6K, 2..=8) => B::Q6KSkinnyR8,
+        (F::Q6K, 9..=319) => B::Q6KMatmulM64,
+        (F::Q6K, _) => B::Q6KTiledF16,
+        (F::Q4K, 1) => B::Q4KGemvR1,
+        (F::Q4K, 2..=8) => B::Q4KSkinnyR8,
+        (F::Q4K, 9..=319) => B::Q4KMatmulM64,
+        (F::Q4K, _) => B::Q4KTiledF16,
+        (F::Iq4Xs, 1) => B::Iq4XsGemvR1,
+        (F::Iq4Xs, 2..=8) => B::Iq4XsSkinnyR8,
+        (F::Iq4Xs, 9..=319) => B::Iq4XsMatmulM64,
+        (F::Iq4Xs, _) => B::Iq4XsTiledF16,
+        (F::Iq4Nl, 1) => B::Iq4NlGemvR1,
+        (F::Iq4Nl, 2..=4) => B::Iq4NlGemvR4,
+        (F::Iq4Nl, 5..=8) => B::Iq4NlSkinnyR8,
+        (F::Iq4Nl, 9..=319) => B::Iq4NlMatmulM64,
+        (F::Iq4Nl, _) => B::Iq4NlTiledF16,
+        (F::Iq3S, 1) => B::Iq3SGemvR1,
+        (F::Iq3S, 2..=8) => B::Iq3SSkinnyR8,
+        (F::Iq3S, 9..=319) => B::Iq3SMatmulM64,
+        (F::Iq3S, _) => B::Iq3STiledF16,
+        (F::Q2_0, 1) => B::Q2_0GemvR1,
+        (F::Q2_0, 2..=4) => B::Q2_0GemvR4,
+        (F::Q2_0, 5..=8) => B::Q2_0SkinnyR8,
+        (F::Q2_0, 9..=319) => B::Q2_0MatmulM64,
+        (F::Q2_0, _) => B::Q2_0TiledF16,
+    }
+}
+
+fn expected_dense_tensor_backend(format: GgmlWeightFormat, rows: usize) -> GgmlLinearBackend {
+    use GgmlLinearBackend as B;
+    use GgmlTensorTileM as T;
+    use GgmlWeightFormat as F;
+    match (format, T::for_rows(rows)) {
+        (F::Q8_0, T::M16) => B::Q8_0TensorM16,
+        (F::Q8_0, T::M32) => B::Q8_0TensorM32,
+        (F::Q8_0, T::M64) => B::Q8_0TensorM64,
+        (F::Q5K, T::M16) => B::Q5KTensorM16,
+        (F::Q5K, T::M32) => B::Q5KTensorM32,
+        (F::Q5K, T::M64) => B::Q5KTensorM64,
+        (F::Q6K, T::M16) => B::Q6KTensorM16,
+        (F::Q6K, T::M32) => B::Q6KTensorM32,
+        (F::Q6K, T::M64) => B::Q6KTensorM64,
+        (F::Q4K, T::M16) => B::Q4KTensorM16,
+        (F::Q4K, T::M32) => B::Q4KTensorM32,
+        (F::Q4K, T::M64) => B::Q4KTensorM64,
+        (F::Iq4Xs, T::M16) => B::Iq4XsTensorM16,
+        (F::Iq4Xs, T::M32) => B::Iq4XsTensorM32,
+        (F::Iq4Xs, T::M64) => B::Iq4XsTensorM64,
+        (F::Iq4Nl, T::M16) => B::Iq4NlTensorM16,
+        (F::Iq4Nl, T::M32) => B::Iq4NlTensorM32,
+        (F::Iq4Nl, T::M64) => B::Iq4NlTensorM64,
+        (F::Iq3S, T::M16) => B::Iq3STensorM16,
+        (F::Iq3S, T::M32) => B::Iq3STensorM32,
+        (F::Iq3S, T::M64) => B::Iq3STensorM64,
+        (F::Q2_0, T::M16) => B::Q2_0TensorM16,
+        (F::Q2_0, T::M32) => B::Q2_0TensorM32,
+        (F::Q2_0, T::M64) => B::Q2_0TensorM64,
     }
 }
 
@@ -422,9 +1129,62 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
             kernels.push(k);
         }
     }
+    for &k in GGML_DEQUANT_KERNELS
+        .iter()
+        .chain(GGML_LINEAR_KERNELS.iter())
+    {
+        if !kernels.contains(&k) {
+            kernels.push(k);
+        }
+    }
     let device = open_device(&kernels)?;
     if !device.supports_f16_matmul_mma_tiled() {
         return Err("supports_f16_matmul_mma_tiled must be true cross-family".to_owned());
+    }
+
+    // 0. PSO occupancy (>= 256) and static TG SRAM checks across all Metal 3.1 dense/dequant
+    //    PSOs (<= 9,728 B) and Apple10+ Metal 4 tensor PSOs (<= 4,608 B).
+    for &kernel in GGML_DEQUANT_KERNELS
+        .iter()
+        .chain(GGML_LINEAR_KERNELS.iter())
+    {
+        let max_tg = device
+            .max_threads_per_threadgroup(kernel)
+            .ok_or_else(|| format!("missing Metal 3.1 GGML PSO {kernel}"))?;
+        if max_tg < 256 {
+            return Err(format!(
+                "{kernel} maxTotalThreadsPerThreadgroup={max_tg} < 256"
+            ));
+        }
+        let sram = device
+            .kernel_static_threadgroup_memory_length(kernel)
+            .ok_or_else(|| format!("missing static TG SRAM length for {kernel}"))?;
+        if sram > 9_728 {
+            return Err(format!(
+                "{kernel} static_threadgroup_memory_length={sram} B > 9728 B"
+            ));
+        }
+    }
+    for &kernel in &[
+        GGML_Q5_K_F16_SKINNY_R8_KERNEL,
+        GGML_Q6_K_F16_SKINNY_R8_KERNEL,
+        GGML_Q4_K_F16_SKINNY_R8_KERNEL,
+        GGML_IQ4_XS_F16_SKINNY_R8_KERNEL,
+        GGML_IQ3_S_F16_SKINNY_R8_KERNEL,
+        GGML_GATE_UP_SWIGLU_Q5_K_F16_SKINNY_R8_KERNEL,
+        GGML_GATE_UP_SWIGLU_Q6_K_F16_SKINNY_R8_KERNEL,
+        GGML_GATE_UP_SWIGLU_Q4_K_F16_SKINNY_R8_KERNEL,
+        GGML_GATE_UP_SWIGLU_IQ4_XS_F16_SKINNY_R8_KERNEL,
+        GGML_GATE_UP_SWIGLU_IQ3_S_F16_SKINNY_R8_KERNEL,
+    ] {
+        let sram = device
+            .kernel_static_threadgroup_memory_length(kernel)
+            .ok_or_else(|| format!("missing static TG SRAM length for {kernel}"))?;
+        if sram > 9_472 {
+            return Err(format!(
+                "{kernel} static_threadgroup_memory_length={sram} B > 9472 B"
+            ));
+        }
     }
     if device.supports_ggml_linear_tensor() {
         for &kernel in GGML_LINEAR_TENSOR_KERNELS {
@@ -449,7 +1209,197 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
 
     let mut tracker = ParityTracker::new(inject_perturbation);
 
-    // 1. Direct `N`-paneled `dequant_f16_tiled` check with non-zero `start_row` & `% 4 == 2` `u64` offset.
+    // 1. Golden `llama.cpp` `fd36a77cf` dequant + GPU embed/dequant/linear parity across the 6 new formats.
+    let golden_fixtures: &[(GgmlWeightFormat, &[u8], &[u32])] = &[
+        (
+            GgmlWeightFormat::Q6K,
+            &GOLDEN_DENSE_Q6_K_BYTES,
+            &GOLDEN_DENSE_Q6_K_F32_BITS,
+        ),
+        (
+            GgmlWeightFormat::Q4K,
+            &GOLDEN_DENSE_Q4_K_BYTES,
+            &GOLDEN_DENSE_Q4_K_F32_BITS,
+        ),
+        (
+            GgmlWeightFormat::Iq4Xs,
+            &GOLDEN_DENSE_IQ4_XS_BYTES,
+            &GOLDEN_DENSE_IQ4_XS_F32_BITS,
+        ),
+        (
+            GgmlWeightFormat::Iq4Nl,
+            &GOLDEN_DENSE_IQ4_NL_BYTES,
+            &GOLDEN_DENSE_IQ4_NL_F32_BITS,
+        ),
+        (
+            GgmlWeightFormat::Iq3S,
+            &GOLDEN_DENSE_IQ3_S_BYTES,
+            &GOLDEN_DENSE_IQ3_S_F32_BITS,
+        ),
+        (
+            GgmlWeightFormat::Q2_0,
+            &GOLDEN_DENSE_Q2_0_BYTES,
+            &GOLDEN_DENSE_Q2_0_F32_BITS,
+        ),
+    ];
+
+    for &(format, golden_bytes, golden_bits) in golden_fixtures {
+        let k = golden_bits.len();
+        let cpu_f64 = dequant_ggml_dense_row_f64(format, golden_bytes, 0, 0, k);
+        for (i, &bits) in golden_bits.iter().enumerate() {
+            let llama_f32 = f32::from_bits(bits);
+            let diff = (cpu_f64[i] - f64::from(llama_f32)).abs();
+            if diff > 1.0e-6 + 1.0e-6 * f64::from(llama_f32.abs()) {
+                return Err(format!(
+                    "CPU ref vs llama.cpp mismatch for {format:?} elem {i}: cpu={}, llama={llama_f32}",
+                    cpu_f64[i]
+                ));
+            }
+        }
+
+        let byte_offset = 66usize; // % 4 == 2
+        let mut padded_w = vec![0xA5u8; byte_offset];
+        for _ in 0..64 {
+            padded_w.extend_from_slice(golden_bytes);
+        }
+        let w_buf = device
+            .buffer_from_bytes(&padded_w)
+            .map_err(|e| gpu_err("golden w", e))?;
+        let tok_ids: [u32; 2] = [0, 37];
+        let tok_bytes: Vec<u8> = tok_ids.iter().flat_map(|t| t.to_le_bytes()).collect();
+        let tok_buf = device
+            .buffer_from_bytes(&tok_bytes)
+            .map_err(|e| gpu_err("golden tok", e))?;
+        let emb_out = device
+            .buffer(2 * k * size_of::<f32>())
+            .map_err(|e| gpu_err("golden emb out", e))?;
+
+        let enc = device.encode().map_err(|e| gpu_err("golden emb enc", e))?;
+        encode_ggml_embed_gather(
+            &enc,
+            GgmlWeight::new(format, &w_buf, byte_offset as u64),
+            &tok_buf,
+            &emb_out,
+            2,
+            k,
+            64,
+        )
+        .map_err(|e| gpu_err("golden embed_gather", e))?;
+        enc.finish().map_err(|e| gpu_err("golden emb fin", e))?;
+
+        let mut got_emb = read_f32_vec(&emb_out, 2 * k)?;
+        let mut want_emb = Vec::with_capacity(2 * k);
+        for _ in 0..2 {
+            for &bits in golden_bits {
+                want_emb.push(f32::from_bits(bits));
+            }
+        }
+        tracker.record(
+            &format!("golden_llama_cpp_embed({format:?})"),
+            &want_emb,
+            &mut got_emb,
+            2.0e-5,
+            2.0e-5,
+        )?;
+
+        let out_tiled = device
+            .buffer(64 * k * size_of::<u16>())
+            .map_err(|e| gpu_err("golden tiled out", e))?;
+        let enc = device
+            .encode()
+            .map_err(|e| gpu_err("golden tiled enc", e))?;
+        encode_ggml_dequant_f16_panel(
+            &enc,
+            GgmlWeight::new(format, &w_buf, byte_offset as u64),
+            64,
+            k,
+            0,
+            &out_tiled,
+        )
+        .map_err(|e| gpu_err("golden dequant_f16_panel", e))?;
+        enc.finish().map_err(|e| gpu_err("golden tiled fin", e))?;
+        let tiled_u16 = read_u16_vec(&out_tiled, 64 * k)?;
+        let mut got_tiled = Vec::with_capacity(64 * k);
+        let mut want_tiled = Vec::with_capacity(64 * k);
+        for c in 0..64 {
+            for (i, &bits) in golden_bits.iter().enumerate() {
+                let elem_idx = i * GGML_TILE_COLS + c;
+                got_tiled.push(f16_to_f32(tiled_u16[elem_idx]));
+                want_tiled.push(f16_to_f32(f32_to_f16_rne(f32::from_bits(bits))));
+            }
+        }
+        tracker.record(
+            &format!("golden_llama_cpp_dequant_tiled({format:?})"),
+            &want_tiled,
+            &mut got_tiled,
+            2.0e-3,
+            2.0e-3,
+        )?;
+
+        let golden_f64: Vec<f64> = golden_bits
+            .iter()
+            .map(|&b| f64::from(f32::from_bits(b)))
+            .collect();
+        for &m in &[1usize, 3, 8, 16] {
+            let x_f32 = prng_f32(m * k, 0xCAFE_0000 + m as u64, 0.5);
+            let x_buf = device
+                .buffer_from_bytes(&f32_bytes(&x_f32))
+                .map_err(|e| gpu_err("golden x", e))?;
+            let x_half = device
+                .buffer(m * k * size_of::<u16>())
+                .map_err(|e| gpu_err("golden x_half", e))?;
+            let out_buf = device
+                .buffer(m * 64 * size_of::<f32>())
+                .map_err(|e| gpu_err("golden out", e))?;
+            let enc = device.encode().map_err(|e| gpu_err("golden lin enc", e))?;
+            encode_ggml_linear(
+                &enc,
+                GgmlLinearShape::new(format, m, 64, k).map_err(|e| gpu_err("golden shape", e))?,
+                &x_buf,
+                GgmlWeight::new(format, &w_buf, byte_offset as u64),
+                &out_buf,
+                GgmlLinearScratch {
+                    x_half: Some(&x_half),
+                    w_tiled: None,
+                },
+            )
+            .map_err(|e| gpu_err("golden linear", e))?;
+            enc.finish().map_err(|e| gpu_err("golden lin fin", e))?;
+
+            let mut got = read_f32_vec(&out_buf, m * 64)?;
+            let mut want = vec![0.0f32; m * 64];
+            let f16_path = m >= 5;
+            for r in 0..m {
+                let mut acc = 0.0f64;
+                for (&xv, &wv) in x_f32[r * k..(r + 1) * k].iter().zip(golden_f64.iter()) {
+                    if f16_path {
+                        acc +=
+                            f16_to_f64(f32_to_f16_rne(xv)) * f16_to_f64(f32_to_f16_rne(wv as f32));
+                    } else {
+                        acc += f64::from(xv) * wv;
+                    }
+                }
+                for c in 0..64 {
+                    want[r * 64 + c] = acc as f32;
+                }
+            }
+            let (ta, tr) = if f16_path {
+                (3.0e-3, 3.0e-3)
+            } else {
+                (1.0e-3, 1.0e-3)
+            };
+            tracker.record(
+                &format!("golden_llama_cpp_linear({format:?},M={m})"),
+                &want,
+                &mut got,
+                ta,
+                tr,
+            )?;
+        }
+    }
+
+    // 2. Direct `N`-paneled `dequant_f16_tiled` check across all 8 formats with non-zero
+    //    `start_row` & `% 4 == 2` `u64` offset.
     for &(format, total_n, k, byte_offset, start_row, n_panel) in &[
         (
             GgmlWeightFormat::Q8_0,
@@ -459,19 +1409,15 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
             64usize,
             128usize,
         ),
-        (
-            GgmlWeightFormat::Q5K,
-            256usize,
-            512usize,
-            514usize,
-            128usize,
-            128usize,
-        ),
+        (GgmlWeightFormat::Q5K, 256, 512, 514, 128, 128),
+        (GgmlWeightFormat::Q6K, 192, 256, 514, 64, 128),
+        (GgmlWeightFormat::Q4K, 192, 512, 258, 64, 128),
+        (GgmlWeightFormat::Iq4Xs, 192, 256, 130, 64, 128),
+        (GgmlWeightFormat::Iq4Nl, 192, 160, 1026, 64, 128),
+        (GgmlWeightFormat::Iq3S, 192, 256, 770, 64, 128),
+        (GgmlWeightFormat::Q2_0, 192, 192, 514, 64, 128),
     ] {
-        let raw = match format {
-            GgmlWeightFormat::Q8_0 => build_q8_0_bytes(total_n, k, byte_offset, 0xA101),
-            GgmlWeightFormat::Q5K => build_q5_k_bytes(total_n, k, byte_offset, 0xA202),
-        };
+        let raw = build_ggml_dense_bytes(format, total_n, k, byte_offset, 0xA101);
         let w_buf = device
             .buffer_from_bytes(&raw)
             .map_err(|e| gpu_err("dequant w", e))?;
@@ -514,417 +1460,353 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
         )?;
     }
 
-    // 2. Linear regimes across Q8_0 (`K = 288`, `row_stride = 306 B`, `% 4 == 2`) and Q5_K (`K = 512`):
-    //    - M = 1 (_r1 GEMV)
-    //    - M = 4, 8 (_r8 skinny)
-    //    - M = 16 aligned (N = 128) & unaligned (N = 130, N % 64 != 0) (_m64 direct HMMA)
-    //    - M = 320 multi-panel N-chunked dequant_f16_tiled -> f16_matmul_mma_tiled + _m64 tail
-    let cases: &[(
-        GgmlWeightFormat,
-        usize,
-        usize,
-        usize,
-        usize,
-        GgmlLinearBackend,
-    )] = &[
-        (
-            GgmlWeightFormat::Q8_0,
-            1,
-            130,
-            288,
-            1026,
-            GgmlLinearBackend::Q8_0GemvR1,
-        ),
-        (
-            GgmlWeightFormat::Q8_0,
-            4,
-            24,
-            288,
-            1026,
-            GgmlLinearBackend::Q8_0GemvR4,
-        ),
-        (
-            GgmlWeightFormat::Q8_0,
-            8,
-            130,
-            288,
-            1026,
-            GgmlLinearBackend::Q8_0SkinnyR8,
-        ),
-        (
-            GgmlWeightFormat::Q8_0,
-            16,
-            128,
-            288,
-            1026,
-            GgmlLinearBackend::Q8_0MatmulM64,
-        ),
-        (
-            GgmlWeightFormat::Q8_0,
-            16,
-            130,
-            288,
-            1026,
-            GgmlLinearBackend::Q8_0MatmulM64,
-        ),
-        (
-            GgmlWeightFormat::Q8_0,
-            31,
-            130,
-            288,
-            1026,
-            GgmlLinearBackend::Q8_0MatmulM64,
-        ),
-        (
-            GgmlWeightFormat::Q8_0,
-            320,
-            288,
-            288,
-            1026,
-            GgmlLinearBackend::Q8_0TiledF16,
-        ),
-        (
-            GgmlWeightFormat::Q5K,
-            1,
-            130,
-            512,
-            514,
-            GgmlLinearBackend::Q5KGemvR1,
-        ),
-        (
-            GgmlWeightFormat::Q5K,
-            4,
-            24,
-            512,
-            514,
-            GgmlLinearBackend::Q5KGemvR4,
-        ),
-        (
-            GgmlWeightFormat::Q5K,
-            8,
-            130,
-            512,
-            514,
-            GgmlLinearBackend::Q5KSkinnyR8,
-        ),
-        (
-            GgmlWeightFormat::Q5K,
-            16,
-            128,
-            512,
-            514,
-            GgmlLinearBackend::Q5KMatmulM64,
-        ),
-        (
-            GgmlWeightFormat::Q5K,
-            16,
-            130,
-            512,
-            514,
-            GgmlLinearBackend::Q5KMatmulM64,
-        ),
-        (
-            GgmlWeightFormat::Q5K,
-            31,
-            130,
-            512,
-            514,
-            GgmlLinearBackend::Q5KMatmulM64,
-        ),
-        (
-            GgmlWeightFormat::Q5K,
-            320,
-            288,
-            512,
-            514,
-            GgmlLinearBackend::Q5KTiledF16,
-        ),
+    // 3. All 8 formats across Metal 3.1 (`_r1`, `_r4`/`grid.y=rows`, `_r8`, `_m64`,
+    //    N-paneled `dequant_f16_tiled -> f16_matmul_mma_tiled`) and Apple10 Metal 4
+    //    (`_tensor_m16`, `_tensor_m32`, `_tensor_m64`), covering `% 4 == 2` row strides
+    //    (`K in {64, 96, 160, 192, 256, 288, 640, 768}`) and unaligned `N = 324`.
+    let format_configs: &[(GgmlWeightFormat, &[usize], usize)] = &[
+        (GgmlWeightFormat::Q8_0, &[96, 160, 288], 1026),
+        (GgmlWeightFormat::Q5K, &[256, 768], 514),
+        (GgmlWeightFormat::Q6K, &[256, 768], 514),
+        (GgmlWeightFormat::Q4K, &[256, 768], 258),
+        (GgmlWeightFormat::Iq4Xs, &[256, 768], 130),
+        (GgmlWeightFormat::Iq4Nl, &[96, 160, 640], 1026),
+        (GgmlWeightFormat::Iq3S, &[256, 768], 770),
+        (GgmlWeightFormat::Q2_0, &[64, 192, 640, 768], 514),
     ];
 
-    for (case_idx, &(format, m, n, k, byte_offset, expected_backend)) in cases.iter().enumerate() {
-        let row_bytes = format.row_bytes(k).map_err(|e| gpu_err("row_bytes", e))?;
-        if format == GgmlWeightFormat::Q8_0 && k == 288 && row_bytes % 4 != 2 {
-            return Err(format!(
-                "expected Q8_0 K=288 row_bytes % 4 == 2, got {row_bytes}"
-            ));
-        }
-
-        let raw_w = match format {
-            GgmlWeightFormat::Q8_0 => build_q8_0_bytes(n, k, byte_offset, 0x1000 + case_idx as u64),
-            GgmlWeightFormat::Q5K => build_q5_k_bytes(n, k, byte_offset, 0x2000 + case_idx as u64),
-        };
-        let x_f32 = prng_f32(m * k, 0x3000 + case_idx as u64, 1.25);
-
-        let x_buf = device
-            .buffer_from_bytes(&f32_bytes(&x_f32))
-            .map_err(|e| gpu_err("x_buf", e))?;
-        let w_buf = device
-            .buffer_from_bytes(&raw_w)
-            .map_err(|e| gpu_err("w_buf", e))?;
-        let out_buf = device
-            .buffer(m * n * size_of::<f32>())
-            .map_err(|e| gpu_err("out_buf", e))?;
-        let x_half_buf = if m >= 2 {
-            Some(
-                device
-                    .buffer(m * k * size_of::<u16>())
-                    .map_err(|e| gpu_err("x_half", e))?,
-            )
-        } else {
-            None
-        };
-        // Size scratch to exactly 128 cols so N = 288 forces 2 x 128-col panels + 32-col _m64 tail.
-        let w_tiled_scratch = if m >= 320 {
-            let scratch_bytes = 128 * k * size_of::<u16>();
-            if ggml_panel_cols(n, k, scratch_bytes) != 128 {
-                return Err(format!("expected 128-col panel split for n={n}, k={k}"));
+    for (fmt_idx, &(format, ks, byte_offset)) in format_configs.iter().enumerate() {
+        for (k_idx, &k) in ks.iter().enumerate() {
+            let row_bytes = format.row_bytes(k).map_err(|e| gpu_err("row_bytes", e))?;
+            if matches!(
+                (format, k),
+                (GgmlWeightFormat::Q8_0, 96 | 160 | 288)
+                    | (GgmlWeightFormat::Q6K, 256 | 768)
+                    | (GgmlWeightFormat::Iq4Nl, 96 | 160)
+                    | (GgmlWeightFormat::Iq3S, 256 | 768)
+                    | (GgmlWeightFormat::Q2_0, 64 | 192)
+            ) && row_bytes % 4 != 2
+            {
+                return Err(format!(
+                    "expected {format:?} K={k} row_bytes % 4 == 2, got {row_bytes}"
+                ));
             }
-            Some(
-                device
-                    .buffer(scratch_bytes)
-                    .map_err(|e| gpu_err("w_tiled", e))?,
-            )
-        } else {
-            None
-        };
-
-        let shape = GgmlLinearShape::new(format, m, n, k).map_err(|e| gpu_err("shape", e))?;
-        let enc = device.encode().map_err(|e| gpu_err("linear enc", e))?;
-        let backend = encode_ggml_linear(
-            &enc,
-            shape,
-            &x_buf,
-            GgmlWeight::new(format, &w_buf, byte_offset as u64),
-            &out_buf,
-            GgmlLinearScratch {
-                x_half: x_half_buf.as_ref(),
-                w_tiled: (!device.supports_ggml_linear_tensor())
-                    .then_some(w_tiled_scratch.as_ref())
-                    .flatten(),
-            },
-        )
-        .map_err(|e| gpu_err("encode_ggml_linear", e))?;
-        enc.finish().map_err(|e| gpu_err("linear finish", e))?;
-
-        let expected_backend = if device.supports_ggml_linear_tensor() && m >= 9 {
-            match (format, GgmlTensorTileM::for_rows(m)) {
-                (GgmlWeightFormat::Q8_0, GgmlTensorTileM::M16) => GgmlLinearBackend::Q8_0TensorM16,
-                (GgmlWeightFormat::Q8_0, GgmlTensorTileM::M32) => GgmlLinearBackend::Q8_0TensorM32,
-                (GgmlWeightFormat::Q8_0, GgmlTensorTileM::M64) => GgmlLinearBackend::Q8_0TensorM64,
-                (GgmlWeightFormat::Q5K, GgmlTensorTileM::M16) => GgmlLinearBackend::Q5KTensorM16,
-                (GgmlWeightFormat::Q5K, GgmlTensorTileM::M32) => GgmlLinearBackend::Q5KTensorM32,
-                (GgmlWeightFormat::Q5K, GgmlTensorTileM::M64) => GgmlLinearBackend::Q5KTensorM64,
+            if format == GgmlWeightFormat::Q2_0 && k == 64 && row_bytes != 18 {
+                return Err(format!(
+                    "expected single-block Q2_0 K=64 row_bytes == 18, got {row_bytes}"
+                ));
             }
-        } else {
-            expected_backend
-        };
-        if backend != expected_backend {
-            return Err(format!(
-                "unexpected backend for {format:?} M={m} N={n} K={k}: got {backend:?}, expected {expected_backend:?}"
-            ));
-        }
 
-        // Also explicitly verify the universal Metal 3.1 path on Apple10 hosts for M >= 9.
-        if device.supports_ggml_linear_tensor() && m >= 9 {
-            let out_m3 = device
-                .buffer(m * n * size_of::<f32>())
-                .map_err(|e| gpu_err("out_m3", e))?;
-            let enc_m3 = device.encode().map_err(|e| gpu_err("m3 enc", e))?;
-            encode_ggml_linear_f16_metal3(
-                &enc_m3,
-                shape,
-                x_half_buf.as_ref().expect("x_half allocated for m >= 9"),
-                GgmlWeight::new(format, &w_buf, byte_offset as u64),
-                &out_m3,
-                w_tiled_scratch.as_ref(),
-            )
-            .map_err(|e| gpu_err("encode_ggml_linear_f16_metal3", e))?;
-            enc_m3.finish().map_err(|e| gpu_err("m3 finish", e))?;
-            let mut got_m3 = read_f32_vec(&out_m3, m * n)?;
-            let got_m4 = read_f32_vec(&out_buf, m * n)?;
-            tracker.record(
-                &format!("ggml_linear_m4_vs_m3({format:?},M={m},N={n},K={k})"),
-                &got_m4,
-                &mut got_m3,
-                2.0e-3,
-                2.0e-3,
-            )?;
-        }
+            let regime_shapes: &[(usize, usize)] = if k_idx == 0 {
+                &[
+                    (1, 324),
+                    (3, 24),
+                    (8, 324),
+                    (16, 128),
+                    (16, 324),
+                    (31, 324),
+                    (65, 324),
+                    (320, 324),
+                ]
+            } else {
+                &[(1, 324), (3, 73), (8, 324), (16, 324), (320, 324)]
+            };
 
-        let mut got = read_f32_vec(&out_buf, m * n)?;
-        let w_rows: Vec<Vec<f64>> = (0..n)
-            .map(|c| dequant_ggml_dense_row_f64(format, &raw_w, byte_offset, c, k))
-            .collect();
-        let mut want_f64 = vec![0.0f32; m * n];
-        let mut want_f16_ops = vec![0.0f32; m * n];
-        for r in 0..m {
-            let x_row = &x_f32[r * k..(r + 1) * k];
-            for c in 0..n {
-                let mut acc_f64 = 0.0f64;
-                let mut acc_f16 = 0.0f64;
-                for (&xv, &wv) in x_row.iter().zip(w_rows[c].iter()) {
-                    acc_f64 += f64::from(xv) * wv;
-                    if m >= 2 {
-                        let xh = f16_to_f64(f32_to_f16_rne(xv));
-                        let wh = f16_to_f64(f32_to_f16_rne(wv as f32));
-                        acc_f16 += xh * wh;
+            for (s_idx, &(m, n)) in regime_shapes.iter().enumerate() {
+                let seed =
+                    0x10_0000 + (fmt_idx as u64) * 1000 + (k_idx as u64) * 100 + s_idx as u64;
+                let raw_w = build_ggml_dense_bytes(format, n, k, byte_offset, seed);
+                let x_f32 = prng_f32(m * k, 0x30_0000 + seed, 1.0);
+
+                let x_buf = device
+                    .buffer_from_bytes(&f32_bytes(&x_f32))
+                    .map_err(|e| gpu_err("x_buf", e))?;
+                let w_buf = device
+                    .buffer_from_bytes(&raw_w)
+                    .map_err(|e| gpu_err("w_buf", e))?;
+                let out_buf = device
+                    .buffer(m * n * size_of::<f32>())
+                    .map_err(|e| gpu_err("out_buf", e))?;
+                let needs_x_half = m >= 5 || (m >= 2 && format.block_elems() == 256);
+                let x_half_buf = if needs_x_half {
+                    Some(
+                        device
+                            .buffer(m * k * size_of::<u16>())
+                            .map_err(|e| gpu_err("x_half", e))?,
+                    )
+                } else {
+                    None
+                };
+                // Size scratch to 128 cols so N = 324 forces 2x128 + 1x64 panels + 4-col _m64 tail.
+                let w_tiled_scratch = if m >= 320 {
+                    let scratch_bytes = 128 * k * size_of::<u16>();
+                    if ggml_panel_cols(n, k, scratch_bytes) != 128 {
+                        return Err(format!("expected 128-col panel split for n={n}, k={k}"));
+                    }
+                    Some(
+                        device
+                            .buffer(scratch_bytes)
+                            .map_err(|e| gpu_err("w_tiled", e))?,
+                    )
+                } else {
+                    None
+                };
+
+                let shape =
+                    GgmlLinearShape::new(format, m, n, k).map_err(|e| gpu_err("shape", e))?;
+                let enc = device.encode().map_err(|e| gpu_err("linear enc", e))?;
+                let backend = encode_ggml_linear(
+                    &enc,
+                    shape,
+                    &x_buf,
+                    GgmlWeight::new(format, &w_buf, byte_offset as u64),
+                    &out_buf,
+                    GgmlLinearScratch {
+                        x_half: x_half_buf.as_ref(),
+                        w_tiled: (!device.supports_ggml_linear_tensor())
+                            .then_some(w_tiled_scratch.as_ref())
+                            .flatten(),
+                    },
+                )
+                .map_err(|e| gpu_err("encode_ggml_linear", e))?;
+                enc.finish().map_err(|e| gpu_err("linear finish", e))?;
+
+                let expected_backend = if device.supports_ggml_linear_tensor() && m >= 9 {
+                    expected_dense_tensor_backend(format, m)
+                } else {
+                    expected_dense_metal3_backend(format, m)
+                };
+                if backend != expected_backend {
+                    return Err(format!(
+                        "unexpected backend for {format:?} M={m} N={n} K={k}: got {backend:?}, expected {expected_backend:?}"
+                    ));
+                }
+
+                // Also explicitly verify the universal Metal 3.1 path on Apple10 hosts for M >= 9.
+                if device.supports_ggml_linear_tensor() && m >= 9 {
+                    let out_m3 = device
+                        .buffer(m * n * size_of::<f32>())
+                        .map_err(|e| gpu_err("out_m3", e))?;
+                    let enc_m3 = device.encode().map_err(|e| gpu_err("m3 enc", e))?;
+                    let m3_backend = encode_ggml_linear_f16_metal3(
+                        &enc_m3,
+                        shape,
+                        x_half_buf.as_ref().expect("x_half allocated for m >= 9"),
+                        GgmlWeight::new(format, &w_buf, byte_offset as u64),
+                        &out_m3,
+                        w_tiled_scratch.as_ref(),
+                    )
+                    .map_err(|e| gpu_err("encode_ggml_linear_f16_metal3", e))?;
+                    enc_m3.finish().map_err(|e| gpu_err("m3 finish", e))?;
+                    let expected_m3 = expected_dense_metal3_backend(format, m);
+                    if m3_backend != expected_m3 {
+                        return Err(format!(
+                            "unexpected Metal 3.1 backend for {format:?} M={m} N={n} K={k}: got {m3_backend:?}, expected {expected_m3:?}"
+                        ));
+                    }
+                    let mut got_m3 = read_f32_vec(&out_m3, m * n)?;
+                    let got_m4 = read_f32_vec(&out_buf, m * n)?;
+                    tracker.record(
+                        &format!("ggml_linear_m4_vs_m3({format:?},M={m},N={n},K={k})"),
+                        &got_m4,
+                        &mut got_m3,
+                        3.0e-3,
+                        3.0e-3,
+                    )?;
+                }
+
+                let mut got = read_f32_vec(&out_buf, m * n)?;
+                let w_rows: Vec<Vec<f64>> = (0..n)
+                    .map(|c| dequant_ggml_dense_row_f64(format, &raw_w, byte_offset, c, k))
+                    .collect();
+                let mut want_f64 = vec![0.0f32; m * n];
+                let mut want_f16_ops = vec![0.0f32; m * n];
+                let f16_path = needs_x_half;
+                for r in 0..m {
+                    let x_row = &x_f32[r * k..(r + 1) * k];
+                    for c in 0..n {
+                        let mut acc_f64 = 0.0f64;
+                        let mut acc_f16 = 0.0f64;
+                        for (&xv, &wv) in x_row.iter().zip(w_rows[c].iter()) {
+                            acc_f64 += f64::from(xv) * wv;
+                            if f16_path {
+                                let xh = f16_to_f64(f32_to_f16_rne(xv));
+                                let wh = f16_to_f64(f32_to_f16_rne(wv as f32));
+                                acc_f16 += xh * wh;
+                            }
+                        }
+                        want_f64[r * n + c] = acc_f64 as f32;
+                        want_f16_ops[r * n + c] = if f16_path {
+                            acc_f16 as f32
+                        } else {
+                            acc_f64 as f32
+                        };
                     }
                 }
-                want_f64[r * n + c] = acc_f64 as f32;
-                want_f16_ops[r * n + c] = if m >= 2 {
-                    acc_f16 as f32
-                } else {
-                    acc_f64 as f32
-                };
-            }
-        }
 
-        if m >= 2 {
-            tracker.record(
-                &format!("ggml_linear_f16ops({format:?},M={m},N={n},K={k})"),
-                &want_f16_ops,
-                &mut got,
-                3.0e-3,
-                3.0e-3,
-            )?;
-            // Also verify against unrounded FP64 reference envelope.
-            let (a64, r64) = check_parity(
-                &format!("ggml_linear_f64({format:?},M={m},N={n},K={k})"),
-                &want_f64,
-                &mut got,
-                TOL_ABS,
-                TOL_REL,
-                false,
-            )?;
-            tracker.worst_abs = tracker.worst_abs.max(a64);
-            tracker.worst_rel = tracker.worst_rel.max(r64);
-        } else {
-            tracker.record(
-                &format!("ggml_linear_f32({format:?},M={m},N={n},K={k})"),
-                &want_f64,
-                &mut got,
-                1.0e-3,
-                1.0e-3,
-            )?;
+                if f16_path {
+                    tracker.record(
+                        &format!("ggml_linear_f16ops({format:?},M={m},N={n},K={k})"),
+                        &want_f16_ops,
+                        &mut got,
+                        3.0e-3,
+                        3.0e-3,
+                    )?;
+                    let (a64, r64) = check_parity(
+                        &format!("ggml_linear_f64({format:?},M={m},N={n},K={k})"),
+                        &want_f64,
+                        &mut got,
+                        TOL_ABS,
+                        TOL_REL,
+                        false,
+                    )?;
+                    tracker.worst_abs = tracker.worst_abs.max(a64);
+                    tracker.worst_rel = tracker.worst_rel.max(r64);
+                } else {
+                    tracker.record(
+                        &format!("ggml_linear_f32({format:?},M={m},N={n},K={k})"),
+                        &want_f64,
+                        &mut got,
+                        1.0e-3,
+                        1.0e-3,
+                    )?;
+                }
+            }
         }
     }
 
-    // 3. Apple10+ Metal 4 `matmul2d` NaN-tail isolation (`0x7E00`), custom `start_row`/
-    //    `out_stride`, `w_tiled: None` at `M = 320`, and `> 4 GiB` `u64` offset checks.
+    // 4. Apple10+ Metal 4 `matmul2d` `0x7E00` NaN-tail isolation (`BM in {16, 32, 64}`) across
+    //    all 8 formats with custom `start_row` & `out_stride` sentinel guard, plus `> 4 GiB`
+    //    `u64` offset rejection and live execution across all 8 formats.
+    let nan_specs: &[(GgmlWeightFormat, usize, usize)] = &[
+        (GgmlWeightFormat::Q8_0, 288, 1026),
+        (GgmlWeightFormat::Q5K, 512, 514),
+        (GgmlWeightFormat::Q6K, 256, 514),
+        (GgmlWeightFormat::Q4K, 256, 258),
+        (GgmlWeightFormat::Iq4Xs, 256, 130),
+        (GgmlWeightFormat::Iq4Nl, 160, 1026),
+        (GgmlWeightFormat::Iq3S, 256, 770),
+        (GgmlWeightFormat::Q2_0, 192, 514),
+    ];
+
     if device.supports_ggml_linear_tensor() {
-        for &(format, k, byte_offset, m, n, tile_m) in &[
-            (
-                GgmlWeightFormat::Q8_0,
-                288usize,
-                1026usize,
-                9usize,
-                130usize,
-                GgmlTensorTileM::M16,
-            ),
-            (
-                GgmlWeightFormat::Q8_0,
-                288usize,
-                1026usize,
-                31usize,
-                73usize,
-                GgmlTensorTileM::M32,
-            ),
-            (
-                GgmlWeightFormat::Q5K,
-                512usize,
-                514usize,
-                65usize,
-                130usize,
-                GgmlTensorTileM::M64,
-            ),
-        ] {
-            let start_row = 19usize;
-            let raw_w = match format {
-                GgmlWeightFormat::Q8_0 => {
-                    build_q8_0_bytes(start_row + n + 5, k, byte_offset, 0x5501)
+        let start_row = 19usize;
+        let sentinel = -77_777.5f32;
+        for (f_idx, &(format, k, byte_offset)) in nan_specs.iter().enumerate() {
+            for &(m, n, tile_m) in &[
+                (9usize, 130usize, GgmlTensorTileM::M16),
+                (31usize, 324usize, GgmlTensorTileM::M32),
+                (65usize, 130usize, GgmlTensorTileM::M64),
+            ] {
+                let raw_w = build_ggml_dense_bytes(
+                    format,
+                    start_row + n + 5,
+                    k,
+                    byte_offset,
+                    0x5500 + (f_idx as u64) * 10 + m as u64,
+                );
+                let x_f32 = prng_f32(m * k, 0x5600 + (f_idx as u64) * 10 + m as u64, 1.0);
+                let bm = tile_m.tile_rows();
+                let padded_m = m.div_ceil(bm) * bm + bm;
+                let mut x_half_u16 = vec![0x7E00u16; padded_m * k];
+                for (i, &v) in x_f32.iter().enumerate() {
+                    x_half_u16[i] = f32_to_f16_rne(v);
                 }
-                GgmlWeightFormat::Q5K => {
-                    build_q5_k_bytes(start_row + n + 5, k, byte_offset, 0x5502)
-                }
-            };
-            let x_f32 = prng_f32(m * k, 0x5503 + m as u64, 1.0);
-            let bm = tile_m.tile_rows();
-            let padded_m = m.div_ceil(bm) * bm + bm;
-            let mut x_half_u16 = vec![0x7E00u16; padded_m * k];
-            for (i, &v) in x_f32.iter().enumerate() {
-                x_half_u16[i] = f32_to_f16_rne(v);
-            }
-            let out_stride = n + 17;
-            let sentinel = -77_777.5f32;
-            let x_half_buf = device
-                .buffer_from_bytes(&u16_bytes(&x_half_u16))
-                .map_err(|e| gpu_err("nan_tail x_half", e))?;
-            let w_buf = device
-                .buffer_from_bytes(&raw_w)
-                .map_err(|e| gpu_err("nan_tail w", e))?;
-            let out_buf = device
-                .buffer_from_bytes(&f32_bytes(&vec![sentinel; m * out_stride]))
-                .map_err(|e| gpu_err("nan_tail out", e))?;
+                let out_stride = n + 17;
+                let x_half_buf = device
+                    .buffer_from_bytes(&u16_bytes(&x_half_u16))
+                    .map_err(|e| gpu_err("nan_tail x_half", e))?;
+                let w_buf = device
+                    .buffer_from_bytes(&raw_w)
+                    .map_err(|e| gpu_err("nan_tail w", e))?;
+                let out_buf = device
+                    .buffer_from_bytes(&f32_bytes(&vec![sentinel; m * out_stride]))
+                    .map_err(|e| gpu_err("nan_tail out", e))?;
 
-            let enc = device.encode().map_err(|e| gpu_err("nan_tail enc", e))?;
-            encode_ggml_linear_tensor_f16(
-                &enc,
-                GgmlLinearShape::new(format, m, n, k).map_err(|e| gpu_err("nan_tail shape", e))?,
-                &x_half_buf,
-                GgmlWeight::new(format, &w_buf, byte_offset as u64),
-                &out_buf,
-                start_row,
-                out_stride,
-                tile_m,
-            )
-            .map_err(|e| gpu_err("encode_ggml_linear_tensor_f16", e))?;
-            enc.finish().map_err(|e| gpu_err("nan_tail finish", e))?;
+                let enc = device.encode().map_err(|e| gpu_err("nan_tail enc", e))?;
+                encode_ggml_linear_tensor_f16(
+                    &enc,
+                    GgmlLinearShape::new(format, m, n, k)
+                        .map_err(|e| gpu_err("nan_tail shape", e))?,
+                    &x_half_buf,
+                    GgmlWeight::new(format, &w_buf, byte_offset as u64),
+                    &out_buf,
+                    start_row,
+                    out_stride,
+                    tile_m,
+                )
+                .map_err(|e| gpu_err("encode_ggml_linear_tensor_f16", e))?;
+                enc.finish().map_err(|e| gpu_err("nan_tail finish", e))?;
 
-            let raw_got = read_f32_vec(&out_buf, m * out_stride)?;
-            let mut got = Vec::with_capacity(m * n);
-            let mut want = Vec::with_capacity(m * n);
-            let w_rows: Vec<Vec<f64>> = (0..n)
-                .map(|c| dequant_ggml_dense_row_f64(format, &raw_w, byte_offset, start_row + c, k))
-                .collect();
-            for r in 0..m {
-                for c in 0..n {
-                    let v = raw_got[r * out_stride + c];
-                    if !v.is_finite() {
-                        return Err(format!(
-                            "0x7E00 NaN tail leaked into ({r},{c}) for {format:?} {tile_m:?}"
-                        ));
+                let raw_got = read_f32_vec(&out_buf, m * out_stride)?;
+                let mut got = Vec::with_capacity(m * n);
+                let mut want = Vec::with_capacity(m * n);
+                let w_rows: Vec<Vec<f64>> = (0..n)
+                    .map(|c| {
+                        dequant_ggml_dense_row_f64(format, &raw_w, byte_offset, start_row + c, k)
+                    })
+                    .collect();
+                for r in 0..m {
+                    for c in 0..n {
+                        let v = raw_got[r * out_stride + c];
+                        if !v.is_finite() {
+                            return Err(format!(
+                                "0x7E00 NaN tail leaked into ({r},{c}) for {format:?} {tile_m:?}"
+                            ));
+                        }
+                        got.push(v);
+                        let mut acc = 0.0f64;
+                        for (&xv, &wv) in x_f32[r * k..(r + 1) * k].iter().zip(w_rows[c].iter()) {
+                            acc += f16_to_f64(f32_to_f16_rne(xv))
+                                * f16_to_f64(f32_to_f16_rne(wv as f32));
+                        }
+                        want.push(acc as f32);
                     }
-                    got.push(v);
-                    let mut acc = 0.0f64;
-                    for (&xv, &wv) in x_f32[r * k..(r + 1) * k].iter().zip(w_rows[c].iter()) {
-                        acc +=
-                            f16_to_f64(f32_to_f16_rne(xv)) * f16_to_f64(f32_to_f16_rne(wv as f32));
+                    for c in n..out_stride {
+                        if raw_got[r * out_stride + c] != sentinel {
+                            return Err(format!(
+                                "out_stride sentinel corrupted at ({r},{c}) for {format:?} {tile_m:?}"
+                            ));
+                        }
                     }
-                    want.push(acc as f32);
                 }
-                for c in n..out_stride {
-                    if raw_got[r * out_stride + c] != sentinel {
-                        return Err(format!(
-                            "out_stride sentinel corrupted at ({r},{c}) for {format:?} {tile_m:?}"
-                        ));
-                    }
-                }
+                tracker.record(
+                    &format!("ggml_linear_tensor_nan_tail({format:?},{tile_m:?},M={m})"),
+                    &want,
+                    &mut got,
+                    3.0e-3,
+                    3.0e-3,
+                )?;
             }
-            tracker.record(
-                &format!("ggml_linear_tensor_nan_tail({format:?},{tile_m:?},M={m})"),
-                &want,
-                &mut got,
-                3.0e-3,
-                3.0e-3,
-            )?;
         }
+    }
 
-        // > 4 GiB u64 offset rejection on small buffer + live execution when max_buffer_length permits.
-        let over_4gib: u64 = (1u64 << 32) + 1026;
-        let k_big = 288usize;
-        let n_big = 66usize;
-        let m_big = 16usize;
+    // > 4 GiB u64 offset rejection on small buffer + live execution across all 8 formats.
+    let over_4gib: u64 = (1u64 << 32) + 1026;
+    let m_big = 16usize;
+    let n_big = 70usize;
+    let max_tensor_bytes = nan_specs
+        .iter()
+        .map(|&(f, k, _)| f.tensor_bytes(n_big, k).unwrap_or(0))
+        .max()
+        .unwrap_or(0);
+    let total_len = (over_4gib as usize) + max_tensor_bytes;
+    let mut large_w = if device.max_buffer_length() >= total_len {
+        Some(
+            device
+                .buffer(total_len)
+                .map_err(|e| gpu_err("large_w", e))?,
+        )
+    } else {
+        None
+    };
+
+    for (f_idx, &(format, k_big, _)) in nan_specs.iter().enumerate() {
         let small_w = device.buffer(4096).map_err(|e| gpu_err("small_w", e))?;
+        let x_f32_big = prng_f32(m_big * k_big, 0x9980 + f_idx as u64, 1.0);
+        let x_f32_buf = device
+            .buffer_from_bytes(&f32_bytes(&x_f32_big))
+            .map_err(|e| gpu_err("x_f32_big", e))?;
         let x_half_big = device
             .buffer(m_big * k_big * size_of::<u16>())
             .map_err(|e| gpu_err("x_half_big", e))?;
@@ -932,93 +1814,161 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
             .buffer(m_big * n_big * size_of::<f32>())
             .map_err(|e| gpu_err("out_big", e))?;
         let enc = device.encode().map_err(|e| gpu_err("u64_lin enc", e))?;
-        if encode_ggml_linear_tensor_f16(
+        if encode_ggml_linear(
             &enc,
-            GgmlLinearShape::new(GgmlWeightFormat::Q8_0, m_big, n_big, k_big)
+            GgmlLinearShape::new(format, 1, n_big, k_big)
                 .map_err(|e| gpu_err("u64_lin shape", e))?,
-            &x_half_big,
-            GgmlWeight::new(GgmlWeightFormat::Q8_0, &small_w, over_4gib),
+            &x_f32_buf,
+            GgmlWeight::new(format, &small_w, over_4gib),
             &out_big,
-            0,
-            n_big,
-            GgmlTensorTileM::M16,
+            GgmlLinearScratch::default(),
         )
         .is_ok()
         {
-            return Err("high-32-bit (>4 GiB) dense GGML offset unexpectedly passed".to_owned());
+            return Err(format!(
+                "high-32-bit (>4 GiB) dense GGML offset unexpectedly passed for {format:?}"
+            ));
         }
         enc.finish().map_err(|e| gpu_err("u64_lin fin", e))?;
 
-        let raw_big = build_q8_0_bytes(n_big, k_big, 0, 0x9988);
-        let total_len = (over_4gib as usize) + raw_big.len();
-        if device.max_buffer_length() >= total_len {
-            let x_f32_big = prng_f32(m_big * k_big, 0x9989, 1.0);
-            let x_f32_buf = device
-                .buffer_from_bytes(&f32_bytes(&x_f32_big))
-                .map_err(|e| gpu_err("x_f32_big", e))?;
-            let mut large_w = device
-                .buffer(total_len)
-                .map_err(|e| gpu_err("large_w", e))?;
-            large_w
+        if let Some(ref mut big_w) = large_w {
+            let raw_big = build_ggml_dense_bytes(format, n_big, k_big, 0, 0x9A00 + f_idx as u64);
+            big_w
                 .write_range(over_4gib as usize, &raw_big)
                 .map_err(|e| gpu_err("large_w write", e))?;
-
-            let enc = device.encode().map_err(|e| gpu_err("u64_live enc", e))?;
-            encode_ggml_f32_to_f16(&enc, m_big, k_big, &x_f32_buf, &x_half_big)
-                .map_err(|e| gpu_err("u64_live f32_to_f16", e))?;
-            encode_ggml_linear_tensor_f16(
-                &enc,
-                GgmlLinearShape::new(GgmlWeightFormat::Q8_0, m_big, n_big, k_big)
-                    .map_err(|e| gpu_err("u64_live shape", e))?,
-                &x_half_big,
-                GgmlWeight::new(GgmlWeightFormat::Q8_0, &large_w, over_4gib),
-                &out_big,
-                0,
-                n_big,
-                GgmlTensorTileM::M16,
-            )
-            .map_err(|e| gpu_err("u64_live tensor", e))?;
-            enc.finish().map_err(|e| gpu_err("u64_live fin", e))?;
-
-            let mut got = read_f32_vec(&out_big, m_big * n_big)?;
             let w_rows: Vec<Vec<f64>> = (0..n_big)
-                .map(|c| dequant_ggml_dense_row_f64(GgmlWeightFormat::Q8_0, &raw_big, 0, c, k_big))
+                .map(|c| dequant_ggml_dense_row_f64(format, &raw_big, 0, c, k_big))
                 .collect();
-            let mut want = vec![0.0f32; m_big * n_big];
-            for r in 0..m_big {
-                for c in 0..n_big {
+
+            // Live > 4 GiB decode GEMV `_r1`
+            let out_r1 = device
+                .buffer(n_big * size_of::<f32>())
+                .map_err(|e| gpu_err("out_r1_big", e))?;
+            let enc = device.encode().map_err(|e| gpu_err("u64_r1 enc", e))?;
+            encode_ggml_linear(
+                &enc,
+                GgmlLinearShape::new(format, 1, n_big, k_big)
+                    .map_err(|e| gpu_err("u64_r1 shape", e))?,
+                &x_f32_buf,
+                GgmlWeight::new(format, big_w, over_4gib),
+                &out_r1,
+                GgmlLinearScratch::default(),
+            )
+            .map_err(|e| gpu_err("u64_r1", e))?;
+            enc.finish().map_err(|e| gpu_err("u64_r1 fin", e))?;
+            let mut got_r1 = read_f32_vec(&out_r1, n_big)?;
+            let want_r1: Vec<f32> = (0..n_big)
+                .map(|c| {
                     let mut acc = 0.0f64;
-                    for (&xv, &wv) in x_f32_big[r * k_big..(r + 1) * k_big]
-                        .iter()
-                        .zip(w_rows[c].iter())
-                    {
-                        acc +=
-                            f16_to_f64(f32_to_f16_rne(xv)) * f16_to_f64(f32_to_f16_rne(wv as f32));
+                    for (&xv, &wv) in x_f32_big[0..k_big].iter().zip(w_rows[c].iter()) {
+                        acc += f64::from(xv) * wv;
                     }
-                    want[r * n_big + c] = acc as f32;
-                }
-            }
+                    acc as f32
+                })
+                .collect();
             tracker.record(
-                "ggml_linear_tensor_over_4gib_u64",
-                &want,
-                &mut got,
-                3.0e-3,
-                3.0e-3,
+                &format!("ggml_r1_over_4gib_u64({format:?})"),
+                &want_r1,
+                &mut got_r1,
+                1.0e-3,
+                1.0e-3,
             )?;
+
+            // Live > 4 GiB embed gather
+            let tok_buf = device
+                .buffer_from_bytes(&3u32.to_le_bytes())
+                .map_err(|e| gpu_err("u64_emb tok", e))?;
+            let emb_out = device
+                .buffer(k_big * size_of::<f32>())
+                .map_err(|e| gpu_err("u64_emb out", e))?;
+            let enc = device.encode().map_err(|e| gpu_err("u64_emb enc", e))?;
+            encode_ggml_embed_gather(
+                &enc,
+                GgmlWeight::new(format, big_w, over_4gib),
+                &tok_buf,
+                &emb_out,
+                1,
+                k_big,
+                n_big,
+            )
+            .map_err(|e| gpu_err("u64_emb", e))?;
+            enc.finish().map_err(|e| gpu_err("u64_emb fin", e))?;
+            let mut got_emb = read_f32_vec(&emb_out, k_big)?;
+            let want_emb: Vec<f32> = w_rows[3].iter().map(|&v| v as f32).collect();
+            tracker.record(
+                &format!("ggml_embed_over_4gib_u64({format:?})"),
+                &want_emb,
+                &mut got_emb,
+                1.0e-4,
+                1.0e-4,
+            )?;
+
+            // Live > 4 GiB Apple10 Metal 4 `matmul2d`
+            if device.supports_ggml_linear_tensor() {
+                let enc = device.encode().map_err(|e| gpu_err("u64_live enc", e))?;
+                encode_ggml_f32_to_f16(&enc, m_big, k_big, &x_f32_buf, &x_half_big)
+                    .map_err(|e| gpu_err("u64_live f32_to_f16", e))?;
+                encode_ggml_linear_tensor_f16(
+                    &enc,
+                    GgmlLinearShape::new(format, m_big, n_big, k_big)
+                        .map_err(|e| gpu_err("u64_live shape", e))?,
+                    &x_half_big,
+                    GgmlWeight::new(format, big_w, over_4gib),
+                    &out_big,
+                    0,
+                    n_big,
+                    GgmlTensorTileM::M16,
+                )
+                .map_err(|e| gpu_err("u64_live tensor", e))?;
+                enc.finish().map_err(|e| gpu_err("u64_live fin", e))?;
+
+                let mut got = read_f32_vec(&out_big, m_big * n_big)?;
+                let mut want = vec![0.0f32; m_big * n_big];
+                for r in 0..m_big {
+                    for c in 0..n_big {
+                        let mut acc = 0.0f64;
+                        for (&xv, &wv) in x_f32_big[r * k_big..(r + 1) * k_big]
+                            .iter()
+                            .zip(w_rows[c].iter())
+                        {
+                            acc += f16_to_f64(f32_to_f16_rne(xv))
+                                * f16_to_f64(f32_to_f16_rne(wv as f32));
+                        }
+                        want[r * n_big + c] = acc as f32;
+                    }
+                }
+                tracker.record(
+                    &format!("ggml_linear_tensor_over_4gib_u64({format:?})"),
+                    &want,
+                    &mut got,
+                    3.0e-3,
+                    3.0e-3,
+                )?;
+            }
         }
     }
 
-    // 4. Embedding gather (`Q8_0` & `Q5_K`) including OOB safety -> 0.0.
-    for &(format, vocab_size, hidden_size, byte_offset) in &[
+    // 5. Embedding gather across all 8 formats including OOB safety -> 0.0.
+    for (idx, &(format, vocab_size, hidden_size, byte_offset)) in [
         (GgmlWeightFormat::Q8_0, 64usize, 288usize, 1026usize),
-        (GgmlWeightFormat::Q5K, 64usize, 512usize, 514usize),
-    ] {
-        let raw_w = match format {
-            GgmlWeightFormat::Q8_0 => {
-                build_q8_0_bytes(vocab_size, hidden_size, byte_offset, 0xE101)
-            }
-            GgmlWeightFormat::Q5K => build_q5_k_bytes(vocab_size, hidden_size, byte_offset, 0xE202),
-        };
+        (GgmlWeightFormat::Q5K, 64, 512, 514),
+        (GgmlWeightFormat::Q6K, 64, 256, 514),
+        (GgmlWeightFormat::Q4K, 64, 512, 258),
+        (GgmlWeightFormat::Iq4Xs, 64, 256, 130),
+        (GgmlWeightFormat::Iq4Nl, 64, 160, 1026),
+        (GgmlWeightFormat::Iq3S, 64, 256, 770),
+        (GgmlWeightFormat::Q2_0, 64, 192, 514),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let raw_w = build_ggml_dense_bytes(
+            format,
+            vocab_size,
+            hidden_size,
+            byte_offset,
+            0xE100 + idx as u64,
+        );
         let token_ids: Vec<u32> = vec![0, 17, 63, 17, 99, 5];
         let token_bytes: Vec<u8> = token_ids.iter().flat_map(|t| t.to_le_bytes()).collect();
 
@@ -1070,23 +2020,495 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
         )?;
     }
 
-    // 4. Inline invalid-input guard checks: odd byte offset & missing x_half must reject.
+    // 5b. Coalesced `M = 4` `skinny_r8` (`BM=8, BN=8, BK=256`, all 5 256-elem super-block
+    //     formats) `N = 9` tail parity and fused `encode_ggml_gate_up_swiglu` (`_r1` at `M = 1`
+    //     + `skinny_r8` at `M = 4`, `act_kind in {0, 2, 3}`).
+    for (f_idx, &format) in [
+        GgmlWeightFormat::Q5K,
+        GgmlWeightFormat::Q6K,
+        GgmlWeightFormat::Q4K,
+        GgmlWeightFormat::Iq4Xs,
+        GgmlWeightFormat::Iq3S,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (m, n, k, byte_offset) = (4usize, 9usize, 256usize, 514usize);
+        let raw_w = build_ggml_dense_bytes(format, n, k, byte_offset, 0xA800 + f_idx as u64);
+        let x_f32 = prng_f32(m * k, 0xA900 + f_idx as u64, 0.5);
+        let x_buf = device
+            .buffer_from_bytes(&f32_bytes(&x_f32))
+            .map_err(|e| gpu_err("skinny m4 x", e))?;
+        let x_half = device
+            .buffer(m * k * size_of::<u16>())
+            .map_err(|e| gpu_err("skinny m4 xh", e))?;
+        let w_buf = device
+            .buffer_from_bytes(&raw_w)
+            .map_err(|e| gpu_err("skinny m4 w", e))?;
+        let out_buf = device
+            .buffer(m * n * size_of::<f32>())
+            .map_err(|e| gpu_err("skinny m4 out", e))?;
+        let shape =
+            GgmlLinearShape::new(format, m, n, k).map_err(|e| gpu_err("skinny m4 shape", e))?;
+
+        let enc = device.encode().map_err(|e| gpu_err("skinny m4 enc", e))?;
+        encode_ggml_linear(
+            &enc,
+            shape,
+            &x_buf,
+            GgmlWeight::new(format, &w_buf, byte_offset as u64),
+            &out_buf,
+            GgmlLinearScratch {
+                x_half: Some(&x_half),
+                w_tiled: None,
+            },
+        )
+        .map_err(|e| gpu_err("skinny m4 lin", e))?;
+        enc.finish().map_err(|e| gpu_err("skinny m4 fin", e))?;
+
+        let mut got = read_f32_vec(&out_buf, m * n)?;
+        let w_rows: Vec<Vec<f64>> = (0..n)
+            .map(|c| dequant_ggml_dense_row_f64(format, &raw_w, byte_offset, c, k))
+            .collect();
+        let mut want = vec![0.0f32; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                let mut acc = 0.0f64;
+                for (&xv, &wv) in x_f32[r * k..(r + 1) * k].iter().zip(w_rows[c].iter()) {
+                    acc += f16_to_f64(f32_to_f16_rne(xv)) * f16_to_f64(f32_to_f16_rne(wv as f32));
+                }
+                want[r * n + c] = acc as f32;
+            }
+        }
+        tracker.record(
+            &format!("ggml_coalesced_skinny_r8({format:?},M=4,N=9)"),
+            &want,
+            &mut got,
+            TOL_ABS,
+            TOL_REL,
+        )?;
+    }
+
+    for (idx, &(format, m, n, k, act_kind, limit)) in [
+        (
+            GgmlWeightFormat::Q8_0,
+            1usize,
+            17usize,
+            96usize,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0f32,
+        ),
+        (
+            GgmlWeightFormat::Q5K,
+            1,
+            17,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_PRE_CLAMPED,
+            3.0,
+        ),
+        (
+            GgmlWeightFormat::Q5K,
+            4,
+            17,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0,
+        ),
+        (
+            GgmlWeightFormat::Q6K,
+            4,
+            9,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_CLAMPED,
+            3.0,
+        ),
+        (
+            GgmlWeightFormat::Q4K,
+            4,
+            17,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_PRE_CLAMPED,
+            3.0,
+        ),
+        (
+            GgmlWeightFormat::Iq4Xs,
+            4,
+            9,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0,
+        ),
+        (
+            GgmlWeightFormat::Iq4Nl,
+            1,
+            17,
+            160,
+            GGML_GATE_UP_SWIGLU_ACT_PRE_CLAMPED,
+            3.0,
+        ),
+        (
+            GgmlWeightFormat::Iq3S,
+            4,
+            17,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_CLAMPED,
+            3.0,
+        ),
+        (
+            GgmlWeightFormat::Q2_0,
+            1,
+            9,
+            192,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0,
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let gate_off = 514usize;
+        let up_off = 770usize;
+        let raw_g = build_ggml_dense_bytes(format, n, k, gate_off, 0xB100 + idx as u64);
+        let raw_u = build_ggml_dense_bytes(format, n, k, up_off, 0xB200 + idx as u64);
+        let x_f32 = prng_f32(m * k, 0xB300 + idx as u64, 0.75);
+        let x_buf = device
+            .buffer_from_bytes(&f32_bytes(&x_f32))
+            .map_err(|e| gpu_err("gu x", e))?;
+        let x_half = device
+            .buffer(m * k * size_of::<u16>())
+            .map_err(|e| gpu_err("gu xh", e))?;
+        let g_buf = device
+            .buffer_from_bytes(&raw_g)
+            .map_err(|e| gpu_err("gu g", e))?;
+        let u_buf = device
+            .buffer_from_bytes(&raw_u)
+            .map_err(|e| gpu_err("gu u", e))?;
+        let out_buf = device
+            .buffer(m * n * size_of::<f32>())
+            .map_err(|e| gpu_err("gu out", e))?;
+        let shape = GgmlLinearShape::new(format, m, n, k).map_err(|e| gpu_err("gu shape", e))?;
+        let uses_f16 = m >= 2 && format.block_elems() == 256;
+
+        let enc = device.encode().map_err(|e| gpu_err("gu enc", e))?;
+        encode_ggml_gate_up_swiglu(
+            &enc,
+            shape,
+            &x_buf,
+            GgmlWeight::new(format, &g_buf, gate_off as u64),
+            GgmlWeight::new(format, &u_buf, up_off as u64),
+            &out_buf,
+            if uses_f16 { Some(&x_half) } else { None },
+            act_kind,
+            limit,
+        )
+        .map_err(|e| gpu_err("encode_ggml_gate_up_swiglu", e))?;
+        enc.finish().map_err(|e| gpu_err("gu fin", e))?;
+
+        let mut got = read_f32_vec(&out_buf, m * n)?;
+        let g_rows: Vec<Vec<f64>> = (0..n)
+            .map(|c| dequant_ggml_dense_row_f64(format, &raw_g, gate_off, c, k))
+            .collect();
+        let u_rows: Vec<Vec<f64>> = (0..n)
+            .map(|c| dequant_ggml_dense_row_f64(format, &raw_u, up_off, c, k))
+            .collect();
+        let mut want = vec![0.0f32; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                let mut g_acc = 0.0f64;
+                let mut u_acc = 0.0f64;
+                for j in 0..k {
+                    let xv = if uses_f16 {
+                        f16_to_f64(f32_to_f16_rne(x_f32[r * k + j]))
+                    } else {
+                        f64::from(x_f32[r * k + j])
+                    };
+                    let gv = if uses_f16 {
+                        f16_to_f64(f32_to_f16_rne(g_rows[c][j] as f32))
+                    } else {
+                        g_rows[c][j]
+                    };
+                    let uv = if uses_f16 {
+                        f16_to_f64(f32_to_f16_rne(u_rows[c][j] as f32))
+                    } else {
+                        u_rows[c][j]
+                    };
+                    g_acc += xv * gv;
+                    u_acc += xv * uv;
+                }
+                let act = match act_kind {
+                    0 => MoeActivationKind::SwiGlu,
+                    2 => MoeActivationKind::ClampedSwiGlu { limit },
+                    3 => MoeActivationKind::PreClampedSwiGlu { limit },
+                    _ => unreachable!(),
+                };
+                want[r * n + c] = eval_moe_activation_f64(g_acc, u_acc, act) as f32;
+            }
+        }
+        tracker.record(
+            &format!("ggml_gate_up_swiglu({format:?},M={m},act={act_kind})"),
+            &want,
+            &mut got,
+            TOL_ABS,
+            TOL_REL,
+        )?;
+    }
+
+    // 5c. Mixed-format 256-elem super-block `encode_ggml_gate_up_swiglu` (`_r1` at `M = 1`
+    //     and `skinny_r8` at `M = 4`, `act_kind in {0, 2, 3}`, `N = 640` & tail `N = 643`,
+    //     `% 4 == 2` offsets).
+    for (idx, &(g_fmt, u_fmt, m, n, k, act_kind, limit)) in [
+        (
+            GgmlWeightFormat::Iq4Xs,
+            GgmlWeightFormat::Q4K,
+            1usize,
+            640usize,
+            256usize,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0f32,
+        ),
+        (
+            GgmlWeightFormat::Iq4Xs,
+            GgmlWeightFormat::Q4K,
+            4,
+            643,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_PRE_CLAMPED,
+            3.0,
+        ),
+        (
+            GgmlWeightFormat::Q4K,
+            GgmlWeightFormat::Q6K,
+            1,
+            643,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_CLAMPED,
+            3.0,
+        ),
+        (
+            GgmlWeightFormat::Q4K,
+            GgmlWeightFormat::Q6K,
+            4,
+            640,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0,
+        ),
+        (
+            GgmlWeightFormat::Q6K,
+            GgmlWeightFormat::Q5K,
+            1,
+            640,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_PRE_CLAMPED,
+            3.0,
+        ),
+        (
+            GgmlWeightFormat::Q6K,
+            GgmlWeightFormat::Q5K,
+            4,
+            643,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_CLAMPED,
+            3.0,
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let gate_off = 514usize;
+        let up_off = 770usize;
+        let raw_g = build_ggml_dense_bytes(g_fmt, n, k, gate_off, 0xC100 + idx as u64);
+        let raw_u = build_ggml_dense_bytes(u_fmt, n, k, up_off, 0xC200 + idx as u64);
+        let x_f32 = prng_f32(m * k, 0xC300 + idx as u64, 0.75);
+        let x_buf = device
+            .buffer_from_bytes(&f32_bytes(&x_f32))
+            .map_err(|e| gpu_err("gu mixed x", e))?;
+        let x_half = device
+            .buffer(m * k * size_of::<u16>())
+            .map_err(|e| gpu_err("gu mixed xh", e))?;
+        let g_buf = device
+            .buffer_from_bytes(&raw_g)
+            .map_err(|e| gpu_err("gu mixed g", e))?;
+        let u_buf = device
+            .buffer_from_bytes(&raw_u)
+            .map_err(|e| gpu_err("gu mixed u", e))?;
+        let out_buf = device
+            .buffer(m * n * size_of::<f32>())
+            .map_err(|e| gpu_err("gu mixed out", e))?;
+        let shape =
+            GgmlLinearShape::new(g_fmt, m, n, k).map_err(|e| gpu_err("gu mixed shape", e))?;
+        let uses_f16 = m >= 2;
+
+        let enc = device.encode().map_err(|e| gpu_err("gu mixed enc", e))?;
+        encode_ggml_gate_up_swiglu(
+            &enc,
+            shape,
+            &x_buf,
+            GgmlWeight::new(g_fmt, &g_buf, gate_off as u64),
+            GgmlWeight::new(u_fmt, &u_buf, up_off as u64),
+            &out_buf,
+            uses_f16.then_some(&x_half),
+            act_kind,
+            limit,
+        )
+        .map_err(|e| gpu_err("encode_ggml_gate_up_swiglu mixed", e))?;
+        enc.finish().map_err(|e| gpu_err("gu mixed fin", e))?;
+
+        let mut got = read_f32_vec(&out_buf, m * n)?;
+        let g_rows: Vec<Vec<f64>> = (0..n)
+            .map(|c| dequant_ggml_dense_row_f64(g_fmt, &raw_g, gate_off, c, k))
+            .collect();
+        let u_rows: Vec<Vec<f64>> = (0..n)
+            .map(|c| dequant_ggml_dense_row_f64(u_fmt, &raw_u, up_off, c, k))
+            .collect();
+        let mut want = vec![0.0f32; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                let mut g_acc = 0.0f64;
+                let mut u_acc = 0.0f64;
+                for j in 0..k {
+                    let xv = if uses_f16 {
+                        f16_to_f64(f32_to_f16_rne(x_f32[r * k + j]))
+                    } else {
+                        f64::from(x_f32[r * k + j])
+                    };
+                    let gv = if uses_f16 {
+                        f16_to_f64(f32_to_f16_rne(g_rows[c][j] as f32))
+                    } else {
+                        g_rows[c][j]
+                    };
+                    let uv = if uses_f16 {
+                        f16_to_f64(f32_to_f16_rne(u_rows[c][j] as f32))
+                    } else {
+                        u_rows[c][j]
+                    };
+                    g_acc += xv * gv;
+                    u_acc += xv * uv;
+                }
+                let act = match act_kind {
+                    0 => MoeActivationKind::SwiGlu,
+                    2 => MoeActivationKind::ClampedSwiGlu { limit },
+                    3 => MoeActivationKind::PreClampedSwiGlu { limit },
+                    _ => unreachable!(),
+                };
+                want[r * n + c] = eval_moe_activation_f64(g_acc, u_acc, act) as f32;
+            }
+        }
+        tracker.record(
+            &format!("ggml_gate_up_swiglu_mixed({g_fmt:?},{u_fmt:?},M={m},N={n},act={act_kind})"),
+            &want,
+            &mut got,
+            TOL_ABS,
+            TOL_REL,
+        )?;
+    }
+
+    // 6. Inline negative-control guards: weight perturbation rejection across all 8 formats,
+    //    odd byte offset, missing x_half, and invalid shape rejection.
+    for (idx, &(format, k, perturb_rel_off)) in [
+        (GgmlWeightFormat::Q8_0, 288usize, 1usize),
+        (GgmlWeightFormat::Q5K, 512, 1),
+        (GgmlWeightFormat::Q6K, 256, 209),
+        (GgmlWeightFormat::Q4K, 256, 1),
+        (GgmlWeightFormat::Iq4Xs, 256, 1),
+        (GgmlWeightFormat::Iq4Nl, 160, 1),
+        (GgmlWeightFormat::Iq3S, 256, 1),
+        (GgmlWeightFormat::Q2_0, 192, 1),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let m = 16usize;
+        let n = 64usize;
+        let byte_offset = 66usize;
+        let raw_w = build_ggml_dense_bytes(format, n, k, byte_offset, 0x9000 + idx as u64);
+        let mut corrupted_w = raw_w.clone();
+        corrupted_w[byte_offset + perturb_rel_off] ^= 0x80;
+
+        let x_f32 = prng_f32(m * k, 0x9100 + idx as u64, 1.0);
+        let x_buf = device
+            .buffer_from_bytes(&f32_bytes(&x_f32))
+            .map_err(|e| gpu_err("neg x", e))?;
+        let x_half = device
+            .buffer(m * k * size_of::<u16>())
+            .map_err(|e| gpu_err("neg x_half", e))?;
+        let w_bad_buf = device
+            .buffer_from_bytes(&corrupted_w)
+            .map_err(|e| gpu_err("neg w", e))?;
+        let out_buf = device
+            .buffer(m * n * size_of::<f32>())
+            .map_err(|e| gpu_err("neg out", e))?;
+
+        let enc = device.encode().map_err(|e| gpu_err("neg enc", e))?;
+        encode_ggml_linear(
+            &enc,
+            GgmlLinearShape::new(format, m, n, k).map_err(|e| gpu_err("neg shape", e))?,
+            &x_buf,
+            GgmlWeight::new(format, &w_bad_buf, byte_offset as u64),
+            &out_buf,
+            GgmlLinearScratch {
+                x_half: Some(&x_half),
+                w_tiled: None,
+            },
+        )
+        .map_err(|e| gpu_err("neg linear", e))?;
+        enc.finish().map_err(|e| gpu_err("neg fin", e))?;
+
+        let mut got = read_f32_vec(&out_buf, m * n)?;
+        let w_rows: Vec<Vec<f64>> = (0..n)
+            .map(|c| dequant_ggml_dense_row_f64(format, &raw_w, byte_offset, c, k))
+            .collect();
+        let mut want = vec![0.0f32; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                let mut acc = 0.0f64;
+                for (&xv, &wv) in x_f32[r * k..(r + 1) * k].iter().zip(w_rows[c].iter()) {
+                    acc += f64::from(xv) * wv;
+                }
+                want[r * n + c] = acc as f32;
+            }
+        }
+        if check_parity(
+            &format!("neg_weight_perturb({format:?})"),
+            &want,
+            &mut got,
+            TOL_ABS,
+            TOL_REL,
+            false,
+        )
+        .is_ok()
+        {
+            return Err(format!(
+                "weight byte perturbation negative control was not rejected for {format:?}"
+            ));
+        }
+    }
+
     let dummy_w = device.buffer(4096).map_err(|e| gpu_err("dummy w", e))?;
     let dummy_x = device.buffer(1024).map_err(|e| gpu_err("dummy x", e))?;
     let dummy_out = device.buffer(1024).map_err(|e| gpu_err("dummy out", e))?;
     let enc = device.encode().map_err(|e| gpu_err("guard enc", e))?;
-    if encode_ggml_linear(
-        &enc,
-        GgmlLinearShape::new(GgmlWeightFormat::Q8_0, 1, 8, 32)
-            .map_err(|e| gpu_err("guard shape", e))?,
-        &dummy_x,
-        GgmlWeight::new(GgmlWeightFormat::Q8_0, &dummy_w, 3),
-        &dummy_out,
-        GgmlLinearScratch::default(),
-    )
-    .is_ok()
-    {
-        return Err("odd GGML byte_offset=3 unexpectedly succeeded".to_owned());
+    for &format in &GgmlWeightFormat::ALL {
+        if GgmlLinearShape::new(format, 1, 64, format.block_elems() - 2).is_ok() {
+            return Err(format!(
+                "non-block-multiple K unexpectedly accepted for {format:?}"
+            ));
+        }
+        if encode_ggml_linear(
+            &enc,
+            GgmlLinearShape::new(format, 1, 8, format.block_elems())
+                .map_err(|e| gpu_err("guard shape", e))?,
+            &dummy_x,
+            GgmlWeight::new(format, &dummy_w, 3),
+            &dummy_out,
+            GgmlLinearScratch::default(),
+        )
+        .is_ok()
+        {
+            return Err(format!(
+                "odd GGML byte_offset=3 unexpectedly succeeded for {format:?}"
+            ));
+        }
     }
     if encode_ggml_linear(
         &enc,
@@ -1107,7 +2529,7 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
 }
 
 // ---------------------------------------------------------------------------
-// Suite 2: ggml_moe_iq_and_router (384E IQ1/IQ2 MoE + SqrtSoftplus/noaux_tc)
+// Suite 2: ggml_moe_iq_and_router (All 11 MoE formats + K=640 + RawSplit + Router)
 // ---------------------------------------------------------------------------
 
 const ALL_IQ_FORMATS: [GgmlMoeFormat; 5] = [
@@ -1116,6 +2538,216 @@ const ALL_IQ_FORMATS: [GgmlMoeFormat; 5] = [
     GgmlMoeFormat::Iq2Xxs,
     GgmlMoeFormat::Iq2Xs,
     GgmlMoeFormat::Iq2S,
+];
+
+const NEW_MOE_FORMATS: [GgmlMoeFormat; 5] = [
+    GgmlMoeFormat::Iq3Xxs,
+    GgmlMoeFormat::Iq3S,
+    GgmlMoeFormat::Iq4Xs,
+    GgmlMoeFormat::Iq4Nl,
+    GgmlMoeFormat::Q2_0,
+];
+
+#[rustfmt::skip]
+static IQ3XXS_GRID: [u32; 256] = [
+    0x04040404, 0x04040414, 0x04040424, 0x04040c0c, 0x04040c1c, 0x04040c3e, 0x04041404, 0x04041414,
+    0x04041c0c, 0x04042414, 0x04043e1c, 0x04043e2c, 0x040c040c, 0x040c041c, 0x040c0c04, 0x040c0c14,
+    0x040c140c, 0x040c142c, 0x040c1c04, 0x040c1c14, 0x040c240c, 0x040c2c24, 0x040c3e04, 0x04140404,
+    0x04140414, 0x04140424, 0x04140c0c, 0x04141404, 0x04141414, 0x04141c0c, 0x04141c1c, 0x04141c3e,
+    0x04142c0c, 0x04142c3e, 0x04143e2c, 0x041c040c, 0x041c043e, 0x041c0c04, 0x041c0c14, 0x041c142c,
+    0x041c3e04, 0x04240c1c, 0x04241c3e, 0x04242424, 0x04242c3e, 0x04243e1c, 0x04243e2c, 0x042c040c,
+    0x042c043e, 0x042c1c14, 0x042c2c14, 0x04341c2c, 0x04343424, 0x043e0c04, 0x043e0c24, 0x043e0c34,
+    0x043e241c, 0x043e340c, 0x0c04040c, 0x0c04041c, 0x0c040c04, 0x0c040c14, 0x0c04140c, 0x0c04141c,
+    0x0c041c04, 0x0c041c14, 0x0c041c24, 0x0c04243e, 0x0c042c04, 0x0c0c0404, 0x0c0c0414, 0x0c0c0c0c,
+    0x0c0c1404, 0x0c0c1414, 0x0c14040c, 0x0c14041c, 0x0c140c04, 0x0c140c14, 0x0c14140c, 0x0c141c04,
+    0x0c143e14, 0x0c1c0404, 0x0c1c0414, 0x0c1c1404, 0x0c1c1c0c, 0x0c1c2434, 0x0c1c3434, 0x0c24040c,
+    0x0c24042c, 0x0c242c04, 0x0c2c1404, 0x0c2c1424, 0x0c2c2434, 0x0c2c3e0c, 0x0c34042c, 0x0c3e1414,
+    0x0c3e2404, 0x14040404, 0x14040414, 0x14040c0c, 0x14040c1c, 0x14041404, 0x14041414, 0x14041434,
+    0x14041c0c, 0x14042414, 0x140c040c, 0x140c041c, 0x140c042c, 0x140c0c04, 0x140c0c14, 0x140c140c,
+    0x140c1c04, 0x140c341c, 0x140c343e, 0x140c3e04, 0x14140404, 0x14140414, 0x14140c0c, 0x14140c3e,
+    0x14141404, 0x14141414, 0x14141c3e, 0x14142404, 0x14142c2c, 0x141c040c, 0x141c0c04, 0x141c0c24,
+    0x141c3e04, 0x141c3e24, 0x14241c2c, 0x14242c1c, 0x142c041c, 0x142c143e, 0x142c240c, 0x142c3e24,
+    0x143e040c, 0x143e041c, 0x143e0c34, 0x143e242c, 0x1c04040c, 0x1c040c04, 0x1c040c14, 0x1c04140c,
+    0x1c04141c, 0x1c042c04, 0x1c04342c, 0x1c043e14, 0x1c0c0404, 0x1c0c0414, 0x1c0c1404, 0x1c0c1c0c,
+    0x1c0c2424, 0x1c0c2434, 0x1c14040c, 0x1c14041c, 0x1c140c04, 0x1c14142c, 0x1c142c14, 0x1c143e14,
+    0x1c1c0c0c, 0x1c1c1c1c, 0x1c241c04, 0x1c24243e, 0x1c243e14, 0x1c2c0404, 0x1c2c0434, 0x1c2c1414,
+    0x1c2c2c2c, 0x1c340c24, 0x1c341c34, 0x1c34341c, 0x1c3e1c1c, 0x1c3e3404, 0x24040424, 0x24040c3e,
+    0x24041c2c, 0x24041c3e, 0x24042c1c, 0x24042c3e, 0x240c3e24, 0x24141404, 0x24141c3e, 0x24142404,
+    0x24143404, 0x24143434, 0x241c043e, 0x241c242c, 0x24240424, 0x24242c0c, 0x24243424, 0x242c142c,
+    0x242c241c, 0x242c3e04, 0x243e042c, 0x243e0c04, 0x243e0c14, 0x243e1c04, 0x2c040c14, 0x2c04240c,
+    0x2c043e04, 0x2c0c0404, 0x2c0c0434, 0x2c0c1434, 0x2c0c2c2c, 0x2c140c24, 0x2c141c14, 0x2c143e14,
+    0x2c1c0414, 0x2c1c2c1c, 0x2c240c04, 0x2c24141c, 0x2c24143e, 0x2c243e14, 0x2c2c0414, 0x2c2c1c0c,
+    0x2c342c04, 0x2c3e1424, 0x2c3e2414, 0x34041424, 0x34042424, 0x34042434, 0x34043424, 0x340c140c,
+    0x340c340c, 0x34140c3e, 0x34143424, 0x341c1c04, 0x341c1c34, 0x34242424, 0x342c042c, 0x342c2c14,
+    0x34341c1c, 0x343e041c, 0x343e140c, 0x3e04041c, 0x3e04042c, 0x3e04043e, 0x3e040c04, 0x3e041c14,
+    0x3e042c14, 0x3e0c1434, 0x3e0c2404, 0x3e140c14, 0x3e14242c, 0x3e142c14, 0x3e1c0404, 0x3e1c0c2c,
+    0x3e1c1c1c, 0x3e1c3404, 0x3e24140c, 0x3e24240c, 0x3e2c0404, 0x3e2c0414, 0x3e2c1424, 0x3e341c04,
+];
+
+#[rustfmt::skip]
+const GOLDEN_MOE_IQ3_XXS_BYTES: [u8; 98] = [
+    0x00, 0x29, 0xb3, 0x49, 0x13, 0x27, 0x38, 0xea, 0xf6, 0xa0, 0x1e, 0x87, 0x4c, 0x14, 0x19, 0xda,
+    0x4f, 0x68, 0x4c, 0x10, 0xec, 0xfe, 0x76, 0x9a, 0x7e, 0x19, 0xf8, 0x65, 0xbf, 0x9c, 0xba, 0x7c,
+    0xcd, 0x57, 0x46, 0xcc, 0xd8, 0x73, 0xce, 0xd9, 0x41, 0x4a, 0x16, 0xc5, 0x2b, 0x02, 0xc8, 0xb0,
+    0x62, 0xf1, 0xfd, 0x27, 0x22, 0x38, 0xac, 0xb6, 0x29, 0xdd, 0x93, 0xf7, 0x72, 0xa1, 0x27, 0x49,
+    0x24, 0x2b, 0x15, 0x04, 0x08, 0x80, 0xb4, 0x96, 0x6e, 0x5f, 0xf8, 0x47, 0x54, 0x71, 0x6e, 0x68,
+    0x4d, 0x25, 0xff, 0x5d, 0xea, 0xaf, 0xe9, 0x37, 0xf4, 0x63, 0x3a, 0xa3, 0x33, 0x7c, 0x67, 0xcf,
+    0x78, 0xec,
+];
+#[rustfmt::skip]
+const GOLDEN_MOE_IQ3_XXS_F32_BITS: [u32; 256] = [
+    0xc124b000, 0x40e9c000, 0xbf2a0000, 0x40bf4000, 0xc0548000, 0x40548000, 0x3fff0000, 0xbfff0000,
+    0x40548000, 0x4094c000, 0x3fff0000, 0xbf2a0000, 0x40e9c000, 0x40548000, 0x4094c000, 0xbf2a0000,
+    0x4094c000, 0x40bf4000, 0x4124b000, 0x3f2a0000, 0x3fff0000, 0xc0548000, 0x4124b000, 0xc10a2000,
+    0x3f2a0000, 0x3f2a0000, 0x4094c000, 0x4124b000, 0x3fff0000, 0x3fff0000, 0x4094c000, 0x4094c000,
+    0x40408000, 0x40408000, 0xc0098000, 0x3edc0000, 0xc0778000, 0xc0d52000, 0x40974000, 0xc0098000,
+    0xbedc0000, 0x3fa50000, 0xc0098000, 0xbfa50000, 0x3fa50000, 0xc0778000, 0x3fa50000, 0x3edc0000,
+    0x40778000, 0xbedc0000, 0x40098000, 0xbedc0000, 0xc0098000, 0xc0778000, 0x40d52000, 0x40974000,
+    0xbedc0000, 0xc0408000, 0x40098000, 0xbfa50000, 0xbfa50000, 0xc0408000, 0xbedc0000, 0x40098000,
+    0x3f160000, 0x3fe10000, 0x403b8000, 0xbfe10000, 0xbfe10000, 0xc03b8000, 0xbfe10000, 0x3f160000,
+    0xc0ce4000, 0xbf160000, 0xbf160000, 0xc1115000, 0x40a8c000, 0x403b8000, 0x40ce4000, 0x41115000,
+    0xbfe10000, 0x3fe10000, 0x403b8000, 0x403b8000, 0xbfe10000, 0x3f160000, 0xc03b8000, 0xc0834000,
+    0x3f160000, 0xbfe10000, 0x40834000, 0xc03b8000, 0x40a8c000, 0x3f160000, 0x403b8000, 0x3f160000,
+    0x3faf0000, 0xbfaf0000, 0xbfaf0000, 0xc041c000, 0x3e480000, 0xbf7a0000, 0xbe480000, 0xbf7a0000,
+    0x40098000, 0x3f7a0000, 0x40098000, 0x3fe10000, 0xbe480000, 0x3f160000, 0xbf7a0000, 0x3faf0000,
+    0xc041c000, 0x3e480000, 0xbfaf0000, 0x3fe10000, 0xc0098000, 0xc0098000, 0x3f7a0000, 0x3f7a0000,
+    0x3fe10000, 0xbf160000, 0x3f7a0000, 0xc0098000, 0x3f160000, 0xbe480000, 0x3fe10000, 0xbf160000,
+    0xc0834000, 0xbf520000, 0xc01d8000, 0xc01d8000, 0xc1106000, 0xc1106000, 0xc01d8000, 0xc1106000,
+    0xbf520000, 0xc1106000, 0x412aa000, 0xc1106000, 0xbf520000, 0xc14b7000, 0x401d8000, 0xc0834000,
+    0xc0834000, 0x40b7c000, 0x40834000, 0xc1106000, 0x40ec4000, 0xc0834000, 0x414b7000, 0xc1106000,
+    0xc0834000, 0xc0b7c000, 0xbf520000, 0xc01d8000, 0xc01d8000, 0xbf520000, 0xc0834000, 0xc01d8000,
+    0xbf020000, 0x40fbe000, 0x3fc30000, 0xbf020000, 0x3f020000, 0xc0638000, 0xc0fbe000, 0x40924000,
+    0xc0924000, 0xc0924000, 0xc0924000, 0xbf020000, 0x40924000, 0xbf020000, 0xbf020000, 0x3f020000,
+    0x3f020000, 0x40fbe000, 0x3f020000, 0x40b2c000, 0xc0b2c000, 0x40638000, 0xbf020000, 0x40924000,
+    0xc0228000, 0xbf020000, 0xbf020000, 0xc0228000, 0xc0d34000, 0x40228000, 0x3fc30000, 0xc0fbe000,
+    0x403b8000, 0xbf160000, 0x40ce4000, 0xc1115000, 0xc0ce4000, 0xc03b8000, 0x40834000, 0x3f160000,
+    0x40ce4000, 0xc1115000, 0xc03b8000, 0x3f160000, 0x40834000, 0x40a8c000, 0xc1115000, 0xbf160000,
+    0x40834000, 0xc0834000, 0xc1115000, 0xc0834000, 0x41115000, 0x40834000, 0xc03b8000, 0x40a8c000,
+    0xc0834000, 0x3fe10000, 0x40a8c000, 0x3f160000, 0x40f3c000, 0xc0a8c000, 0xbf160000, 0xc0f3c000,
+    0xc0b54000, 0xc18c7800, 0xbf910000, 0x40fdc000, 0x41476000, 0xc0598000, 0xc0fdc000, 0xc18c7800,
+    0x418c7800, 0xc16ba000, 0xc0598000, 0xc0b54000, 0xc0fdc000, 0x40fdc000, 0x40fdc000, 0x40fdc000,
+    0xc1476000, 0xc0b54000, 0x40fdc000, 0x3f910000, 0x40b54000, 0xc0b54000, 0xc0598000, 0x40598000,
+    0xc18c7800, 0xbf910000, 0x40fdc000, 0x3f910000, 0x41232000, 0xc1232000, 0xc1232000, 0x3f910000,
+];
+#[rustfmt::skip]
+const GOLDEN_MOE_IQ3_S_BYTES: [u8; 110] = [
+    0x00, 0x29, 0xbe, 0x45, 0x7c, 0x17, 0xb1, 0x9f, 0x52, 0x61, 0x3a, 0xb3, 0x08, 0x4c, 0x6e, 0x67,
+    0x39, 0x00, 0xb5, 0xdb, 0x1b, 0x39, 0x24, 0x09, 0x65, 0x6e, 0x62, 0x04, 0xa3, 0xe5, 0xb8, 0x12,
+    0x76, 0xb6, 0x23, 0x52, 0xf3, 0x16, 0x50, 0x07, 0x66, 0xe2, 0xdd, 0x01, 0x3c, 0x12, 0x2d, 0xc0,
+    0x57, 0xc5, 0xa6, 0x73, 0xce, 0x42, 0x25, 0xe5, 0x1c, 0xa3, 0xdf, 0x95, 0xb7, 0x71, 0x0b, 0x8d,
+    0xc4, 0x0d, 0xba, 0xd0, 0xe5, 0x10, 0x7e, 0x9a, 0x98, 0xfb, 0x5f, 0x2a, 0x23, 0x4d, 0xd7, 0xa9,
+    0x67, 0x78, 0xdb, 0x01, 0xe2, 0x98, 0x40, 0x55, 0x94, 0x06, 0x61, 0x8e, 0x28, 0x25, 0x6f, 0x5c,
+    0xf2, 0xa4, 0xc8, 0x25, 0x0a, 0x75, 0x29, 0xb8, 0x9c, 0x27, 0xdd, 0xf5, 0x46, 0xc3,
+];
+#[rustfmt::skip]
+const GOLDEN_MOE_IQ3_S_F32_BITS: [u32; 256] = [
+    0xc0a8c000, 0xc04a8000, 0xc17d2000, 0xc04a8000, 0xc04a8000, 0x404a8000, 0xc117e000, 0x40ec4000,
+    0x415b6000, 0xc139a000, 0x3f870000, 0xc04a8000, 0x40ec4000, 0xc117e000, 0x417d2000, 0x40a8c000,
+    0xc04a8000, 0xbf870000, 0x4117e000, 0x4139a000, 0x40a8c000, 0xc04a8000, 0x404a8000, 0x4139a000,
+    0xbf870000, 0x417d2000, 0xc117e000, 0xbf870000, 0x40a8c000, 0x40ec4000, 0xbf870000, 0x4117e000,
+    0xc0ec4000, 0xc17d2000, 0xc0a8c000, 0x3f870000, 0xbf870000, 0x40ec4000, 0xc139a000, 0xc04a8000,
+    0xc117e000, 0x404a8000, 0x3f870000, 0xbf870000, 0x404a8000, 0xc0a8c000, 0x4117e000, 0xbf870000,
+    0xc139a000, 0xc139a000, 0xc04a8000, 0x4117e000, 0x3f870000, 0xc0a8c000, 0xc17d2000, 0x3f870000,
+    0x3f870000, 0x404a8000, 0x40ec4000, 0xc0ec4000, 0xc0ec4000, 0xc0a8c000, 0xc117e000, 0x40a8c000,
+    0xc0b2c000, 0xc0778000, 0x40778000, 0xc0974000, 0xbedc0000, 0x3edc0000, 0xbfa50000, 0xc0098000,
+    0xc0408000, 0x3fa50000, 0x3edc0000, 0x40408000, 0x3edc0000, 0x40ce4000, 0x40098000, 0x3edc0000,
+    0x40974000, 0xc0408000, 0x3fa50000, 0x3edc0000, 0x40ce4000, 0xc0408000, 0xc0974000, 0xc0098000,
+    0x40098000, 0x3edc0000, 0x3fa50000, 0xc0778000, 0xc0974000, 0x40974000, 0x3fa50000, 0xc0778000,
+    0x40c1c000, 0x41552000, 0x417be000, 0x3f9b0000, 0x41915000, 0x3f9b0000, 0xbf9b0000, 0x3f9b0000,
+    0xc0c1c000, 0x417be000, 0xc107a000, 0x40688000, 0xc0688000, 0x41552000, 0xc0688000, 0x40c1c000,
+    0x40688000, 0x41552000, 0xc1552000, 0x41552000, 0xc0688000, 0x41552000, 0x3f9b0000, 0xbf9b0000,
+    0x3f9b0000, 0xc0c1c000, 0xbf9b0000, 0x40688000, 0x3f9b0000, 0x40c1c000, 0x417be000, 0x40688000,
+    0xbfc30000, 0x40638000, 0x3fc30000, 0x3f020000, 0x40d34000, 0xc0b2c000, 0xc0b2c000, 0x40638000,
+    0x40228000, 0xc0638000, 0xc0638000, 0xc0f3c000, 0x3f020000, 0x40638000, 0x40f3c000, 0xc0228000,
+    0x40228000, 0x40638000, 0x40b2c000, 0xc0638000, 0x3fc30000, 0xbfc30000, 0x40b2c000, 0x40228000,
+    0xc0f3c000, 0x3f020000, 0xbfc30000, 0x40924000, 0x3fc30000, 0xc0638000, 0x3fc30000, 0x40228000,
+    0xbeb40000, 0xbf870000, 0xbf870000, 0xbfe10000, 0x3fe10000, 0xc01d8000, 0xc04a8000, 0x3fe10000,
+    0x3f870000, 0x3f870000, 0xc01d8000, 0xbeb40000, 0xbf870000, 0x40924000, 0xc0924000, 0x3fe10000,
+    0x401d8000, 0xbfe10000, 0x3f870000, 0x401d8000, 0xc0778000, 0xc01d8000, 0xc0a8c000, 0xbf870000,
+    0x40924000, 0x3fe10000, 0xc0778000, 0x3eb40000, 0x3eb40000, 0xbfe10000, 0x3f870000, 0xc0924000,
+    0x40408000, 0x3e8c0000, 0x401d8000, 0xbf520000, 0x3ff50000, 0x3f520000, 0xbe8c0000, 0xbf520000,
+    0xbff50000, 0x3faf0000, 0xbe8c0000, 0x3faf0000, 0x40408000, 0xc0408000, 0x3ff50000, 0x3ff50000,
+    0x3f520000, 0xc0408000, 0x3e8c0000, 0xbff50000, 0x3f520000, 0x40408000, 0x3f520000, 0x3faf0000,
+    0xc01d8000, 0x3e8c0000, 0xbf520000, 0x3e8c0000, 0xbe8c0000, 0xbe8c0000, 0xbfaf0000, 0x40408000,
+    0xc16a6000, 0x3f7a0000, 0x3f7a0000, 0xc16a6000, 0x409c4000, 0xc09c4000, 0x3f7a0000, 0x412be000,
+    0x410ca000, 0x409c4000, 0x414b2000, 0xc03b8000, 0xbf7a0000, 0xc03b8000, 0x409c4000, 0xc10ca000,
+    0x40dac000, 0x412be000, 0xc12be000, 0xc09c4000, 0xbf7a0000, 0x403b8000, 0x416a6000, 0xc10ca000,
+    0xbf7a0000, 0xbf7a0000, 0xc03b8000, 0x414b2000, 0x3f7a0000, 0xbf7a0000, 0x414b2000, 0x409c4000,
+];
+#[rustfmt::skip]
+const GOLDEN_MOE_IQ4_XS_BYTES: [u8; 136] = [
+    0x00, 0x29, 0xc9, 0x40, 0xe5, 0x08, 0x2b, 0x55, 0xad, 0x21, 0x57, 0xde, 0xc4, 0x84, 0xc3, 0xf5,
+    0x22, 0x99, 0x1e, 0xa6, 0x4a, 0x74, 0xd2, 0x77, 0x4c, 0xc4, 0xcc, 0xa3, 0x86, 0x2e, 0xb6, 0xa8,
+    0x20, 0x14, 0x01, 0xd7, 0x0e, 0xba, 0xd3, 0x35, 0x8b, 0x79, 0xa4, 0x3d, 0x4e, 0x22, 0x92, 0xcf,
+    0x4c, 0x99, 0x4f, 0xbf, 0x7a, 0x4b, 0x9e, 0x14, 0x10, 0x6a, 0x2b, 0x32, 0xfd, 0x42, 0xf0, 0xd1,
+    0x65, 0xee, 0x5f, 0x9c, 0xc1, 0xa0, 0x48, 0x9e, 0xc1, 0x96, 0xc7, 0x0d, 0xf1, 0x2a, 0x3f, 0xea,
+    0x80, 0xcc, 0xb6, 0xa5, 0xd9, 0x82, 0x96, 0x74, 0x34, 0xa9, 0x88, 0x79, 0x1d, 0xce, 0x77, 0xe9,
+    0x6b, 0x5c, 0x07, 0xa7, 0x06, 0xbe, 0x68, 0x8e, 0xa4, 0xda, 0x79, 0x22, 0x4f, 0xda, 0xb1, 0xde,
+    0xe8, 0x39, 0x6c, 0xb7, 0x82, 0x83, 0x92, 0x34, 0x60, 0xa2, 0x9d, 0xed, 0xe0, 0x88, 0x03, 0x7e,
+    0x9c, 0x6c, 0x6e, 0xeb, 0x48, 0xd6, 0x03, 0x06,
+];
+#[rustfmt::skip]
+const GOLDEN_MOE_IQ4_XS_F32_BITS: [u32; 256] = [
+    0xc1ed3000, 0x4232c000, 0x40898000, 0xc218f800, 0x41a87000, 0x41a87000, 0x41df7000, 0x4170a000,
+    0x420ea800, 0xc0b2c000, 0xc218f800, 0x41174000, 0xc12be000, 0x41a87000, 0x420ea800, 0x40898000,
+    0xc12be000, 0x420ea800, 0x4170a000, 0xc1ed3000, 0xc1b63000, 0xbedc0000, 0xc1b63000, 0xc2423800,
+    0x420ea800, 0xc0b2c000, 0x4232c000, 0xc12be000, 0x41a87000, 0x40898000, 0xc1ed3000, 0x40898000,
+    0x41e7e000, 0xc1d66000, 0x41e7e000, 0xc20e3000, 0xc1408000, 0x4242b000, 0xc1408000, 0x3f0c0000,
+    0xc28ae800, 0xc1d66000, 0xc2638000, 0xc0af0000, 0x4242b000, 0x415ac000, 0xc20e3000, 0xc1992000,
+    0xc1d66000, 0x41e7e000, 0x41e7e000, 0x415ac000, 0x3f0c0000, 0xc2359000, 0x41a64000, 0x415ac000,
+    0xc2359000, 0xc2638000, 0xc28ae800, 0x4216f000, 0xc28ae800, 0x41a64000, 0x4216f000, 0xc20e3000,
+    0xc20e8000, 0xc1430000, 0x4237c000, 0xc2816000, 0xc2a6e000, 0x429ba000, 0x429ba000, 0xc2d3e000,
+    0xc246c000, 0xc1430000, 0xc2d3e000, 0xc2d3e000, 0xc1bb8000, 0xc20e8000, 0xc2a6e000, 0x4237c000,
+    0xbf700000, 0x41160000, 0xc1bb8000, 0x4273c000, 0x4237c000, 0x429ba000, 0xc1430000, 0xc246c000,
+    0x4237c000, 0xc1430000, 0x4237c000, 0xc20e8000, 0x41160000, 0x4237c000, 0xc1430000, 0x42c30000,
+    0xc29ec000, 0x417a0000, 0x41be0000, 0xc24f8000, 0x422c8000, 0xc24f8000, 0xc29ec000, 0xc2820000,
+    0xc1af0000, 0x425e8000, 0x428d4000, 0x42048000, 0xc2820000, 0xc29ec000, 0x3f200000, 0x425e8000,
+    0xc2820000, 0xc15c0000, 0xc24f8000, 0xc2228000, 0x428d4000, 0xc1f50000, 0x428d4000, 0x422c8000,
+    0xc15c0000, 0x425e8000, 0xc1af0000, 0x41020000, 0x42048000, 0x417a0000, 0xc1f50000, 0x41020000,
+    0x42aaa000, 0x41906000, 0x41034000, 0xc2626800, 0x42aaa000, 0xc1a41000, 0xc2b96400, 0xc1a41000,
+    0x42d05c00, 0xc22de800, 0x41906000, 0x41e5b000, 0xc12aa000, 0x42882c00, 0x41906000, 0x4220c800,
+    0xc22de800, 0xc12aa000, 0xc22de800, 0x42d05c00, 0xc2b96400, 0x42882c00, 0x42554800, 0xc2920400,
+    0xbf520000, 0xc22de800, 0xc1f96000, 0xc1a41000, 0xc2626800, 0xbf520000, 0xc12aa000, 0x41034000,
+    0x4265b000, 0xc173c000, 0xbf960000, 0xc173c000, 0xc2a1b800, 0xc2d09800, 0x413b8000, 0xc173c000,
+    0xc2322000, 0xc2787000, 0x413b8000, 0x413b8000, 0x41ce4000, 0xc2d09800, 0xbf960000, 0xc2d09800,
+    0x42985800, 0xc1ea6000, 0xbf960000, 0x413b8000, 0x42f3c000, 0xc2787000, 0x413b8000, 0xc2d09800,
+    0x41ce4000, 0x42241000, 0x4314d400, 0xc1ea6000, 0x4314d400, 0xc2322000, 0x41ce4000, 0xbf960000,
+    0x424eb800, 0xc1d2f000, 0xc15b6000, 0x42af1400, 0xc2ee5c00, 0xc1d2f000, 0x42db6000, 0xc2bbbc00,
+    0xbf870000, 0xc15b6000, 0xc25f9800, 0x4128c000, 0x42af1400, 0x42891c00, 0x42af1400, 0x424eb800,
+    0xc1d2f000, 0xc2918c00, 0x4128c000, 0x42af1400, 0x424eb800, 0xc2918c00, 0xc2205000, 0xc2918c00,
+    0xc2bbbc00, 0x42891c00, 0x41b9a000, 0xc2205000, 0xbf870000, 0xbf870000, 0xc15b6000, 0x42891c00,
+    0x425a4800, 0x420ea800, 0xc1ed3000, 0xc1ed3000, 0x425a4800, 0xbedc0000, 0x41df7000, 0xc218f800,
+    0xc1b63000, 0xc1b63000, 0xc218f800, 0xc182a000, 0xbedc0000, 0x41174000, 0x41df7000, 0x41174000,
+    0x41174000, 0xc12be000, 0xc0b2c000, 0xc218f800, 0xc218f800, 0xbedc0000, 0x425a4800, 0x40898000,
+    0xc0b2c000, 0x41174000, 0x41174000, 0xc218f800, 0x41a87000, 0xc1ed3000, 0x425a4800, 0x425a4800,
+];
+#[rustfmt::skip]
+const GOLDEN_MOE_IQ4_NL_BYTES: [u8; 18] = [
+    0x00, 0x29, 0xd4, 0x3b, 0x4f, 0xf8, 0xa4, 0x0b, 0x08, 0xe2, 0x74, 0x0a, 0x80, 0xbd, 0x17, 0x82,
+    0x0b, 0x32,
+];
+#[rustfmt::skip]
+const GOLDEN_MOE_IQ4_NL_F32_BITS: [u32; 32] = [
+    0xbff50000, 0x3fbe0000, 0x408d4000, 0x3d200000, 0xbff50000, 0x3fbe0000, 0x3d200000, 0xc04f8000,
+    0xbff50000, 0x3f7a0000, 0xc09ec000, 0x402c8000, 0xbec80000, 0xc04f8000, 0x3fbe0000, 0xc04f8000,
+    0x402c8000, 0xc0228000, 0xbff50000, 0x408d4000, 0x3f7a0000, 0xc09ec000, 0xc09ec000, 0x405e8000,
+    0xbec80000, 0xc09ec000, 0x3d200000, 0x3fbe0000, 0xc0820000, 0x3d200000, 0xc09ec000, 0xc0228000,
+];
+#[rustfmt::skip]
+const GOLDEN_MOE_Q2_0_BYTES: [u8; 18] = [
+    0x00, 0x29, 0xdf, 0x36, 0xb8, 0xe9, 0x1e, 0xc0, 0x64, 0xa2, 0x91, 0x36, 0x3c, 0xf5, 0x6c, 0x0f,
+    0xf5, 0xcb,
+];
+#[rustfmt::skip]
+const GOLDEN_MOE_Q2_0_F32_BITS: [u32; 64] = [
+    0x3da00000, 0x3da00000, 0x00000000, 0x3da00000, 0x3d200000, 0x00000000, 0x3da00000, 0xbd200000,
+    0xbd200000, 0x3d200000, 0x3da00000, 0x3d200000, 0x00000000, 0x3d200000, 0x3d200000, 0x3da00000,
+    0x3d200000, 0x3da00000, 0x00000000, 0xbd200000, 0xbd200000, 0xbd200000, 0xbd200000, 0x3da00000,
+    0xbd200000, 0x00000000, 0x3d200000, 0x00000000, 0x3d200000, 0xbd200000, 0x3d200000, 0x3d200000,
+    0x00000000, 0xbd200000, 0x00000000, 0x3d200000, 0x3d200000, 0x00000000, 0x3da00000, 0xbd200000,
+    0xbd200000, 0x3da00000, 0x3da00000, 0xbd200000, 0x00000000, 0x00000000, 0x3da00000, 0x3da00000,
+    0xbd200000, 0x3da00000, 0x3d200000, 0x00000000, 0x3da00000, 0x3da00000, 0xbd200000, 0xbd200000,
+    0x00000000, 0x00000000, 0x3da00000, 0x3da00000, 0x3da00000, 0x3d200000, 0xbd200000, 0x3da00000,
 ];
 
 #[rustfmt::skip]
@@ -1506,6 +3138,34 @@ fn dequant_iq_row_f64(format: GgmlMoeFormat, row_bytes: &[u8], cols: usize) -> V
         }
         return out;
     }
+    if format == GgmlMoeFormat::Iq4Nl {
+        for b in 0..nb {
+            let block = &row_bytes[b * blk_b..(b + 1) * blk_b];
+            let d = f16_to_f64(read_u16_le(block, 0));
+            let base = b * 32;
+            for j in 0..16 {
+                let byte = block[2 + j];
+                out[base + j] = d * f64::from(KVALUES_IQ4_NL[usize::from(byte & 0x0f)]);
+                out[base + j + 16] = d * f64::from(KVALUES_IQ4_NL[usize::from(byte >> 4)]);
+            }
+        }
+        return out;
+    }
+    if format == GgmlMoeFormat::Q2_0 {
+        for b in 0..nb {
+            let block = &row_bytes[b * blk_b..(b + 1) * blk_b];
+            let d = f16_to_f64(read_u16_le(block, 0));
+            let base = b * 64;
+            for j in 0..16 {
+                let byte = block[2 + j];
+                for s in 0..4 {
+                    let q = i32::from((byte >> (2 * s)) & 3) - 1;
+                    out[base + 4 * j + s] = d * f64::from(q);
+                }
+            }
+        }
+        return out;
+    }
     for sb in 0..nb {
         let block = &row_bytes[sb * blk_b..(sb + 1) * blk_b];
         let base = sb * 256;
@@ -1618,7 +3278,84 @@ fn dequant_iq_row_f64(format: GgmlMoeFormat, row_bytes: &[u8], cols: usize) -> V
                     }
                 }
             }
-            GgmlMoeFormat::Mxfp4 => unreachable!("handled above"),
+            GgmlMoeFormat::Iq3Xxs => {
+                let d = f16_to_f64(read_u16_le(block, 0));
+                for ib32 in 0..8 {
+                    let aux32 = read_u32_le(block, 66 + 4 * ib32);
+                    let db = d * (0.5 + f64::from(aux32 >> 28)) * 0.5;
+                    for g in 0..4 {
+                        let signs = decode_iq2_signs((aux32 >> (7 * g)) & 127);
+                        let grid0 = IQ3XXS_GRID[usize::from(block[2 + 8 * ib32 + 2 * g])];
+                        let grid1 = IQ3XXS_GRID[usize::from(block[2 + 8 * ib32 + 2 * g + 1])];
+                        let oct = 4 * ib32 + g;
+                        for w in 0..4 {
+                            let mag = f64::from((grid0 >> (8 * w)) & 0xff);
+                            let sgn = if ((signs >> w) & 1) != 0 { -1.0 } else { 1.0 };
+                            out[base + oct * 8 + w] = db * mag * sgn;
+                        }
+                        for w in 0..4 {
+                            let mag = f64::from((grid1 >> (8 * w)) & 0xff);
+                            let sgn = if ((signs >> (w + 4)) & 1) != 0 {
+                                -1.0
+                            } else {
+                                1.0
+                            };
+                            out[base + oct * 8 + 4 + w] = db * mag * sgn;
+                        }
+                    }
+                }
+            }
+            GgmlMoeFormat::Iq3S => {
+                let d = f16_to_f64(read_u16_le(block, 0));
+                for ib32 in 0..8 {
+                    let sc4 = u32::from((block[106 + (ib32 >> 1)] >> (4 * (ib32 & 1))) & 0x0f);
+                    let db = d * f64::from(1 + 2 * sc4);
+                    let qh_byte = usize::from(block[66 + ib32]);
+                    for g in 0..4 {
+                        let oct = 4 * ib32 + g;
+                        let signs = u32::from(block[74 + oct]);
+                        let idx0 =
+                            usize::from(block[2 + 2 * oct]) | (((qh_byte >> (2 * g)) & 1) << 8);
+                        let idx1 = usize::from(block[2 + 2 * oct + 1])
+                            | (((qh_byte >> (2 * g + 1)) & 1) << 8);
+                        let g0 = IQ3_S_GRID[idx0];
+                        let g1 = IQ3_S_GRID[idx1];
+                        for w in 0..4 {
+                            let mag = f64::from((g0 >> (4 * w)) & 0x0f);
+                            let sgn = if ((signs >> w) & 1) != 0 { -1.0 } else { 1.0 };
+                            out[base + oct * 8 + w] = db * mag * sgn;
+                        }
+                        for w in 0..4 {
+                            let mag = f64::from((g1 >> (4 * w)) & 0x0f);
+                            let sgn = if ((signs >> (w + 4)) & 1) != 0 {
+                                -1.0
+                            } else {
+                                1.0
+                            };
+                            out[base + oct * 8 + 4 + w] = db * mag * sgn;
+                        }
+                    }
+                }
+            }
+            GgmlMoeFormat::Iq4Xs => {
+                let d = f16_to_f64(read_u16_le(block, 0));
+                let scales_h = u32::from(read_u16_le(block, 2));
+                for ib32 in 0..8 {
+                    let ls = u32::from((block[4 + (ib32 >> 1)] >> (4 * (ib32 & 1))) & 0x0f)
+                        | (((scales_h >> (2 * ib32)) & 3) << 4);
+                    let dl = d * f64::from(ls as i32 - 32);
+                    for j in 0..16 {
+                        let byte = block[8 + 16 * ib32 + j];
+                        out[base + 32 * ib32 + j] =
+                            dl * f64::from(KVALUES_IQ4_NL[usize::from(byte & 0x0f)]);
+                        out[base + 32 * ib32 + 16 + j] =
+                            dl * f64::from(KVALUES_IQ4_NL[usize::from(byte >> 4)]);
+                    }
+                }
+            }
+            GgmlMoeFormat::Iq4Nl | GgmlMoeFormat::Q2_0 | GgmlMoeFormat::Mxfp4 => {
+                unreachable!("handled above")
+            }
         }
     }
     out
@@ -1875,7 +3612,8 @@ fn eval_iq_moe_reference(
     gate_raw: &[u8],
     up_raw: &[u8],
     down_raw: &[u8],
-    fmt: GgmlMoeFormat,
+    gate_fmt: GgmlMoeFormat,
+    down_fmt: GgmlMoeFormat,
     x: &[f32],
     topk_ids: &[u32],
     topk_weights: &[f32],
@@ -1896,8 +3634,8 @@ fn eval_iq_moe_reference(
             v
         }
     };
-    let gate_row_b = fmt.row_stride_bytes(hidden_size).expect("gate stride");
-    let down_row_b = fmt
+    let gate_row_b = gate_fmt.row_stride_bytes(hidden_size).expect("gate stride");
+    let down_row_b = down_fmt
         .row_stride_bytes(intermediate_size)
         .expect("down stride");
     let w13_u = intermediate_size.min(w13_row_period);
@@ -1919,8 +3657,8 @@ fn eval_iq_moe_reference(
         let mut um = vec![0.0f64; w13_u * hidden_size];
         for r in 0..w13_u {
             let off = (e * intermediate_size + r) * gate_row_b;
-            let gr = dequant_iq_row_f64(fmt, &gate_raw[off..off + gate_row_b], hidden_size);
-            let ur = dequant_iq_row_f64(fmt, &up_raw[off..off + gate_row_b], hidden_size);
+            let gr = dequant_iq_row_f64(gate_fmt, &gate_raw[off..off + gate_row_b], hidden_size);
+            let ur = dequant_iq_row_f64(gate_fmt, &up_raw[off..off + gate_row_b], hidden_size);
             for (d, (&gv, &uv)) in gr.iter().zip(ur.iter()).enumerate() {
                 gm[r * hidden_size + d] = q16(gv);
                 um[r * hidden_size + d] = q16(uv);
@@ -1929,7 +3667,11 @@ fn eval_iq_moe_reference(
         let mut dm = vec![0.0f64; w2_u * intermediate_size];
         for r in 0..w2_u {
             let off = (e * hidden_size + r) * down_row_b;
-            let dr = dequant_iq_row_f64(fmt, &down_raw[off..off + down_row_b], intermediate_size);
+            let dr = dequant_iq_row_f64(
+                down_fmt,
+                &down_raw[off..off + down_row_b],
+                intermediate_size,
+            );
             for (d, &dv) in dr.iter().enumerate() {
                 dm[r * intermediate_size + d] = q16(dv);
             }
@@ -2014,30 +3756,18 @@ pub(super) fn verify_ggml_moe_iq_and_router(
         return Err("supports_ggml_moe() returned false".to_owned());
     }
 
-    // 1. Assert `static_threadgroup_memory_length() <= 9216` for all 10 grouped HMMA PSOs,
-    //    and on Apple10+ assert `maxTotalThreadsPerThreadgroup >= 256` and `<= 4608 B` static
-    //    TG SRAM for all 10 Metal 4 `matmul2d` MoE PSOs.
-    for fmt in ALL_IQ_FORMATS
-        .iter()
-        .copied()
-        .chain(std::iter::once(GgmlMoeFormat::Mxfp4))
-    {
-        for &kernel in &[fmt.grouped_gate_up_kernel(), fmt.grouped_down_kernel()] {
-            let sram_bytes = device
-                .kernel_static_threadgroup_memory_length(kernel)
-                .ok_or_else(|| format!("missing PSO for {kernel}"))?;
-            if sram_bytes > 9_216 {
-                return Err(format!(
-                    "{kernel} static_threadgroup_memory_length={sram_bytes} B exceeds 9216 B ceiling"
-                ));
-            }
-        }
-    }
-    if device.supports_ggml_moe_tensor() {
-        for &kernel in metal::metallib::GGML_MOE_TENSOR_KERNELS {
+    // 1. Assert PSO occupancy (>= 256) and static TG SRAM bounds across all 66 MoE PSOs
+    //    (44 Metal 3.1 GEMV + grouped HMMA `<= 5,760 B`, plus 22 Apple10 Metal 4 `<= 4,096 B`).
+    for fmt in GgmlMoeFormat::ALL {
+        for &kernel in &[
+            fmt.gemv_gate_up_kernel(),
+            fmt.gemv_down_kernel(),
+            fmt.grouped_gate_up_kernel(),
+            fmt.grouped_down_kernel(),
+        ] {
             let max_tg = device
                 .max_threads_per_threadgroup(kernel)
-                .ok_or_else(|| format!("missing Apple10 GGML MoE tensor PSO {kernel}"))?;
+                .ok_or_else(|| format!("missing Metal 3.1 MoE PSO {kernel}"))?;
             if max_tg < 256 {
                 return Err(format!(
                     "{kernel} maxTotalThreadsPerThreadgroup={max_tg} < 256"
@@ -2046,10 +3776,41 @@ pub(super) fn verify_ggml_moe_iq_and_router(
             let sram_bytes = device
                 .kernel_static_threadgroup_memory_length(kernel)
                 .ok_or_else(|| format!("missing static TG SRAM for {kernel}"))?;
-            if sram_bytes > 4_608 {
+            let max_sram =
+                if kernel == fmt.gemv_gate_up_kernel() || kernel == fmt.gemv_down_kernel() {
+                    4_096
+                } else {
+                    5_760
+                };
+            if sram_bytes > max_sram {
                 return Err(format!(
-                    "{kernel} static_threadgroup_memory_length={sram_bytes} B exceeds 4608 B ceiling"
+                    "{kernel} static_threadgroup_memory_length={sram_bytes} B exceeds {max_sram} B ceiling"
                 ));
+            }
+        }
+    }
+    if device.supports_ggml_moe_tensor() {
+        for fmt in GgmlMoeFormat::ALL {
+            for &kernel in &[
+                fmt.grouped_gate_up_tensor_kernel(),
+                fmt.grouped_down_tensor_kernel(),
+            ] {
+                let max_tg = device
+                    .max_threads_per_threadgroup(kernel)
+                    .ok_or_else(|| format!("missing Apple10 GGML MoE tensor PSO {kernel}"))?;
+                if max_tg < 256 {
+                    return Err(format!(
+                        "{kernel} maxTotalThreadsPerThreadgroup={max_tg} < 256"
+                    ));
+                }
+                let sram_bytes = device
+                    .kernel_static_threadgroup_memory_length(kernel)
+                    .ok_or_else(|| format!("missing static TG SRAM for {kernel}"))?;
+                if sram_bytes > 4_096 {
+                    return Err(format!(
+                        "{kernel} static_threadgroup_memory_length={sram_bytes} B exceeds 4096 B ceiling"
+                    ));
+                }
             }
         }
     }
@@ -2479,7 +4240,10 @@ pub(super) fn verify_ggml_moe_iq_and_router(
             let scale_mag = match fmt {
                 GgmlMoeFormat::Iq1S | GgmlMoeFormat::Iq1M => 0.025,
                 GgmlMoeFormat::Iq2Xxs | GgmlMoeFormat::Iq2Xs | GgmlMoeFormat::Iq2S => 0.01,
-                GgmlMoeFormat::Mxfp4 => 0.03,
+                GgmlMoeFormat::Iq3Xxs | GgmlMoeFormat::Iq3S => 0.005,
+                GgmlMoeFormat::Iq4Xs => 0.0006,
+                GgmlMoeFormat::Iq4Nl => 0.005,
+                GgmlMoeFormat::Q2_0 | GgmlMoeFormat::Mxfp4 => 0.03,
             };
             const ROW_PERIOD: usize = 64;
             let gate_raw = fill_iq_weights_periodic(
@@ -2631,6 +4395,7 @@ pub(super) fn verify_ggml_moe_iq_and_router(
                     &gate_raw,
                     &up_raw,
                     &down_raw,
+                    fmt,
                     fmt,
                     &x_host,
                     &topk_ids,
@@ -2968,6 +4733,7 @@ pub(super) fn verify_ggml_moe_iq_and_router(
                 &up_raw,
                 &down_raw,
                 fmt,
+                fmt,
                 &x_host,
                 &all_ref_ids,
                 &all_ref_w,
@@ -3175,6 +4941,7 @@ pub(super) fn verify_ggml_moe_iq_and_router(
                 &up_raw,
                 &down_raw,
                 fmt,
+                fmt,
                 &x_host,
                 &ids,
                 &wts,
@@ -3230,16 +4997,1330 @@ pub(super) fn verify_ggml_moe_iq_and_router(
         }
     }
 
+    // 7. Golden `llama.cpp` `fd36a77cf` parity, `% 4 == 2` row strides, `0x7E00` NaN-tail
+    //    isolation, NaN-preserving `SwiGLU`, `K = 640` mixed-precision `down` + `RawSplit`
+    //    waves (`slot_count = 8 < top_k = 10`), and `> 4 GiB` offsets for `IQ3_XXS`, `IQ3_S`,
+    //    `IQ4_XS`, `IQ4_NL`, `Q2_0`.
+    {
+        let golden_cases: [(GgmlMoeFormat, &[u8], &[u32], f32); 5] = [
+            (
+                GgmlMoeFormat::Iq3Xxs,
+                &GOLDEN_MOE_IQ3_XXS_BYTES,
+                &GOLDEN_MOE_IQ3_XXS_F32_BITS,
+                0.02,
+            ),
+            (
+                GgmlMoeFormat::Iq3S,
+                &GOLDEN_MOE_IQ3_S_BYTES,
+                &GOLDEN_MOE_IQ3_S_F32_BITS,
+                0.02,
+            ),
+            (
+                GgmlMoeFormat::Iq4Xs,
+                &GOLDEN_MOE_IQ4_XS_BYTES,
+                &GOLDEN_MOE_IQ4_XS_F32_BITS,
+                0.002,
+            ),
+            (
+                GgmlMoeFormat::Iq4Nl,
+                &GOLDEN_MOE_IQ4_NL_BYTES,
+                &GOLDEN_MOE_IQ4_NL_F32_BITS,
+                0.05,
+            ),
+            (
+                GgmlMoeFormat::Q2_0,
+                &GOLDEN_MOE_Q2_0_BYTES,
+                &GOLDEN_MOE_Q2_0_F32_BITS,
+                0.25,
+            ),
+        ];
+
+        for &(fmt, raw_block, golden_bits, x_scale) in &golden_cases {
+            let blk = fmt.block_elems();
+            let decoded = dequant_iq_row_f64(fmt, raw_block, blk);
+            for (i, (&val, &exp_bits)) in decoded.iter().zip(golden_bits.iter()).enumerate() {
+                let got_bits = (val as f32).to_bits();
+                if got_bits != exp_bits {
+                    return Err(format!(
+                        "golden MoE 0-ULP mismatch for {fmt:?}[{i}]: got=0x{got_bits:08x}, exp=0x{exp_bits:08x}"
+                    ));
+                }
+            }
+
+            let golden_f64: Vec<f64> = golden_bits
+                .iter()
+                .map(|&b| f64::from(f32::from_bits(b)))
+                .collect();
+            let mut mat_bytes = Vec::with_capacity(blk * raw_block.len());
+            for _ in 0..blk {
+                mat_bytes.extend_from_slice(raw_block);
+            }
+            let w_buf = device
+                .buffer_from_bytes(&mat_bytes)
+                .map_err(|e| gpu_err("golden moe w", e))?;
+            let w_slice = GgmlMoeWeightSlice::new(&w_buf, fmt, blk, blk)
+                .map_err(|e| gpu_err("golden moe slice", e))?;
+            let mut ws = MoeGroupedWorkspace::allocate(&device, 20, 1, 1, blk, blk)
+                .map_err(|e| gpu_err("golden moe ws", e))?;
+            let activation = MoeActivationKind::SwiGlu;
+
+            let eval_golden = |x_in: &[f32], num_t: usize, emulate_f16: bool| -> Vec<f32> {
+                let q16 = |v: f64| -> f64 {
+                    if emulate_f16 {
+                        f16_to_f64(f32_to_f16_rne((v as f32).clamp(-65504.0, 65504.0)))
+                    } else {
+                        v
+                    }
+                };
+                let w_q: Vec<f64> = golden_f64.iter().map(|&v| q16(v)).collect();
+                let down_sum: f64 = w_q.iter().sum();
+                let mut expected = vec![0.0f32; num_t * blk];
+                for tok in 0..num_t {
+                    let mut dot = 0.0f64;
+                    for k in 0..blk {
+                        dot += w_q[k] * q16(f64::from(x_in[tok * blk + k]));
+                    }
+                    let act = q16(eval_moe_activation_f64(dot, dot, activation));
+                    let y = (down_sum * act) as f32;
+                    for c in 0..blk {
+                        expected[tok * blk + c] = y;
+                    }
+                }
+                expected
+            };
+
+            let m_grp = 20usize;
+            let mut x_grp = vec![0.0f32; m_grp * blk];
+            for tok in 0..m_grp {
+                for k in 0..blk {
+                    x_grp[tok * blk + k] =
+                        (((k * 13 + tok * 7) % 19) as f32 - 9.0) * 0.05 * x_scale;
+                }
+            }
+            let x_grp_buf = device
+                .buffer_from_bytes(&f32_bytes(&x_grp))
+                .map_err(|e| gpu_err("golden moe x", e))?;
+
+            ws.topk_ids
+                .write_u32(&[0u32; 8])
+                .map_err(|e| gpu_err("golden gemv ids", e))?;
+            ws.topk_weights
+                .write_f32(&[1.0f32; 8])
+                .map_err(|e| gpu_err("golden gemv wts", e))?;
+            let out_gemv = device
+                .buffer(8 * blk * 4)
+                .map_err(|e| gpu_err("golden gemv out", e))?;
+            let enc_g = device.encode().map_err(|e| gpu_err("golden gemv enc", e))?;
+            encode_ggml_moe_indirect_gemv(
+                &enc_g,
+                None,
+                &x_grp_buf,
+                w_slice,
+                w_slice,
+                w_slice,
+                &ws,
+                8,
+                1,
+                1,
+                blk,
+                blk,
+                activation,
+                MoeCombineEpilogue::PlainOut(&out_gemv),
+            )
+            .map_err(|e| gpu_err("golden gemv", e))?;
+            enc_g.finish().map_err(|e| gpu_err("golden gemv fin", e))?;
+            let mut got_gemv = read_f32_vec(&out_gemv, 8 * blk)?;
+            let want_gemv = eval_golden(&x_grp, 8, false);
+            tracker.record(
+                &format!("golden_moe_gemv({fmt:?})"),
+                &want_gemv,
+                &mut got_gemv,
+                5.0e-4,
+                2.0e-3,
+            )?;
+
+            ws.topk_ids
+                .write_u32(&vec![0u32; m_grp])
+                .map_err(|e| gpu_err("golden grp ids", e))?;
+            ws.topk_weights
+                .write_f32(&vec![1.0f32; m_grp])
+                .map_err(|e| gpu_err("golden grp wts", e))?;
+            let want_grp = eval_golden(&x_grp, m_grp, true);
+            let out_m3 = device
+                .buffer(m_grp * blk * 4)
+                .map_err(|e| gpu_err("golden m3 out", e))?;
+            let enc_m3 = device.encode().map_err(|e| gpu_err("golden m3 enc", e))?;
+            encode_ggml_moe_grouped_hmma_metal3(
+                &enc_m3,
+                None,
+                &x_grp_buf,
+                w_slice,
+                w_slice,
+                w_slice,
+                &ws,
+                m_grp,
+                1,
+                1,
+                blk,
+                blk,
+                activation,
+                MoeCombineEpilogue::PlainOut(&out_m3),
+            )
+            .map_err(|e| gpu_err("golden m3", e))?;
+            enc_m3.finish().map_err(|e| gpu_err("golden m3 fin", e))?;
+            let mut got_m3 = read_f32_vec(&out_m3, m_grp * blk)?;
+            tracker.record(
+                &format!("golden_moe_m3({fmt:?})"),
+                &want_grp,
+                &mut got_m3,
+                3.0e-3,
+                5.0e-3,
+            )?;
+
+            if device.supports_ggml_moe_tensor() {
+                let out_m4 = device
+                    .buffer(m_grp * blk * 4)
+                    .map_err(|e| gpu_err("golden m4 out", e))?;
+                let enc_m4 = device.encode().map_err(|e| gpu_err("golden m4 enc", e))?;
+                encode_ggml_moe_grouped_hmma(
+                    &enc_m4,
+                    None,
+                    &x_grp_buf,
+                    w_slice,
+                    w_slice,
+                    w_slice,
+                    &ws,
+                    m_grp,
+                    1,
+                    1,
+                    blk,
+                    blk,
+                    activation,
+                    MoeCombineEpilogue::PlainOut(&out_m4),
+                )
+                .map_err(|e| gpu_err("golden m4", e))?;
+                enc_m4.finish().map_err(|e| gpu_err("golden m4 fin", e))?;
+                let mut got_m4 = read_f32_vec(&out_m4, m_grp * blk)?;
+                tracker.record(
+                    &format!("golden_moe_m4({fmt:?})"),
+                    &want_grp,
+                    &mut got_m4,
+                    3.0e-3,
+                    5.0e-3,
+                )?;
+            }
+        }
+    }
+
+    // 8. All 5 new MoE formats with `% 4 == 2` row strides (`IQ3_XXS` 98 B, `IQ3_S` 110 B,
+    //    `IQ4_NL` 90 B, `Q2_0` 54 B, plus `IQ4_XS` 136 B), `0x7E00` NaN-tail isolation,
+    //    NaN-preserving `SwiGLU` (`act_kind == 0`), and invalid-input negative controls.
+    {
+        for fmt in NEW_MOE_FORMATS {
+            if fmt.min_alignment() != 2 {
+                return Err(format!("expected {fmt:?} min_alignment == 2"));
+            }
+        }
+        let shapes: [(GgmlMoeFormat, usize, usize, f32, bool); 5] = [
+            (GgmlMoeFormat::Iq3Xxs, 256, 256, 0.005, true),
+            (GgmlMoeFormat::Iq3S, 256, 256, 0.005, true),
+            (GgmlMoeFormat::Iq4Xs, 256, 256, 0.0006, false),
+            (GgmlMoeFormat::Iq4Nl, 160, 160, 0.005, true),
+            (GgmlMoeFormat::Q2_0, 192, 192, 0.03, true),
+        ];
+        let num_experts = 6usize;
+        let top_k = 2usize;
+        let max_tokens = 32usize;
+        let activation = MoeActivationKind::SwiGlu;
+
+        let mut topk_ids = vec![0u32; max_tokens * top_k];
+        let mut topk_w = vec![0.0f32; max_tokens * top_k];
+        for t in 0..max_tokens {
+            let e0 = (t * 5) % num_experts;
+            let e1 = (e0 + 1 + (t % 4)) % num_experts;
+            topk_ids[t * top_k] = e0 as u32;
+            topk_ids[t * top_k + 1] = e1 as u32;
+            topk_w[t * top_k] = 0.65;
+            topk_w[t * top_k + 1] = 0.35;
+        }
+
+        for (idx, &(fmt, hidden_size, intermediate_size, scale_mag, expect_mod4_eq_2)) in
+            shapes.iter().enumerate()
+        {
+            let gate_row_b = fmt
+                .row_stride_bytes(hidden_size)
+                .map_err(|e| gpu_err("new5 gate stride", e))?;
+            let down_row_b = fmt
+                .row_stride_bytes(intermediate_size)
+                .map_err(|e| gpu_err("new5 down stride", e))?;
+            if expect_mod4_eq_2 && (gate_row_b % 4 != 2 || down_row_b % 4 != 2) {
+                return Err(format!(
+                    "expected {fmt:?} % 4 == 2 strides, got gate={gate_row_b}, down={down_row_b}"
+                ));
+            }
+
+            let x_host = prng_f32(max_tokens * hidden_size, 0xBEEF_0000 + idx as u64, 0.45);
+            let x_buf = device
+                .buffer_from_bytes(&f32_bytes(&x_host))
+                .map_err(|e| gpu_err("new5 x", e))?;
+            let gate_raw = fill_iq_weights_periodic(
+                fmt,
+                num_experts,
+                intermediate_size,
+                hidden_size,
+                intermediate_size,
+                0x3100 + idx as u64,
+                scale_mag,
+            );
+            let up_raw = fill_iq_weights_periodic(
+                fmt,
+                num_experts,
+                intermediate_size,
+                hidden_size,
+                intermediate_size,
+                0x3200 + idx as u64,
+                scale_mag,
+            );
+            let down_raw = fill_iq_weights_periodic(
+                fmt,
+                num_experts,
+                hidden_size,
+                intermediate_size,
+                hidden_size,
+                0x3300 + idx as u64,
+                scale_mag,
+            );
+
+            let gate_exp_stride = intermediate_size * gate_row_b + 130;
+            let down_exp_stride = hidden_size * down_row_b + 66;
+            let (gate_buf, g_off) = pack_poisoned_iq_buffer(
+                &device,
+                &gate_raw,
+                num_experts,
+                intermediate_size,
+                gate_row_b,
+                130,
+                gate_exp_stride,
+            )?;
+            let (up_buf, u_off) = pack_poisoned_iq_buffer(
+                &device,
+                &up_raw,
+                num_experts,
+                intermediate_size,
+                gate_row_b,
+                258,
+                gate_exp_stride,
+            )?;
+            let (down_buf, d_off) = pack_poisoned_iq_buffer(
+                &device,
+                &down_raw,
+                num_experts,
+                hidden_size,
+                down_row_b,
+                66,
+                down_exp_stride,
+            )?;
+
+            let g_slice = GgmlMoeWeightSlice::new(&gate_buf, fmt, intermediate_size, hidden_size)
+                .map_err(|e| gpu_err("new5 gs", e))?
+                .with_strides(g_off, gate_exp_stride as u64, gate_row_b);
+            let u_slice = GgmlMoeWeightSlice::new(&up_buf, fmt, intermediate_size, hidden_size)
+                .map_err(|e| gpu_err("new5 us", e))?
+                .with_strides(u_off, gate_exp_stride as u64, gate_row_b);
+            let d_slice = GgmlMoeWeightSlice::new(&down_buf, fmt, hidden_size, intermediate_size)
+                .map_err(|e| gpu_err("new5 ds", e))?
+                .with_strides(d_off, down_exp_stride as u64, down_row_b);
+
+            let mut ws = MoeGroupedWorkspace::allocate(
+                &device,
+                max_tokens,
+                num_experts,
+                top_k,
+                hidden_size,
+                intermediate_size,
+            )
+            .map_err(|e| gpu_err("new5 ws", e))?;
+
+            // Negative control: odd byte offset must be rejected for every 2-byte-aligned format.
+            {
+                let enc = device.encode().map_err(|e| gpu_err("new5 odd enc", e))?;
+                if encode_ggml_moe_indirect_gemv(
+                    &enc,
+                    None,
+                    &x_buf,
+                    g_slice.with_offset(3),
+                    u_slice,
+                    d_slice,
+                    &ws,
+                    1,
+                    num_experts,
+                    top_k,
+                    hidden_size,
+                    intermediate_size,
+                    activation,
+                    MoeCombineEpilogue::PlainOut(&x_buf),
+                )
+                .is_ok()
+                {
+                    return Err(format!(
+                        "odd byte offset=3 unexpectedly succeeded for {fmt:?}"
+                    ));
+                }
+            }
+
+            let nan_x = [0x00u8, 0x7Eu8].repeat(ws.x_half.len() / 2);
+            let nan_y = [0x00u8, 0x7Eu8].repeat(ws.expert_y.len() / 2);
+            let nan_inter = [0x00u8, 0x7Eu8].repeat(ws.inter_buf.len() / 2);
+
+            for &(t, is_hmma) in &[(1usize, false), (16, false), (17, true), (32, true)] {
+                ws.topk_ids
+                    .write_u32(&topk_ids[..t * top_k])
+                    .map_err(|e| gpu_err("new5 ids", e))?;
+                ws.topk_weights
+                    .write_f32(&topk_w[..t * top_k])
+                    .map_err(|e| gpu_err("new5 wts", e))?;
+                let out_buf = device
+                    .buffer(t * hidden_size * 4)
+                    .map_err(|e| gpu_err("new5 out", e))?;
+
+                if is_hmma {
+                    ws.x_half
+                        .write_bytes(&nan_x)
+                        .map_err(|e| gpu_err("new5 poison x", e))?;
+                    ws.expert_y
+                        .write_bytes(&nan_y)
+                        .map_err(|e| gpu_err("new5 poison y", e))?;
+                    ws.inter_buf
+                        .write_bytes(&nan_inter)
+                        .map_err(|e| gpu_err("new5 poison i", e))?;
+                }
+
+                let enc = device.encode().map_err(|e| gpu_err("new5 enc", e))?;
+                if is_hmma {
+                    encode_ggml_moe_grouped_hmma(
+                        &enc,
+                        None,
+                        &x_buf,
+                        g_slice,
+                        u_slice,
+                        d_slice,
+                        &ws,
+                        t,
+                        num_experts,
+                        top_k,
+                        hidden_size,
+                        intermediate_size,
+                        activation,
+                        MoeCombineEpilogue::PlainOut(&out_buf),
+                    )
+                    .map_err(|e| gpu_err("new5 hmma", e))?;
+                } else {
+                    encode_ggml_moe_indirect_gemv(
+                        &enc,
+                        None,
+                        &x_buf,
+                        g_slice,
+                        u_slice,
+                        d_slice,
+                        &ws,
+                        t,
+                        num_experts,
+                        top_k,
+                        hidden_size,
+                        intermediate_size,
+                        activation,
+                        MoeCombineEpilogue::PlainOut(&out_buf),
+                    )
+                    .map_err(|e| gpu_err("new5 gemv", e))?;
+                }
+                enc.finish().map_err(|e| gpu_err("new5 fin", e))?;
+
+                let mut got = read_f32_vec(&out_buf, t * hidden_size)?;
+                if !got.iter().all(|v| v.is_finite()) {
+                    return Err(format!(
+                        "0x7E00 NaN tail leaked in GGML MoE ({fmt:?}, hmma={is_hmma}, T={t})"
+                    ));
+                }
+                let want = eval_iq_moe_reference(
+                    &gate_raw,
+                    &up_raw,
+                    &down_raw,
+                    fmt,
+                    fmt,
+                    &x_host,
+                    &topk_ids,
+                    &topk_w,
+                    t,
+                    num_experts,
+                    top_k,
+                    hidden_size,
+                    intermediate_size,
+                    intermediate_size,
+                    hidden_size,
+                    activation,
+                    is_hmma,
+                );
+                let (ta, tr) = if is_hmma {
+                    (3.0e-3, 5.0e-3)
+                } else {
+                    (5.0e-4, 2.0e-3)
+                };
+                tracker.record(
+                    &format!("ggml_moe_new5({fmt:?},hmma={is_hmma},T={t})"),
+                    &want,
+                    &mut got,
+                    ta,
+                    tr,
+                )?;
+
+                if is_hmma && t == 17 && device.supports_ggml_moe_tensor() {
+                    let out_m3 = device
+                        .buffer(t * hidden_size * 4)
+                        .map_err(|e| gpu_err("new5 m3 out", e))?;
+                    let enc_m3 = device.encode().map_err(|e| gpu_err("new5 m3 enc", e))?;
+                    encode_ggml_moe_grouped_hmma_metal3(
+                        &enc_m3,
+                        None,
+                        &x_buf,
+                        g_slice,
+                        u_slice,
+                        d_slice,
+                        &ws,
+                        t,
+                        num_experts,
+                        top_k,
+                        hidden_size,
+                        intermediate_size,
+                        activation,
+                        MoeCombineEpilogue::PlainOut(&out_m3),
+                    )
+                    .map_err(|e| gpu_err("new5 m3", e))?;
+                    enc_m3.finish().map_err(|e| gpu_err("new5 m3 fin", e))?;
+                    let mut got_m3 = read_f32_vec(&out_m3, t * hidden_size)?;
+                    tracker.record(
+                        &format!("ggml_moe_new5_m3_fallback({fmt:?},T={t})"),
+                        &want,
+                        &mut got_m3,
+                        ta,
+                        tr,
+                    )?;
+                }
+            }
+
+            // NaN-preserving `SwiGLU` (`act_kind == 0`) via weight scale `d = 0x7E00` in expert 0:
+            // verifies both Metal 3.1 and Metal 4 preserve NaN on token 0 while keeping tokens
+            // `1..20` finite.
+            if idx == 0 {
+                let t_nan = 20usize;
+                let mut gate_nan_raw = gate_raw.clone();
+                gate_nan_raw[0] = 0x00;
+                gate_nan_raw[1] = 0x7E;
+                let (gate_nan_buf, g_nan_off) = pack_poisoned_iq_buffer(
+                    &device,
+                    &gate_nan_raw,
+                    num_experts,
+                    intermediate_size,
+                    gate_row_b,
+                    130,
+                    gate_exp_stride,
+                )?;
+                let g_nan_slice =
+                    GgmlMoeWeightSlice::new(&gate_nan_buf, fmt, intermediate_size, hidden_size)
+                        .map_err(|e| gpu_err("nan_swiglu slice", e))?
+                        .with_strides(g_nan_off, gate_exp_stride as u64, gate_row_b);
+                let mut ids_nan = vec![0u32; t_nan * top_k];
+                ids_nan[0] = 0;
+                ids_nan[1] = 1;
+                for t in 1..t_nan {
+                    ids_nan[t * top_k] = (1 + (t % (num_experts - 1))) as u32;
+                    ids_nan[t * top_k + 1] = (1 + ((t + 1) % (num_experts - 1))) as u32;
+                }
+                ws.topk_ids
+                    .write_u32(&ids_nan)
+                    .map_err(|e| gpu_err("nan_swiglu ids", e))?;
+                ws.topk_weights
+                    .write_f32(&topk_w[..t_nan * top_k])
+                    .map_err(|e| gpu_err("nan_swiglu wts", e))?;
+
+                let out_m3_nan = device
+                    .buffer(t_nan * hidden_size * 4)
+                    .map_err(|e| gpu_err("nan_swiglu m3 out", e))?;
+                let enc = device
+                    .encode()
+                    .map_err(|e| gpu_err("nan_swiglu m3 enc", e))?;
+                encode_ggml_moe_grouped_hmma_metal3(
+                    &enc,
+                    None,
+                    &x_buf,
+                    g_nan_slice,
+                    u_slice,
+                    d_slice,
+                    &ws,
+                    t_nan,
+                    num_experts,
+                    top_k,
+                    hidden_size,
+                    intermediate_size,
+                    MoeActivationKind::SwiGlu,
+                    MoeCombineEpilogue::PlainOut(&out_m3_nan),
+                )
+                .map_err(|e| gpu_err("nan_swiglu m3", e))?;
+                enc.finish().map_err(|e| gpu_err("nan_swiglu m3 fin", e))?;
+                let got_m3_nan = read_f32_vec(&out_m3_nan, t_nan * hidden_size)?;
+                if !got_m3_nan[..hidden_size].iter().any(|v| v.is_nan()) {
+                    return Err(
+                        "Metal 3.1 unclamped SwiGLU failed to preserve NaN on token 0".to_owned(),
+                    );
+                }
+                if !got_m3_nan[hidden_size..].iter().all(|v| v.is_finite()) {
+                    return Err("Metal 3.1 NaN on token 0 leaked into finite tokens".to_owned());
+                }
+
+                if device.supports_ggml_moe_tensor() {
+                    let out_m4_nan = device
+                        .buffer(t_nan * hidden_size * 4)
+                        .map_err(|e| gpu_err("nan_swiglu m4 out", e))?;
+                    let enc = device
+                        .encode()
+                        .map_err(|e| gpu_err("nan_swiglu m4 enc", e))?;
+                    encode_ggml_moe_grouped_hmma(
+                        &enc,
+                        None,
+                        &x_buf,
+                        g_nan_slice,
+                        u_slice,
+                        d_slice,
+                        &ws,
+                        t_nan,
+                        num_experts,
+                        top_k,
+                        hidden_size,
+                        intermediate_size,
+                        MoeActivationKind::SwiGlu,
+                        MoeCombineEpilogue::PlainOut(&out_m4_nan),
+                    )
+                    .map_err(|e| gpu_err("nan_swiglu m4", e))?;
+                    enc.finish().map_err(|e| gpu_err("nan_swiglu m4 fin", e))?;
+                    let got_m4_nan = read_f32_vec(&out_m4_nan, t_nan * hidden_size)?;
+                    if !got_m4_nan[..hidden_size].iter().any(|v| v.is_nan()) {
+                        return Err(
+                            "Metal 4 unclamped SwiGLU failed to preserve NaN on token 0".to_owned()
+                        );
+                    }
+                    if !got_m4_nan[hidden_size..].iter().all(|v| v.is_finite()) {
+                        return Err("Metal 4 NaN on token 0 leaked into finite tokens".to_owned());
+                    }
+                }
+            }
+        }
+
+        // Negative controls: non-block-multiple K and `gate.format != up.format` mismatch.
+        for &(fmt, bad_k) in &[
+            (GgmlMoeFormat::Iq3Xxs, 640usize),
+            (GgmlMoeFormat::Iq3S, 640),
+            (GgmlMoeFormat::Iq4Xs, 640),
+            (GgmlMoeFormat::Iq4Nl, 48),
+            (GgmlMoeFormat::Q2_0, 96),
+        ] {
+            if fmt.row_stride_bytes(bad_k).is_ok() {
+                return Err(format!(
+                    "{fmt:?} row_stride_bytes({bad_k}) unexpectedly succeeded"
+                ));
+            }
+        }
+        let b_g = device
+            .buffer(
+                2 * 256
+                    * GgmlMoeFormat::Iq3Xxs
+                        .row_stride_bytes(256)
+                        .map_err(|e| gpu_err("mismatch gs", e))?,
+            )
+            .map_err(|e| gpu_err("mismatch bg", e))?;
+        let b_u = device
+            .buffer(
+                2 * 256
+                    * GgmlMoeFormat::Iq3S
+                        .row_stride_bytes(256)
+                        .map_err(|e| gpu_err("mismatch us", e))?,
+            )
+            .map_err(|e| gpu_err("mismatch bu", e))?;
+        let b_d = device
+            .buffer(
+                2 * 256
+                    * GgmlMoeFormat::Iq4Nl
+                        .row_stride_bytes(256)
+                        .map_err(|e| gpu_err("mismatch ds", e))?,
+            )
+            .map_err(|e| gpu_err("mismatch bd", e))?;
+        let x_b = device
+            .buffer(256 * 4)
+            .map_err(|e| gpu_err("mismatch x", e))?;
+        let ws_m = MoeGroupedWorkspace::allocate(&device, 1, 2, 1, 256, 256)
+            .map_err(|e| gpu_err("mismatch ws", e))?;
+        let enc_m = device.encode().map_err(|e| gpu_err("mismatch enc", e))?;
+        if encode_ggml_moe_indirect_gemv(
+            &enc_m,
+            None,
+            &x_b,
+            GgmlMoeWeightSlice::new(&b_g, GgmlMoeFormat::Iq3Xxs, 256, 256)
+                .map_err(|e| gpu_err("m gs", e))?,
+            GgmlMoeWeightSlice::new(&b_u, GgmlMoeFormat::Iq3S, 256, 256)
+                .map_err(|e| gpu_err("m us", e))?,
+            GgmlMoeWeightSlice::new(&b_d, GgmlMoeFormat::Iq4Nl, 256, 256)
+                .map_err(|e| gpu_err("m ds", e))?,
+            &ws_m,
+            1,
+            2,
+            1,
+            256,
+            256,
+            activation,
+            MoeCombineEpilogue::PlainOut(&x_b),
+        )
+        .is_ok()
+        {
+            return Err("mismatched gate.format != up.format unexpectedly succeeded".to_owned());
+        }
+        enc_m.finish().map_err(|e| gpu_err("mismatch fin", e))?;
+    }
+
+    // 9. Exact `K = 640` MoE `down` (`IQ4_NL` 360 B/row, `Q2_0` 180 B/row) paired with
+    //    mixed-precision `gate_up` (`IQ1_M`, `IQ2_XS`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`) at
+    //    `H = 2560, inter = 640, top_k = 10`, plus `RawSplit` 2-wave streaming
+    //    (`encode_ggml_moe_wave` with `slot_count = 8 < top_k = 10`) and `> 4 GiB` offsets.
+    {
+        let hidden_size = 2560usize;
+        let intermediate_size = 640usize;
+        let num_experts = 16usize;
+        let slot_count = 8usize;
+        let top_k = 10usize;
+        let max_tokens = 25usize;
+        let activation = MoeActivationKind::SwiGlu;
+
+        let x_host = prng_f32(max_tokens * hidden_size, 0x6400_2560, 0.35);
+        let x_buf = device
+            .buffer_from_bytes(&f32_bytes(&x_host))
+            .map_err(|e| gpu_err("k640 x", e))?;
+
+        let mut topk_ids = vec![0u32; max_tokens * top_k];
+        let mut topk_w = vec![0.0f32; max_tokens * top_k];
+        for t in 0..max_tokens {
+            let mut chosen = [u32::MAX; 10];
+            for s in 0..top_k {
+                let mut eid = ((t * 3 + s * 5) % num_experts) as u32;
+                while chosen[..s].contains(&eid) {
+                    eid = (eid + 1) % (num_experts as u32);
+                }
+                chosen[s] = eid;
+                topk_ids[t * top_k + s] = eid;
+                topk_w[t * top_k + s] = (s as f32 + 1.0) / 55.0;
+            }
+        }
+
+        let mut ws = MoeGroupedWorkspace::allocate(
+            &device,
+            max_tokens,
+            num_experts,
+            top_k,
+            hidden_size,
+            intermediate_size,
+        )
+        .map_err(|e| gpu_err("k640 ws", e))?;
+        let stream_ws = MoeStreamWorkspace::allocate(&device, max_tokens, top_k, hidden_size)
+            .map_err(|e| gpu_err("k640 stream_ws", e))?;
+        let nan_y = [0x00u8, 0x7Eu8].repeat(ws.expert_y.len() / 2);
+        let nan_inter = [0x00u8, 0x7Eu8].repeat(ws.inter_buf.len() / 2);
+
+        let pairings: [(GgmlMoeFormat, GgmlMoeFormat, f32, f32); 7] = [
+            (GgmlMoeFormat::Iq1M, GgmlMoeFormat::Iq4Nl, 0.02, 0.005),
+            (GgmlMoeFormat::Iq2Xs, GgmlMoeFormat::Iq4Nl, 0.01, 0.005),
+            (GgmlMoeFormat::Iq3Xxs, GgmlMoeFormat::Iq4Nl, 0.005, 0.005),
+            (GgmlMoeFormat::Iq3S, GgmlMoeFormat::Iq4Nl, 0.005, 0.005),
+            (GgmlMoeFormat::Iq4Xs, GgmlMoeFormat::Iq4Nl, 0.0005, 0.005),
+            (GgmlMoeFormat::Iq3Xxs, GgmlMoeFormat::Q2_0, 0.005, 0.03),
+            (GgmlMoeFormat::Iq4Xs, GgmlMoeFormat::Q2_0, 0.0005, 0.03),
+        ];
+
+        for (p_idx, &(gu_fmt, dn_fmt, gu_scale, dn_scale)) in pairings.iter().enumerate() {
+            let down_row_b = dn_fmt
+                .row_stride_bytes(intermediate_size)
+                .map_err(|e| gpu_err("k640 down stride", e))?;
+            let expected_down_b = match dn_fmt {
+                GgmlMoeFormat::Iq4Nl => 360usize,
+                GgmlMoeFormat::Q2_0 => 180usize,
+                _ => unreachable!(),
+            };
+            if down_row_b != expected_down_b {
+                return Err(format!(
+                    "expected {dn_fmt:?} K=640 row_stride={expected_down_b} B, got {down_row_b} B"
+                ));
+            }
+
+            const ROW_PERIOD: usize = 64;
+            let gate_raw = fill_iq_weights_periodic(
+                gu_fmt,
+                num_experts,
+                intermediate_size,
+                hidden_size,
+                ROW_PERIOD,
+                0x6401 + p_idx as u64,
+                gu_scale,
+            );
+            let up_raw = fill_iq_weights_periodic(
+                gu_fmt,
+                num_experts,
+                intermediate_size,
+                hidden_size,
+                ROW_PERIOD,
+                0x6411 + p_idx as u64,
+                gu_scale,
+            );
+            let down_raw = fill_iq_weights_periodic(
+                dn_fmt,
+                num_experts,
+                hidden_size,
+                intermediate_size,
+                ROW_PERIOD,
+                0x6421 + p_idx as u64,
+                dn_scale,
+            );
+
+            let gate_buf = device
+                .buffer_from_bytes(&gate_raw)
+                .map_err(|e| gpu_err("k640 g", e))?;
+            let up_buf = device
+                .buffer_from_bytes(&up_raw)
+                .map_err(|e| gpu_err("k640 u", e))?;
+            let down_buf = device
+                .buffer_from_bytes(&down_raw)
+                .map_err(|e| gpu_err("k640 d", e))?;
+            let g_slice =
+                GgmlMoeWeightSlice::new(&gate_buf, gu_fmt, intermediate_size, hidden_size)
+                    .map_err(|e| gpu_err("k640 gs", e))?;
+            let u_slice = GgmlMoeWeightSlice::new(&up_buf, gu_fmt, intermediate_size, hidden_size)
+                .map_err(|e| gpu_err("k640 us", e))?;
+            let d_slice =
+                GgmlMoeWeightSlice::new(&down_buf, dn_fmt, hidden_size, intermediate_size)
+                    .map_err(|e| gpu_err("k640 ds", e))?;
+
+            for &m in &[1usize, 8, 25] {
+                ws.topk_ids
+                    .write_u32(&topk_ids[..m * top_k])
+                    .map_err(|e| gpu_err("k640 ids", e))?;
+                ws.topk_weights
+                    .write_f32(&topk_w[..m * top_k])
+                    .map_err(|e| gpu_err("k640 wts", e))?;
+                ws.expert_y
+                    .write_bytes(&nan_y)
+                    .map_err(|e| gpu_err("k640 poison y", e))?;
+                ws.inter_buf
+                    .write_bytes(&nan_inter)
+                    .map_err(|e| gpu_err("k640 poison i", e))?;
+
+                let out_res = device
+                    .buffer(m * hidden_size * 4)
+                    .map_err(|e| gpu_err("k640 out", e))?;
+                let enc = device.encode().map_err(|e| gpu_err("k640 enc", e))?;
+                encode_ggml_moe(
+                    &enc,
+                    None,
+                    &x_buf,
+                    g_slice,
+                    u_slice,
+                    d_slice,
+                    &ws,
+                    m,
+                    num_experts,
+                    top_k,
+                    hidden_size,
+                    intermediate_size,
+                    activation,
+                    MoeCombineEpilogue::PlainOut(&out_res),
+                )
+                .map_err(|e| gpu_err("k640 encode_ggml_moe", e))?;
+                enc.finish().map_err(|e| gpu_err("k640 fin", e))?;
+
+                let mut got_res = read_f32_vec(&out_res, m * hidden_size)?;
+                if !got_res.iter().all(|v| v.is_finite()) {
+                    return Err(format!(
+                        "K=640 resident non-finite for ({gu_fmt:?}x{dn_fmt:?}) M={m}"
+                    ));
+                }
+                let want = eval_iq_moe_reference(
+                    &gate_raw,
+                    &up_raw,
+                    &down_raw,
+                    gu_fmt,
+                    dn_fmt,
+                    &x_host,
+                    &topk_ids,
+                    &topk_w,
+                    m,
+                    num_experts,
+                    top_k,
+                    hidden_size,
+                    intermediate_size,
+                    ROW_PERIOD,
+                    ROW_PERIOD,
+                    activation,
+                    m > 16,
+                );
+                let (ta, tr) = if m > 16 {
+                    (3.0e-3, 5.0e-3)
+                } else {
+                    (5.0e-4, 2.0e-3)
+                };
+                tracker.record(
+                    &format!("ggml_moe_k640({gu_fmt:?}x{dn_fmt:?},M={m})"),
+                    &want,
+                    &mut got_res,
+                    ta,
+                    tr,
+                )?;
+
+                if m > 16 && device.supports_ggml_moe_tensor() {
+                    let out_m3 = device
+                        .buffer(m * hidden_size * 4)
+                        .map_err(|e| gpu_err("k640 m3 out", e))?;
+                    let enc_m3 = device.encode().map_err(|e| gpu_err("k640 m3 enc", e))?;
+                    encode_ggml_moe_grouped_hmma_metal3(
+                        &enc_m3,
+                        None,
+                        &x_buf,
+                        g_slice,
+                        u_slice,
+                        d_slice,
+                        &ws,
+                        m,
+                        num_experts,
+                        top_k,
+                        hidden_size,
+                        intermediate_size,
+                        activation,
+                        MoeCombineEpilogue::PlainOut(&out_m3),
+                    )
+                    .map_err(|e| gpu_err("k640 m3", e))?;
+                    enc_m3.finish().map_err(|e| gpu_err("k640 m3 fin", e))?;
+                    let mut got_m3 = read_f32_vec(&out_m3, m * hidden_size)?;
+                    tracker.record(
+                        &format!("ggml_moe_k640_m3({gu_fmt:?}x{dn_fmt:?},M={m})"),
+                        &want,
+                        &mut got_m3,
+                        ta,
+                        tr,
+                    )?;
+                }
+
+                // `RawSplit` 2-wave parity via `encode_ggml_moe_wave` (`slot_count = 8 < top_k = 10`)
+                // at both `M = 8` (GEMV wave) and `M = 25` (grouped wave).
+                if m == 8 || m == 25 {
+                    let total_assign = m * top_k;
+                    let mut wave_ids_buf = device
+                        .buffer(total_assign * 4)
+                        .map_err(|e| gpu_err("k640 wave ids", e))?;
+                    let exp_b_g = g_slice.expert_stride_bytes;
+                    let exp_b_u = u_slice.expert_stride_bytes;
+                    let exp_b_d = d_slice.expert_stride_bytes;
+
+                    for wave in 0..2usize {
+                        let e_lo = (wave * slot_count) as u32;
+                        let e_hi = ((wave + 1) * slot_count) as u32;
+                        let mut remapped = vec![u32::MAX; total_assign];
+                        let mut wave_assign = 0usize;
+                        for (i, &eid) in topk_ids[..total_assign].iter().enumerate() {
+                            if eid >= e_lo && eid < e_hi {
+                                remapped[i] = eid - e_lo;
+                                wave_assign += 1;
+                            }
+                        }
+                        wave_ids_buf
+                            .write_u32(&remapped)
+                            .map_err(|e| gpu_err("k640 write wave ids", e))?;
+                        ws.expert_y
+                            .write_bytes(&nan_y)
+                            .map_err(|e| gpu_err("k640 wave poison y", e))?;
+                        ws.inter_buf
+                            .write_bytes(&nan_inter)
+                            .map_err(|e| gpu_err("k640 wave poison i", e))?;
+
+                        let w_g = g_slice.with_offset((e_lo as u64) * exp_b_g);
+                        let w_u = u_slice.with_offset((e_lo as u64) * exp_b_u);
+                        let w_d = d_slice.with_offset((e_lo as u64) * exp_b_d);
+
+                        let enc = device.encode().map_err(|e| gpu_err("k640 wave enc", e))?;
+                        encode_ggml_moe_wave(
+                            &enc,
+                            &wave_ids_buf,
+                            &x_buf,
+                            w_g,
+                            w_u,
+                            w_d,
+                            &ws,
+                            m,
+                            slot_count,
+                            top_k,
+                            wave_assign,
+                            hidden_size,
+                            intermediate_size,
+                            activation,
+                        )
+                        .map_err(|e| gpu_err("k640 encode_ggml_moe_wave", e))?;
+                        stream_ws
+                            .encode_scatter_wave_y(
+                                &enc,
+                                &wave_ids_buf,
+                                &ws.assign_to_grouped,
+                                &ws.expert_y,
+                                total_assign,
+                                hidden_size,
+                                false,
+                            )
+                            .map_err(|e| gpu_err("k640 scatter wave", e))?;
+                        enc.finish().map_err(|e| gpu_err("k640 wave fin", e))?;
+                    }
+
+                    let out_wave = device
+                        .buffer(m * hidden_size * 4)
+                        .map_err(|e| gpu_err("k640 out_wave", e))?;
+                    let enc = device.encode().map_err(|e| gpu_err("k640 comb enc", e))?;
+                    encode_moe_combine_canonical(
+                        &enc,
+                        &stream_ws.wave_expert_y,
+                        &stream_ws.identity_assign_to_grouped,
+                        m,
+                        hidden_size,
+                        top_k,
+                        false,
+                        MoeCombineEpilogue::PlainOut(&out_wave),
+                    )
+                    .map_err(|e| gpu_err("k640 comb", e))?;
+                    enc.finish().map_err(|e| gpu_err("k640 comb fin", e))?;
+
+                    let mut got_wave = read_f32_vec(&out_wave, m * hidden_size)?;
+                    if !got_wave.iter().all(|v| v.is_finite()) {
+                        return Err(format!(
+                            "K=640 RawSplit wave non-finite for ({gu_fmt:?}x{dn_fmt:?}) M={m}"
+                        ));
+                    }
+                    tracker.record(
+                        &format!("ggml_moe_k640_rawsplit_wave({gu_fmt:?}x{dn_fmt:?},M={m})"),
+                        &got_res,
+                        &mut got_wave,
+                        1.0e-4,
+                        1.0e-4,
+                    )?;
+                }
+            }
+        }
+
+        // Live `> 4 GiB` `u64` offset (`(1u64 << 32) + 1026`, `% 4 == 2`) for new formats with `K = 640` `down`.
+        let over_4gib: u64 = (1u64 << 32) + 1026;
+        let h_big = 256usize;
+        let i_big = 640usize;
+        let e_big = 2usize;
+        let m_big = 20usize;
+        for &(gu_fmt, dn_fmt, gu_scale, dn_scale) in &[
+            (
+                GgmlMoeFormat::Iq3Xxs,
+                GgmlMoeFormat::Iq4Nl,
+                0.005f32,
+                0.005f32,
+            ),
+            (
+                GgmlMoeFormat::Iq4Xs,
+                GgmlMoeFormat::Q2_0,
+                0.0006f32,
+                0.03f32,
+            ),
+        ] {
+            let gate_raw =
+                fill_iq_weights_periodic(gu_fmt, e_big, i_big, h_big, i_big, 0xF101, gu_scale);
+            let up_raw =
+                fill_iq_weights_periodic(gu_fmt, e_big, i_big, h_big, i_big, 0xF102, gu_scale);
+            let down_raw =
+                fill_iq_weights_periodic(dn_fmt, e_big, h_big, i_big, h_big, 0xF103, dn_scale);
+            let total_bytes =
+                (over_4gib as usize) + gate_raw.len() + up_raw.len() + down_raw.len() + 64;
+            if device.max_buffer_length() < total_bytes {
+                continue;
+            }
+
+            let gate_off = over_4gib;
+            let up_off = gate_off + gate_raw.len() as u64;
+            let down_off = up_off + up_raw.len() as u64;
+            let mut big_buf = device
+                .buffer(total_bytes)
+                .map_err(|e| gpu_err("k640 big_buf", e))?;
+            big_buf
+                .write_range(gate_off as usize, &gate_raw)
+                .map_err(|e| gpu_err("k640 big g", e))?;
+            big_buf
+                .write_range(up_off as usize, &up_raw)
+                .map_err(|e| gpu_err("k640 big u", e))?;
+            big_buf
+                .write_range(down_off as usize, &down_raw)
+                .map_err(|e| gpu_err("k640 big d", e))?;
+
+            let x_big = prng_f32(m_big * h_big, 0xF200, 0.35);
+            let x_big_buf = device
+                .buffer_from_bytes(&f32_bytes(&x_big))
+                .map_err(|e| gpu_err("k640 big x", e))?;
+            let mut ws_big = MoeGroupedWorkspace::allocate(&device, m_big, e_big, 1, h_big, i_big)
+                .map_err(|e| gpu_err("k640 big ws", e))?;
+            let ids_big: Vec<u32> = (0..m_big).map(|t| (t % e_big) as u32).collect();
+            let w_big = vec![1.0f32; m_big];
+            ws_big
+                .topk_ids
+                .write_u32(&ids_big)
+                .map_err(|e| gpu_err("k640 big ids", e))?;
+            ws_big
+                .topk_weights
+                .write_f32(&w_big)
+                .map_err(|e| gpu_err("k640 big wts", e))?;
+
+            let g_slice = GgmlMoeWeightSlice::new(&big_buf, gu_fmt, i_big, h_big)
+                .map_err(|e| gpu_err("k640 big gs", e))?
+                .with_offset(gate_off);
+            let u_slice = GgmlMoeWeightSlice::new(&big_buf, gu_fmt, i_big, h_big)
+                .map_err(|e| gpu_err("k640 big us", e))?
+                .with_offset(up_off);
+            let d_slice = GgmlMoeWeightSlice::new(&big_buf, dn_fmt, h_big, i_big)
+                .map_err(|e| gpu_err("k640 big ds", e))?
+                .with_offset(down_off);
+
+            let want_gemv = eval_iq_moe_reference(
+                &gate_raw, &up_raw, &down_raw, gu_fmt, dn_fmt, &x_big, &ids_big, &w_big, 4, e_big,
+                1, h_big, i_big, i_big, h_big, activation, false,
+            );
+            let out_gemv = device
+                .buffer(4 * h_big * 4)
+                .map_err(|e| gpu_err("k640 big out gemv", e))?;
+            let enc = device
+                .encode()
+                .map_err(|e| gpu_err("k640 big gemv enc", e))?;
+            encode_ggml_moe_indirect_gemv(
+                &enc,
+                None,
+                &x_big_buf,
+                g_slice,
+                u_slice,
+                d_slice,
+                &ws_big,
+                4,
+                e_big,
+                1,
+                h_big,
+                i_big,
+                activation,
+                MoeCombineEpilogue::PlainOut(&out_gemv),
+            )
+            .map_err(|e| gpu_err("k640 big gemv", e))?;
+            enc.finish().map_err(|e| gpu_err("k640 big gemv fin", e))?;
+            let mut got_gemv = read_f32_vec(&out_gemv, 4 * h_big)?;
+            tracker.record(
+                &format!("ggml_moe_over_4gib_gemv({gu_fmt:?}x{dn_fmt:?})"),
+                &want_gemv,
+                &mut got_gemv,
+                5.0e-4,
+                2.0e-3,
+            )?;
+
+            let want_f16 = eval_iq_moe_reference(
+                &gate_raw, &up_raw, &down_raw, gu_fmt, dn_fmt, &x_big, &ids_big, &w_big, m_big,
+                e_big, 1, h_big, i_big, i_big, h_big, activation, true,
+            );
+            let out_m3 = device
+                .buffer(m_big * h_big * 4)
+                .map_err(|e| gpu_err("k640 big m3 out", e))?;
+            let enc_m3 = device.encode().map_err(|e| gpu_err("k640 big m3 enc", e))?;
+            encode_ggml_moe_grouped_hmma_metal3(
+                &enc_m3,
+                None,
+                &x_big_buf,
+                g_slice,
+                u_slice,
+                d_slice,
+                &ws_big,
+                m_big,
+                e_big,
+                1,
+                h_big,
+                i_big,
+                activation,
+                MoeCombineEpilogue::PlainOut(&out_m3),
+            )
+            .map_err(|e| gpu_err("k640 big m3", e))?;
+            enc_m3.finish().map_err(|e| gpu_err("k640 big m3 fin", e))?;
+            let mut got_m3 = read_f32_vec(&out_m3, m_big * h_big)?;
+            tracker.record(
+                &format!("ggml_moe_over_4gib_m3({gu_fmt:?}x{dn_fmt:?})"),
+                &want_f16,
+                &mut got_m3,
+                3.0e-3,
+                5.0e-3,
+            )?;
+
+            if device.supports_ggml_moe_tensor() {
+                let out_m4 = device
+                    .buffer(m_big * h_big * 4)
+                    .map_err(|e| gpu_err("k640 big m4 out", e))?;
+                let enc_m4 = device.encode().map_err(|e| gpu_err("k640 big m4 enc", e))?;
+                encode_ggml_moe_grouped_hmma(
+                    &enc_m4,
+                    None,
+                    &x_big_buf,
+                    g_slice,
+                    u_slice,
+                    d_slice,
+                    &ws_big,
+                    m_big,
+                    e_big,
+                    1,
+                    h_big,
+                    i_big,
+                    activation,
+                    MoeCombineEpilogue::PlainOut(&out_m4),
+                )
+                .map_err(|e| gpu_err("k640 big m4", e))?;
+                enc_m4.finish().map_err(|e| gpu_err("k640 big m4 fin", e))?;
+                let mut got_m4 = read_f32_vec(&out_m4, m_big * h_big)?;
+                tracker.record(
+                    &format!("ggml_moe_over_4gib_m4({gu_fmt:?}x{dn_fmt:?})"),
+                    &want_f16,
+                    &mut got_m4,
+                    3.0e-3,
+                    5.0e-3,
+                )?;
+            }
+        }
+    }
+
+    // 10. Hot-expert `_r16` MoE GEMV multi-token (`tok_cnt = 1` and `tok_cnt = 3`) parity across
+    //     `IQ1_M x IQ4_NL` (`K = 640` `down`) and `IQ3_S x Q2_0` (`K = 640` `down`).
+    for (idx, &(gu_fmt, dn_fmt, gu_scale, dn_scale)) in [
+        (GgmlMoeFormat::Iq1M, GgmlMoeFormat::Iq4Nl, 0.02f32, 0.005f32),
+        (GgmlMoeFormat::Iq3S, GgmlMoeFormat::Q2_0, 0.005, 0.03),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (h, inter, num_experts) = (256usize, 640usize, 2usize);
+        let gate_raw = fill_iq_weights_periodic(
+            gu_fmt,
+            num_experts,
+            inter,
+            h,
+            inter,
+            0xC100 + idx as u64,
+            gu_scale,
+        );
+        let up_raw = fill_iq_weights_periodic(
+            gu_fmt,
+            num_experts,
+            inter,
+            h,
+            inter,
+            0xC200 + idx as u64,
+            gu_scale,
+        );
+        let down_raw = fill_iq_weights_periodic(
+            dn_fmt,
+            num_experts,
+            h,
+            inter,
+            h,
+            0xC300 + idx as u64,
+            dn_scale,
+        );
+        let gate_buf = device
+            .buffer_from_bytes(&gate_raw)
+            .map_err(|e| gpu_err("hot r16 g", e))?;
+        let up_buf = device
+            .buffer_from_bytes(&up_raw)
+            .map_err(|e| gpu_err("hot r16 u", e))?;
+        let down_buf = device
+            .buffer_from_bytes(&down_raw)
+            .map_err(|e| gpu_err("hot r16 d", e))?;
+        let g_slice = GgmlMoeWeightSlice::new(&gate_buf, gu_fmt, inter, h)
+            .map_err(|e| gpu_err("hot r16 gs", e))?;
+        let u_slice = GgmlMoeWeightSlice::new(&up_buf, gu_fmt, inter, h)
+            .map_err(|e| gpu_err("hot r16 us", e))?;
+        let d_slice = GgmlMoeWeightSlice::new(&down_buf, dn_fmt, h, inter)
+            .map_err(|e| gpu_err("hot r16 ds", e))?;
+        let x_host = prng_f32(3 * h, 0xC400 + idx as u64, 0.35);
+        let x_buf = device
+            .buffer_from_bytes(&f32_bytes(&x_host))
+            .map_err(|e| gpu_err("hot r16 x", e))?;
+        let mut ws = MoeGroupedWorkspace::allocate(&device, 3, num_experts, 1, h, inter)
+            .map_err(|e| gpu_err("hot r16 ws", e))?;
+
+        for &tok_cnt in &[1usize, 3] {
+            let ids = vec![0u32; tok_cnt];
+            let weights: Vec<f32> = (0..tok_cnt).map(|t| 0.3 + 0.2 * t as f32).collect();
+            ws.topk_ids
+                .write_u32(&ids)
+                .map_err(|e| gpu_err("hot r16 ids", e))?;
+            ws.topk_weights
+                .write_f32(&weights)
+                .map_err(|e| gpu_err("hot r16 wts", e))?;
+            let out_buf = device
+                .buffer(tok_cnt * h * 4)
+                .map_err(|e| gpu_err("hot r16 out", e))?;
+            let enc = device.encode().map_err(|e| gpu_err("hot r16 enc", e))?;
+            encode_ggml_moe_indirect_gemv(
+                &enc,
+                None,
+                &x_buf,
+                g_slice,
+                u_slice,
+                d_slice,
+                &ws,
+                tok_cnt,
+                num_experts,
+                1,
+                h,
+                inter,
+                MoeActivationKind::SwiGlu,
+                MoeCombineEpilogue::PlainOut(&out_buf),
+            )
+            .map_err(|e| gpu_err("hot r16 gemv", e))?;
+            enc.finish().map_err(|e| gpu_err("hot r16 fin", e))?;
+            let mut got = read_f32_vec(&out_buf, tok_cnt * h)?;
+            let want = eval_iq_moe_reference(
+                &gate_raw,
+                &up_raw,
+                &down_raw,
+                gu_fmt,
+                dn_fmt,
+                &x_host[..tok_cnt * h],
+                &ids,
+                &weights,
+                tok_cnt,
+                num_experts,
+                1,
+                h,
+                inter,
+                inter,
+                h,
+                MoeActivationKind::SwiGlu,
+                false,
+            );
+            tracker.record(
+                &format!("ggml_moe_r16_hot({gu_fmt:?}x{dn_fmt:?},tok_cnt={tok_cnt},K=640)"),
+                &want,
+                &mut got,
+                5.0e-4,
+                2.0e-3,
+            )?;
+        }
+    }
+
     Ok(tracker.finish(TOL_ABS, TOL_REL))
 }
 
 // ---------------------------------------------------------------------------
 // Suite 3: hybrid_kv_twolevel_dsa_mhc_engram
 // ---------------------------------------------------------------------------
-
-const KVALUES_IQ4_NL: [i8; 16] = [
-    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
-];
 
 fn cpu_yarn_rope_pair_f64(
     x0: f64,

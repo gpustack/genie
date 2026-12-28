@@ -30,10 +30,16 @@ use std::path::{Component, Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
+use blocks::gguf::{
+    discover_gguf_shards_with_auxiliary, GgmlType, GgufError, GgufShardSet, GgufShardTensor,
+    PLE_TENSOR_NAME,
+};
 pub use blocks::NormWeightCentering;
 use metal::io::ShardReadSpan;
 use metal::nn::gated_hc::{RowCacheAffineBits, RowCacheAffineG64Format, RowCacheScaleDtype};
+use metal::nn::ggml_linear::{GgmlWeight, GgmlWeightFormat};
 use metal::nn::linear_dispatch::{HardwareTier, LinearWeight};
+use metal::nn::moe::GgmlMoeFormat;
 use metal::nn::moe_pool::MoeSlotPrecision;
 use metal::nn::quant_tensor::{
     encode_bf16_repack_planar_g64, encode_q6_repack_planar_g64, encode_q8_repack_planar_g64,
@@ -51,6 +57,7 @@ use crate::config::{
     Qwen4Config, Qwen4ConfigError, Qwen4LayerType, QUANT_GROUP_128, QUANT_GROUP_32, QUANT_GROUP_64,
 };
 use crate::mmap::{open_nocache_readonly, MappedShard};
+use crate::ple::{GgufIq4NlPleTensor, PleError, PleHashSpec};
 
 /// Prefix of alignment-padding entries emitted by `tools/convert`.
 pub const PAD_PREFIX: &str = "__genie_align_";
@@ -194,6 +201,8 @@ pub enum Qwen4WeightError {
         path: String,
         reason: String,
     },
+    Gguf(GgufError),
+    Ple(Box<PleError>),
     Gpu(GpuError),
 }
 
@@ -224,6 +233,8 @@ impl fmt::Display for Qwen4WeightError {
                 write!(f, "unsupported quantization for '{name}': {reason}")
             }
             Self::InvalidFile { path, reason } => write!(f, "invalid file '{path}': {reason}"),
+            Self::Gguf(err) => write!(f, "GGUF weight error: {err}"),
+            Self::Ple(err) => write!(f, "PLE weight error: {err}"),
             Self::Gpu(err) => write!(f, "Metal GPU error: {err}"),
         }
     }
@@ -234,6 +245,8 @@ impl std::error::Error for Qwen4WeightError {
         match self {
             Self::Config(err) => Some(err),
             Self::Io { source, .. } => Some(source),
+            Self::Gguf(err) => Some(err),
+            Self::Ple(err) => Some(err),
             Self::Gpu(err) => Some(err),
             _ => None,
         }
@@ -243,6 +256,18 @@ impl std::error::Error for Qwen4WeightError {
 impl From<Qwen4ConfigError> for Qwen4WeightError {
     fn from(err: Qwen4ConfigError) -> Self {
         Self::Config(err)
+    }
+}
+
+impl From<GgufError> for Qwen4WeightError {
+    fn from(err: GgufError) -> Self {
+        Self::Gguf(err)
+    }
+}
+
+impl From<PleError> for Qwen4WeightError {
+    fn from(err: PleError) -> Self {
+        Self::Ple(Box::new(err))
     }
 }
 
@@ -409,6 +434,14 @@ pub enum ExpertProjectionSpans {
         scales: ShardReadSpan,
         biases: ShardReadSpan,
     },
+    /// Raw block-quantized GGML MoE expert projection (`IQ1_S`..`IQ4_XS`, `IQ4_NL`,
+    /// `Q2_0`, `MXFP4`) streamed directly into `MoeSlotPrecision::RawSplit` slots.
+    Ggml {
+        format: GgmlMoeFormat,
+        span: ShardReadSpan,
+        slot_stride_bytes: usize,
+        row_stride_bytes: usize,
+    },
 }
 
 impl ExpertProjectionSpans {
@@ -416,7 +449,7 @@ impl ExpertProjectionSpans {
     /// `F16/F32 -> BF16` metadata casting after DMA of packed `U32` words.
     pub const fn needs_cpu_metadata_norm(&self) -> bool {
         match *self {
-            Self::Bf16 { .. } => false,
+            Self::Bf16 { .. } | Self::Ggml { .. } => false,
             Self::Affine {
                 group_size,
                 scale_dtype,
@@ -435,6 +468,7 @@ impl ExpertProjectionSpans {
                 biases,
                 ..
             } => packed.byte_len + scales.byte_len + biases.byte_len,
+            Self::Ggml { span, .. } => span.byte_len,
         }
     }
 
@@ -443,6 +477,7 @@ impl ExpertProjectionSpans {
         match *self {
             Self::Bf16 { weight } => (weight.shard_index, weight.file_offset),
             Self::Affine { packed, .. } => (packed.shard_index, packed.file_offset),
+            Self::Ggml { span, .. } => (span.shard_index, span.file_offset),
         }
     }
 
@@ -455,9 +490,9 @@ impl ExpertProjectionSpans {
         raw_biases: &[u8],
     ) -> Result<(Vec<u8>, Vec<u8>), Qwen4WeightError> {
         match *self {
-            Self::Bf16 { .. } => Err(Qwen4WeightError::UnsupportedQuant {
+            Self::Bf16 { .. } | Self::Ggml { .. } => Err(Qwen4WeightError::UnsupportedQuant {
                 name: "expert_metadata".to_owned(),
-                reason: "BF16 expert projection has no scale/bias metadata".to_owned(),
+                reason: "BF16/GGML expert projection has no scale/bias metadata".to_owned(),
             }),
             Self::Affine {
                 group_size,
@@ -631,7 +666,7 @@ impl fmt::Debug for GpuAffineWeight {
 }
 
 /// Metal GPU weight handle for a linear projection (`BF16`, `Q{4,5,6,8}G64`, Apple10 `MxuQ4`,
-/// or Apple10 64-column `PlanarBf16`).
+/// Apple10 64-column `PlanarBf16`, block-quantized `Ggml`, or lossless `F32`).
 pub enum GpuLinearWeight {
     Bf16 {
         out_features: usize,
@@ -641,6 +676,25 @@ pub enum GpuLinearWeight {
     AffineG64(GpuAffineWeight),
     MxuQ4(MxuQ4Weight),
     PlanarBf16(PlanarBf16Weight),
+    /// Block-quantized GGML weight (`Q8_0`, `Q5_K`, `Q6_K`, `Q4_K`, `IQ4_XS`,
+    /// `IQ4_NL`, `IQ3_S`, `Q2_0`) addressed inside a shared whole-shard zero-copy
+    /// `MTLBuffer` (or compact dense buffer in streamed-MoE mode).
+    Ggml {
+        format: GgmlWeightFormat,
+        shard_index: usize,
+        byte_offset: u64,
+        weight: Buffer,
+        out_features: usize,
+        in_features: usize,
+    },
+    /// Lossless FP32 2D linear weight `[out_features, in_features]` (used for small
+    /// GGUF router, HC, QSA indexer, and GDN gate/alpha/beta matrices stored in `F32`
+    /// or losslessly promoted from `F16` -> `F32` at load time).
+    F32 {
+        out_features: usize,
+        in_features: usize,
+        weight: Buffer,
+    },
 }
 
 impl GpuLinearWeight {
@@ -651,10 +705,46 @@ impl GpuLinearWeight {
                 out_features,
                 in_features,
                 ..
+            }
+            | Self::Ggml {
+                out_features,
+                in_features,
+                ..
+            }
+            | Self::F32 {
+                out_features,
+                in_features,
+                ..
             } => (*out_features, *in_features),
             Self::AffineG64(aff) => (aff.out_features, aff.in_features),
             Self::MxuQ4(mxu) => (mxu.out_features, mxu.in_features),
             Self::PlanarBf16(planar) => (planar.out_features, planar.in_features),
+        }
+    }
+
+    /// Returns `true` when backed by a block-quantized GGML tensor.
+    pub const fn is_ggml(&self) -> bool {
+        matches!(self, Self::Ggml { .. })
+    }
+
+    /// Borrow the [`GgmlWeightFormat`] when backed by a block-quantized GGML tensor.
+    pub const fn ggml_format(&self) -> Option<GgmlWeightFormat> {
+        match *self {
+            Self::Ggml { format, .. } => Some(format),
+            _ => None,
+        }
+    }
+
+    /// Borrow a [`GgmlWeight`] descriptor when backed by a block-quantized GGML tensor.
+    pub fn as_ggml_weight(&self) -> Option<GgmlWeight<'_>> {
+        match self {
+            Self::Ggml {
+                format,
+                byte_offset,
+                weight,
+                ..
+            } => Some(GgmlWeight::new(*format, weight, *byte_offset)),
+            _ => None,
         }
     }
 }
@@ -688,6 +778,32 @@ impl fmt::Debug for GpuLinearWeight {
                 .field("out_features", &planar.out_features)
                 .field("in_features", &planar.in_features)
                 .field("storage_bytes", &planar.storage.len())
+                .finish(),
+            Self::Ggml {
+                format,
+                shard_index,
+                byte_offset,
+                weight,
+                out_features,
+                in_features,
+            } => f
+                .debug_struct("GpuLinearWeight::Ggml")
+                .field("format", format)
+                .field("shard_index", shard_index)
+                .field("byte_offset", byte_offset)
+                .field("shard_bytes", &weight.len())
+                .field("out_features", out_features)
+                .field("in_features", in_features)
+                .finish(),
+            Self::F32 {
+                out_features,
+                in_features,
+                weight,
+            } => f
+                .debug_struct("GpuLinearWeight::F32")
+                .field("out_features", out_features)
+                .field("in_features", in_features)
+                .field("weight_bytes", &weight.len())
                 .finish(),
         }
     }
@@ -948,6 +1064,9 @@ impl From<GpuLinearWeight> for GpuPlanarOrAffineWeight {
             GpuLinearWeight::AffineG64(aff) => Self::AffineG64(aff),
             GpuLinearWeight::MxuQ4(mxu) => Self::MxuQ4(mxu),
             GpuLinearWeight::PlanarBf16(planar) => Self::PlanarBf16(planar),
+            GpuLinearWeight::Ggml { .. } | GpuLinearWeight::F32 { .. } => {
+                unreachable!("GGML/F32 linear weights do not enter SafeTensors planar repack")
+            }
         }
     }
 }
@@ -6252,6 +6371,1396 @@ fn hex_lower(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0F) as usize] as char);
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Zero-copy GGUF v3 weight loader for `qwen4exp` (`Qwen3.8-Flash-Next`)
+// ---------------------------------------------------------------------------
+
+/// Version tag framing [`Qwen4GgufWeights::weight_identity`].
+const GGUF_WEIGHT_IDENTITY_VERSION: &str = "genie.qwen4-gguf-weight-identity/1";
+
+/// Map a block-quantized [`GgmlType`] to Genie's dense/embedding [`GgmlWeightFormat`].
+pub const fn ggml_type_to_weight_format(ggml_type: GgmlType) -> Option<GgmlWeightFormat> {
+    match ggml_type {
+        GgmlType::Q8_0 => Some(GgmlWeightFormat::Q8_0),
+        GgmlType::Q5_K => Some(GgmlWeightFormat::Q5K),
+        GgmlType::Q6_K => Some(GgmlWeightFormat::Q6K),
+        GgmlType::Q4_K => Some(GgmlWeightFormat::Q4K),
+        GgmlType::Iq4Xs => Some(GgmlWeightFormat::Iq4Xs),
+        GgmlType::Iq4Nl => Some(GgmlWeightFormat::Iq4Nl),
+        GgmlType::Iq3S => Some(GgmlWeightFormat::Iq3S),
+        GgmlType::Q2_0 => Some(GgmlWeightFormat::Q2_0),
+        _ => None,
+    }
+}
+
+/// Map a block-quantized [`GgmlType`] to Genie's grouped-MoE [`GgmlMoeFormat`].
+pub const fn ggml_type_to_moe_format(ggml_type: GgmlType) -> Option<GgmlMoeFormat> {
+    match ggml_type {
+        GgmlType::Iq1S => Some(GgmlMoeFormat::Iq1S),
+        GgmlType::Iq1M => Some(GgmlMoeFormat::Iq1M),
+        GgmlType::Iq2Xxs => Some(GgmlMoeFormat::Iq2Xxs),
+        GgmlType::Iq2Xs => Some(GgmlMoeFormat::Iq2Xs),
+        GgmlType::Iq2S => Some(GgmlMoeFormat::Iq2S),
+        GgmlType::Iq3Xxs => Some(GgmlMoeFormat::Iq3Xxs),
+        GgmlType::Iq3S => Some(GgmlMoeFormat::Iq3S),
+        GgmlType::Iq4Xs => Some(GgmlMoeFormat::Iq4Xs),
+        GgmlType::Iq4Nl => Some(GgmlMoeFormat::Iq4Nl),
+        GgmlType::Q2_0 => Some(GgmlMoeFormat::Q2_0),
+        GgmlType::Mxfp4 => Some(GgmlMoeFormat::Mxfp4),
+        _ => None,
+    }
+}
+
+/// Convert GGUF GDN `ssm_a` (`-exp(A_log) < 0`) into Genie's `a_log` (`ln(-ssm_a)`).
+///
+/// Validates that every entry is finite and strictly negative (`ssm_a[h] < 0.0`),
+/// failing fast with [`Qwen4WeightError::InvalidFile`] on non-negative or non-finite values.
+pub fn ssm_a_to_a_log(ssm_a: &[f32], tensor_name: &str) -> Result<Vec<f32>, Qwen4WeightError> {
+    let mut a_log = Vec::with_capacity(ssm_a.len());
+    for (idx, &v) in ssm_a.iter().enumerate() {
+        if !v.is_finite() || v >= 0.0 {
+            return Err(Qwen4WeightError::InvalidFile {
+                path: tensor_name.to_owned(),
+                reason: format!(
+                    "GGUF GDN ssm_a[{idx}] = {v} must be finite and strictly negative (-exp(A_log))"
+                ),
+            });
+        }
+        let converted = (-v).ln();
+        if !converted.is_finite() {
+            return Err(Qwen4WeightError::InvalidFile {
+                path: tensor_name.to_owned(),
+                reason: format!("GGUF GDN ssm_a[{idx}] = {v} produced non-finite a_log"),
+            });
+        }
+        a_log.push(converted);
+    }
+    Ok(a_log)
+}
+
+/// Header-derived summary of every GGML/float format referenced by a `qwen4exp` GGUF
+/// checkpoint, used to compile only the required Metal kernels at model open time.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Qwen4GgufFormatSummary {
+    pub embed_formats: Vec<GgmlWeightFormat>,
+    pub linear_formats: Vec<GgmlWeightFormat>,
+    pub moe_formats: Vec<GgmlMoeFormat>,
+    pub has_f32_linear: bool,
+    pub has_bf16_linear: bool,
+    pub has_ggml_linear: bool,
+    pub has_ple_iq4_nl: bool,
+}
+
+/// GPU-bound slice descriptor for one 3D GGML MoE weight (`gate`, `up`, or `down`).
+pub struct GgufMoeSliceSpec {
+    pub format: GgmlMoeFormat,
+    pub shard_index: usize,
+    pub byte_offset: u64,
+    pub expert_stride_bytes: u64,
+    pub row_stride_bytes: usize,
+    pub buffer: Buffer,
+}
+
+impl fmt::Debug for GgufMoeSliceSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GgufMoeSliceSpec")
+            .field("format", &self.format)
+            .field("shard_index", &self.shard_index)
+            .field("byte_offset", &self.byte_offset)
+            .field("expert_stride_bytes", &self.expert_stride_bytes)
+            .field("row_stride_bytes", &self.row_stride_bytes)
+            .field("buffer_bytes", &self.buffer.len())
+            .finish()
+    }
+}
+
+/// Validated `qwen4exp` GGUF v3 checkpoint handle separating zero-copy backbone
+/// shards from external NVMe-only `IQ4_NL` PLE shards (`per_layer_token_embd.weight`).
+pub struct Qwen4GgufWeights {
+    source_path: PathBuf,
+    shards: GgufShardSet,
+    config: Qwen4Config,
+    backbone_shard_paths: Vec<PathBuf>,
+    ple_tensor: Option<GgufIq4NlPleTensor>,
+    gpu_weight_bytes: u64,
+    ple_disk_bytes: u64,
+    weight_identity: String,
+}
+
+impl fmt::Debug for Qwen4GgufWeights {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Qwen4GgufWeights")
+            .field("source_path", &self.source_path)
+            .field("backbone_shards", &self.backbone_shard_paths.len())
+            .field("has_ple_tensor", &self.ple_tensor.is_some())
+            .field("gpu_weight_bytes", &self.gpu_weight_bytes)
+            .field("ple_disk_bytes", &self.ple_disk_bytes)
+            .finish()
+    }
+}
+
+impl Qwen4GgufWeights {
+    /// Discover and open a `qwen4exp` GGUF checkpoint from a directory or Shard 1 path.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, Qwen4WeightError> {
+        Self::open_with_auxiliary(path, &[])
+    }
+
+    /// Discover and open a `qwen4exp` GGUF checkpoint with optional explicit
+    /// auxiliary shards (such as `--ple <path>`).
+    pub fn open_with_auxiliary(
+        path: impl AsRef<Path>,
+        auxiliary_shards: &[PathBuf],
+    ) -> Result<Self, Qwen4WeightError> {
+        let source_path = path.as_ref().to_path_buf();
+        let discovered = discover_gguf_shards_with_auxiliary(&source_path, auxiliary_shards)?;
+        let mut aux_paths = auxiliary_shards.to_vec();
+        if let Some(ple) = discovered.ple_shard {
+            if !aux_paths.contains(&ple) {
+                aux_paths.push(ple);
+            }
+        }
+        let shards = GgufShardSet::open_explicit(&discovered.backbone_shards, &aux_paths)?;
+        Self::from_shard_set_with_source(shards, source_path)
+    }
+
+    /// Construct [`Qwen4GgufWeights`] from an already-validated [`GgufShardSet`].
+    pub fn from_shard_set(shards: GgufShardSet) -> Result<Self, Qwen4WeightError> {
+        let source_path = shards.primary().path.clone().unwrap_or_default();
+        Self::from_shard_set_with_source(shards, source_path)
+    }
+
+    fn from_shard_set_with_source(
+        shards: GgufShardSet,
+        source_path: PathBuf,
+    ) -> Result<Self, Qwen4WeightError> {
+        if shards.primary().is_ple_only() {
+            return Err(Qwen4WeightError::InvalidFile {
+                path: source_path.display().to_string(),
+                reason: "primary GGUF shard cannot be a PLE-only shard".to_owned(),
+            });
+        }
+        let config = Qwen4Config::from_gguf_shard_set(&shards)?;
+        let num_layers = config.text.num_hidden_layers;
+
+        let mut backbone_shard_paths = Vec::with_capacity(shards.backbone_shards().len());
+        let mut gpu_weight_bytes = 0u64;
+        for (idx, shard) in shards.backbone_shards().iter().enumerate() {
+            if shard.is_ple_only() {
+                return Err(Qwen4WeightError::InvalidFile {
+                    path: source_path.display().to_string(),
+                    reason: format!("GGUF backbone shard {idx} is unexpectedly PLE-only"),
+                });
+            }
+            let p = shard
+                .path
+                .as_ref()
+                .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                    path: source_path.display().to_string(),
+                    reason: format!("GGUF backbone shard {idx} has no backing file path"),
+                })?
+                .clone();
+            for tensor in &shard.tensors {
+                if tensor.name != PLE_TENSOR_NAME
+                    && !is_trailing_mtp_tensor(&tensor.name, num_layers)
+                {
+                    gpu_weight_bytes = gpu_weight_bytes.saturating_add(tensor.byte_len);
+                }
+            }
+            backbone_shard_paths.push(p);
+        }
+
+        let ple_tensor = if config.text.ple_layer_ids.is_empty() {
+            None
+        } else {
+            let tensor = GgufIq4NlPleTensor::from_gguf_shard_set(&shards)?;
+            for layer_idx in 0..config.text.num_hidden_layers {
+                if config.text.is_ple_layer(layer_idx) {
+                    let spec = PleHashSpec::from_config(&config.text, layer_idx)?;
+                    tensor.validate_against_hash_spec(&spec)?;
+                }
+            }
+            Some(tensor)
+        };
+
+        let ple_disk_bytes = ple_tensor
+            .as_ref()
+            .map_or(0, |t| t.total_rows.saturating_mul(t.row_bytes as u64));
+
+        let mut identity_hasher = Sha256::new();
+        identity_hasher.update(GGUF_WEIGHT_IDENTITY_VERSION.as_bytes());
+        for shard in shards.shards() {
+            let file_name = shard
+                .path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("memory.gguf");
+            identity_hasher.update((file_name.len() as u64).to_le_bytes());
+            identity_hasher.update(file_name.as_bytes());
+            identity_hasher.update(shard.file_len.to_le_bytes());
+            identity_hasher.update((shard.tensor_count() as u64).to_le_bytes());
+        }
+        let mut sorted_names: Vec<&str> =
+            shards.tensor_names().iter().map(String::as_str).collect();
+        sorted_names.sort_unstable();
+        for name in sorted_names {
+            if let Some(st) = shards.tensor(name) {
+                identity_hasher.update((name.len() as u64).to_le_bytes());
+                identity_hasher.update(name.as_bytes());
+                identity_hasher.update((st.shard_index as u64).to_le_bytes());
+                identity_hasher.update(st.info.ggml_type.as_u32().to_le_bytes());
+                identity_hasher.update(st.info.data_offset.to_le_bytes());
+                identity_hasher.update(st.info.byte_len.to_le_bytes());
+                for &d in &st.info.dims {
+                    identity_hasher.update(d.to_le_bytes());
+                }
+            }
+        }
+        let weight_identity = hex_lower(&identity_hasher.finalize());
+
+        Ok(Self {
+            source_path,
+            shards,
+            config,
+            backbone_shard_paths,
+            ple_tensor,
+            gpu_weight_bytes,
+            ple_disk_bytes,
+            weight_identity,
+        })
+    }
+
+    /// Original path passed to [`Self::open`] or primary shard path.
+    pub fn source_path(&self) -> &Path {
+        &self.source_path
+    }
+
+    /// Underlying validated [`GgufShardSet`].
+    pub fn shards(&self) -> &GgufShardSet {
+        &self.shards
+    }
+
+    /// Parsed [`Qwen4Config`].
+    pub fn config(&self) -> &Qwen4Config {
+        &self.config
+    }
+
+    /// Paths to backbone GGUF shards only (strictly excludes external PLE Shard 2).
+    pub fn backbone_shard_paths(&self) -> &[PathBuf] {
+        &self.backbone_shard_paths
+    }
+
+    /// Validated external NVMe `IQ4_NL` PLE tensor descriptor (`per_layer_token_embd.weight`),
+    /// when PLE is enabled in config.
+    pub fn ple_tensor(&self) -> Option<&GgufIq4NlPleTensor> {
+        self.ple_tensor.as_ref()
+    }
+
+    /// GGUF `qwen4exp` checkpoints always pre-fold `1 + w` into every norm weight.
+    pub const fn norm_weight_centering(&self) -> NormWeightCentering {
+        NormWeightCentering::OneCentered
+    }
+
+    /// Backbone tensor byte footprint (strictly excludes external PLE Shard 2).
+    pub const fn gpu_weight_bytes(&self) -> u64 {
+        self.gpu_weight_bytes
+    }
+
+    /// External NVMe PLE shard byte footprint (`0` when PLE is absent).
+    pub const fn ple_disk_bytes(&self) -> u64 {
+        self.ple_disk_bytes
+    }
+
+    /// Deterministic SHA-256 identity derived from GGUF shard headers (0 payload reads).
+    pub fn weight_identity(&self) -> &str {
+        &self.weight_identity
+    }
+
+    /// Inspect GGUF header metadata (0 payload bytes read) to collect every GGML
+    /// dense, embedding, and MoE kernel format required by this checkpoint.
+    pub fn collect_ggml_formats(&self) -> Result<Qwen4GgufFormatSummary, Qwen4WeightError> {
+        let mut out = Qwen4GgufFormatSummary {
+            has_ple_iq4_nl: self.ple_tensor.is_some(),
+            ..Qwen4GgufFormatSummary::default()
+        };
+        let push_weight = |vec: &mut Vec<GgmlWeightFormat>, fmt: GgmlWeightFormat| {
+            if !vec.contains(&fmt) {
+                vec.push(fmt);
+            }
+        };
+        let push_moe = |vec: &mut Vec<GgmlMoeFormat>, fmt: GgmlMoeFormat| {
+            if !vec.contains(&fmt) {
+                vec.push(fmt);
+            }
+        };
+
+        let num_layers = self.config.text.num_hidden_layers;
+        let has_explicit_output = self.shards.tensor("output.weight").is_some();
+
+        for name in self.shards.tensor_names() {
+            if name == PLE_TENSOR_NAME {
+                continue;
+            }
+            let Some(st) = self.shards.tensor(name) else {
+                continue;
+            };
+            if st.is_auxiliary {
+                continue;
+            }
+            // Skip MTP layers beyond the trunk (`blk.{l}.*` where `l >= num_hidden_layers`).
+            if is_trailing_mtp_tensor(name, num_layers) {
+                continue;
+            }
+
+            if name == "token_embd.weight" {
+                if let Some(fmt) = ggml_type_to_weight_format(st.info.ggml_type) {
+                    push_weight(&mut out.embed_formats, fmt);
+                    if !has_explicit_output {
+                        push_weight(&mut out.linear_formats, fmt);
+                        out.has_ggml_linear = true;
+                    }
+                } else if matches!(st.info.ggml_type, GgmlType::F32 | GgmlType::F16)
+                    && !has_explicit_output
+                {
+                    out.has_f32_linear = true;
+                } else if st.info.ggml_type == GgmlType::Bf16 && !has_explicit_output {
+                    out.has_bf16_linear = true;
+                }
+                continue;
+            }
+
+            if name.ends_with(".ffn_gate_exps.weight")
+                || name.ends_with(".ffn_up_exps.weight")
+                || name.ends_with(".ffn_gate_up_exps.weight")
+                || name.ends_with(".ffn_down_exps.weight")
+            {
+                let fmt = ggml_type_to_moe_format(st.info.ggml_type).ok_or_else(|| {
+                    Qwen4WeightError::UnsupportedQuant {
+                        name: name.clone(),
+                        reason: format!(
+                            "unsupported GGML MoE tensor type {} (expected IQ1/IQ2/IQ3/IQ4/Q2_0/MXFP4)",
+                            st.info.ggml_type
+                        ),
+                    }
+                })?;
+                push_moe(&mut out.moe_formats, fmt);
+                continue;
+            }
+
+            // Skip 1D vectors and conv1d weights (loaded as F32/BF16 buffers, not 2D linears).
+            if name.ends_with("_norm.weight")
+                || name.ends_with(".q_norm.weight")
+                || name.ends_with(".k_norm.weight")
+                || name.ends_with(".ple_norm_key.weight")
+                || name.ends_with(".ple_norm_query.weight")
+                || name.ends_with(".ple_norm_conv.weight")
+                || name.ends_with(".ple_conv1d.weight")
+                || name.ends_with(".ssm_conv1d.weight")
+                || name.ends_with(".ssm_dt.bias")
+                || name.ends_with(".ssm_a")
+                || name.ends_with(".ssm_norm.weight")
+            {
+                continue;
+            }
+
+            if let Some(fmt) = ggml_type_to_weight_format(st.info.ggml_type) {
+                push_weight(&mut out.linear_formats, fmt);
+                if name == "output.weight" {
+                    // `Qwen4Model::encode_lm_head_gather` dispatches `encode_ggml_embed_gather`
+                    // directly on `lm_head` (`output.weight`), which may use a different GGML
+                    // format from `token_embd.weight`.
+                    push_weight(&mut out.embed_formats, fmt);
+                }
+                out.has_ggml_linear = true;
+            } else if matches!(st.info.ggml_type, GgmlType::F32 | GgmlType::F16) {
+                out.has_f32_linear = true;
+            } else if st.info.ggml_type == GgmlType::Bf16 {
+                out.has_bf16_linear = true;
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Build a validated per-layer, per-expert on-disk byte-span index for
+    /// [`MoeSlotPrecision::RawSplit`] GGML MoE streaming (0 payload bytes read).
+    pub fn build_expert_disk_index(&self) -> Result<Vec<LayerExpertDiskIndex>, Qwen4WeightError> {
+        let mut shard_lens = Vec::with_capacity(self.backbone_shard_paths.len());
+        for path in &self.backbone_shard_paths {
+            let len = fs::metadata(path)
+                .map_err(|source| Qwen4WeightError::Io {
+                    path: path.display().to_string(),
+                    source,
+                })?
+                .len();
+            shard_lens.push(len);
+        }
+
+        let text = &self.config.text;
+        let num_layers = text.num_hidden_layers;
+        let num_experts = text.num_experts;
+        let h = text.hidden_size;
+        let moe_inter = text.moe_intermediate_size;
+        let mut layers = Vec::with_capacity(num_layers);
+
+        for layer_idx in 0..num_layers {
+            let (
+                gate_fmt,
+                gate_shard,
+                gate_base,
+                gate_exp_stride,
+                gate_row_stride,
+                up_fmt,
+                up_shard,
+                up_base,
+                up_exp_stride,
+                up_row_stride,
+            ) = self.resolve_gguf_gate_up_layout(layer_idx, num_experts, h, moe_inter)?;
+
+            if gate_fmt != up_fmt {
+                return Err(Qwen4WeightError::UnsupportedQuant {
+                    name: format!("blk.{layer_idx}.ffn_gate_exps.weight"),
+                    reason: format!(
+                        "GGML MoE gate ({gate_fmt:?}) and up ({up_fmt:?}) must share format"
+                    ),
+                });
+            }
+
+            let down_name = format!("blk.{layer_idx}.ffn_down_exps.weight");
+            let (down_fmt, down_shard, down_base, down_row_stride, down_raw_exp_bytes) =
+                self.resolve_gguf_3d_moe_tensor(&down_name, num_experts, h, moe_inter)?;
+
+            let gate_raw_exp_bytes = moe_inter.checked_mul(gate_row_stride).ok_or_else(|| {
+                Qwen4WeightError::InvalidFile {
+                    path: format!("blk.{layer_idx}.ffn_gate_exps.weight"),
+                    reason: "gate raw expert byte length overflow".to_owned(),
+                }
+            })?;
+            let up_raw_exp_bytes = moe_inter.checked_mul(up_row_stride).ok_or_else(|| {
+                Qwen4WeightError::InvalidFile {
+                    path: format!("blk.{layer_idx}.ffn_up_exps.weight"),
+                    reason: "up raw expert byte length overflow".to_owned(),
+                }
+            })?;
+
+            let gate_slot_stride = gate_raw_exp_bytes.next_multiple_of(16);
+            let up_slot_stride = up_raw_exp_bytes.next_multiple_of(16);
+            let down_slot_stride = down_raw_exp_bytes.next_multiple_of(16);
+            let precision = MoeSlotPrecision::RawSplit {
+                gate_stride: gate_slot_stride,
+                up_stride: up_slot_stride,
+                down_stride: down_slot_stride,
+            };
+            let bytes_per_expert =
+                precision
+                    .bytes_per_expert()
+                    .map_err(|err| Qwen4WeightError::UnsupportedQuant {
+                        name: format!("blk.{layer_idx}.ffn_exps"),
+                        reason: err.to_string(),
+                    })?;
+
+            let mut experts = Vec::with_capacity(num_experts);
+            let mut on_disk_total_bytes = 0usize;
+            for eid in 0..num_experts {
+                let g_off = gate_base
+                    .checked_add((eid as u64).saturating_mul(gate_exp_stride))
+                    .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                        path: format!("blk.{layer_idx}.ffn_gate_exps.weight"),
+                        reason: "gate expert file offset overflow".to_owned(),
+                    })?;
+                let u_off = up_base
+                    .checked_add((eid as u64).saturating_mul(up_exp_stride))
+                    .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                        path: format!("blk.{layer_idx}.ffn_up_exps.weight"),
+                        reason: "up expert file offset overflow".to_owned(),
+                    })?;
+                let d_off = down_base
+                    .checked_add((eid as u64).saturating_mul(down_raw_exp_bytes as u64))
+                    .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                        path: down_name.clone(),
+                        reason: "down expert file offset overflow".to_owned(),
+                    })?;
+
+                validate_gguf_span_bounds(
+                    gate_shard,
+                    g_off,
+                    gate_raw_exp_bytes,
+                    &shard_lens,
+                    &format!("blk.{layer_idx}.ffn_gate_exps[{eid}]"),
+                )?;
+                validate_gguf_span_bounds(
+                    up_shard,
+                    u_off,
+                    up_raw_exp_bytes,
+                    &shard_lens,
+                    &format!("blk.{layer_idx}.ffn_up_exps[{eid}]"),
+                )?;
+                validate_gguf_span_bounds(
+                    down_shard,
+                    d_off,
+                    down_raw_exp_bytes,
+                    &shard_lens,
+                    &format!("blk.{layer_idx}.ffn_down_exps[{eid}]"),
+                )?;
+
+                let spans = ExpertDiskSpans {
+                    gate: ExpertProjectionSpans::Ggml {
+                        format: gate_fmt,
+                        span: ShardReadSpan {
+                            shard_index: gate_shard,
+                            file_offset: g_off,
+                            dst_offset: 0,
+                            byte_len: gate_raw_exp_bytes,
+                        },
+                        slot_stride_bytes: gate_slot_stride,
+                        row_stride_bytes: gate_row_stride,
+                    },
+                    up: ExpertProjectionSpans::Ggml {
+                        format: up_fmt,
+                        span: ShardReadSpan {
+                            shard_index: up_shard,
+                            file_offset: u_off,
+                            dst_offset: 0,
+                            byte_len: up_raw_exp_bytes,
+                        },
+                        slot_stride_bytes: up_slot_stride,
+                        row_stride_bytes: up_row_stride,
+                    },
+                    down: ExpertProjectionSpans::Ggml {
+                        format: down_fmt,
+                        span: ShardReadSpan {
+                            shard_index: down_shard,
+                            file_offset: d_off,
+                            dst_offset: 0,
+                            byte_len: down_raw_exp_bytes,
+                        },
+                        slot_stride_bytes: down_slot_stride,
+                        row_stride_bytes: down_row_stride,
+                    },
+                };
+                on_disk_total_bytes = on_disk_total_bytes.saturating_add(spans.on_disk_bytes());
+                experts.push(spans);
+            }
+
+            layers.push(LayerExpertDiskIndex {
+                layer_idx,
+                num_experts,
+                hidden_size: h,
+                intermediate_size: moe_inter,
+                precision,
+                bytes_per_expert,
+                on_disk_total_bytes,
+                needs_cpu_metadata_norm: false,
+                experts,
+            });
+        }
+
+        Ok(layers)
+    }
+
+    /// Total non-expert backbone weight bytes computed from a prebuilt disk index.
+    pub fn non_expert_weight_bytes_from_index(&self, layers: &[LayerExpertDiskIndex]) -> usize {
+        let raw_routed_bytes: usize = layers
+            .iter()
+            .map(|l| l.on_disk_total_bytes)
+            .fold(0usize, usize::saturating_add);
+        let gpu_weight_usize = usize::try_from(self.gpu_weight_bytes).unwrap_or(usize::MAX);
+        gpu_weight_usize.saturating_sub(raw_routed_bytes)
+    }
+
+    /// Return `true` when every backbone GGUF shard is non-empty and its
+    /// page-rounded length fits within `device.max_buffer_length()`, so
+    /// zero-copy `MAP_PRIVATE` shard binding will not fail on hardware
+    /// buffer-length limits.
+    pub fn can_map_backbone_zero_copy(&self, device: &Device) -> bool {
+        let max_buf_len = device.max_buffer_length();
+        let page = crate::mmap::os_page_size().max(1);
+        self.backbone_shard_paths.iter().all(|p| {
+            std::fs::metadata(p).is_ok_and(|m| {
+                let len = usize::try_from(m.len()).unwrap_or(usize::MAX);
+                len > 0
+                    && len <= usize::MAX - (page - 1)
+                    && len.div_ceil(page) * page <= max_buf_len
+            })
+        })
+    }
+
+    /// Create an upload context bound to `device`.
+    ///
+    /// - When `streamed_moe == false`: maps every backbone shard once via
+    ///   `16 KiB`-aligned `MAP_PRIVATE` zero-copy `mmap` (`Device::buffer_zero_copy_readonly`),
+    ///   strictly excluding PLE Shard 2 (`per_layer_token_embd.weight`).
+    /// - When `streamed_moe == true`: opens backbone shards with `F_NOCACHE` +
+    ///   `F_RDAHEAD = 0` and reads only dense non-expert tensors via positional `pread`
+    ///   into compact GPU buffers (0 routed-expert pages faulted into UMA).
+    pub fn upload_context<'a>(
+        &'a self,
+        device: &'a Device,
+        streamed_moe: bool,
+    ) -> Result<Qwen4GgufUploadContext<'a>, Qwen4WeightError> {
+        if streamed_moe {
+            let mut nocache_files = Vec::with_capacity(self.backbone_shard_paths.len());
+            for path in &self.backbone_shard_paths {
+                let file = open_nocache_readonly(path).map_err(|source| Qwen4WeightError::Io {
+                    path: path.display().to_string(),
+                    source,
+                })?;
+                nocache_files.push(file);
+            }
+            return Ok(Qwen4GgufUploadContext {
+                device,
+                weights: self,
+                mode: GgufUploadMode::StreamedPread { nocache_files },
+            });
+        }
+
+        let max_buf_len = device.max_buffer_length();
+        let mut mapped_shards = Vec::with_capacity(self.backbone_shard_paths.len());
+        let mut shard_buffers = Vec::with_capacity(self.backbone_shard_paths.len());
+        for path in &self.backbone_shard_paths {
+            let mapped =
+                Arc::new(
+                    MappedShard::open(path).map_err(|source| Qwen4WeightError::Io {
+                        path: path.display().to_string(),
+                        source,
+                    })?,
+                );
+            let aligned_len = mapped.aligned_mapping_len();
+            if aligned_len == 0 {
+                return Err(Qwen4WeightError::InvalidFile {
+                    path: path.display().to_string(),
+                    reason: "GGUF backbone shard is empty".to_owned(),
+                });
+            }
+            if aligned_len > max_buf_len {
+                return Err(Qwen4WeightError::InvalidFile {
+                    path: path.display().to_string(),
+                    reason: format!(
+                        "page-aligned GGUF shard length {aligned_len} exceeds MTLDevice.maxBufferLength ({max_buf_len})"
+                    ),
+                });
+            }
+            let mapping = mapped.mapping_clone();
+            let ptr = NonNull::new(mapping.as_ptr() as *mut c_void).ok_or_else(|| {
+                Qwen4WeightError::InvalidFile {
+                    path: path.display().to_string(),
+                    reason: "mmap returned null base pointer".to_owned(),
+                }
+            })?;
+            let holder = Mutex::new(Some(mapping));
+            let buf = device.buffer_zero_copy_readonly(ptr, aligned_len, move |_, _| {
+                if let Ok(mut guard) = holder.lock() {
+                    *guard = None;
+                }
+            })?;
+            mapped_shards.push(mapped);
+            shard_buffers.push(buf);
+        }
+
+        Ok(Qwen4GgufUploadContext {
+            device,
+            weights: self,
+            mode: GgufUploadMode::ResidentZeroCopy {
+                mapped_shards,
+                shard_buffers,
+            },
+        })
+    }
+
+    pub(crate) fn require_backbone_tensor(
+        &self,
+        name: &str,
+    ) -> Result<&GgufShardTensor, Qwen4WeightError> {
+        let st = self
+            .shards
+            .tensor(name)
+            .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                name: name.to_owned(),
+            })?;
+        if st.is_auxiliary || st.shard_index >= self.backbone_shard_paths.len() {
+            return Err(Qwen4WeightError::InvalidFile {
+                path: self.source_path.display().to_string(),
+                reason: format!(
+                    "backbone tensor '{name}' unexpectedly resides in auxiliary/PLE shard {}",
+                    st.shard_index
+                ),
+            });
+        }
+        Ok(st)
+    }
+
+    fn resolve_gguf_3d_moe_tensor(
+        &self,
+        name: &str,
+        num_experts: usize,
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<(GgmlMoeFormat, usize, u64, usize, usize), Qwen4WeightError> {
+        let st = self.require_backbone_tensor(name)?;
+        let expected_dims = [in_features as u64, out_features as u64, num_experts as u64];
+        if st.info.dims.as_slice() != expected_dims {
+            return Err(Qwen4WeightError::ShapeMismatch {
+                name: name.to_owned(),
+                expected: format!("{expected_dims:?}"),
+                actual: st.info.dims.iter().map(|&d| d as usize).collect(),
+            });
+        }
+        let format = ggml_type_to_moe_format(st.info.ggml_type).ok_or_else(|| {
+            Qwen4WeightError::UnsupportedQuant {
+                name: name.to_owned(),
+                reason: format!("unsupported GGML MoE tensor type {}", st.info.ggml_type),
+            }
+        })?;
+        let row_stride = format.row_stride_bytes(in_features)?;
+        let raw_expert_bytes =
+            out_features
+                .checked_mul(row_stride)
+                .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                    path: name.to_owned(),
+                    reason: "GGML MoE expert byte length overflow".to_owned(),
+                })?;
+        let expected_total = (num_experts as u64)
+            .checked_mul(raw_expert_bytes as u64)
+            .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                path: name.to_owned(),
+                reason: "GGML MoE tensor byte length overflow".to_owned(),
+            })?;
+        if st.info.byte_len < expected_total {
+            return Err(Qwen4WeightError::InvalidFile {
+                path: name.to_owned(),
+                reason: format!(
+                    "GGML MoE tensor byte_len {} < expected {expected_total}",
+                    st.info.byte_len
+                ),
+            });
+        }
+        Ok((
+            format,
+            st.shard_index,
+            st.info.data_offset,
+            row_stride,
+            raw_expert_bytes,
+        ))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn resolve_gguf_gate_up_layout(
+        &self,
+        layer_idx: usize,
+        num_experts: usize,
+        hidden_size: usize,
+        moe_inter: usize,
+    ) -> Result<
+        (
+            GgmlMoeFormat,
+            usize,
+            u64,
+            u64,
+            usize,
+            GgmlMoeFormat,
+            usize,
+            u64,
+            u64,
+            usize,
+        ),
+        Qwen4WeightError,
+    > {
+        let merged_name = format!("blk.{layer_idx}.ffn_gate_up_exps.weight");
+        if self.shards.tensor(&merged_name).is_some() {
+            let (fmt, shard_idx, base_off, row_stride, merged_exp_bytes) = self
+                .resolve_gguf_3d_moe_tensor(
+                    &merged_name,
+                    num_experts,
+                    2 * moe_inter,
+                    hidden_size,
+                )?;
+            let half_bytes = (moe_inter as u64)
+                .checked_mul(row_stride as u64)
+                .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                    path: merged_name.clone(),
+                    reason: "merged gate_up half byte offset overflow".to_owned(),
+                })?;
+            let up_base =
+                base_off
+                    .checked_add(half_bytes)
+                    .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                        path: merged_name,
+                        reason: "merged gate_up up offset overflow".to_owned(),
+                    })?;
+            return Ok((
+                fmt,
+                shard_idx,
+                base_off,
+                merged_exp_bytes as u64,
+                row_stride,
+                fmt,
+                shard_idx,
+                up_base,
+                merged_exp_bytes as u64,
+                row_stride,
+            ));
+        }
+
+        let gate_name = format!("blk.{layer_idx}.ffn_gate_exps.weight");
+        let up_name = format!("blk.{layer_idx}.ffn_up_exps.weight");
+        let (g_fmt, g_shard, g_base, g_row, g_exp) =
+            self.resolve_gguf_3d_moe_tensor(&gate_name, num_experts, moe_inter, hidden_size)?;
+        let (u_fmt, u_shard, u_base, u_row, u_exp) =
+            self.resolve_gguf_3d_moe_tensor(&up_name, num_experts, moe_inter, hidden_size)?;
+        Ok((
+            g_fmt,
+            g_shard,
+            g_base,
+            g_exp as u64,
+            g_row,
+            u_fmt,
+            u_shard,
+            u_base,
+            u_exp as u64,
+            u_row,
+        ))
+    }
+}
+
+fn is_trailing_mtp_tensor(name: &str, num_layers: usize) -> bool {
+    name.strip_prefix("blk.")
+        .and_then(|rest| rest.split_once('.'))
+        .and_then(|(idx_str, _)| idx_str.parse::<usize>().ok())
+        .is_some_and(|layer_idx| layer_idx >= num_layers)
+}
+
+fn validate_gguf_span_bounds(
+    shard_index: usize,
+    file_offset: u64,
+    byte_len: usize,
+    shard_lens: &[u64],
+    label: &str,
+) -> Result<(), Qwen4WeightError> {
+    let shard_len = *shard_lens
+        .get(shard_index)
+        .ok_or_else(|| Qwen4WeightError::InvalidFile {
+            path: label.to_owned(),
+            reason: format!("shard_index {shard_index} out of bounds"),
+        })?;
+    let end =
+        file_offset
+            .checked_add(byte_len as u64)
+            .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                path: label.to_owned(),
+                reason: "span end offset overflow".to_owned(),
+            })?;
+    if end > shard_len {
+        return Err(Qwen4WeightError::InvalidFile {
+            path: label.to_owned(),
+            reason: format!("span end {end} exceeds shard length {shard_len}"),
+        });
+    }
+    Ok(())
+}
+
+fn pread_exact_at_file(file: &File, offset: u64, dst: &mut [u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(dst, offset)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut cloned = file.try_clone()?;
+        cloned.seek(SeekFrom::Start(offset))?;
+        cloned.read_exact(dst)
+    }
+}
+
+enum GgufUploadMode {
+    ResidentZeroCopy {
+        mapped_shards: Vec<Arc<MappedShard>>,
+        shard_buffers: Vec<Buffer>,
+    },
+    StreamedPread {
+        nocache_files: Vec<File>,
+    },
+}
+
+/// GPU upload context for [`Qwen4GgufWeights`], supporting both whole-shard
+/// zero-copy `MAP_PRIVATE` binding (full-resident) and `F_NOCACHE` dense-trunk
+/// `pread` loading (streamed MoE).
+pub struct Qwen4GgufUploadContext<'a> {
+    device: &'a Device,
+    weights: &'a Qwen4GgufWeights,
+    mode: GgufUploadMode,
+}
+
+impl<'a> Qwen4GgufUploadContext<'a> {
+    /// Whole-shard zero-copy `MTLBuffer`s for non-PLE backbone shards when running
+    /// full-resident (empty in streamed mode; strictly excludes PLE-only Shard 2).
+    pub fn shard_buffers(&self) -> Vec<Buffer> {
+        match &self.mode {
+            GgufUploadMode::ResidentZeroCopy { shard_buffers, .. } => shard_buffers.clone(),
+            GgufUploadMode::StreamedPread { .. } => Vec::new(),
+        }
+    }
+
+    fn resident_shard_buffer(
+        &self,
+        shard_index: usize,
+        label: &str,
+    ) -> Result<&Buffer, Qwen4WeightError> {
+        match &self.mode {
+            GgufUploadMode::ResidentZeroCopy { shard_buffers, .. } => shard_buffers
+                .get(shard_index)
+                .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                    path: label.to_owned(),
+                    reason: format!("backbone shard_index {shard_index} is not GPU-mapped"),
+                }),
+            GgufUploadMode::StreamedPread { .. } => Err(Qwen4WeightError::InvalidFile {
+                path: label.to_owned(),
+                reason: "resident_shard_buffer called in streamed mode".to_owned(),
+            }),
+        }
+    }
+
+    /// Borrow whether tensor `name` exists on a non-PLE backbone shard.
+    pub fn has_tensor(&self, name: &str) -> bool {
+        self.weights.shards.tensor(name).is_some_and(|st| {
+            !st.is_auxiliary && st.shard_index < self.weights.backbone_shard_paths.len()
+        })
+    }
+
+    fn read_raw_bytes(
+        &self,
+        shard_index: usize,
+        file_offset: u64,
+        byte_len: usize,
+        label: &str,
+    ) -> Result<Vec<u8>, Qwen4WeightError> {
+        let mut out = vec![0u8; byte_len];
+        match &self.mode {
+            GgufUploadMode::ResidentZeroCopy { mapped_shards, .. } => {
+                let mapped = mapped_shards.get(shard_index).ok_or_else(|| {
+                    Qwen4WeightError::InvalidFile {
+                        path: label.to_owned(),
+                        reason: format!("backbone shard_index {shard_index} is not mapped"),
+                    }
+                })?;
+                let start =
+                    usize::try_from(file_offset).map_err(|_| Qwen4WeightError::InvalidFile {
+                        path: label.to_owned(),
+                        reason: "file offset exceeds usize".to_owned(),
+                    })?;
+                let end =
+                    start
+                        .checked_add(byte_len)
+                        .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                            path: label.to_owned(),
+                            reason: "slice end overflow".to_owned(),
+                        })?;
+                let slice = mapped.as_slice();
+                if end > slice.len() {
+                    return Err(Qwen4WeightError::InvalidFile {
+                        path: label.to_owned(),
+                        reason: format!(
+                            "slice {start}..{end} exceeds shard length {}",
+                            slice.len()
+                        ),
+                    });
+                }
+                out.copy_from_slice(&slice[start..end]);
+            }
+            GgufUploadMode::StreamedPread { nocache_files } => {
+                let file = nocache_files.get(shard_index).ok_or_else(|| {
+                    Qwen4WeightError::InvalidFile {
+                        path: label.to_owned(),
+                        reason: format!("backbone shard_index {shard_index} is not open"),
+                    }
+                })?;
+                pread_exact_at_file(file, file_offset, &mut out).map_err(|source| {
+                    Qwen4WeightError::Io {
+                        path: label.to_owned(),
+                        source,
+                    }
+                })?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Read a floating-point (`F32`, `F16`, or `BF16`) backbone tensor into FP32,
+    /// validating that its GGML axis dimensions match one of `allowed_dims`.
+    pub fn read_tensor_f32_dims(
+        &self,
+        name: &str,
+        allowed_dims: &[&[u64]],
+    ) -> Result<Vec<f32>, Qwen4WeightError> {
+        let st = self.weights.require_backbone_tensor(name)?;
+        let actual_dims = st.info.dims.as_slice();
+        if !allowed_dims.contains(&actual_dims) {
+            return Err(Qwen4WeightError::ShapeMismatch {
+                name: name.to_owned(),
+                expected: format!("{allowed_dims:?}"),
+                actual: actual_dims.iter().map(|&d| d as usize).collect(),
+            });
+        }
+        let expected_elems = usize::try_from(st.info.element_count()?).map_err(|_| {
+            Qwen4WeightError::InvalidFile {
+                path: name.to_owned(),
+                reason: "element count exceeds usize".to_owned(),
+            }
+        })?;
+        let byte_len =
+            usize::try_from(st.info.byte_len).map_err(|_| Qwen4WeightError::InvalidFile {
+                path: name.to_owned(),
+                reason: "tensor byte_len exceeds usize".to_owned(),
+            })?;
+        let raw = self.read_raw_bytes(st.shard_index, st.info.data_offset, byte_len, name)?;
+        decode_gguf_float_bytes_to_f32(&raw, st.info.ggml_type, expected_elems, name)
+    }
+
+    /// Read a 1D floating-point (`F32`, `F16`, or `BF16`) backbone tensor
+    /// (`dims == [expected_elems]`) into FP32.
+    pub fn read_tensor_f32(
+        &self,
+        name: &str,
+        expected_elems: usize,
+    ) -> Result<Vec<f32>, Qwen4WeightError> {
+        self.read_tensor_f32_dims(name, &[&[expected_elems as u64]])
+    }
+
+    /// Upload a 2D (or `[in_features]` 1D when `out_features == 1`) GGUF linear
+    /// projection into [`GpuLinearWeight`]:
+    /// - All 8 `GgmlWeightFormat`s -> [`GpuLinearWeight::Ggml`] (zero-copy whole-shard in
+    ///   resident mode, compact `F_NOCACHE` `pread` buffer in streamed mode).
+    /// - `F32` -> lossless [`GpuLinearWeight::F32`].
+    /// - `F16` -> lossless `F16 -> F32` promotion into [`GpuLinearWeight::F32`].
+    /// - `BF16` -> [`GpuLinearWeight::Bf16`].
+    pub fn upload_linear(
+        &self,
+        name: &str,
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<GpuLinearWeight, Qwen4WeightError> {
+        let mut parts = self.upload_linear_row_splits(name, &[out_features], in_features)?;
+        Ok(parts.remove(0))
+    }
+
+    /// Upload a merged 2D GGUF linear tensor `[sum(row_splits), in_features]` split
+    /// into contiguous row ranges with zero-copy offset arithmetic in resident mode.
+    pub fn upload_linear_row_splits(
+        &self,
+        name: &str,
+        row_splits: &[usize],
+        in_features: usize,
+    ) -> Result<Vec<GpuLinearWeight>, Qwen4WeightError> {
+        let st = self.weights.require_backbone_tensor(name)?;
+        let total_out: usize = row_splits.iter().copied().sum();
+        let dims = st.info.dims.as_slice();
+        let dims_ok = dims == [in_features as u64, total_out as u64]
+            || (total_out == 1 && dims == [in_features as u64]);
+        if !dims_ok {
+            return Err(Qwen4WeightError::ShapeMismatch {
+                name: name.to_owned(),
+                expected: format!("[{in_features}, {total_out}]"),
+                actual: dims.iter().map(|&d| d as usize).collect(),
+            });
+        }
+
+        let mut results = Vec::with_capacity(row_splits.len());
+        if let Some(format) = ggml_type_to_weight_format(st.info.ggml_type) {
+            let row_bytes = format.row_bytes(in_features)?;
+            let mut row_cursor = 0usize;
+            for &rows in row_splits {
+                let chunk_offset = st
+                    .info
+                    .data_offset
+                    .checked_add((row_cursor as u64).saturating_mul(row_bytes as u64))
+                    .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                        path: name.to_owned(),
+                        reason: "GGML row split offset overflow".to_owned(),
+                    })?;
+                let chunk_bytes =
+                    rows.checked_mul(row_bytes)
+                        .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                            path: name.to_owned(),
+                            reason: "GGML row split byte length overflow".to_owned(),
+                        })?;
+                let (weight, byte_offset) = match &self.mode {
+                    GgufUploadMode::ResidentZeroCopy { .. } => (
+                        self.resident_shard_buffer(st.shard_index, name)?.clone(),
+                        chunk_offset,
+                    ),
+                    GgufUploadMode::StreamedPread { .. } => {
+                        let raw =
+                            self.read_raw_bytes(st.shard_index, chunk_offset, chunk_bytes, name)?;
+                        (self.device.buffer_from_bytes(&raw)?, 0u64)
+                    }
+                };
+                results.push(GpuLinearWeight::Ggml {
+                    format,
+                    shard_index: st.shard_index,
+                    byte_offset,
+                    weight,
+                    out_features: rows,
+                    in_features,
+                });
+                row_cursor += rows;
+            }
+            return Ok(results);
+        }
+
+        match st.info.ggml_type {
+            GgmlType::F32 | GgmlType::Bf16 => {
+                let is_f32 = st.info.ggml_type == GgmlType::F32;
+                let elem_bytes = if is_f32 {
+                    size_of::<f32>()
+                } else {
+                    size_of::<u16>()
+                };
+                let label = st.info.ggml_type;
+                let row_bytes = in_features.checked_mul(elem_bytes).ok_or_else(|| {
+                    Qwen4WeightError::InvalidFile {
+                        path: name.to_owned(),
+                        reason: format!("{label} row byte length overflow"),
+                    }
+                })?;
+                let mut row_cursor = 0usize;
+                for &rows in row_splits {
+                    let chunk_offset = st
+                        .info
+                        .data_offset
+                        .checked_add((row_cursor as u64).saturating_mul(row_bytes as u64))
+                        .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                            path: name.to_owned(),
+                            reason: format!("{label} row split offset overflow"),
+                        })?;
+                    let chunk_bytes = rows.checked_mul(row_bytes).ok_or_else(|| {
+                        Qwen4WeightError::InvalidFile {
+                            path: name.to_owned(),
+                            reason: format!("{label} row split byte length overflow"),
+                        }
+                    })?;
+                    let weight =
+                        self.upload_dense_slice(st.shard_index, chunk_offset, chunk_bytes, name)?;
+                    results.push(if is_f32 {
+                        GpuLinearWeight::F32 {
+                            out_features: rows,
+                            in_features,
+                            weight,
+                        }
+                    } else {
+                        GpuLinearWeight::Bf16 {
+                            out_features: rows,
+                            in_features,
+                            weight,
+                        }
+                    });
+                    row_cursor += rows;
+                }
+                Ok(results)
+            }
+            GgmlType::F16 => {
+                // Promote F16 2D linear weights (routers, HC, indexer, GDN gates) losslessly
+                // to FP32 so zero mantissa precision is lost compared to BF16 truncation.
+                let row_bytes = in_features.checked_mul(size_of::<u16>()).ok_or_else(|| {
+                    Qwen4WeightError::InvalidFile {
+                        path: name.to_owned(),
+                        reason: "F16 row byte length overflow".to_owned(),
+                    }
+                })?;
+                let mut row_cursor = 0usize;
+                for &rows in row_splits {
+                    let chunk_offset = st
+                        .info
+                        .data_offset
+                        .checked_add((row_cursor as u64).saturating_mul(row_bytes as u64))
+                        .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                            path: name.to_owned(),
+                            reason: "F16 row split offset overflow".to_owned(),
+                        })?;
+                    let chunk_bytes = rows.checked_mul(row_bytes).ok_or_else(|| {
+                        Qwen4WeightError::InvalidFile {
+                            path: name.to_owned(),
+                            reason: "F16 row split byte length overflow".to_owned(),
+                        }
+                    })?;
+                    let raw =
+                        self.read_raw_bytes(st.shard_index, chunk_offset, chunk_bytes, name)?;
+                    let elems = rows * in_features;
+                    let f32_vals =
+                        decode_gguf_float_bytes_to_f32(&raw, GgmlType::F16, elems, name)?;
+                    let mut f32_bytes = Vec::with_capacity(elems * size_of::<f32>());
+                    for v in f32_vals {
+                        f32_bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                    let weight = self.device.buffer_from_bytes(&f32_bytes)?;
+                    results.push(GpuLinearWeight::F32 {
+                        out_features: rows,
+                        in_features,
+                        weight,
+                    });
+                    row_cursor += rows;
+                }
+                Ok(results)
+            }
+            other => Err(Qwen4WeightError::UnsupportedQuant {
+                name: name.to_owned(),
+                reason: format!("unsupported GGUF linear weight type {other}"),
+            }),
+        }
+    }
+
+    /// Bind full-resident 3D routed MoE expert slices (`gate`, `up`, `down`) for
+    /// layer `layer_idx` directly against the zero-copy whole-shard buffers.
+    pub fn bind_routed_experts_resident(
+        &self,
+        layer_idx: usize,
+        num_experts: usize,
+        hidden_size: usize,
+        moe_inter: usize,
+    ) -> Result<(GgufMoeSliceSpec, GgufMoeSliceSpec, GgufMoeSliceSpec), Qwen4WeightError> {
+        let GgufUploadMode::ResidentZeroCopy { .. } = &self.mode else {
+            return Err(Qwen4WeightError::InvalidFile {
+                path: format!("blk.{layer_idx}.ffn_exps"),
+                reason: "bind_routed_experts_resident requires full-resident upload context"
+                    .to_owned(),
+            });
+        };
+        let (
+            g_fmt,
+            g_shard,
+            g_base,
+            g_exp_stride,
+            g_row_stride,
+            u_fmt,
+            u_shard,
+            u_base,
+            u_exp_stride,
+            u_row_stride,
+        ) = self.weights.resolve_gguf_gate_up_layout(
+            layer_idx,
+            num_experts,
+            hidden_size,
+            moe_inter,
+        )?;
+        if g_fmt != u_fmt {
+            return Err(Qwen4WeightError::UnsupportedQuant {
+                name: format!("blk.{layer_idx}.ffn_gate_exps.weight"),
+                reason: format!("GGML MoE gate ({g_fmt:?}) and up ({u_fmt:?}) must share format"),
+            });
+        }
+        let down_name = format!("blk.{layer_idx}.ffn_down_exps.weight");
+        let (d_fmt, d_shard, d_base, d_row_stride, d_exp_bytes) = self
+            .weights
+            .resolve_gguf_3d_moe_tensor(&down_name, num_experts, hidden_size, moe_inter)?;
+
+        Ok((
+            GgufMoeSliceSpec {
+                format: g_fmt,
+                shard_index: g_shard,
+                byte_offset: g_base,
+                expert_stride_bytes: g_exp_stride,
+                row_stride_bytes: g_row_stride,
+                buffer: self
+                    .resident_shard_buffer(g_shard, &format!("blk.{layer_idx}.ffn_gate_exps"))?
+                    .clone(),
+            },
+            GgufMoeSliceSpec {
+                format: u_fmt,
+                shard_index: u_shard,
+                byte_offset: u_base,
+                expert_stride_bytes: u_exp_stride,
+                row_stride_bytes: u_row_stride,
+                buffer: self
+                    .resident_shard_buffer(u_shard, &format!("blk.{layer_idx}.ffn_up_exps"))?
+                    .clone(),
+            },
+            GgufMoeSliceSpec {
+                format: d_fmt,
+                shard_index: d_shard,
+                byte_offset: d_base,
+                expert_stride_bytes: d_exp_bytes as u64,
+                row_stride_bytes: d_row_stride,
+                buffer: self.resident_shard_buffer(d_shard, &down_name)?.clone(),
+            },
+        ))
+    }
+
+    fn upload_dense_slice(
+        &self,
+        shard_index: usize,
+        file_offset: u64,
+        byte_len: usize,
+        label: &str,
+    ) -> Result<Buffer, Qwen4WeightError> {
+        if let GgufUploadMode::ResidentZeroCopy { .. } = &self.mode {
+            if file_offset.is_multiple_of(WEIGHT_BUFFER_ALIGNMENT as u64) {
+                if let Ok(offset_usize) = usize::try_from(file_offset) {
+                    if let Ok(buf) = self.resident_shard_buffer(shard_index, label) {
+                        if let Ok(view) = self.device.buffer_view(buf, offset_usize, byte_len) {
+                            return Ok(view);
+                        }
+                    }
+                }
+            }
+        }
+        let raw = self.read_raw_bytes(shard_index, file_offset, byte_len, label)?;
+        Ok(self.device.buffer_from_bytes(&raw)?)
+    }
+}
+
+fn decode_gguf_float_bytes_to_f32(
+    raw: &[u8],
+    ggml_type: GgmlType,
+    expected_elems: usize,
+    name: &str,
+) -> Result<Vec<f32>, Qwen4WeightError> {
+    let mut out = Vec::with_capacity(expected_elems);
+    match ggml_type {
+        GgmlType::F32 => {
+            let need = expected_elems * size_of::<f32>();
+            if raw.len() != need {
+                return Err(Qwen4WeightError::InvalidFile {
+                    path: name.to_owned(),
+                    reason: format!("expected {need} F32 bytes, got {}", raw.len()),
+                });
+            }
+            for &chunk in raw.as_chunks::<4>().0 {
+                out.push(f32::from_le_bytes(chunk));
+            }
+        }
+        GgmlType::F16 => {
+            let need = expected_elems * size_of::<u16>();
+            if raw.len() != need {
+                return Err(Qwen4WeightError::InvalidFile {
+                    path: name.to_owned(),
+                    reason: format!("expected {need} F16 bytes, got {}", raw.len()),
+                });
+            }
+            for &chunk in raw.as_chunks::<2>().0 {
+                out.push(f16_to_f32(u16::from_le_bytes(chunk)));
+            }
+        }
+        GgmlType::Bf16 => {
+            let need = expected_elems * size_of::<u16>();
+            if raw.len() != need {
+                return Err(Qwen4WeightError::InvalidFile {
+                    path: name.to_owned(),
+                    reason: format!("expected {need} BF16 bytes, got {}", raw.len()),
+                });
+            }
+            for &chunk in raw.as_chunks::<2>().0 {
+                out.push(bf16_to_f32(u16::from_le_bytes(chunk)));
+            }
+        }
+        other => {
+            return Err(Qwen4WeightError::UnsupportedQuant {
+                name: name.to_owned(),
+                reason: format!("expected floating-point GGUF tensor (F32/F16/BF16), got {other}"),
+            });
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

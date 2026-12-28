@@ -3,9 +3,10 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use blocks::gguf::{
-    discover_gguf_shards, is_ple_only_shard, GgmlType, GgufError, GgufFile, GgufMetadataArray,
-    GgufMetadataValue, GgufShardSet, DEFAULT_GGUF_ALIGNMENT, GGUF_MAGIC, GGUF_VERSION_3,
-    PLE_TENSOR_NAME,
+    discover_compatible_mmproj, discover_gguf_shards, discover_gguf_shards_with_auxiliary,
+    inspect_mmproj_gguf, is_ple_only_shard, GgmlType, GgufError, GgufFile, GgufMetadataArray,
+    GgufMetadataValue, GgufShardSet, MmprojDiscovery, MmprojPrecision, DEFAULT_GGUF_ALIGNMENT,
+    GGUF_MAGIC, GGUF_VERSION_3, PLE_TENSOR_NAME,
 };
 use blocks::gguf_tokenizer::{
     EncodeOptions, GgufPreTokenizer, GgufStreamingDecoder, GgufTokenType, GgufTokenizer,
@@ -1144,6 +1145,7 @@ fn auxiliary_ple_override_and_tokenizer_error_paths() {
         "llama3",
         "qwen2",
         "qwen35",
+        "qwen4",
         "gpt-2",
         "gpt-4o",
         "default",
@@ -1156,4 +1158,944 @@ fn auxiliary_ple_override_and_tokenizer_error_paths() {
             "roundtrip for {profile}"
         );
     }
+}
+
+struct SyntheticQwen4ExpSplit {
+    shard1_path: PathBuf,
+    shard2_path: PathBuf,
+    shard1_bytes: Vec<u8>,
+    backbone_tensor_bytes: u64,
+    ple_tensor_bytes: u64,
+}
+
+fn build_synthetic_qwen4exp_split_ple(dir: &Path, write_shard2: bool) -> SyntheticQwen4ExpSplit {
+    let shard1_path = dir.join("Qwen3.8-Flash-Next-IQ1_M-00001-of-00002.gguf");
+    let shard2_path = dir.join("Qwen3.8-Flash-Next-IQ1_M-00002-of-00002.gguf");
+
+    let shard1_bytes = GgufBuilder::new()
+        .kv(
+            "general.architecture",
+            GgufMetadataValue::String("qwen4exp".into()),
+        )
+        .kv("split.no", GgufMetadataValue::U16(0))
+        .kv("split.count", GgufMetadataValue::U16(2))
+        .kv("split.tensors.count", GgufMetadataValue::I32(6))
+        .tensor("token_embd.weight", vec![256, 4], GgmlType::Q8_0)
+        .tensor("blk.0.ssm_a", vec![32], GgmlType::F32)
+        .tensor("blk.1.ple_conv1d.weight", vec![4, 64], GgmlType::F16)
+        .tensor("output_norm.weight", vec![256], GgmlType::F32)
+        .tensor("output.weight", vec![256, 4], GgmlType::Q6_K)
+        .build();
+
+    // IQ4_NL row width for ple_head_dim = 160 is 5 * 18 = 90 B (% 4 == 2).
+    let shard2_bytes = GgufBuilder::new()
+        .kv("split.no", GgufMetadataValue::U16(1))
+        .kv("split.count", GgufMetadataValue::U16(2))
+        .kv("split.tensors.count", GgufMetadataValue::I32(6))
+        .tensor(PLE_TENSOR_NAME, vec![160, 16], GgmlType::Iq4Nl)
+        .build();
+
+    fs::write(&shard1_path, &shard1_bytes).expect("write qwen4exp shard 1");
+    if write_shard2 {
+        fs::write(&shard2_path, &shard2_bytes).expect("write qwen4exp shard 2");
+    }
+
+    let s1 = GgufFile::from_bytes(&shard1_bytes).expect("parse shard 1");
+    let s2 = GgufFile::from_bytes(&shard2_bytes).expect("parse shard 2");
+    let backbone_tensor_bytes: u64 = s1.tensors.iter().map(|t| t.byte_len).sum();
+    let ple_tensor_bytes = s2.tensor(PLE_TENSOR_NAME).expect("ple tensor").byte_len;
+    assert_eq!(ple_tensor_bytes, 90 * 16);
+
+    SyntheticQwen4ExpSplit {
+        shard1_path,
+        shard2_path,
+        shard1_bytes,
+        backbone_tensor_bytes,
+        ple_tensor_bytes,
+    }
+}
+
+fn build_synthetic_qwen3vl_merger_mmproj(
+    matrix_ty: GgmlType,
+    pos_embd_ty: GgmlType,
+    use_spatial_merge_size: bool,
+) -> GgufBuilder {
+    let mut b = GgufBuilder::new()
+        .kv(
+            "general.architecture",
+            GgufMetadataValue::String("clip".into()),
+        )
+        .kv("general.type", GgufMetadataValue::String("mmproj".into()))
+        .kv(
+            "clip.projector_type",
+            GgufMetadataValue::String("qwen3vl_merger".into()),
+        )
+        .kv("clip.has_vision_encoder", GgufMetadataValue::Bool(true))
+        .kv("clip.vision.embedding_length", GgufMetadataValue::U32(1152))
+        .kv("clip.vision.block_count", GgufMetadataValue::U32(27))
+        .kv(
+            "clip.vision.attention.head_count",
+            GgufMetadataValue::U32(16),
+        )
+        .kv(
+            "clip.vision.feed_forward_length",
+            GgufMetadataValue::U32(4304),
+        )
+        .kv("clip.vision.patch_size", GgufMetadataValue::U32(16))
+        .kv("clip.vision.image_size", GgufMetadataValue::U32(768))
+        .kv(
+            "clip.vision.image_mean",
+            GgufMetadataValue::Array(GgufMetadataArray::F32(vec![0.5, 0.5, 0.5])),
+        )
+        .kv(
+            "clip.vision.image_std",
+            GgufMetadataValue::Array(GgufMetadataArray::F32(vec![0.5, 0.5, 0.5])),
+        )
+        .kv(
+            "clip.vision.attention.layer_norm_epsilon",
+            GgufMetadataValue::F32(1e-6),
+        )
+        .kv("clip.vision.projection_dim", GgufMetadataValue::U32(2560))
+        .tensor("v.patch_embd.weight", vec![16, 16, 3, 4], GgmlType::F32)
+        .tensor("v.patch_embd.weight.1", vec![16, 16, 3, 4], GgmlType::F32)
+        .tensor("v.position_embd.weight", vec![256, 16], pos_embd_ty)
+        .tensor("v.blk.0.ln1.weight", vec![32], GgmlType::F32)
+        .tensor("v.blk.0.attn_qkv.weight", vec![32, 96], matrix_ty)
+        .tensor("v.blk.0.attn_out.weight", vec![32, 32], matrix_ty)
+        .tensor("mm.0.weight", vec![32, 32], matrix_ty)
+        .tensor("mm.2.weight", vec![32, 32], matrix_ty);
+
+    if use_spatial_merge_size {
+        b = b.kv("clip.vision.spatial_merge_size", GgufMetadataValue::U32(2));
+    }
+    b
+}
+
+fn build_synthetic_qwen4_tokenizer(pre: &str, add_bos: bool) -> GgufFile {
+    let table = gpt2_byte_to_char_table();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut token_types: Vec<i32> = Vec::new();
+
+    let specials = [
+        "<|endoftext|>",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|image_pad|>",
+        "<|vision_start|>",
+        "<|vision_end|>",
+        "<think>",
+        "</think>",
+        "<tool_call>",
+        "</tool_call>",
+    ];
+    for s in specials {
+        tokens.push(s.to_string());
+        token_types.push(GgufTokenType::Control.as_i32());
+    }
+
+    for b in 0u16..256 {
+        tokens.push(table[b as usize].to_string());
+        token_types.push(GgufTokenType::Normal.as_i32());
+    }
+
+    // Add a direct whole-word token WITHOUT a BPE merge ("fn") to distinguish
+    // `ignore_merges = true` ("qwen4") from `ignore_merges = false` ("qwen35").
+    tokens.push("fn".to_string());
+    token_types.push(GgufTokenType::Normal.as_i32());
+
+    let mut merges: Vec<String> = Vec::new();
+    let mut add_merge = |left: &str, right: &str| {
+        merges.push(format!("{left} {right}"));
+        let merged = format!("{left}{right}");
+        if !tokens.contains(&merged) {
+            tokens.push(merged);
+            token_types.push(GgufTokenType::Normal.as_i32());
+        }
+    };
+
+    // Normal merges for English/code/CJK.
+    add_merge("d", "e");
+    add_merge("de", "f");
+    add_merge(&byte_encode(" "), "m");
+    add_merge(&byte_encode(" m"), "a");
+    add_merge(&byte_encode(" ma"), "i");
+    add_merge(&byte_encode(" mai"), "n");
+    let zhong = byte_encode("中");
+    let zc: Vec<String> = zhong.chars().map(|c| c.to_string()).collect();
+    add_merge(&zc[0], &zc[1]);
+    add_merge(&format!("{}{}", zc[0], zc[1]), &zc[2]);
+    let wen = byte_encode("文");
+    let wc: Vec<String> = wen.chars().map(|c| c.to_string()).collect();
+    add_merge(&wc[0], &wc[1]);
+    add_merge(&format!("{}{}", wc[0], wc[1]), &wc[2]);
+    add_merge(&zhong, &wen);
+
+    let bytes = GgufBuilder::new()
+        .kv(
+            "tokenizer.ggml.model",
+            GgufMetadataValue::String("gpt2".into()),
+        )
+        .kv("tokenizer.ggml.pre", GgufMetadataValue::String(pre.into()))
+        .kv(
+            "tokenizer.ggml.tokens",
+            GgufMetadataValue::Array(GgufMetadataArray::String(tokens)),
+        )
+        .kv(
+            "tokenizer.ggml.merges",
+            GgufMetadataValue::Array(GgufMetadataArray::String(merges)),
+        )
+        .kv(
+            "tokenizer.ggml.token_type",
+            GgufMetadataValue::Array(GgufMetadataArray::I32(token_types)),
+        )
+        .kv("tokenizer.ggml.bos_token_id", GgufMetadataValue::U32(1))
+        .kv("tokenizer.ggml.eos_token_id", GgufMetadataValue::U32(2))
+        .kv("tokenizer.ggml.padding_token_id", GgufMetadataValue::U32(0))
+        .kv(
+            "tokenizer.ggml.add_bos_token",
+            GgufMetadataValue::Bool(add_bos),
+        )
+        .kv(
+            "tokenizer.ggml.add_eos_token",
+            GgufMetadataValue::Bool(false),
+        )
+        .build();
+
+    GgufFile::from_bytes(&bytes).expect("synthetic qwen4 tokenizer GGUF parses")
+}
+
+#[test]
+fn split_ple_partitioning_explicit_override_and_missing_shard_controls() {
+    let dir = TempDir::new("split-ple");
+    let quant_dir = dir.path().join("IQ1_M");
+    fs::create_dir_all(&quant_dir).expect("create quant dir");
+    let split = build_synthetic_qwen4exp_split_ple(&quant_dir, true);
+
+    // 1. Standard 2-shard split-PLE open partitions Shard 2 out of backbone_shards().
+    let discovered = discover_gguf_shards(&quant_dir).expect("discover 2-shard split-PLE");
+    assert_eq!(
+        discovered.backbone_shards,
+        vec![split.shard1_path.clone(), split.shard2_path.clone()]
+    );
+    assert_eq!(discovered.ple_shard, None);
+
+    let set = GgufShardSet::open(&split.shard1_path).expect("open 2-shard split-PLE");
+    assert_eq!(set.backbone_shards().len(), 1);
+    assert_eq!(set.auxiliary_shards().len(), 1);
+    assert_eq!(set.tensor_count(), 6);
+    assert_eq!(set.backbone_tensor_bytes(), split.backbone_tensor_bytes);
+    assert_eq!(
+        set.total_tensor_bytes(),
+        split.backbone_tensor_bytes + split.ple_tensor_bytes
+    );
+
+    let t_emb = set.tensor("token_embd.weight").expect("token_embd");
+    assert_eq!(t_emb.shard_index, 0);
+    assert!(!t_emb.is_auxiliary);
+    let t_ple = set.tensor(PLE_TENSOR_NAME).expect("split PLE tensor");
+    assert_eq!(t_ple.shard_index, 1);
+    assert!(t_ple.is_auxiliary);
+    assert_eq!(t_ple.info.ggml_type, GgmlType::Iq4Nl);
+    assert_eq!(t_ple.info.byte_len, split.ple_tensor_bytes);
+
+    // 2. Explicit --ple overrides discovered Shard 2 cleanly without DuplicateTensor.
+    let explicit_ple_path = dir.path().join("explicit-ple-bf16.gguf");
+    let explicit_ple_bytes = GgufBuilder::new()
+        .tensor(PLE_TENSOR_NAME, vec![160, 16], GgmlType::Bf16)
+        .build();
+    fs::write(&explicit_ple_path, &explicit_ple_bytes).expect("write explicit ple");
+    assert_eq!(
+        discover_gguf_shards(&quant_dir)
+            .expect("discover with parent ple present")
+            .ple_shard,
+        None
+    );
+
+    let overridden = GgufShardSet::open_with_auxiliary(
+        &split.shard1_path,
+        std::slice::from_ref(&explicit_ple_path),
+    )
+    .expect("explicit --ple overrides Shard 2");
+    assert_eq!(overridden.backbone_shards().len(), 1);
+    assert_eq!(overridden.auxiliary_shards().len(), 1);
+    assert_eq!(
+        overridden.backbone_tensor_bytes(),
+        split.backbone_tensor_bytes
+    );
+    let overridden_ple = overridden.tensor(PLE_TENSOR_NAME).expect("overridden ple");
+    assert_eq!(overridden_ple.shard_index, 1);
+    assert!(overridden_ple.is_auxiliary);
+    assert_eq!(overridden_ple.info.ggml_type, GgmlType::Bf16);
+    assert_eq!(overridden_ple.info.byte_len, 160 * 16 * 2);
+
+    // Negative control: two explicit --ple shards still rejected as DuplicateTensor.
+    assert_eq!(
+        GgufShardSet::open_with_auxiliary(
+            &split.shard1_path,
+            &[explicit_ple_path.clone(), explicit_ple_path.clone()],
+        )
+        .expect_err("duplicate explicit --ple rejected"),
+        GgufError::DuplicateTensor(PLE_TENSOR_NAME.into())
+    );
+
+    // 3. 3-shard split where middle shard (split.no = 1) is PLE-only and Shard 3 (split.no = 2)
+    // is backbone: remaining backbone shards reindex contiguously to 0..2.
+    let s3_1 = GgufFile::from_bytes(
+        &GgufBuilder::new()
+            .kv("split.no", GgufMetadataValue::U16(0))
+            .kv("split.count", GgufMetadataValue::U16(3))
+            .kv("split.tensors.count", GgufMetadataValue::I32(3))
+            .tensor("token_embd.weight", vec![256, 2], GgmlType::Q8_0)
+            .build(),
+    )
+    .expect("s3_1");
+    let s3_2 = GgufFile::from_bytes(
+        &GgufBuilder::new()
+            .kv("split.no", GgufMetadataValue::U16(1))
+            .kv("split.count", GgufMetadataValue::U16(3))
+            .kv("split.tensors.count", GgufMetadataValue::I32(3))
+            .tensor(PLE_TENSOR_NAME, vec![160, 8], GgmlType::Iq4Nl)
+            .build(),
+    )
+    .expect("s3_2");
+    let s3_3 = GgufFile::from_bytes(
+        &GgufBuilder::new()
+            .kv("split.no", GgufMetadataValue::U16(2))
+            .kv("split.count", GgufMetadataValue::U16(3))
+            .kv("split.tensors.count", GgufMetadataValue::I32(3))
+            .tensor("output_norm.weight", vec![256], GgmlType::F32)
+            .build(),
+    )
+    .expect("s3_3");
+    let reindexed = GgufShardSet::from_files(vec![s3_1, s3_2, s3_3], vec![])
+        .expect("3-shard middle-PLE partitions cleanly");
+    assert_eq!(reindexed.backbone_shards().len(), 2);
+    assert_eq!(reindexed.auxiliary_shards().len(), 1);
+    assert_eq!(
+        reindexed
+            .tensor("token_embd.weight")
+            .expect("s0")
+            .shard_index,
+        0
+    );
+    assert_eq!(
+        reindexed
+            .tensor("output_norm.weight")
+            .expect("s2 reindexed to 1")
+            .shard_index,
+        1
+    );
+    assert!(!reindexed.tensor("output_norm.weight").unwrap().is_auxiliary);
+    assert_eq!(
+        reindexed.tensor(PLE_TENSOR_NAME).expect("ple").shard_index,
+        2
+    );
+    assert!(reindexed.tensor(PLE_TENSOR_NAME).unwrap().is_auxiliary);
+
+    // 4. Validation of split.no / split.count / split.tensors.count runs BEFORE partitioning.
+    let bad_s2_no = GgufFile::from_bytes(
+        &GgufBuilder::new()
+            .kv("split.no", GgufMetadataValue::U16(2))
+            .kv("split.count", GgufMetadataValue::U16(2))
+            .kv("split.tensors.count", GgufMetadataValue::I32(6))
+            .tensor(PLE_TENSOR_NAME, vec![160, 16], GgmlType::Iq4Nl)
+            .build(),
+    )
+    .expect("bad_s2_no");
+    assert!(matches!(
+        GgufShardSet::from_files(
+            vec![
+                GgufFile::from_bytes(&split.shard1_bytes).unwrap(),
+                bad_s2_no
+            ],
+            vec![],
+        ),
+        Err(GgufError::InvalidSplitIndex {
+            shard_position: 1,
+            expected: 1,
+            actual: Some(2),
+        })
+    ));
+
+    // 5. Shard 1 + explicit --ple loads cleanly when Shard 2 is ABSENT on disk,
+    // provided split.tensors.count == shard1.tensor_count() + 1.
+    let absent_dir = TempDir::new("split-ple-absent");
+    let absent_split = build_synthetic_qwen4exp_split_ple(absent_dir.path(), false);
+    assert!(!absent_split.shard2_path.exists());
+
+    // Without explicit --ple: MUST fail with MissingShard.
+    assert!(matches!(
+        GgufShardSet::open(&absent_split.shard1_path),
+        Err(GgufError::MissingShard {
+            expected_index: 1,
+            expected_count: 2,
+            ..
+        })
+    ));
+
+    // With explicit --ple: succeeds cleanly!
+    let absent_ok = GgufShardSet::open_with_auxiliary(
+        &absent_split.shard1_path,
+        std::slice::from_ref(&explicit_ple_path),
+    )
+    .expect("Shard 1 + explicit --ple loads with Shard 2 absent");
+    assert_eq!(absent_ok.backbone_shards().len(), 1);
+    assert_eq!(absent_ok.auxiliary_shards().len(), 1);
+    assert_eq!(
+        absent_ok.backbone_tensor_bytes(),
+        absent_split.backbone_tensor_bytes
+    );
+    let absent_ple = absent_ok.tensor(PLE_TENSOR_NAME).expect("explicit ple");
+    assert!(absent_ple.is_auxiliary);
+    assert_eq!(absent_ple.info.ggml_type, GgmlType::Bf16);
+
+    // Negative control: Shard 2 absent + explicit --ple when split.tensors.count != shard1 + 1
+    // (genuine missing multi-tensor backbone shard) MUST be rejected.
+    let genuine_missing_path = absent_dir.path().join("genuine-00001-of-00002.gguf");
+    let genuine_missing_bytes = GgufBuilder::new()
+        .kv("split.no", GgufMetadataValue::U16(0))
+        .kv("split.count", GgufMetadataValue::U16(2))
+        .kv("split.tensors.count", GgufMetadataValue::I32(10))
+        .tensor("token_embd.weight", vec![256, 4], GgmlType::Q8_0)
+        .build();
+    fs::write(&genuine_missing_path, &genuine_missing_bytes).expect("write genuine missing");
+    assert!(matches!(
+        GgufShardSet::open_with_auxiliary(
+            &genuine_missing_path,
+            std::slice::from_ref(&explicit_ple_path),
+        ),
+        Err(GgufError::MissingShard {
+            expected_index: 1,
+            expected_count: 2,
+            ..
+        })
+    ));
+
+    // Negative control: Shard 2 absent + explicit --ple when split.tensors.count is absent.
+    let no_count_path = absent_dir.path().join("nocount-00001-of-00002.gguf");
+    let no_count_bytes = GgufBuilder::new()
+        .kv("split.no", GgufMetadataValue::U16(0))
+        .kv("split.count", GgufMetadataValue::U16(2))
+        .tensor("token_embd.weight", vec![256, 4], GgmlType::Q8_0)
+        .build();
+    fs::write(&no_count_path, &no_count_bytes).expect("write no count");
+    assert!(matches!(
+        GgufShardSet::open_with_auxiliary(&no_count_path, std::slice::from_ref(&explicit_ple_path)),
+        Err(GgufError::MissingShard {
+            expected_index: 1,
+            expected_count: 2,
+            ..
+        })
+    ));
+
+    // Negative control: 3-shard split missing middle shard 2 (with shard 3 present) + explicit --ple
+    // MUST still be rejected as MissingShard.
+    let mid_s1 = absent_dir.path().join("mid-00001-of-00003.gguf");
+    let mid_s3 = absent_dir.path().join("mid-00003-of-00003.gguf");
+    fs::write(
+        &mid_s1,
+        GgufBuilder::new()
+            .kv("split.no", GgufMetadataValue::U16(0))
+            .kv("split.count", GgufMetadataValue::U16(3))
+            .kv("split.tensors.count", GgufMetadataValue::I32(3))
+            .tensor("token_embd.weight", vec![256, 2], GgmlType::Q8_0)
+            .build(),
+    )
+    .expect("write mid_s1");
+    fs::write(
+        &mid_s3,
+        GgufBuilder::new()
+            .kv("split.no", GgufMetadataValue::U16(2))
+            .kv("split.count", GgufMetadataValue::U16(3))
+            .kv("split.tensors.count", GgufMetadataValue::I32(3))
+            .tensor("output_norm.weight", vec![256], GgmlType::F32)
+            .build(),
+    )
+    .expect("write mid_s3");
+    assert!(matches!(
+        GgufShardSet::open_with_auxiliary(&mid_s1, std::slice::from_ref(&explicit_ple_path)),
+        Err(GgufError::MissingShard {
+            expected_index: 1,
+            expected_count: 3,
+            ..
+        })
+    ));
+
+    // Negative control (a): 3-shard split where Shard 2 (split.no = 1) is PLE-only and
+    // Shard 3 (split.no = 2, 1 backbone tensor `output.weight`) is absent on disk, opened with
+    // explicit --ple -> MUST fail with MissingShard (and SplitCountMismatch in from_files).
+    let ple_mid_s1_path = absent_dir.path().join("plemid-00001-of-00003.gguf");
+    let ple_mid_s2_path = absent_dir.path().join("plemid-00002-of-00003.gguf");
+    let ple_mid_s1_bytes = GgufBuilder::new()
+        .kv("split.no", GgufMetadataValue::U16(0))
+        .kv("split.count", GgufMetadataValue::U16(3))
+        .kv("split.tensors.count", GgufMetadataValue::I32(3))
+        .tensor("token_embd.weight", vec![256, 2], GgmlType::Q8_0)
+        .build();
+    let ple_mid_s2_bytes = GgufBuilder::new()
+        .kv("split.no", GgufMetadataValue::U16(1))
+        .kv("split.count", GgufMetadataValue::U16(3))
+        .kv("split.tensors.count", GgufMetadataValue::I32(3))
+        .tensor(PLE_TENSOR_NAME, vec![160, 8], GgmlType::Iq4Nl)
+        .build();
+    fs::write(&ple_mid_s1_path, &ple_mid_s1_bytes).expect("write ple_mid_s1");
+    fs::write(&ple_mid_s2_path, &ple_mid_s2_bytes).expect("write ple_mid_s2");
+    assert!(matches!(
+        GgufShardSet::open_with_auxiliary(
+            &ple_mid_s1_path,
+            std::slice::from_ref(&explicit_ple_path),
+        ),
+        Err(GgufError::MissingShard {
+            expected_index: 2,
+            expected_count: 3,
+            ..
+        })
+    ));
+    assert_eq!(
+        GgufShardSet::from_files(
+            vec![
+                GgufFile::from_bytes(&ple_mid_s1_bytes).expect("parse ple_mid_s1"),
+                GgufFile::from_bytes(&ple_mid_s2_bytes).expect("parse ple_mid_s2"),
+            ],
+            vec![GgufFile::from_bytes(&explicit_ple_bytes).expect("parse explicit ple")],
+        )
+        .expect_err("from_files must reject missing shard 3 when shard 2 already has PLE"),
+        GgufError::SplitCountMismatch {
+            expected: 3,
+            actual: 2,
+        }
+    );
+
+    // Negative control (b): 2-shard split where Shard 1 embeds PLE alongside backbone tensors
+    // and Shard 2 (1 backbone tensor) is absent on disk, opened with explicit --ple -> MUST fail
+    // with MissingShard (and SplitCountMismatch in from_files).
+    let embed_ple_s1_path = absent_dir.path().join("embedple-00001-of-00002.gguf");
+    let embed_ple_s1_bytes = GgufBuilder::new()
+        .kv("split.no", GgufMetadataValue::U16(0))
+        .kv("split.count", GgufMetadataValue::U16(2))
+        .kv("split.tensors.count", GgufMetadataValue::I32(6))
+        .tensor("token_embd.weight", vec![256, 2], GgmlType::Q8_0)
+        .tensor("blk.0.attn_norm.weight", vec![256], GgmlType::F32)
+        .tensor("blk.0.ffn_norm.weight", vec![256], GgmlType::F32)
+        .tensor("output_norm.weight", vec![256], GgmlType::F32)
+        .tensor(PLE_TENSOR_NAME, vec![160, 8], GgmlType::Iq4Nl)
+        .build();
+    fs::write(&embed_ple_s1_path, &embed_ple_s1_bytes).expect("write embed_ple_s1");
+    assert!(matches!(
+        GgufShardSet::open_with_auxiliary(
+            &embed_ple_s1_path,
+            std::slice::from_ref(&explicit_ple_path),
+        ),
+        Err(GgufError::MissingShard {
+            expected_index: 1,
+            expected_count: 2,
+            ..
+        })
+    ));
+    assert_eq!(
+        GgufShardSet::from_files(
+            vec![GgufFile::from_bytes(&embed_ple_s1_bytes).expect("parse embed_ple_s1")],
+            vec![GgufFile::from_bytes(&explicit_ple_bytes).expect("parse explicit ple")],
+        )
+        .expect_err("from_files must reject missing shard 2 when shard 1 already embeds PLE"),
+        GgufError::SplitCountMismatch {
+            expected: 2,
+            actual: 1,
+        }
+    );
+}
+
+#[test]
+fn discover_gguf_shards_with_auxiliary_handles_absent_trailing_ple_and_negative_controls() {
+    let dir = TempDir::new("discover-aux");
+    let quant_dir = dir.path().join("IQ1_M");
+    fs::create_dir_all(&quant_dir).expect("create quant dir");
+    let split = build_synthetic_qwen4exp_split_ple(&quant_dir, false);
+    assert!(!split.shard2_path.exists());
+
+    // Place an explicit PLE shard in the parent directory (would be auto-discovered if not
+    // suppressed by explicit auxiliary_shards).
+    let explicit_ple_path = dir.path().join("explicit-ple-bf16.gguf");
+    let explicit_ple_bytes = GgufBuilder::new()
+        .tensor(PLE_TENSOR_NAME, vec![160, 16], GgmlType::Bf16)
+        .build();
+    fs::write(&explicit_ple_path, &explicit_ple_bytes).expect("write explicit ple");
+
+    // 1. Without explicit --ple: both directory and file discovery reject absent Shard 2.
+    assert!(matches!(
+        discover_gguf_shards(&quant_dir),
+        Err(GgufError::MissingShard {
+            expected_index: 1,
+            expected_count: 2,
+            ..
+        })
+    ));
+    assert!(matches!(
+        discover_gguf_shards(&split.shard1_path),
+        Err(GgufError::MissingShard {
+            expected_index: 1,
+            expected_count: 2,
+            ..
+        })
+    ));
+
+    // 2. With explicit --ple: both directory and Shard 1 file discovery succeed,
+    // returning only the present split shard in backbone_shards and ple_shard: None.
+    let from_dir =
+        discover_gguf_shards_with_auxiliary(&quant_dir, std::slice::from_ref(&explicit_ple_path))
+            .expect("discover dir with explicit --ple and absent Shard 2");
+    assert_eq!(from_dir.backbone_shards, vec![split.shard1_path.clone()]);
+    assert_eq!(from_dir.ple_shard, None);
+
+    let from_file = discover_gguf_shards_with_auxiliary(
+        &split.shard1_path,
+        std::slice::from_ref(&explicit_ple_path),
+    )
+    .expect("discover file with explicit --ple and absent Shard 2");
+    assert_eq!(from_file.backbone_shards, vec![split.shard1_path.clone()]);
+    assert_eq!(from_file.ple_shard, None);
+
+    // 3. Negative control: genuine missing multi-tensor backbone shard still fails with MissingShard
+    // on both directory and file inputs even with explicit --ple.
+    let genuine_dir = dir.path().join("genuine_missing");
+    fs::create_dir_all(&genuine_dir).expect("create genuine_dir");
+    let genuine_s1 = genuine_dir.join("genuine-00001-of-00002.gguf");
+    fs::write(
+        &genuine_s1,
+        GgufBuilder::new()
+            .kv("split.no", GgufMetadataValue::U16(0))
+            .kv("split.count", GgufMetadataValue::U16(2))
+            .kv("split.tensors.count", GgufMetadataValue::I32(10))
+            .tensor("token_embd.weight", vec![256, 4], GgmlType::Q8_0)
+            .build(),
+    )
+    .expect("write genuine_s1");
+    for input in [&genuine_dir, &genuine_s1] {
+        assert!(matches!(
+            discover_gguf_shards_with_auxiliary(input, std::slice::from_ref(&explicit_ple_path)),
+            Err(GgufError::MissingShard {
+                expected_index: 1,
+                expected_count: 2,
+                ..
+            })
+        ));
+    }
+
+    // 4. Negative control: 3-shard split where Shard 2 already defines PLE and Shard 3 (1 tensor)
+    // is absent -> MUST fail with MissingShard on both directory and file inputs.
+    let ple_mid_dir = dir.path().join("ple_mid");
+    fs::create_dir_all(&ple_mid_dir).expect("create ple_mid_dir");
+    let ple_mid_s1 = ple_mid_dir.join("plemid-00001-of-00003.gguf");
+    let ple_mid_s2 = ple_mid_dir.join("plemid-00002-of-00003.gguf");
+    fs::write(
+        &ple_mid_s1,
+        GgufBuilder::new()
+            .kv("split.no", GgufMetadataValue::U16(0))
+            .kv("split.count", GgufMetadataValue::U16(3))
+            .kv("split.tensors.count", GgufMetadataValue::I32(3))
+            .tensor("token_embd.weight", vec![256, 2], GgmlType::Q8_0)
+            .build(),
+    )
+    .expect("write ple_mid_s1");
+    fs::write(
+        &ple_mid_s2,
+        GgufBuilder::new()
+            .kv("split.no", GgufMetadataValue::U16(1))
+            .kv("split.count", GgufMetadataValue::U16(3))
+            .kv("split.tensors.count", GgufMetadataValue::I32(3))
+            .tensor(PLE_TENSOR_NAME, vec![160, 8], GgmlType::Iq4Nl)
+            .build(),
+    )
+    .expect("write ple_mid_s2");
+    for input in [&ple_mid_dir, &ple_mid_s1] {
+        assert!(matches!(
+            discover_gguf_shards_with_auxiliary(input, std::slice::from_ref(&explicit_ple_path)),
+            Err(GgufError::MissingShard {
+                expected_index: 2,
+                expected_count: 3,
+                ..
+            })
+        ));
+    }
+
+    // 5. Negative control: 2-shard split where Shard 1 embeds PLE alongside backbone tensors and
+    // Shard 2 (1 backbone tensor) is absent -> MUST fail with MissingShard on dir and file inputs.
+    let embed_dir = dir.path().join("embed_ple");
+    fs::create_dir_all(&embed_dir).expect("create embed_dir");
+    let embed_s1 = embed_dir.join("embed-00001-of-00002.gguf");
+    fs::write(
+        &embed_s1,
+        GgufBuilder::new()
+            .kv("split.no", GgufMetadataValue::U16(0))
+            .kv("split.count", GgufMetadataValue::U16(2))
+            .kv("split.tensors.count", GgufMetadataValue::I32(3))
+            .tensor("token_embd.weight", vec![256, 2], GgmlType::Q8_0)
+            .tensor(PLE_TENSOR_NAME, vec![160, 8], GgmlType::Iq4Nl)
+            .build(),
+    )
+    .expect("write embed_s1");
+    for input in [&embed_dir, &embed_s1] {
+        assert!(matches!(
+            discover_gguf_shards_with_auxiliary(input, std::slice::from_ref(&explicit_ple_path)),
+            Err(GgufError::MissingShard {
+                expected_index: 1,
+                expected_count: 2,
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn qwen3vl_merger_mmproj_inspection_discovery_and_negative_controls() {
+    let dir = TempDir::new("qwen3vl-mmproj");
+    let quant_dir = dir.path().join("IQ1_M");
+    fs::create_dir_all(&quant_dir).expect("create quant dir");
+    let split = build_synthetic_qwen4exp_split_ple(&quant_dir, true);
+
+    // 1. Valid qwen3vl_merger mmproj with spatial_merge_size fallback and F32 v.position_embd.weight.
+    let bf16_path = dir.path().join("mmproj-Qwen3.8-Flash-Next-BF16.gguf");
+    let bf16_bytes =
+        build_synthetic_qwen3vl_merger_mmproj(GgmlType::Bf16, GgmlType::F32, true).build();
+    fs::write(&bf16_path, &bf16_bytes).expect("write bf16 mmproj");
+
+    let meta = inspect_mmproj_gguf(&bf16_path).expect("inspect qwen3vl_merger BF16");
+    assert_eq!(meta.projector_type, "qwen3vl_merger");
+    assert_eq!(meta.embedding_length, 1152);
+    assert_eq!(meta.block_count, 27);
+    assert_eq!(meta.head_count, 16);
+    assert_eq!(meta.feed_forward_length, 4304);
+    assert_eq!(meta.patch_size, 16);
+    assert_eq!(meta.projector_scale_factor, 2);
+    assert_eq!(meta.projection_dim, 2560);
+    assert_eq!(meta.precision, MmprojPrecision::Bf16);
+
+    // 2. Also accepts F16 v.position_embd.weight alongside Q8_0 matrices.
+    let q8_path = dir.path().join("mmproj-Qwen3.8-Flash-Next-Q8_0.gguf");
+    let q8_bytes =
+        build_synthetic_qwen3vl_merger_mmproj(GgmlType::Q8_0, GgmlType::F16, true).build();
+    fs::write(&q8_path, &q8_bytes).expect("write q8 mmproj");
+
+    let q8_meta = inspect_mmproj_gguf(&q8_path).expect("inspect qwen3vl_merger Q8_0");
+    assert_eq!(q8_meta.precision, MmprojPrecision::Q8_0);
+    assert_eq!(q8_meta.projector_scale_factor, 2);
+
+    // 3. discover_compatible_mmproj finds parent-dir mmproj and prefers BF16 over Q8_0.
+    let discovered = discover_compatible_mmproj(&split.shard1_path, "qwen3vl_merger", 2560)
+        .expect("discover qwen3vl_merger mmproj");
+    assert_eq!(
+        discovered,
+        MmprojDiscovery::Selected {
+            path: bf16_path.clone(),
+            precision: MmprojPrecision::Bf16,
+            auto_selected_from: 2,
+        }
+    );
+    assert_eq!(
+        discover_compatible_mmproj(&split.shard1_path, "deepseek41v", 5120)
+            .expect("wrong projector ignored"),
+        MmprojDiscovery::Disabled
+    );
+
+    // 4. Negative controls:
+    // (a) Missing both projector.scale_factor and spatial_merge_size -> MissingMetadataKey.
+    let no_scale_path = dir.path().join("mmproj-no-scale.gguf");
+    fs::write(
+        &no_scale_path,
+        build_synthetic_qwen3vl_merger_mmproj(GgmlType::Bf16, GgmlType::F32, false).build(),
+    )
+    .expect("write no-scale");
+    assert_eq!(
+        inspect_mmproj_gguf(&no_scale_path),
+        Err(GgufError::MissingMetadataKey(
+            "clip.vision.projector.scale_factor".to_string()
+        ))
+    );
+
+    // (b) spatial_merge_size == 0 -> InvalidMetadataValue.
+    let zero_scale_path = dir.path().join("mmproj-zero-scale.gguf");
+    fs::write(
+        &zero_scale_path,
+        build_synthetic_qwen3vl_merger_mmproj(GgmlType::Bf16, GgmlType::F32, false)
+            .kv("clip.vision.spatial_merge_size", GgufMetadataValue::U32(0))
+            .build(),
+    )
+    .expect("write zero-scale");
+    assert!(matches!(
+        inspect_mmproj_gguf(&zero_scale_path),
+        Err(GgufError::InvalidMetadataValue { ref key, .. })
+            if key == "clip.vision.spatial_merge_size"
+    ));
+
+    // (c) F32 2D linear matrix weight is STILL rejected even in qwen3vl_merger.
+    let bad_linear_path = dir.path().join("mmproj-bad-linear.gguf");
+    fs::write(
+        &bad_linear_path,
+        build_synthetic_qwen3vl_merger_mmproj(GgmlType::Bf16, GgmlType::F32, true)
+            .tensor("v.blk.1.ffn_down.weight", vec![32, 32], GgmlType::F32)
+            .build(),
+    )
+    .expect("write bad-linear");
+    assert_eq!(
+        inspect_mmproj_gguf(&bad_linear_path),
+        Err(GgufError::UnsupportedKernelType {
+            tensor: "v.blk.1.ffn_down.weight".to_string(),
+            ggml_type: GgmlType::F32,
+        })
+    );
+
+    // (d) Unsupported dtype (Q4_K) on v.position_embd.weight is rejected.
+    let bad_pos_path = dir.path().join("mmproj-bad-pos.gguf");
+    fs::write(
+        &bad_pos_path,
+        build_synthetic_qwen3vl_merger_mmproj(GgmlType::Bf16, GgmlType::Q4_K, true).build(),
+    )
+    .expect("write bad-pos");
+    assert_eq!(
+        inspect_mmproj_gguf(&bad_pos_path),
+        Err(GgufError::UnsupportedKernelType {
+            tensor: "v.position_embd.weight".to_string(),
+            ggml_type: GgmlType::Q4_K,
+        })
+    );
+
+    // (e) File with ONLY v.position_embd.weight (no 2D linear matrices) -> MissingMmprojMatrixTensors.
+    let pos_only_path = dir.path().join("mmproj-pos-only.gguf");
+    let pos_only_bytes = GgufBuilder::new()
+        .kv(
+            "general.architecture",
+            GgufMetadataValue::String("clip".into()),
+        )
+        .kv("general.type", GgufMetadataValue::String("mmproj".into()))
+        .kv(
+            "clip.projector_type",
+            GgufMetadataValue::String("qwen3vl_merger".into()),
+        )
+        .kv("clip.has_vision_encoder", GgufMetadataValue::Bool(true))
+        .kv("clip.vision.embedding_length", GgufMetadataValue::U32(1152))
+        .kv("clip.vision.block_count", GgufMetadataValue::U32(27))
+        .kv(
+            "clip.vision.attention.head_count",
+            GgufMetadataValue::U32(16),
+        )
+        .kv(
+            "clip.vision.feed_forward_length",
+            GgufMetadataValue::U32(4304),
+        )
+        .kv("clip.vision.patch_size", GgufMetadataValue::U32(16))
+        .kv("clip.vision.image_size", GgufMetadataValue::U32(768))
+        .kv(
+            "clip.vision.image_mean",
+            GgufMetadataValue::Array(GgufMetadataArray::F32(vec![0.5, 0.5, 0.5])),
+        )
+        .kv(
+            "clip.vision.image_std",
+            GgufMetadataValue::Array(GgufMetadataArray::F32(vec![0.5, 0.5, 0.5])),
+        )
+        .kv(
+            "clip.vision.attention.layer_norm_epsilon",
+            GgufMetadataValue::F32(1e-6),
+        )
+        .kv("clip.vision.spatial_merge_size", GgufMetadataValue::U32(2))
+        .kv("clip.vision.projection_dim", GgufMetadataValue::U32(2560))
+        .tensor("v.position_embd.weight", vec![32, 16], GgmlType::F32)
+        .build();
+    fs::write(&pos_only_path, &pos_only_bytes).expect("write pos-only");
+    assert_eq!(
+        inspect_mmproj_gguf(&pos_only_path),
+        Err(GgufError::MissingMmprojMatrixTensors {
+            path: pos_only_path
+        })
+    );
+}
+
+#[test]
+fn tokenizer_qwen35_and_qwen4_bpe_parity_matches_llama_cpp() {
+    let pt35 = GgufPreTokenizer::from_name("qwen35").expect("qwen35 pre-tokenizer");
+    let pt4 = GgufPreTokenizer::from_name("qwen4").expect("qwen4 pre-tokenizer");
+    assert_eq!(pt35.name(), "qwen35");
+    assert_eq!(pt4.name(), "qwen35");
+    assert!(!pt35.ignore_merges());
+    assert!(pt4.ignore_merges());
+
+    // Pre-tokenizer regex splits matching llama.cpp `unicode_split_qwen35`:
+    // 1. Single-digit \p{N} splitting (unlike deepseek-v3's 1..3 grouping).
+    assert_eq!(pt4.split("2026").expect("digits"), vec!["2", "0", "2", "6"]);
+    // 2. Combining marks [\p{L}\p{M}]+ stay attached to base letters.
+    assert_eq!(
+        pt4.split("cafe\u{0301} world").expect("combining mark"),
+        vec!["cafe\u{0301}", " world"]
+    );
+    // 3. Case-insensitive English contractions.
+    assert_eq!(
+        pt4.split("Don't I'LL they're").expect("contractions"),
+        vec!["Don", "'t", " I", "'LL", " they", "'re"]
+    );
+    // 4. CJK + digits + punctuation.
+    assert_eq!(
+        pt4.split("你好世界42！").expect("cjk"),
+        vec!["你好世界", "4", "2", "！"]
+    );
+    // 5. Rust & Python code + indentation/newlines.
+    assert_eq!(
+        pt4.split("fn main() {\n    let x = 10;\n}\n")
+            .expect("rust code"),
+        vec!["fn", " main", "()", " {\n", "   ", " let", " x", " =", " ", "1", "0", ";\n", "}\n"]
+    );
+    assert_eq!(
+        pt4.split("def foo(a: int) -> None:\n    pass\n")
+            .expect("python code"),
+        vec!["def", " foo", "(a", ":", " int", ")", " ->", " None", ":\n", "   ", " pass", "\n"]
+    );
+    // 6. JSON & XML <tool_call> payloads.
+    assert_eq!(
+        pt4.split("{\"k\": [1, 2]}\n").expect("json"),
+        vec!["{\"", "k", "\":", " [", "1", ",", " ", "2", "]}\n"]
+    );
+    assert_eq!(
+        pt4.split("  \n\n  x").expect("whitespace newlines"),
+        vec!["  \n\n", " ", " x"]
+    );
+
+    // Full tokenizer behavior: qwen4 (ignore_merges = true) vs qwen35 (ignore_merges = false).
+    let gguf_qwen4 = build_synthetic_qwen4_tokenizer("qwen4", false);
+    let tok4 = GgufTokenizer::from_gguf(&gguf_qwen4).expect("qwen4 tokenizer");
+    let gguf_qwen35 = build_synthetic_qwen4_tokenizer("qwen35", false);
+    let tok35 = GgufTokenizer::from_gguf(&gguf_qwen35).expect("qwen35 tokenizer");
+
+    // "fn" is in vocab without a "f n" merge: qwen4 emits the single "fn" token, qwen35 splits "f","n".
+    let fn_id = tok4.token_id("fn").expect("fn token id");
+    assert_eq!(tok4.encode("fn", false).expect("qwen4 fn"), vec![fn_id]);
+    assert_eq!(tok35.encode("fn", false).expect("qwen35 fn").len(), 2);
+
+    // Special/control tokens (<|im_start|>, <|im_end|>, <|endoftext|>, <|image_pad|>, <tool_call>).
+    let prompt = "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>中文\n<tool_call>{\"name\":\"fn\"}</tool_call><|im_end|><|endoftext|>";
+    let ids = tok4.encode(prompt, false).expect("encode special prompt");
+    assert_eq!(ids[0], tok4.token_id("<|im_start|>").unwrap());
+    assert!(ids.contains(&tok4.token_id("<|image_pad|>").unwrap()));
+    assert!(ids.contains(&tok4.token_id("<tool_call>").unwrap()));
+    assert!(ids.contains(&tok4.token_id("</tool_call>").unwrap()));
+    assert_eq!(ids[ids.len() - 2], tok4.token_id("<|im_end|>").unwrap());
+    assert_eq!(ids[ids.len() - 1], tok4.token_id("<|endoftext|>").unwrap());
+    // clean_spaces = false: decode preserves exact spaces and newlines byte-for-byte.
+    assert_eq!(tok4.decode(&ids).expect("decode roundtrip"), prompt);
+
+    // No double-BOS when add_bos_token = true and prompt already starts with BOS (<|im_start|>).
+    let gguf_qwen4_bos = build_synthetic_qwen4_tokenizer("qwen4", true);
+    let tok4_bos = GgufTokenizer::from_gguf(&gguf_qwen4_bos).expect("qwen4 bos tokenizer");
+    let bos_id = tok4_bos.bos_token_id().expect("bos");
+    let with_leading_bos = tok4_bos
+        .encode("<|im_start|>def main", true)
+        .expect("no double bos");
+    assert_eq!(with_leading_bos[0], bos_id);
+    assert_ne!(with_leading_bos.get(1).copied(), Some(bos_id));
+
+    let without_leading_bos = tok4_bos.encode("def main", true).expect("auto bos");
+    assert_eq!(without_leading_bos[0], bos_id);
+    assert_eq!(
+        tok4_bos
+            .decode_with_special(&without_leading_bos, false)
+            .expect("decode without special"),
+        "def main"
+    );
 }

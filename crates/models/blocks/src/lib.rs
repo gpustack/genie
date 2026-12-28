@@ -38,10 +38,10 @@ pub mod shortconv;
 pub mod swa;
 
 pub use gguf::{
-    discover_gguf_shards, is_ple_only_shard, DiscoveredGgufShards, GgmlType, GgufError, GgufFile,
-    GgufMetadataArray, GgufMetadataValue, GgufShardSet, GgufShardTensor, GgufTensorInfo,
-    GgufValueType, DEFAULT_GGUF_ALIGNMENT, GGUF_MAGIC, GGUF_MAX_DIMS, GGUF_VERSION_3,
-    MIN_GGUF_ALIGNMENT, PLE_TENSOR_NAME,
+    discover_gguf_shards, discover_gguf_shards_with_auxiliary, is_ple_only_shard,
+    DiscoveredGgufShards, GgmlType, GgufError, GgufFile, GgufMetadataArray, GgufMetadataValue,
+    GgufShardSet, GgufShardTensor, GgufTensorInfo, GgufValueType, DEFAULT_GGUF_ALIGNMENT,
+    GGUF_MAGIC, GGUF_MAX_DIMS, GGUF_VERSION_3, MIN_GGUF_ALIGNMENT, PLE_TENSOR_NAME,
 };
 pub use gguf_tokenizer::{
     EncodeOptions, GgufPreTokenizer, GgufStreamingDecoder, GgufTokenType, GgufTokenizer,

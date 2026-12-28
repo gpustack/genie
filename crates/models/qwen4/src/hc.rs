@@ -16,6 +16,14 @@
 use std::fmt;
 
 use metal::nn::gated_hc::encode_hc_inject_scale_add_rmsnorm_f16_only_into;
+use metal::nn::ggml_linear::{
+    encode_ggml_f32_to_f16, encode_ggml_linear, encode_ggml_linear_f16,
+    encode_ggml_linear_f16_metal3, GgmlLinearScratch, GgmlLinearShape, GGML_TILED_DEQUANT_MIN_ROWS,
+};
+use metal::nn::loop_ops::{
+    encode_bf16_matmul_f32_mma_r8, encode_bf16_matmul_row_f32, encode_f32_matmul_row,
+    BF16_MATMUL_F32_MMA_R8_KERNEL,
+};
 use metal::nn::moe::{
     encode_hc_up_gated_mix_q8_g64_m16_typed, encode_hc_up_gated_mix_q8_g64_r32_typed,
     encode_q8_matmul_sg_tensor_m16_sk8_part_typed, encode_q8_matmul_sg_tensor_r32_sk8_part_typed,
@@ -75,7 +83,7 @@ use metal::nn::{
 
 use crate::weights::{
     GpuLinearWeight, HcLayerSpec, HcProjectionLayout, PlanarRepackBatch, PlanarRepackBudget,
-    QuantBits, Qwen4UploadContext, Qwen4WeightError, Qwen4Weights,
+    QuantBits, Qwen4GgufUploadContext, Qwen4UploadContext, Qwen4WeightError, Qwen4Weights,
 };
 
 /// Errors produced by hyper-connection validation, CPU reference execution, or
@@ -531,7 +539,38 @@ pub fn required_hc_kernels() -> Vec<&'static str> {
             out.push(k);
         }
     }
+    if !out.contains(&"bf16_matmul_row_f32") {
+        out.push("bf16_matmul_row_f32");
+    }
+    if !out.contains(&BF16_MATMUL_F32_MMA_R8_KERNEL) {
+        out.push(BF16_MATMUL_F32_MMA_R8_KERNEL);
+    }
     out
+}
+
+/// Maximum combined BF16 weight footprint (`2 MiB`) for fusing `2 <= rows <= 8`
+/// sibling projections into `bf16_matmul_row_{pair,triple,quad}` on non-TensorOps
+/// hosts (`!supports_bf16_bfloat_mma && !supports_bf16_tensor_matmul`).
+///
+/// `bf16_matmul_row_*` reads each weight row once per batch row (`grid.y = rows`),
+/// so fusing is L2/SLC-resident and eliminates extra launches for small siblings
+/// (`router + shared_gate`, GDN `a + b`), while multi-megabyte siblings
+/// (`hc_down + hc_inject`) prefer `bf16_matmul_row_f32` (single weight read across
+/// up to 8 rows).
+pub(crate) const APPLE8_SKINNY_BF16_SIBLING_MAX_WEIGHT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Whether `encoder` runs on a non-TensorOps / non-`bfloat_mma` host (e.g., Apple7–Apple9)
+/// where `2 <= rows <= 8` dense `BF16` projections should route through `bf16_matmul_row_f32`
+/// (or L2-resident `bf16_matmul_row_{pair,triple,quad}`) instead of falling into
+/// `dflash::bf16_matmul` or two-pass `bf16_matmul_splitk`.
+pub(crate) fn should_use_non_tensor_skinny_bf16(encoder: &Encoder<'_>, rows: usize) -> bool {
+    (2..=8).contains(&rows)
+        && !encoder.device().supports_bf16_bfloat_mma()
+        && !encoder.supports_bf16_tensor_matmul()
+        && encoder
+            .device()
+            .max_threads_per_threadgroup("bf16_matmul_row_f32")
+            .is_some()
 }
 
 /// Convert raw zero-centered checkpoint norm weights into one-centered FP32
@@ -671,6 +710,40 @@ pub fn encode_gpu_linear_ext(
     row_sums_scratch: Option<&Buffer>,
     w4a8_scratch: Option<(&Buffer, &Buffer)>,
 ) -> Result<LinearBackend, GpuError> {
+    encode_gpu_linear_with_w_tiled(
+        encoder,
+        rows,
+        weight,
+        input,
+        out,
+        activation_scratch,
+        row_sums_scratch,
+        w4a8_scratch,
+        None,
+    )
+}
+
+/// Extended [`encode_gpu_linear_ext`] that also accepts an optional shared Apple8
+/// `w_tiled` FP16 panel-dequantization buffer (`<= GGML_MAX_PANEL_BYTES`) for wide-M
+/// (`rows >= 320`) GGML prefill.
+///
+/// When `w_tiled_scratch` is `Some` and `rows >= GGML_TILED_DEQUANT_MIN_ROWS`,
+/// routes through `encode_ggml_linear_f16_metal3` so both Apple8 production hosts
+/// and Apple10 tiled-path parity tests exercise the `N`-paneled `dequant_f16_tiled` +
+/// `f16_matmul_mma_tiled` path. On Apple10 production runs `w_tiled_scratch` is `None`
+/// and `encode_ggml_linear` selects Apple10 Metal 4 `matmul2d` directly.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gpu_linear_with_w_tiled(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    weight: &GpuLinearWeight,
+    input: &Buffer,
+    out: &Buffer,
+    activation_scratch: Option<&Buffer>,
+    row_sums_scratch: Option<&Buffer>,
+    w4a8_scratch: Option<(&Buffer, &Buffer)>,
+    w_tiled_scratch: Option<&Buffer>,
+) -> Result<LinearBackend, GpuError> {
     if let GpuLinearWeight::MxuQ4(mxu) = weight {
         return encode_mxu_q4_f32(
             encoder,
@@ -684,6 +757,71 @@ pub fn encode_gpu_linear_ext(
         );
     }
 
+    if let GpuLinearWeight::Ggml {
+        format,
+        byte_offset,
+        weight: shard_buf,
+        out_features,
+        in_features,
+        ..
+    } = weight
+    {
+        let shape = GgmlLinearShape::new(*format, rows, *out_features, *in_features)?;
+        let ggml_w = metal::nn::ggml_linear::GgmlWeight::new(*format, shard_buf, *byte_offset);
+        if rows >= GGML_TILED_DEQUANT_MIN_ROWS
+            && w_tiled_scratch.is_some()
+            && encoder.supports_f16_matmul_mma_tiled()
+        {
+            let x_half = activation_scratch.ok_or_else(|| {
+                GpuError::Encode(
+                    "ggml tiled linear with rows >= 320 requires activation_scratch".into(),
+                )
+            })?;
+            encode_ggml_f32_to_f16(encoder, rows, *in_features, input, x_half)?;
+            encoder.memory_barrier_buffers();
+            let _ = encode_ggml_linear_f16_metal3(
+                encoder,
+                shape,
+                x_half,
+                ggml_w,
+                out,
+                w_tiled_scratch,
+            )?;
+            encoder.memory_barrier_buffers();
+            return Ok(LinearBackend::F32Row);
+        }
+        let _ = encode_ggml_linear(
+            encoder,
+            shape,
+            input,
+            ggml_w,
+            out,
+            GgmlLinearScratch {
+                x_half: (rows >= 2).then_some(activation_scratch).flatten(),
+                w_tiled: w_tiled_scratch,
+            },
+        )?;
+        return Ok(LinearBackend::F32Row);
+    }
+
+    if let GpuLinearWeight::F32 {
+        out_features,
+        in_features,
+        weight: w_f32,
+    } = weight
+    {
+        encode_f32_matmul_row(
+            encoder,
+            rows,
+            *out_features,
+            *in_features,
+            input,
+            w_f32,
+            out,
+        )?;
+        return Ok(LinearBackend::F32Row);
+    }
+
     let scratch = LinearScratch::new()
         .with_activation(activation_scratch)
         .with_skinny_row_sums(row_sums_scratch)
@@ -694,14 +832,46 @@ pub fn encode_gpu_linear_ext(
             out_features,
             in_features,
             weight,
-        } => encode_linear_typed(
-            encoder,
-            LinearParams::f32_out(rows, *out_features, *in_features),
-            LinearInput::F32(F32Act::new(input.clone(), rows, *in_features)?),
-            LinearWeight::Bf16 { weight },
-            out,
-            scratch,
-        ),
+        } => {
+            if should_use_non_tensor_skinny_bf16(encoder, rows) {
+                if *out_features >= 1024
+                    && in_features.is_multiple_of(32)
+                    && encoder
+                        .device()
+                        .max_threads_per_threadgroup(BF16_MATMUL_F32_MMA_R8_KERNEL)
+                        .is_some()
+                {
+                    encode_bf16_matmul_f32_mma_r8(
+                        encoder,
+                        rows,
+                        *out_features,
+                        *in_features,
+                        input,
+                        weight,
+                        out,
+                    )?;
+                } else {
+                    encode_bf16_matmul_row_f32(
+                        encoder,
+                        rows,
+                        *out_features,
+                        *in_features,
+                        input,
+                        weight,
+                        out,
+                    )?;
+                }
+                return Ok(LinearBackend::Bf16Row);
+            }
+            encode_linear_typed(
+                encoder,
+                LinearParams::f32_out(rows, *out_features, *in_features),
+                LinearInput::F32(F32Act::new(input.clone(), rows, *in_features)?),
+                LinearWeight::Bf16 { weight },
+                out,
+                scratch,
+            )
+        }
         GpuLinearWeight::AffineG64(aff) => {
             if rows == 1
                 && aff.bits == QuantBits::Q4
@@ -767,7 +937,9 @@ pub fn encode_gpu_linear_ext(
             out,
             scratch,
         ),
-        GpuLinearWeight::MxuQ4(_) => unreachable!("handled above"),
+        GpuLinearWeight::MxuQ4(_) | GpuLinearWeight::Ggml { .. } | GpuLinearWeight::F32 { .. } => {
+            unreachable!("handled above")
+        }
     }
 }
 
@@ -1118,6 +1290,102 @@ pub fn encode_gpu_linear_pair(
     activation_scratch: Option<&Buffer>,
     row_sums_scratch: Option<&Buffer>,
 ) -> Result<(), GpuError> {
+    encode_gpu_linear_pair_with_w_tiled(
+        encoder,
+        rows,
+        input,
+        weight0,
+        out0,
+        weight1,
+        out1,
+        activation_scratch,
+        row_sums_scratch,
+        None,
+    )
+}
+
+/// Like [`encode_gpu_linear_pair`], threading an optional shared Apple8 `w_tiled`
+/// scratch buffer and sharing one `f32 -> f16` activation conversion across
+/// sibling GGML projections when `rows >= 5` or `2 <= rows <= 4` with any
+/// 256-element super-block leg (`Q5_K`/`Q6_K`/`Q4_K`/`IQ4_XS`/`IQ3_S`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gpu_linear_pair_with_w_tiled(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    input: &Buffer,
+    weight0: &GpuLinearWeight,
+    out0: &Buffer,
+    weight1: &GpuLinearWeight,
+    out1: &Buffer,
+    activation_scratch: Option<&Buffer>,
+    row_sums_scratch: Option<&Buffer>,
+    w_tiled_scratch: Option<&Buffer>,
+) -> Result<(), GpuError> {
+    if rows >= 2 {
+        if let (
+            Some(x_half),
+            GpuLinearWeight::Ggml {
+                format: f0,
+                byte_offset: o0,
+                weight: b0,
+                out_features: n0,
+                in_features: k0,
+                ..
+            },
+            GpuLinearWeight::Ggml {
+                format: f1,
+                byte_offset: o1,
+                weight: b1,
+                out_features: n1,
+                in_features: k1,
+                ..
+            },
+        ) = (activation_scratch, weight0, weight1)
+        {
+            let needs_f16 = rows >= 5 || f0.block_elems() == 256 || f1.block_elems() == 256;
+            if needs_f16 && *k0 == *k1 && x_half.len() >= rows * *k0 * size_of::<u16>() {
+                let s0 = GgmlLinearShape::new(*f0, rows, *n0, *k0)?;
+                let s1 = GgmlLinearShape::new(*f1, rows, *n1, *k1)?;
+                let w0 = metal::nn::ggml_linear::GgmlWeight::new(*f0, b0, *o0);
+                let w1 = metal::nn::ggml_linear::GgmlWeight::new(*f1, b1, *o1);
+                encode_ggml_f32_to_f16(encoder, rows, *k0, input, x_half)?;
+                encoder.memory_barrier_buffers();
+                if rows >= GGML_TILED_DEQUANT_MIN_ROWS
+                    && w_tiled_scratch.is_some()
+                    && encoder.supports_f16_matmul_mma_tiled()
+                {
+                    let _ = encode_ggml_linear_f16_metal3(
+                        encoder,
+                        s0,
+                        x_half,
+                        w0,
+                        out0,
+                        w_tiled_scratch,
+                    )?;
+                    encoder.memory_barrier_buffers();
+                    let _ = encode_ggml_linear_f16_metal3(
+                        encoder,
+                        s1,
+                        x_half,
+                        w1,
+                        out1,
+                        w_tiled_scratch,
+                    )?;
+                    encoder.memory_barrier_buffers();
+                } else {
+                    let _ = encode_ggml_linear_f16(encoder, s0, x_half, w0, out0, w_tiled_scratch)?;
+                    if w_tiled_scratch.is_some() {
+                        encoder.memory_barrier_buffers();
+                    }
+                    let _ = encode_ggml_linear_f16(encoder, s1, x_half, w1, out1, w_tiled_scratch)?;
+                    if w_tiled_scratch.is_some() {
+                        encoder.memory_barrier_buffers();
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
     if rows <= 8 && encoder.supports_q8_multi_proj() {
         if let (Some((in0, leg0)), Some((in1, leg1))) = (
             as_q8_projection(weight0, out0),
@@ -1152,17 +1420,24 @@ pub fn encode_gpu_linear_pair(
             }
         }
     }
-    if rows == 1 && encoder.supports_bf16_multi_proj() {
+    if (rows == 1 || should_use_non_tensor_skinny_bf16(encoder, rows))
+        && encoder.supports_bf16_multi_proj()
+    {
         if let (Some((in0, leg0)), Some((in1, leg1))) = (
             as_bf16_projection(weight0, out0),
             as_bf16_projection(weight1, out1),
         ) {
             if in0 == in1 {
-                return encode_bf16_matmul_row_pair(encoder, rows, in0, input, [leg0, leg1]);
+                let total_weight_bytes = (leg0.out_features + leg1.out_features)
+                    .saturating_mul(in0)
+                    .saturating_mul(size_of::<u16>());
+                if rows == 1 || total_weight_bytes <= APPLE8_SKINNY_BF16_SIBLING_MAX_WEIGHT_BYTES {
+                    return encode_bf16_matmul_row_pair(encoder, rows, in0, input, [leg0, leg1]);
+                }
             }
         }
     }
-    encode_gpu_linear(
+    encode_gpu_linear_with_w_tiled(
         encoder,
         rows,
         weight0,
@@ -1170,8 +1445,10 @@ pub fn encode_gpu_linear_pair(
         out0,
         activation_scratch,
         row_sums_scratch,
+        None,
+        w_tiled_scratch,
     )?;
-    encode_gpu_linear(
+    encode_gpu_linear_with_w_tiled(
         encoder,
         rows,
         weight1,
@@ -1179,6 +1456,8 @@ pub fn encode_gpu_linear_pair(
         out1,
         activation_scratch,
         row_sums_scratch,
+        None,
+        w_tiled_scratch,
     )?;
     Ok(())
 }
@@ -1328,6 +1607,64 @@ impl HcGpuWeights {
             HcProjectionLayout::MixOnly { down } => HcGpuLayout::MixOnly {
                 down: ctx.upload_linear(down)?,
             },
+        };
+        Ok(Self {
+            hc_count,
+            hidden_size,
+            hc_lowrank,
+            rms_norm_eps,
+            hc_norm_one_centered,
+            input_mix_up,
+            input_mix_up_mxu: None,
+            down_and_inject_mxu: None,
+            input_mix_up_planar: None,
+            down_and_inject_planar: None,
+            inject_planar: None,
+            layout,
+        })
+    }
+
+    /// Upload a `qwen4exp` GGUF hyper-connection module (`output_hc` for `MixOnly`
+    /// or `blk.{l}.hc_{attn,ffn}` for `Folded` / `Separate`).
+    ///
+    /// GGUF `qwen4exp` checkpoints always store one-centered (`1 + w`) norm weights,
+    /// so no `+1.0` shift is applied here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_gguf(
+        device: &Device,
+        ctx: &Qwen4GgufUploadContext<'_>,
+        prefix: &str,
+        mix_only: bool,
+        hc_count: usize,
+        hidden_size: usize,
+        hc_lowrank: usize,
+        rms_norm_eps: f32,
+    ) -> Result<Self, HcError> {
+        let hc_hidden = hc_count * hidden_size;
+        let norm_vals = ctx.read_tensor_f32_dims(
+            &format!("{prefix}_norm.weight"),
+            &[&[hidden_size as u64, hc_count as u64], &[hc_hidden as u64]],
+        )?;
+        let hc_norm_one_centered = buffer_from_f32(device, &norm_vals)?;
+        let input_mix_up =
+            ctx.upload_linear(&format!("{prefix}_up.weight"), hc_hidden, hc_lowrank)?;
+        let layout = if mix_only {
+            let down =
+                ctx.upload_linear(&format!("{prefix}_down.weight"), hc_lowrank, hc_hidden)?;
+            HcGpuLayout::MixOnly { down }
+        } else {
+            let merged_name = format!("{prefix}_down_inject.weight");
+            if ctx.has_tensor(&merged_name) {
+                let down_and_inject =
+                    ctx.upload_linear(&merged_name, hc_lowrank + hc_count, hc_hidden)?;
+                HcGpuLayout::Folded { down_and_inject }
+            } else {
+                let down =
+                    ctx.upload_linear(&format!("{prefix}_down.weight"), hc_lowrank, hc_hidden)?;
+                let inject =
+                    ctx.upload_linear(&format!("{prefix}_inject.weight"), hc_count, hc_hidden)?;
+                HcGpuLayout::Separate { down, inject }
+            }
         };
         Ok(Self {
             hc_count,
@@ -1623,7 +1960,9 @@ fn weight_supports_hc_bf16(
         GpuLinearWeight::PlanarBf16(w) => {
             w.in_features.is_multiple_of(64) && encoder.supports_w4a8_mxu()
         }
-        GpuLinearWeight::MxuQ4(_) => false,
+        GpuLinearWeight::MxuQ4(_) | GpuLinearWeight::Ggml { .. } | GpuLinearWeight::F32 { .. } => {
+            false
+        }
     }
 }
 
@@ -2073,6 +2412,44 @@ pub fn encode_hc_mix_prefill_with_options(
     w4a8_scratch: Option<(&Buffer, &Buffer)>,
     mixed_f16_out: Option<(&Buffer, &Buffer)>,
     mixed_bf16_out: Option<(&Buffer, bool)>,
+) -> Result<Option<StagedAct>, HcError> {
+    encode_hc_mix_prefill_with_options_and_w_tiled(
+        encoder,
+        weights,
+        tokens,
+        hyper_in,
+        mixed_out,
+        inject_w_out,
+        scratch,
+        normed_ready,
+        norm_f16,
+        prefer_w8a8,
+        w4a8_scratch,
+        mixed_f16_out,
+        mixed_bf16_out,
+        None,
+    )
+}
+
+/// Like [`encode_hc_mix_prefill_with_options`], threading an optional shared Apple8
+/// `w_tiled` FP16 dequantization scratch buffer (`<= GGML_MAX_PANEL_BYTES`) into
+/// GGML HC linear projections.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_mix_prefill_with_options_and_w_tiled(
+    encoder: &Encoder<'_>,
+    weights: &HcGpuWeights,
+    tokens: usize,
+    hyper_in: &Buffer,
+    mixed_out: &Buffer,
+    inject_w_out: Option<&Buffer>,
+    scratch: &HcGpuScratch,
+    normed_ready: bool,
+    norm_f16: Option<StagedAct>,
+    prefer_w8a8: bool,
+    w4a8_scratch: Option<(&Buffer, &Buffer)>,
+    mixed_f16_out: Option<(&Buffer, &Buffer)>,
+    mixed_bf16_out: Option<(&Buffer, bool)>,
+    w_tiled_scratch: Option<&Buffer>,
 ) -> Result<Option<StagedAct>, HcError> {
     let want_bf16_prefill = match &norm_f16 {
         Some(StagedAct::RawBf16(_)) => true,
@@ -3279,7 +3656,7 @@ pub fn encode_hc_mix_prefill_with_options(
                         inject_dst,
                     )?;
                 } else {
-                    encode_gpu_linear_pair(
+                    encode_gpu_linear_pair_with_w_tiled(
                         encoder,
                         tokens,
                         &scratch.normed,
@@ -3289,6 +3666,7 @@ pub fn encode_hc_mix_prefill_with_options(
                         &scratch.inject_raw,
                         act_scratch,
                         rs_scratch,
+                        w_tiled_scratch,
                     )?;
                     let silu_shape = StridedUnaryScaleShape::new(
                         tokens,
@@ -3314,7 +3692,7 @@ pub fn encode_hc_mix_prefill_with_options(
                     encode_hc_inject_gate(encoder, inj_shape, &scratch.inject_raw, inject_dst)?;
                 }
             } else {
-                encode_gpu_linear_pair(
+                encode_gpu_linear_pair_with_w_tiled(
                     encoder,
                     tokens,
                     &scratch.normed,
@@ -3324,6 +3702,7 @@ pub fn encode_hc_mix_prefill_with_options(
                     &scratch.inject_raw,
                     act_scratch,
                     rs_scratch,
+                    w_tiled_scratch,
                 )?;
                 let silu_shape = StridedUnaryScaleShape::new(
                     tokens,
@@ -3362,7 +3741,7 @@ pub fn encode_hc_mix_prefill_with_options(
                         w4a8_scratch,
                     )?;
                 } else {
-                    encode_gpu_linear_ext(
+                    encode_gpu_linear_with_w_tiled(
                         encoder,
                         tokens,
                         down_and_inject,
@@ -3371,10 +3750,11 @@ pub fn encode_hc_mix_prefill_with_options(
                         act_scratch,
                         rs_scratch,
                         w4a8_scratch,
+                        w_tiled_scratch,
                     )?;
                 }
             } else {
-                encode_gpu_linear_ext(
+                encode_gpu_linear_with_w_tiled(
                     encoder,
                     tokens,
                     down_and_inject,
@@ -3383,6 +3763,7 @@ pub fn encode_hc_mix_prefill_with_options(
                     act_scratch,
                     rs_scratch,
                     w4a8_scratch,
+                    w_tiled_scratch,
                 )?;
             }
             let stride = weights.hc_lowrank + weights.hc_count;
@@ -3440,7 +3821,7 @@ pub fn encode_hc_mix_prefill_with_options(
                         w4a8_scratch,
                     )?;
                 } else {
-                    encode_gpu_linear_ext(
+                    encode_gpu_linear_with_w_tiled(
                         encoder,
                         tokens,
                         down,
@@ -3449,10 +3830,11 @@ pub fn encode_hc_mix_prefill_with_options(
                         act_scratch,
                         rs_scratch,
                         w4a8_scratch,
+                        w_tiled_scratch,
                     )?;
                 }
             } else {
-                encode_gpu_linear_ext(
+                encode_gpu_linear_with_w_tiled(
                     encoder,
                     tokens,
                     down,
@@ -3461,6 +3843,7 @@ pub fn encode_hc_mix_prefill_with_options(
                     act_scratch,
                     rs_scratch,
                     w4a8_scratch,
+                    w_tiled_scratch,
                 )?;
             }
             let silu_shape = StridedUnaryScaleShape::new(
@@ -3559,7 +3942,7 @@ pub fn encode_hc_mix_prefill_with_options(
         }
     }
 
-    encode_gpu_linear_ext(
+    encode_gpu_linear_with_w_tiled(
         encoder,
         tokens,
         &weights.input_mix_up,
@@ -3568,6 +3951,7 @@ pub fn encode_hc_mix_prefill_with_options(
         act_scratch,
         rs_scratch,
         w4a8_scratch,
+        w_tiled_scratch,
     )?;
 
     let mix_shape = HcGatedMixShape::new(tokens, weights.hc_count, weights.hidden_size)?;
@@ -5805,5 +6189,325 @@ mod tests {
             "planar Q8 r8 inject max_abs={}",
             max_abs_diff(&got_inj, cpu_out.inject_weights.as_ref().unwrap())
         );
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn apple8_skinny_bf16_uses_row_f32_and_pair_without_dflash_matmul() {
+        // Open a device WITHOUT `bf16_matmul`, `bf16_matmul_row` (which auto-loads
+        // `bf16_matmul_tensor` on Apple10), `bf16_matmul_tensor*`, or
+        // `bf16_matmul_bfloat_mma` so `supports_bf16_tensor_matmul() == false`,
+        // `supports_bf16_bfloat_mma() == false`, `supports_bf16_multi_proj() == true`,
+        // and any accidental fallback to `dflash::bf16_matmul` fails immediately.
+        let mut kernels: Vec<&'static str> = vec![
+            "bf16_matmul_row_f32",
+            BF16_MATMUL_F32_MMA_R8_KERNEL,
+            "bf16_matmul_row_pair",
+            "bf16_matmul_row_triple",
+            "bf16_matmul_row_quad",
+        ];
+        kernels.extend_from_slice(BF16_SPLITK_KERNELS);
+        let Ok(device) = Device::open(&kernels) else {
+            return;
+        };
+        assert!(!device.supports_bf16_bfloat_mma());
+        assert!(!device.supports_bf16_tensor_matmul());
+
+        let rows = 4usize;
+        let in_features = 2560usize;
+        let mut x_host = vec![0.0f32; rows * in_features];
+        for (idx, dst) in x_host.iter_mut().enumerate() {
+            *dst = (((idx * 37 + 11) % 251) as f32 - 125.0) * 0.008;
+        }
+        let x_buf = buffer_from_f32(&device, &x_host).unwrap();
+        let scratch_act = device
+            .buffer(rows * in_features * size_of::<f32>())
+            .unwrap();
+
+        let make_bf16_weight = |out_f: usize, in_f: usize, seed: usize| {
+            let mut w_f32 = vec![0.0f32; out_f * in_f];
+            let mut w_bytes = Vec::with_capacity(out_f * in_f * 2);
+            for (idx, dst) in w_f32.iter_mut().enumerate() {
+                let raw = (((idx * 53 + seed * 19 + 7) % 199) as f32 - 99.0) * 0.006;
+                let bits = crate::weights::f32_to_bf16_rne(raw);
+                *dst = crate::weights::bf16_to_f32(bits);
+                w_bytes.extend_from_slice(&bits.to_le_bytes());
+            }
+            let buf = device.buffer_from_bytes(&w_bytes).unwrap();
+            (
+                w_f32,
+                GpuLinearWeight::Bf16 {
+                    out_features: out_f,
+                    in_features: in_f,
+                    weight: buf,
+                },
+            )
+        };
+
+        let run_attributed = |f: &dyn Fn()| {
+            let instrument = std::sync::Arc::new(metal::attribution::Instrument::new());
+            let setting = metal::attribution::Setting {
+                instrument: instrument.clone(),
+                split: metal::attribution::Split::Off,
+                wait_each: false,
+            };
+            metal::attribution::with_setting(setting, f);
+            instrument.take_forwards().pop().unwrap().kernel_dispatches
+        };
+
+        // 1. Standalone single projections across canonical narrow & wide N.
+        //    `N < 1024` routes to `bf16_matmul_row_f32`; `N >= 1024 && K % 32 == 0`
+        //    routes to `bf16_matmul_f32_mma_r8`.
+        for (idx, &out_f) in [4usize, 16, 256, 320, 2560].iter().enumerate() {
+            let (w_f32, w_gpu) = make_bf16_weight(out_f, in_features, idx + 1);
+            let expected = matmul_nt_cpu(&x_host, &w_f32, rows, out_f, in_features);
+            let out_buf = device.buffer(rows * out_f * size_of::<f32>()).unwrap();
+
+            let dispatches = run_attributed(&|| {
+                let enc = device.encode().unwrap();
+                let backend = encode_gpu_linear_with_w_tiled(
+                    &enc,
+                    rows,
+                    &w_gpu,
+                    &x_buf,
+                    &out_buf,
+                    Some(&scratch_act),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(backend, LinearBackend::Bf16Row);
+                enc.finish().unwrap();
+            });
+
+            assert_eq!(
+                dispatches.get("bf16_matmul").copied().unwrap_or(0),
+                0,
+                "N={out_f} must never call dflash::bf16_matmul: {dispatches:?}"
+            );
+            assert_eq!(
+                dispatches
+                    .get("bf16_matmul_splitk_partial")
+                    .copied()
+                    .unwrap_or(0),
+                0,
+                "N={out_f} must not fall into 2-pass bf16_matmul_splitk at M=4: {dispatches:?}"
+            );
+            let expected_kernel = if out_f >= 1024 {
+                BF16_MATMUL_F32_MMA_R8_KERNEL
+            } else {
+                "bf16_matmul_row_f32"
+            };
+            assert_eq!(
+                dispatches.get(expected_kernel).copied().unwrap_or(0),
+                1,
+                "N={out_f} must route to {expected_kernel}: {dispatches:?}"
+            );
+
+            let got = read_buffer_f32(&out_buf, rows * out_f).unwrap();
+            let err = max_abs_diff(&got, &expected);
+            assert!(
+                err < 1e-3,
+                "{expected_kernel} parity failed at M={rows} N={out_f} K={in_features}: max_abs={err}"
+            );
+        }
+
+        // 2. Small L2-resident sibling pair (`router [256, 2560]` + `shared_gate [1, 2560]`)
+        //    must fuse into ONE `bf16_matmul_row_pair` dispatch at M = 4.
+        let (w_r_f32, w_r_gpu) = make_bf16_weight(256, in_features, 11);
+        let (w_s_f32, w_s_gpu) = make_bf16_weight(1, in_features, 12);
+        let exp_r = matmul_nt_cpu(&x_host, &w_r_f32, rows, 256, in_features);
+        let exp_s = matmul_nt_cpu(&x_host, &w_s_f32, rows, 1, in_features);
+        let out_r = device.buffer(rows * 256 * size_of::<f32>()).unwrap();
+        let out_s = device.buffer(rows * size_of::<f32>()).unwrap();
+
+        let dispatches = run_attributed(&|| {
+            let enc = device.encode().unwrap();
+            encode_gpu_linear_pair_with_w_tiled(
+                &enc,
+                rows,
+                &x_buf,
+                &w_r_gpu,
+                &out_r,
+                &w_s_gpu,
+                &out_s,
+                Some(&scratch_act),
+                None,
+                None,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+        });
+        assert_eq!(
+            dispatches.get("bf16_matmul_row_pair").copied().unwrap_or(0),
+            1,
+            "L2-resident router+shared_gate pair must fuse into bf16_matmul_row_pair: {dispatches:?}"
+        );
+        assert_eq!(dispatches.get("bf16_matmul").copied().unwrap_or(0), 0);
+        let got_r = read_buffer_f32(&out_r, rows * 256).unwrap();
+        let got_s = read_buffer_f32(&out_s, rows).unwrap();
+        assert!(max_abs_diff(&got_r, &exp_r) < 1e-3);
+        assert!(max_abs_diff(&got_s, &exp_s) < 1e-3);
+
+        // 3. Large multi-MB sibling pair (`hc_down [320, 4096]` + `hc_inject [4, 4096]`,
+        //    `2.53 MiB > 2 MiB`) must stay on 1x-weight-read `bf16_matmul_row_f32` per leg.
+        let hc_in = 4096usize;
+        let mut x_hc = vec![0.0f32; rows * hc_in];
+        for (idx, dst) in x_hc.iter_mut().enumerate() {
+            *dst = (((idx * 29 + 5) % 211) as f32 - 105.0) * 0.005;
+        }
+        let x_hc_buf = buffer_from_f32(&device, &x_hc).unwrap();
+        let (w_d_f32, w_d_gpu) = make_bf16_weight(320, hc_in, 21);
+        let (w_i_f32, w_i_gpu) = make_bf16_weight(4, hc_in, 22);
+        let exp_d = matmul_nt_cpu(&x_hc, &w_d_f32, rows, 320, hc_in);
+        let exp_i = matmul_nt_cpu(&x_hc, &w_i_f32, rows, 4, hc_in);
+        let out_d = device.buffer(rows * 320 * size_of::<f32>()).unwrap();
+        let out_i = device.buffer(rows * 4 * size_of::<f32>()).unwrap();
+
+        let dispatches = run_attributed(&|| {
+            let enc = device.encode().unwrap();
+            encode_gpu_linear_pair_with_w_tiled(
+                &enc,
+                rows,
+                &x_hc_buf,
+                &w_d_gpu,
+                &out_d,
+                &w_i_gpu,
+                &out_i,
+                Some(&scratch_act),
+                None,
+                None,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+        });
+        assert_eq!(
+            dispatches.get("bf16_matmul_row_f32").copied().unwrap_or(0),
+            2,
+            "multi-MB hc_down+hc_inject pair must use 1x-weight-read bf16_matmul_row_f32: {dispatches:?}"
+        );
+        assert_eq!(dispatches.get("bf16_matmul").copied().unwrap_or(0), 0);
+        let got_d = read_buffer_f32(&out_d, rows * 320).unwrap();
+        let got_i = read_buffer_f32(&out_i, rows * 4).unwrap();
+        assert!(max_abs_diff(&got_d, &exp_d) < 1e-3);
+        assert!(max_abs_diff(&got_i, &exp_i) < 1e-3);
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn apple8_skinny_bf16_mma_r8_and_widened_splitk_parity() {
+        let kernels: &[&str] = &[
+            BF16_MATMUL_F32_MMA_R8_KERNEL,
+            "bf16_matmul_row_f32",
+            "f32_matmul_row",
+        ];
+        let Ok(device) = Device::open(kernels) else {
+            return;
+        };
+
+        // 1. PSO occupancy & exact static TG SRAM check for `bf16_matmul_f32_mma_r8`.
+        let max_tg = device
+            .max_threads_per_threadgroup(BF16_MATMUL_F32_MMA_R8_KERNEL)
+            .expect("bf16_matmul_f32_mma_r8 PSO missing");
+        let sram = device
+            .kernel_static_threadgroup_memory_length(BF16_MATMUL_F32_MMA_R8_KERNEL)
+            .expect("bf16_matmul_f32_mma_r8 SRAM missing");
+        println!(
+            "{BF16_MATMUL_F32_MMA_R8_KERNEL}: max_threads_per_threadgroup={max_tg}, static_tg_mem={sram} B"
+        );
+        assert!(
+            max_tg >= 256,
+            "{BF16_MATMUL_F32_MMA_R8_KERNEL} occupancy regression: {max_tg} < 256"
+        );
+        assert_eq!(sram, 5_760, "expected 5,760 B static TG SRAM");
+
+        let make_bf16 = |out_f: usize, in_f: usize, seed: usize| {
+            let mut w_f32 = vec![0.0f32; out_f * in_f];
+            let mut w_bytes = Vec::with_capacity(out_f * in_f * 2);
+            for (idx, dst) in w_f32.iter_mut().enumerate() {
+                let raw = (((idx * 41 + seed * 17 + 3) % 199) as f32 - 99.0) * 0.005;
+                let bits = crate::weights::f32_to_bf16_rne(raw);
+                *dst = crate::weights::bf16_to_f32(bits);
+                w_bytes.extend_from_slice(&bits.to_le_bytes());
+            }
+            let buf = device.buffer_from_bytes(&w_bytes).unwrap();
+            (w_f32, buf)
+        };
+        let make_x = |rows: usize, in_f: usize, seed: usize| {
+            let mut x = vec![0.0f32; rows * in_f];
+            for (idx, dst) in x.iter_mut().enumerate() {
+                *dst = (((idx * 37 + seed * 13 + 7) % 251) as f32 - 125.0) * 0.006;
+            }
+            let buf = buffer_from_f32(&device, &x).unwrap();
+            (x, buf)
+        };
+
+        // 2. Exact FP32 parity for `bf16_matmul_f32_mma_r8` across
+        //    `rows in {2, 3, 4, 8}`, `out_features in {320, 2560, 10240}`, `in_features in {320, 2560}`.
+        let mma_r8_cases: &[(usize, usize, usize)] = &[
+            (2, 320, 320),
+            (3, 2560, 320),
+            (4, 10240, 320),
+            (8, 10240, 320),
+            (2, 2560, 2560),
+            (4, 320, 2560),
+            (8, 2560, 2560),
+        ];
+        for (idx, &(rows, out_f, in_f)) in mma_r8_cases.iter().enumerate() {
+            let (x_host, x_buf) = make_x(rows, in_f, idx + 1);
+            let (w_f32, w_buf) = make_bf16(out_f, in_f, idx + 101);
+            let expected = matmul_nt_cpu(&x_host, &w_f32, rows, out_f, in_f);
+            let out_buf = device.buffer(rows * out_f * size_of::<f32>()).unwrap();
+
+            let enc = device.encode().unwrap();
+            encode_bf16_matmul_f32_mma_r8(&enc, rows, out_f, in_f, &x_buf, &w_buf, &out_buf)
+                .unwrap();
+            enc.finish().unwrap();
+
+            let got = read_buffer_f32(&out_buf, rows * out_f).unwrap();
+            let err = max_abs_diff(&got, &expected);
+            assert!(
+                err < 1e-3,
+                "bf16_matmul_f32_mma_r8 parity failed at M={rows} N={out_f} K={in_f}: max_abs={err}"
+            );
+        }
+
+        // 3. Exact FP32 parity for widened `split_k` + `tile_rows <= 4` fast path in both
+        //    `bf16_matmul_row_f32` and `f32_matmul_row`.
+        let row_cases: &[(usize, usize, usize)] = &[
+            (4, 320, 10240),
+            (4, 10240, 320),
+            (4, 256, 2560),
+            (4, 4, 10240),
+            (7, 320, 10240),
+        ];
+        for (idx, &(rows, out_f, in_f)) in row_cases.iter().enumerate() {
+            let (x_host, x_buf) = make_x(rows, in_f, idx + 201);
+            let (w_f32, w_bf16_buf) = make_bf16(out_f, in_f, idx + 301);
+            let w_f32_buf = buffer_from_f32(&device, &w_f32).unwrap();
+            let expected = matmul_nt_cpu(&x_host, &w_f32, rows, out_f, in_f);
+
+            let out_bf16 = device.buffer(rows * out_f * size_of::<f32>()).unwrap();
+            let out_f32 = device.buffer(rows * out_f * size_of::<f32>()).unwrap();
+            let enc = device.encode().unwrap();
+            encode_bf16_matmul_row_f32(&enc, rows, out_f, in_f, &x_buf, &w_bf16_buf, &out_bf16)
+                .unwrap();
+            encode_f32_matmul_row(&enc, rows, out_f, in_f, &x_buf, &w_f32_buf, &out_f32).unwrap();
+            enc.finish().unwrap();
+
+            let got_bf16 = read_buffer_f32(&out_bf16, rows * out_f).unwrap();
+            let got_f32 = read_buffer_f32(&out_f32, rows * out_f).unwrap();
+            let err_bf16 = max_abs_diff(&got_bf16, &expected);
+            let err_f32 = max_abs_diff(&got_f32, &expected);
+            assert!(
+                err_bf16 < 2e-3,
+                "bf16_matmul_row_f32 parity failed at M={rows} N={out_f} K={in_f}: max_abs={err_bf16}"
+            );
+            assert!(
+                err_f32 < 2e-3,
+                "f32_matmul_row parity failed at M={rows} N={out_f} K={in_f}: max_abs={err_f32}"
+            );
+        }
     }
 }

@@ -6822,3 +6822,166 @@ fn test_hc_q8_g64_r1_fused_kernels() {
         );
     }
 }
+
+#[test]
+fn hc_inject_scale_add_rmsnorm_f32_wide_hidden_parity() {
+    let kernel = metal::nn::gated_hc::HC_INJECT_SCALE_ADD_RMSNORM_KERNEL;
+    let kernels = [
+        metal::nn::gated_hc::HC_INJECT_SCALE_ADD_KERNEL,
+        metal::nn::gated_hc::GROUPED_RMSNORM_KERNEL,
+        kernel,
+    ];
+    let device = Device::open(&kernels).expect("open Metal device for hc_inject_scale_add_rmsnorm");
+    let max_tg = device
+        .max_threads_per_threadgroup(kernel)
+        .expect("hc_inject_scale_add_rmsnorm_f32 PSO missing");
+    let sram = device
+        .kernel_static_threadgroup_memory_length(kernel)
+        .expect("hc_inject_scale_add_rmsnorm_f32 static TG memory missing");
+    println!("[gated_hc] {kernel}: max_threads_per_threadgroup={max_tg}, static_tg_mem={sram} B");
+    assert!(
+        max_tg >= 256,
+        "{kernel} occupancy regression: max_threads_per_threadgroup={max_tg} < 256"
+    );
+
+    let tokens = 4usize;
+    let hc_count = 4usize;
+    let eps = 1e-6f32;
+
+    // Exercise register-cached fast path (`hidden_size <= 4096`, including 2560 and 4096)
+    // and the scalar fallback (`hidden_size = 4100 > 4096`) across FP32 and BF16-row branches.
+    for (idx, &hidden) in [2048usize, 2560, 4096, 4100].iter().enumerate() {
+        let seed = 9500 + (idx as u64) * 100;
+        let hc_hidden = hc_count * hidden;
+        let hyper_in = det_vec(tokens * hc_hidden, seed);
+        let branch_f32 = det_vec(tokens * hidden, seed + 1);
+        let inj_w = det_vec(tokens * hc_count, seed + 2);
+        let norm_w: Vec<f32> = det_vec(hc_hidden, seed + 3)
+            .into_iter()
+            .map(|v| 1.0 + 0.1 * v)
+            .collect();
+
+        let hyper_in_b = device.buffer_from_bytes(&f32_bytes(&hyper_in)).unwrap();
+        let branch_b = device.buffer_from_bytes(&f32_bytes(&branch_f32)).unwrap();
+        let inj_w_b = device.buffer_from_bytes(&f32_bytes(&inj_w)).unwrap();
+        let norm_w_b = device.buffer_from_bytes(&f32_bytes(&norm_w)).unwrap();
+        let hyper_ref = device.buffer(tokens * hc_hidden * 4).unwrap();
+        let norm_ref = device.buffer(tokens * hc_hidden * 4).unwrap();
+        let hyper_fused = device.buffer(tokens * hc_hidden * 4).unwrap();
+        let norm_fused = device.buffer(tokens * hc_hidden * 4).unwrap();
+
+        let enc = device.encode().unwrap();
+        encode_hc_inject_scale_add(
+            &enc,
+            HcGatedMixShape::new(tokens, hc_count, hidden).unwrap(),
+            &hyper_in_b,
+            &branch_b,
+            &inj_w_b,
+            &hyper_ref,
+        )
+        .unwrap();
+        encode_grouped_rmsnorm(
+            &enc,
+            GroupedRmsNormShape::new(tokens, hc_count, hidden, eps).unwrap(),
+            &hyper_ref,
+            &norm_w_b,
+            &norm_ref,
+        )
+        .unwrap();
+        encode_hc_inject_scale_add_rmsnorm(
+            &enc,
+            HcInjectRmsNormShape::new(tokens, hc_count, hidden, eps).unwrap(),
+            &hyper_in_b,
+            &branch_b,
+            &inj_w_b,
+            &norm_w_b,
+            &hyper_fused,
+            &norm_fused,
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        let diff_hyper = max_abs_diff(
+            &read_f32(&hyper_ref, tokens * hc_hidden),
+            &read_f32(&hyper_fused, tokens * hc_hidden),
+        );
+        let diff_norm = max_abs_diff(
+            &read_f32(&norm_ref, tokens * hc_hidden),
+            &read_f32(&norm_fused, tokens * hc_hidden),
+        );
+        assert!(
+            diff_hyper < 1e-6,
+            "hc_inject_rmsnorm f32(H={hidden}) hyper diff {diff_hyper}"
+        );
+        assert!(
+            diff_norm < 5e-6,
+            "hc_inject_rmsnorm f32(H={hidden}) norm diff {diff_norm}"
+        );
+
+        // Also verify `branch_bf16_rows = 9` (specialized 9-row fast path) and `3` (generic loop)
+        // at `tokens == 1`.
+        for &bf16_rows in &[9usize, 3usize] {
+            let b16_u16: Vec<u16> = det_vec(bf16_rows * hidden, seed + 20 + bf16_rows as u64)
+                .into_iter()
+                .map(f32_to_bf16)
+                .collect();
+            let b16_bytes: Vec<u8> = b16_u16.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut b_sum_f32 = vec![0.0f32; hidden];
+            for r in 0..bf16_rows {
+                for d in 0..hidden {
+                    b_sum_f32[d] += f32::from_bits(u32::from(b16_u16[r * hidden + d]) << 16);
+                }
+            }
+
+            let h1_in = device
+                .buffer_from_bytes(&f32_bytes(&hyper_in[..hc_hidden]))
+                .unwrap();
+            let b1_f32 = device.buffer_from_bytes(&f32_bytes(&b_sum_f32)).unwrap();
+            let b1_bf16 = device.buffer_from_bytes(&b16_bytes).unwrap();
+            let w1_b = device
+                .buffer_from_bytes(&f32_bytes(&inj_w[..hc_count]))
+                .unwrap();
+            let h1_ref = device.buffer(hc_hidden * 4).unwrap();
+            let n1_ref = device.buffer(hc_hidden * 4).unwrap();
+            let h1_got = device.buffer(hc_hidden * 4).unwrap();
+            let n1_got = device.buffer(hc_hidden * 4).unwrap();
+
+            let enc = device.encode().unwrap();
+            encode_hc_inject_scale_add_rmsnorm(
+                &enc,
+                HcInjectRmsNormShape::new(1, hc_count, hidden, eps).unwrap(),
+                &h1_in,
+                &b1_f32,
+                &w1_b,
+                &norm_w_b,
+                &h1_ref,
+                &n1_ref,
+            )
+            .unwrap();
+            encode_hc_inject_scale_add_rmsnorm_bf16_rows(
+                &enc,
+                HcInjectRmsNormShape::new(1, hc_count, hidden, eps).unwrap(),
+                bf16_rows,
+                &h1_in,
+                &b1_bf16,
+                &w1_b,
+                &norm_w_b,
+                &h1_got,
+                &n1_got,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            let diff_h = max_abs_diff(&read_f32(&h1_ref, hc_hidden), &read_f32(&h1_got, hc_hidden));
+            let diff_n = max_abs_diff(&read_f32(&n1_ref, hc_hidden), &read_f32(&n1_got, hc_hidden));
+            assert!(
+                diff_h < 2e-6,
+                "hc_inject_rmsnorm bf16_rows={bf16_rows}(H={hidden}) hyper diff {diff_h}"
+            );
+            assert!(
+                diff_n < 5e-6,
+                "hc_inject_rmsnorm bf16_rows={bf16_rows}(H={hidden}) norm diff {diff_n}"
+            );
+        }
+    }
+}

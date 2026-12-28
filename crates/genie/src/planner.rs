@@ -472,6 +472,422 @@ pub struct ModelProfile {
     pub asr_per_stream_decoder_bytes: u64,
 }
 
+/// Merge auto-resolved Hugging Face GGUF auxiliary paths (`ple_path`, `mmproj_path`)
+/// with explicit CLI flags, keeping explicit CLI overrides (`--ple` / `--gguf-shard`,
+/// `--mmproj`, `--no-vision`) authoritative.
+pub(crate) fn merge_resolved_hf_aux(
+    resolved: &hub::ResolvedHfModel,
+    extra_gguf_shards: &[PathBuf],
+    mmproj_path: Option<&Path>,
+    disable_vision: bool,
+) -> (Vec<PathBuf>, Option<PathBuf>) {
+    let mut merged_shards = extra_gguf_shards.to_vec();
+    if let Some(ref ple) = resolved.ple_path {
+        let explicit_has_ple = merged_shards
+            .iter()
+            .any(|p| p == ple || matches!(blocks::gguf::is_ple_only_shard(p), Ok(true)));
+        if !explicit_has_ple {
+            merged_shards.push(ple.clone());
+        }
+    }
+    let merged_mmproj = if disable_vision {
+        None
+    } else if let Some(explicit) = mmproj_path {
+        Some(explicit.to_path_buf())
+    } else {
+        resolved.mmproj_path.clone()
+    };
+    (merged_shards, merged_mmproj)
+}
+
+fn is_trailing_qwen4_mtp_tensor(name: &str, num_hidden_layers: usize) -> bool {
+    let Some(rest) = name.strip_prefix("blk.") else {
+        return false;
+    };
+    let Some((idx_str, _)) = rest.split_once('.') else {
+        return false;
+    };
+    idx_str
+        .parse::<usize>()
+        .is_ok_and(|layer_idx| layer_idx >= num_hidden_layers)
+}
+
+pub(crate) fn validate_qwen4_mmproj_header(
+    path: &Path,
+    meta: &blocks::gguf::MmprojHeaderMetadata,
+    hidden_size: usize,
+) -> Result<blocks::gguf::GgufFile, String> {
+    if meta.projector_type != qwen4::QWEN3VL_MERGER_PROJECTOR_TYPE {
+        return Err(format!(
+            "incompatible --mmproj '{}': expected clip.projector_type '{}', got '{}'",
+            path.display(),
+            qwen4::QWEN3VL_MERGER_PROJECTOR_TYPE,
+            meta.projector_type
+        ));
+    }
+    if meta.projection_dim != hidden_size {
+        return Err(format!(
+            "incompatible --mmproj '{}': projection_dim ({}) != backbone hidden_size ({hidden_size})",
+            path.display(),
+            meta.projection_dim
+        ));
+    }
+    let file = blocks::gguf::GgufFile::open(path)
+        .map_err(|err| format!("cannot open --mmproj '{}': {err}", path.display()))?;
+    if qwen4::has_deepstack_features(&file) {
+        return Err(format!(
+            "incompatible --mmproj '{}': Qwen4 does not support deepstack visual features",
+            path.display()
+        ));
+    }
+    Ok(file)
+}
+
+pub(crate) fn open_local_gguf_shard_set(
+    model_path: &Path,
+    extra_gguf_shards: &[PathBuf],
+) -> Result<blocks::gguf::GgufShardSet, String> {
+    let discovered =
+        blocks::gguf::discover_gguf_shards_with_auxiliary(model_path, extra_gguf_shards)
+            .map_err(|err| format_gguf_discovery_error(&err))?;
+    let mut aux_shards = extra_gguf_shards.to_vec();
+    if let Some(ple) = discovered.ple_shard {
+        if !aux_shards.contains(&ple) {
+            aux_shards.push(ple);
+        }
+    }
+    blocks::gguf::GgufShardSet::open_explicit(&discovered.backbone_shards, &aux_shards)
+        .map_err(|err| format_gguf_discovery_error(&err))
+}
+
+fn remote_mmproj_compatible_bytes(
+    file: &blocks::gguf::GgufFile,
+    expected_projector: &str,
+    expected_hidden_size: usize,
+) -> u64 {
+    let Some(projector) = file.metadata_str("clip.projector_type") else {
+        return 0;
+    };
+    if projector != expected_projector {
+        return 0;
+    }
+    let Some(proj_dim) = file
+        .metadata("clip.vision.projection_dim")
+        .and_then(blocks::gguf::GgufMetadataValue::as_u64_lossless)
+        .and_then(|v| usize::try_from(v).ok())
+    else {
+        return 0;
+    };
+    if proj_dim != expected_hidden_size {
+        return 0;
+    }
+    if expected_projector == qwen4::QWEN3VL_MERGER_PROJECTOR_TYPE
+        && qwen4::has_deepstack_features(file)
+    {
+        return 0;
+    }
+    file.tensor_bytes()
+}
+
+fn build_qwen4_gguf_moe_specs(
+    cfg: &qwen4::Qwen4Config,
+    shards: &blocks::gguf::GgufShardSet,
+) -> (Vec<LayerExpertSpec>, u64) {
+    let num_experts = cfg.text.num_experts;
+    let top_k = cfg.text.num_experts_per_tok;
+    let h = cfg.text.hidden_size;
+    let moe_inter = cfg.text.moe_intermediate_size;
+    if num_experts == 0 || top_k == 0 || moe_inter == 0 {
+        return (Vec::new(), 0);
+    }
+
+    let mut specs = Vec::with_capacity(cfg.text.num_hidden_layers);
+    let mut raw_routed_bytes = 0u64;
+    for layer_idx in 0..cfg.text.num_hidden_layers {
+        let down_name = format!("blk.{layer_idx}.ffn_down_exps.weight");
+        let Some(down_entry) = shards.tensor(&down_name).filter(|t| !t.is_auxiliary) else {
+            metal::log_warn!(
+                metal::log::LogDomain::Engine,
+                model = qwen4::GGUF_ARCHITECTURE,
+                "incomplete MoE layout in GGUF planner: missing '{down_name}' (falling back to non-split resident accounting)"
+            );
+            return (Vec::new(), 0);
+        };
+        let Ok(down_row_bytes) = down_entry.info.row_bytes() else {
+            metal::log_warn!(
+                metal::log::LogDomain::Engine,
+                model = qwen4::GGUF_ARCHITECTURE,
+                "incomplete MoE layout in GGUF planner: invalid row_bytes for '{down_name}' (falling back to non-split resident accounting)"
+            );
+            return (Vec::new(), 0);
+        };
+        let Some(down_raw_exp) = down_row_bytes
+            .checked_mul(h as u64)
+            .and_then(|v| usize::try_from(v).ok())
+        else {
+            metal::log_warn!(
+                metal::log::LogDomain::Engine,
+                model = qwen4::GGUF_ARCHITECTURE,
+                "incomplete MoE layout in GGUF planner: byte-size overflow for '{down_name}' (falling back to non-split resident accounting)"
+            );
+            return (Vec::new(), 0);
+        };
+
+        let merged_name = format!("blk.{layer_idx}.ffn_gate_up_exps.weight");
+        let (gate_raw_exp, up_raw_exp, layer_raw_bytes) =
+            if let Some(merged_entry) = shards.tensor(&merged_name).filter(|t| !t.is_auxiliary) {
+                let Ok(row_bytes) = merged_entry.info.row_bytes() else {
+                    return (Vec::new(), 0);
+                };
+                let Some(half_exp) = row_bytes
+                    .checked_mul(moe_inter as u64)
+                    .and_then(|v| usize::try_from(v).ok())
+                else {
+                    return (Vec::new(), 0);
+                };
+                (
+                    half_exp,
+                    half_exp,
+                    merged_entry
+                        .info
+                        .byte_len
+                        .saturating_add(down_entry.info.byte_len),
+                )
+            } else {
+                let gate_name = format!("blk.{layer_idx}.ffn_gate_exps.weight");
+                let up_name = format!("blk.{layer_idx}.ffn_up_exps.weight");
+                let (Some(gate_entry), Some(up_entry)) = (
+                    shards.tensor(&gate_name).filter(|t| !t.is_auxiliary),
+                    shards.tensor(&up_name).filter(|t| !t.is_auxiliary),
+                ) else {
+                    return (Vec::new(), 0);
+                };
+                let (Ok(gate_row), Ok(up_row)) =
+                    (gate_entry.info.row_bytes(), up_entry.info.row_bytes())
+                else {
+                    return (Vec::new(), 0);
+                };
+                let (Some(g_exp), Some(u_exp)) = (
+                    gate_row
+                        .checked_mul(moe_inter as u64)
+                        .and_then(|v| usize::try_from(v).ok()),
+                    up_row
+                        .checked_mul(moe_inter as u64)
+                        .and_then(|v| usize::try_from(v).ok()),
+                ) else {
+                    return (Vec::new(), 0);
+                };
+                (
+                    g_exp,
+                    u_exp,
+                    gate_entry
+                        .info
+                        .byte_len
+                        .saturating_add(up_entry.info.byte_len)
+                        .saturating_add(down_entry.info.byte_len),
+                )
+            };
+
+        let precision = MoeSlotPrecision::RawSplit {
+            gate_stride: gate_raw_exp.next_multiple_of(16),
+            up_stride: up_raw_exp.next_multiple_of(16),
+            down_stride: down_raw_exp.next_multiple_of(16),
+        };
+        let Ok(bytes_per_expert) = precision.bytes_per_expert() else {
+            return (Vec::new(), 0);
+        };
+        raw_routed_bytes = raw_routed_bytes.saturating_add(layer_raw_bytes);
+        specs.push(LayerExpertSpec {
+            num_experts,
+            top_k,
+            bytes_per_expert,
+            visit_weight: 1,
+        });
+    }
+    (specs, raw_routed_bytes)
+}
+
+fn build_deepseek_v4_gguf_profile(
+    shards: &blocks::gguf::GgufShardSet,
+    cfg: &deepseek_v4_flash::DeepSeekV4FlashConfig,
+    mmproj_bytes: u64,
+    bundled_speculator: Option<(u64, String)>,
+    source_label: String,
+    is_remote: bool,
+    total_download_bytes: Option<u64>,
+) -> ModelProfile {
+    let (bundled_speculator_bytes, bundled_speculator_label) = match bundled_speculator {
+        Some((bytes, label)) => (bytes, Some(label)),
+        None => (0u64, None),
+    };
+    let backbone_bytes = deepseek_v4_flash::DeepSeekV4FlashConfig::backbone_weight_bytes(shards);
+    let resident_weight_bytes = backbone_bytes.saturating_add(mmproj_bytes);
+    let engram_nvme_bytes = deepseek_v4_flash::DeepSeekV4FlashConfig::engram_nvme_bytes(shards);
+    let moe_layer_specs = cfg.moe_layer_specs(shards).unwrap_or_default();
+    let (non_expert_weight_bytes, routed_expert_weight_bytes) = if moe_layer_specs.is_empty() {
+        (None, None)
+    } else {
+        (
+            Some(
+                deepseek_v4_flash::DeepSeekV4FlashConfig::non_expert_backbone_bytes(shards)
+                    .saturating_add(mmproj_bytes),
+            ),
+            Some(deepseek_v4_flash::DeepSeekV4FlashConfig::routed_expert_backbone_bytes(shards)),
+        )
+    };
+    let headroom = deepseek_v4_flash::DEFAULT_SWA_CHUNK_HEADROOM;
+    let swa_and_carry_bytes = cfg.session_state_bytes(0, headroom);
+    let comp_bytes_1024 = cfg
+        .session_state_bytes(PLANNER_CONTEXT_ALIGN, headroom)
+        .saturating_sub(swa_and_carry_bytes);
+    let fixed_kv_bytes_per_token = comp_bytes_1024.div_ceil(PLANNER_CONTEXT_ALIGN as u64);
+    let quant_label = detect_gguf_quant_label(shards);
+    let download_bytes = total_download_bytes.unwrap_or_else(|| {
+        resident_weight_bytes
+            .saturating_add(engram_nvme_bytes)
+            .saturating_add(bundled_speculator_bytes)
+    });
+
+    ModelProfile {
+        source_label,
+        is_remote,
+        kind: ModelKind::Generation,
+        architecture: ModelArchitecture::DeepSeekV4Flash,
+        quant_label,
+        max_position_embeddings: cfg.max_context_length,
+        full_attention_layers: cfg.kv_source_layers.len(),
+        kv_heads: 1,
+        head_dim: cfg.head_dim,
+        fixed_kv_bytes_per_token: Some(fixed_kv_bytes_per_token),
+        extra_kv_bytes_per_token: 0,
+        lazy_vision_weight_bytes: 0,
+        gdn_layers: 1,
+        gdn_conv_bytes_per_layer: 0,
+        gdn_state_bytes_per_layer_bf16: swa_and_carry_bytes,
+        gdn_state_bytes_per_layer_int8: swa_and_carry_bytes,
+        self_spec_staging_bytes_per_lane: 0,
+        resident_weight_bytes,
+        joint_head_weight_bytes: 0,
+        disk_backed_weight_bytes: engram_nvme_bytes,
+        disk_backed_label: Some("Engram (NVMe IQ4_NL)"),
+        non_expert_weight_bytes,
+        routed_expert_weight_bytes,
+        moe_layer_specs,
+        moe_shared_staging_bytes: 0,
+        bundled_speculator_bytes,
+        bundled_speculator_label,
+        bundled_speculator_is_native_mtp: false,
+        native_mtp_fallback_bytes: 0,
+        native_mtp_fallback_label: None,
+        total_download_bytes: download_bytes,
+        asr_per_chunk_workspace_bytes: 0,
+        asr_per_stream_decoder_bytes: 0,
+    }
+}
+
+fn build_qwen4_gguf_profile(
+    shards: &blocks::gguf::GgufShardSet,
+    cfg: &qwen4::Qwen4Config,
+    mmproj_bytes: u64,
+    source_label: String,
+    is_remote: bool,
+    total_download_bytes: Option<u64>,
+) -> ModelProfile {
+    let num_layers = cfg.text.num_hidden_layers;
+    let mut backbone_bytes = 0u64;
+    for name in shards.tensor_names() {
+        if name == blocks::gguf::PLE_TENSOR_NAME || is_trailing_qwen4_mtp_tensor(name, num_layers) {
+            continue;
+        }
+        if let Some(tensor) = shards.tensor(name) {
+            if !tensor.is_auxiliary {
+                backbone_bytes = backbone_bytes.saturating_add(tensor.info.byte_len);
+            }
+        }
+    }
+    let ple_nvme_bytes = shards
+        .tensor(blocks::gguf::PLE_TENSOR_NAME)
+        .map_or(0, |t| t.info.byte_len);
+    let resident_weight_bytes = backbone_bytes.saturating_add(mmproj_bytes);
+    let (moe_layer_specs, raw_routed_bytes) = build_qwen4_gguf_moe_specs(cfg, shards);
+    let (non_expert_weight_bytes, routed_expert_weight_bytes) = if moe_layer_specs.is_empty() {
+        (None, None)
+    } else {
+        (
+            Some(
+                backbone_bytes
+                    .saturating_sub(raw_routed_bytes)
+                    .saturating_add(mmproj_bytes),
+            ),
+            Some(raw_routed_bytes),
+        )
+    };
+
+    let qsa_layers = cfg
+        .text
+        .layer_types
+        .iter()
+        .filter(|t| matches!(t, qwen4::Qwen4LayerType::QwenSparseAttention))
+        .count();
+    let gdn_layers = cfg
+        .text
+        .layer_types
+        .iter()
+        .filter(|t| matches!(t, qwen4::Qwen4LayerType::LinearAttention))
+        .count();
+    let conv_dim = cfg.text.gdn_conv_dim();
+    let conv_state_elems =
+        conv_dim.saturating_mul(cfg.text.linear_conv_kernel_dim.saturating_sub(1));
+    let rec_state_elems = cfg
+        .text
+        .linear_num_value_heads
+        .saturating_mul(cfg.text.linear_key_head_dim)
+        .saturating_mul(cfg.text.linear_value_head_dim);
+    let conv_bytes = (conv_state_elems as u64).saturating_mul(std::mem::size_of::<f32>() as u64);
+    let gdn_state_bytes =
+        (conv_state_elems.saturating_add(rec_state_elems) as u64).saturating_mul(4);
+    let quant_label = detect_gguf_quant_label(shards);
+    let disk_backed_label = (ple_nvme_bytes > 0).then_some("PLE (NVMe IQ4_NL)");
+    let download_bytes = total_download_bytes
+        .unwrap_or_else(|| resident_weight_bytes.saturating_add(ple_nvme_bytes));
+
+    ModelProfile {
+        source_label,
+        is_remote,
+        kind: ModelKind::Generation,
+        architecture: ModelArchitecture::Qwen4Moe,
+        quant_label,
+        max_position_embeddings: cfg.text.max_position_embeddings,
+        full_attention_layers: qsa_layers,
+        kv_heads: cfg.text.num_key_value_heads,
+        head_dim: cfg.text.head_dim,
+        fixed_kv_bytes_per_token: None,
+        extra_kv_bytes_per_token: 0,
+        lazy_vision_weight_bytes: 0,
+        gdn_layers,
+        gdn_conv_bytes_per_layer: conv_bytes,
+        gdn_state_bytes_per_layer_bf16: gdn_state_bytes,
+        gdn_state_bytes_per_layer_int8: gdn_state_bytes,
+        self_spec_staging_bytes_per_lane: 0,
+        resident_weight_bytes,
+        joint_head_weight_bytes: 0,
+        disk_backed_weight_bytes: ple_nvme_bytes,
+        disk_backed_label,
+        non_expert_weight_bytes,
+        routed_expert_weight_bytes,
+        moe_layer_specs,
+        moe_shared_staging_bytes: 0,
+        bundled_speculator_bytes: 0,
+        bundled_speculator_label: None,
+        bundled_speculator_is_native_mtp: false,
+        native_mtp_fallback_bytes: 0,
+        native_mtp_fallback_label: None,
+        total_download_bytes: download_bytes,
+        asr_per_chunk_workspace_bytes: 0,
+        asr_per_stream_decoder_bytes: 0,
+    }
+}
+
 /// Optional auxiliary GGUF inputs passed to
 /// [`ModelProfile::from_local_path_with_gguf_options`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -574,6 +990,7 @@ impl ModelProfile {
     }
 
     /// Inspect a local checkpoint directory (or GGUF shard file / directory).
+    #[allow(dead_code)]
     pub fn from_local_dir(model_dir: &Path) -> Result<Self, String> {
         Self::from_local_path(model_dir, &[])
     }
@@ -582,6 +999,7 @@ impl ModelProfile {
     /// `config.json`, a `.gguf` shard file, or a directory containing `.gguf`
     /// shards) with optional explicit auxiliary GGUF shards (`--gguf-shard` /
     /// `--ple`).
+    #[allow(dead_code)]
     pub fn from_local_path(
         model_path: &Path,
         extra_gguf_shards: &[PathBuf],
@@ -1286,13 +1704,13 @@ impl ModelProfile {
         )
     }
 
-    /// Inspect a local GGUF shard file or directory directly from GGUF metadata
-    /// (without requiring `config.json` or touching GPU memory).
+    /// Inspect a local GGUF v3 checkpoint (`.gguf` shard file or directory)
+    /// routed by `general.architecture` (`"deepseek41"` or `"qwen4exp"`),
+    /// without requiring `config.json` or touching GPU memory.
     ///
-    /// GPU UMA weight budget is computed from
-    /// [`deepseek_v4_flash::DeepSeekV4FlashConfig::backbone_weight_bytes`] plus
-    /// any selected/discovered `deepseek41v` `mmproj` resident weight bytes,
-    /// excluding external NVMe `per_layer_token_embd.weight` Engram bytes.
+    /// GPU UMA weight budget includes backbone weight bytes plus any active
+    /// `mmproj` GPU weight bytes, strictly excluding external NVMe
+    /// `per_layer_token_embd.weight` (Engram / PLE) bytes.
     fn from_local_gguf(model_path: &Path, aux: GgufAuxOptions<'_>) -> Result<Self, String> {
         if aux.disable_vision && aux.mmproj_path.is_some() {
             return Err("cannot specify both --mmproj and --no-vision".to_string());
@@ -1325,137 +1743,377 @@ impl ModelProfile {
             }
         }
 
-        let shards = deepseek_v4_flash::DeepSeekV4FlashWeights::open_shard_set(
-            model_path,
-            aux.extra_gguf_shards,
-        )
-        .map_err(|err| format_gguf_weights_error(model_path, err))?;
-        let cfg = deepseek_v4_flash::DeepSeekV4FlashConfig::from_shard_set(&shards)
-            .map_err(|err| format!("cannot parse DeepSeek-V4.1-Flash GGUF metadata: {err}"))?;
+        let shards = open_local_gguf_shard_set(model_path, aux.extra_gguf_shards)?;
 
-        let mmproj_bytes = if aux.disable_vision {
-            0u64
-        } else if let Some(explicit) = aux.mmproj_path {
-            let meta = blocks::gguf::inspect_mmproj_gguf(explicit)
-                .map_err(|err| format!("invalid --mmproj '{}': {err}", explicit.display()))?;
-            deepseek_v4_flash::DeepSeekV4VisionConfig::from_mmproj_metadata(&meta, cfg.hidden_size)
-                .map_err(|err| format!("incompatible --mmproj '{}': {err}", explicit.display()))?;
-            let file = blocks::gguf::GgufFile::open(explicit)
-                .map_err(|err| format!("cannot open --mmproj '{}': {err}", explicit.display()))?;
-            deepseek_v4_flash::DeepSeekV4VisionConfig::mmproj_resident_bytes(&file)
-        } else {
-            match blocks::gguf::discover_compatible_mmproj(
-                model_path,
-                deepseek_v4_flash::VISION_PROJECTOR_TYPE,
-                cfg.hidden_size,
-            )
-            .map_err(|err| format!("mmproj auto-discovery failed: {err}"))?
-            {
-                blocks::gguf::MmprojDiscovery::Disabled => 0u64,
-                blocks::gguf::MmprojDiscovery::Selected { path, .. } => {
-                    let file = blocks::gguf::GgufFile::open(&path).map_err(|err| {
-                        format!("cannot open discovered mmproj '{}': {err}", path.display())
+        let arch = shards
+            .primary()
+            .metadata_str("general.architecture")
+            .unwrap_or("unknown");
+
+        match arch {
+            deepseek_v4_flash::ARCHITECTURE => {
+                let cfg = deepseek_v4_flash::DeepSeekV4FlashConfig::from_shard_set(&shards)
+                    .map_err(|err| {
+                        format!("cannot parse DeepSeek-V4.1-Flash GGUF metadata: {err}")
+                    })?;
+
+                let mmproj_bytes = if aux.disable_vision {
+                    0u64
+                } else if let Some(explicit) = aux.mmproj_path {
+                    let meta = blocks::gguf::inspect_mmproj_gguf(explicit).map_err(|err| {
+                        format!("invalid --mmproj '{}': {err}", explicit.display())
+                    })?;
+                    deepseek_v4_flash::DeepSeekV4VisionConfig::from_mmproj_metadata(
+                        &meta,
+                        cfg.hidden_size,
+                    )
+                    .map_err(|err| {
+                        format!("incompatible --mmproj '{}': {err}", explicit.display())
+                    })?;
+                    let file = blocks::gguf::GgufFile::open(explicit).map_err(|err| {
+                        format!("cannot open --mmproj '{}': {err}", explicit.display())
                     })?;
                     deepseek_v4_flash::DeepSeekV4VisionConfig::mmproj_resident_bytes(&file)
+                } else {
+                    match blocks::gguf::discover_compatible_mmproj(
+                        model_path,
+                        deepseek_v4_flash::VISION_PROJECTOR_TYPE,
+                        cfg.hidden_size,
+                    )
+                    .map_err(|err| format!("mmproj auto-discovery failed: {err}"))?
+                    {
+                        blocks::gguf::MmprojDiscovery::Disabled => 0u64,
+                        blocks::gguf::MmprojDiscovery::Selected { path, .. } => {
+                            let file = blocks::gguf::GgufFile::open(&path).map_err(|err| {
+                                format!("cannot open discovered mmproj '{}': {err}", path.display())
+                            })?;
+                            deepseek_v4_flash::DeepSeekV4VisionConfig::mmproj_resident_bytes(&file)
+                        }
+                    }
+                };
+
+                let bundled_speculator = match blocks::gguf::discover_compatible_dspark(
+                    model_path,
+                    cfg.hidden_size,
+                    cfg.num_layers,
+                ) {
+                    Ok(blocks::gguf::DsparkDiscovery::Selected { path, .. }) => {
+                        let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                        let label = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("dspark.gguf")
+                            .to_string();
+                        Some((bytes, label))
+                    }
+                    _ => None,
+                };
+
+                Ok(build_deepseek_v4_gguf_profile(
+                    &shards,
+                    &cfg,
+                    mmproj_bytes,
+                    bundled_speculator,
+                    model_path.display().to_string(),
+                    false,
+                    None,
+                ))
+            }
+            qwen4::GGUF_ARCHITECTURE => {
+                let cfg = qwen4::Qwen4Config::from_gguf_shard_set(&shards)
+                    .map_err(|err| format!("cannot parse qwen4exp GGUF metadata: {err}"))?;
+
+                let mmproj_bytes = if aux.disable_vision {
+                    0u64
+                } else if let Some(explicit) = aux.mmproj_path {
+                    let meta = blocks::gguf::inspect_mmproj_gguf(explicit).map_err(|err| {
+                        format!("invalid --mmproj '{}': {err}", explicit.display())
+                    })?;
+                    let file = validate_qwen4_mmproj_header(explicit, &meta, cfg.text.hidden_size)?;
+                    file.tensor_bytes()
+                } else {
+                    match blocks::gguf::discover_compatible_mmproj(
+                        model_path,
+                        qwen4::QWEN3VL_MERGER_PROJECTOR_TYPE,
+                        cfg.text.hidden_size,
+                    )
+                    .map_err(|err| format!("mmproj auto-discovery failed: {err}"))?
+                    {
+                        blocks::gguf::MmprojDiscovery::Disabled => 0u64,
+                        blocks::gguf::MmprojDiscovery::Selected { path, .. } => {
+                            let file = blocks::gguf::GgufFile::open(&path).map_err(|err| {
+                                format!("cannot open discovered mmproj '{}': {err}", path.display())
+                            })?;
+                            if qwen4::has_deepstack_features(&file) {
+                                metal::log_warn!(
+                                    metal::log::LogDomain::Engine,
+                                    model = qwen4::GGUF_ARCHITECTURE,
+                                    "ignoring auto-discovered mmproj '{}': Qwen4 does not support deepstack visual features",
+                                    path.display()
+                                );
+                                0u64
+                            } else {
+                                file.tensor_bytes()
+                            }
+                        }
+                    }
+                };
+
+                Ok(build_qwen4_gguf_profile(
+                    &shards,
+                    &cfg,
+                    mmproj_bytes,
+                    model_path.display().to_string(),
+                    false,
+                    None,
+                ))
+            }
+            other => Err(format!(
+                "unsupported GGUF architecture '{other}' in '{}'; Genie supports '{}' and '{}'",
+                model_path.display(),
+                deepseek_v4_flash::ARCHITECTURE,
+                qwen4::GGUF_ARCHITECTURE,
+            )),
+        }
+    }
+
+    /// Build a [`ModelProfile`] from uncached remote GGUF headers fetched via
+    /// bounded HTTP `Range` requests (`0` tensor payload bytes fetched).
+    pub fn from_remote_gguf_metadata(
+        meta: &hub::RemoteGgufMetadata,
+        aux: GgufAuxOptions<'_>,
+    ) -> Result<Self, String> {
+        if aux.disable_vision && aux.mmproj_path.is_some() {
+            return Err("cannot specify both --mmproj and --no-vision".to_string());
+        }
+        let shards = &meta.shard_set;
+        let arch = shards
+            .primary()
+            .metadata_str("general.architecture")
+            .unwrap_or("unknown");
+        let source_label = format!("hf:{}", meta.spec);
+        let backbone_download_bytes: u64 = meta
+            .backbone_shards
+            .iter()
+            .map(|(_, size)| *size)
+            .fold(0u64, u64::saturating_add);
+        let mut explicit_ple_bytes: Option<u64> = None;
+        for extra_shard in aux.extra_gguf_shards {
+            let file = blocks::gguf::GgufFile::open(extra_shard).map_err(|err| {
+                format!(
+                    "cannot open --gguf-shard '{}': {err}",
+                    extra_shard.display()
+                )
+            })?;
+            if file.is_ple_only() {
+                if let Some(tensor) = file.tensor(blocks::gguf::PLE_TENSOR_NAME) {
+                    explicit_ple_bytes = Some(tensor.byte_len);
                 }
             }
-        };
-
-        let backbone_bytes =
-            deepseek_v4_flash::DeepSeekV4FlashConfig::backbone_weight_bytes(&shards);
-        let resident_weight_bytes = backbone_bytes.saturating_add(mmproj_bytes);
-        let engram_nvme_bytes =
-            deepseek_v4_flash::DeepSeekV4FlashConfig::engram_nvme_bytes(&shards);
-        let moe_layer_specs = cfg.moe_layer_specs(&shards).unwrap_or_default();
-        let (non_expert_weight_bytes, routed_expert_weight_bytes) = if moe_layer_specs.is_empty() {
-            (None, None)
+        }
+        let ple_download_bytes = if explicit_ple_bytes.is_some() {
+            0u64
         } else {
-            (
-                Some(
-                    deepseek_v4_flash::DeepSeekV4FlashConfig::non_expert_backbone_bytes(&shards)
-                        .saturating_add(mmproj_bytes),
-                ),
-                Some(
-                    deepseek_v4_flash::DeepSeekV4FlashConfig::routed_expert_backbone_bytes(&shards),
-                ),
-            )
+            meta.ple_size_bytes.unwrap_or(0)
         };
-        let headroom = deepseek_v4_flash::DEFAULT_SWA_CHUNK_HEADROOM;
-        let swa_and_carry_bytes = cfg.session_state_bytes(0, headroom);
-        let comp_bytes_1024 = cfg
-            .session_state_bytes(PLANNER_CONTEXT_ALIGN, headroom)
-            .saturating_sub(swa_and_carry_bytes);
-        let fixed_kv_bytes_per_token = comp_bytes_1024.div_ceil(PLANNER_CONTEXT_ALIGN as u64);
-        let quant_label = detect_gguf_quant_label(&shards);
 
-        let (bundled_speculator_bytes, bundled_speculator_label) =
-            match blocks::gguf::discover_compatible_dspark(
-                model_path,
-                cfg.hidden_size,
-                cfg.num_layers,
-            ) {
-                Ok(blocks::gguf::DsparkDiscovery::Selected { path, .. }) => {
-                    let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                    let label = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("dspark.gguf")
-                        .to_string();
-                    (bytes, Some(label))
+        match arch {
+            deepseek_v4_flash::ARCHITECTURE => {
+                let cfg = deepseek_v4_flash::DeepSeekV4FlashConfig::from_shard_set(shards)
+                    .map_err(|err| {
+                        format!("cannot parse DeepSeek-V4.1-Flash GGUF metadata: {err}")
+                    })?;
+                let (mmproj_bytes, mmproj_download_bytes) = if aux.disable_vision {
+                    (0u64, 0u64)
+                } else if let Some(explicit) = aux.mmproj_path {
+                    let mm_meta = blocks::gguf::inspect_mmproj_gguf(explicit).map_err(|err| {
+                        format!("invalid --mmproj '{}': {err}", explicit.display())
+                    })?;
+                    deepseek_v4_flash::DeepSeekV4VisionConfig::from_mmproj_metadata(
+                        &mm_meta,
+                        cfg.hidden_size,
+                    )
+                    .map_err(|err| {
+                        format!("incompatible --mmproj '{}': {err}", explicit.display())
+                    })?;
+                    let file = blocks::gguf::GgufFile::open(explicit).map_err(|err| {
+                        format!("cannot open --mmproj '{}': {err}", explicit.display())
+                    })?;
+                    (
+                        deepseek_v4_flash::DeepSeekV4VisionConfig::mmproj_resident_bytes(&file),
+                        0u64,
+                    )
+                } else if let Some(ref mmproj_file) = meta.mmproj_file {
+                    let bytes = remote_mmproj_compatible_bytes(
+                        mmproj_file,
+                        deepseek_v4_flash::VISION_PROJECTOR_TYPE,
+                        cfg.hidden_size,
+                    );
+                    if bytes == 0 {
+                        metal::log_warn!(
+                            metal::log::LogDomain::Engine,
+                            model = deepseek_v4_flash::ARCHITECTURE,
+                            "ignoring remote mmproj '{}' for '{}': incompatible projector metadata for hidden_size={}",
+                            meta.mmproj_path.as_deref().unwrap_or("<unknown>"),
+                            meta.spec,
+                            cfg.hidden_size
+                        );
+                    }
+                    let dl = if bytes > 0 {
+                        meta.mmproj_size_bytes.unwrap_or(bytes)
+                    } else {
+                        0
+                    };
+                    (bytes, dl)
+                } else {
+                    (0u64, 0u64)
+                };
+                let total_download = backbone_download_bytes
+                    .saturating_add(ple_download_bytes)
+                    .saturating_add(mmproj_download_bytes);
+                let mut profile = build_deepseek_v4_gguf_profile(
+                    shards,
+                    &cfg,
+                    mmproj_bytes,
+                    None,
+                    source_label,
+                    true,
+                    Some(total_download),
+                );
+                if let Some(ple_bytes) = explicit_ple_bytes {
+                    profile.disk_backed_weight_bytes = ple_bytes;
                 }
-                _ => (0u64, None),
-            };
-
-        Ok(ModelProfile {
-            source_label: model_path.display().to_string(),
-            is_remote: false,
-            kind: ModelKind::Generation,
-            architecture: ModelArchitecture::DeepSeekV4Flash,
-            quant_label,
-            max_position_embeddings: cfg.max_context_length,
-            full_attention_layers: cfg.kv_source_layers.len(),
-            kv_heads: 1,
-            head_dim: cfg.head_dim,
-            fixed_kv_bytes_per_token: Some(fixed_kv_bytes_per_token),
-            extra_kv_bytes_per_token: 0,
-            lazy_vision_weight_bytes: 0,
-            gdn_layers: 1,
-            gdn_conv_bytes_per_layer: 0,
-            gdn_state_bytes_per_layer_bf16: swa_and_carry_bytes,
-            gdn_state_bytes_per_layer_int8: swa_and_carry_bytes,
-            self_spec_staging_bytes_per_lane: 0,
-            resident_weight_bytes,
-            joint_head_weight_bytes: 0,
-            disk_backed_weight_bytes: engram_nvme_bytes,
-            disk_backed_label: Some("Engram (NVMe IQ4_NL)"),
-            non_expert_weight_bytes,
-            routed_expert_weight_bytes,
-            moe_layer_specs,
-            moe_shared_staging_bytes: 0,
-            bundled_speculator_bytes,
-            bundled_speculator_label,
-            bundled_speculator_is_native_mtp: false,
-            native_mtp_fallback_bytes: 0,
-            native_mtp_fallback_label: None,
-            total_download_bytes: resident_weight_bytes
-                .saturating_add(engram_nvme_bytes)
-                .saturating_add(bundled_speculator_bytes),
-            asr_per_chunk_workspace_bytes: 0,
-            asr_per_stream_decoder_bytes: 0,
-        })
+                Ok(profile)
+            }
+            qwen4::GGUF_ARCHITECTURE => {
+                let cfg = qwen4::Qwen4Config::from_gguf_shard_set(shards)
+                    .map_err(|err| format!("cannot parse qwen4exp GGUF metadata: {err}"))?;
+                let (mmproj_bytes, mmproj_download_bytes) = if aux.disable_vision {
+                    (0u64, 0u64)
+                } else if let Some(explicit) = aux.mmproj_path {
+                    let mm_meta = blocks::gguf::inspect_mmproj_gguf(explicit).map_err(|err| {
+                        format!("invalid --mmproj '{}': {err}", explicit.display())
+                    })?;
+                    let file =
+                        validate_qwen4_mmproj_header(explicit, &mm_meta, cfg.text.hidden_size)?;
+                    (file.tensor_bytes(), 0u64)
+                } else if let Some(ref mmproj_file) = meta.mmproj_file {
+                    let bytes = remote_mmproj_compatible_bytes(
+                        mmproj_file,
+                        qwen4::QWEN3VL_MERGER_PROJECTOR_TYPE,
+                        cfg.text.hidden_size,
+                    );
+                    if bytes == 0 {
+                        metal::log_warn!(
+                            metal::log::LogDomain::Engine,
+                            model = qwen4::GGUF_ARCHITECTURE,
+                            "ignoring remote mmproj '{}' for '{}': incompatible projector metadata for hidden_size={}",
+                            meta.mmproj_path.as_deref().unwrap_or("<unknown>"),
+                            meta.spec,
+                            cfg.text.hidden_size
+                        );
+                    }
+                    let dl = if bytes > 0 {
+                        meta.mmproj_size_bytes.unwrap_or(bytes)
+                    } else {
+                        0
+                    };
+                    (bytes, dl)
+                } else {
+                    (0u64, 0u64)
+                };
+                let total_download = backbone_download_bytes
+                    .saturating_add(ple_download_bytes)
+                    .saturating_add(mmproj_download_bytes);
+                let mut profile = build_qwen4_gguf_profile(
+                    shards,
+                    &cfg,
+                    mmproj_bytes,
+                    source_label,
+                    true,
+                    Some(total_download),
+                );
+                if let Some(ple_bytes) = explicit_ple_bytes {
+                    profile.disk_backed_weight_bytes = ple_bytes;
+                    if ple_bytes > 0 {
+                        profile.disk_backed_label = Some("PLE (NVMe IQ4_NL)");
+                    }
+                }
+                Ok(profile)
+            }
+            other => Err(format!(
+                "unsupported GGUF architecture '{other}' in 'hf:{}'; Genie supports '{}' and '{}'",
+                meta.spec,
+                deepseek_v4_flash::ARCHITECTURE,
+                qwen4::GGUF_ARCHITECTURE,
+            )),
+        }
     }
 
     /// Resolve a Hugging Face spec: uses the local HF cache snapshot when
     /// already downloaded (0 ms, offline-safe), otherwise fetches lightweight
     /// remote metadata without downloading any weights.
+    #[allow(dead_code)]
     pub fn from_hf_spec(spec: &HfRepoSpec) -> Result<Self, String> {
-        if let Some(cached_dir) = hub::resolve_cached_hf_snapshot(spec) {
-            let mut profile = Self::from_local_dir(&cached_dir)?;
-            profile.source_label = format!("hf:{spec} (cached)");
-            return Ok(profile);
+        Self::from_hf_spec_with_gguf_options(spec, GgufAuxOptions::default())
+    }
+
+    /// Resolve a Hugging Face spec with explicit GGUF auxiliary overrides
+    /// (`--ple` / `--gguf-shard`, `--mmproj`, `--no-vision`), routing GGUF
+    /// repositories through bounded HTTP `Range` header inspection when uncached.
+    pub fn from_hf_spec_with_gguf_options(
+        spec: &HfRepoSpec,
+        aux: GgufAuxOptions<'_>,
+    ) -> Result<Self, String> {
+        Self::from_hf_spec_with_gguf_options_classified(spec, aux).map(|(profile, _)| profile)
+    }
+
+    /// Like [`Self::from_hf_spec_with_gguf_options`], additionally reporting
+    /// whether the resolved checkpoint is a GGUF checkpoint (`true`) or a
+    /// SafeTensors checkpoint (`false`).
+    pub(crate) fn from_hf_spec_with_gguf_options_classified(
+        spec: &HfRepoSpec,
+        aux: GgufAuxOptions<'_>,
+    ) -> Result<(Self, bool), String> {
+        if aux.disable_vision && aux.mmproj_path.is_some() {
+            return Err("cannot specify both --mmproj and --no-vision".to_string());
         }
-        let meta = hub::fetch_remote_repo_metadata_blocking(spec).map_err(|err| err.to_string())?;
-        Self::from_remote_metadata(&meta)
+        if let Some(resolved) = hub::resolve_cached_hf_model(spec) {
+            let (merged_shards, merged_mmproj) = merge_resolved_hf_aux(
+                &resolved,
+                aux.extra_gguf_shards,
+                aux.mmproj_path,
+                aux.disable_vision,
+            );
+            let is_gguf = is_gguf_file_path(&resolved.primary_path)
+                || (resolved.primary_path.is_dir()
+                    && !resolved.primary_path.join("config.json").is_file()
+                    && dir_contains_gguf_files(&resolved.primary_path));
+            let mut profile = Self::from_local_path_with_gguf_options(
+                &resolved.primary_path,
+                GgufAuxOptions {
+                    extra_gguf_shards: &merged_shards,
+                    mmproj_path: merged_mmproj.as_deref(),
+                    disable_vision: aux.disable_vision,
+                },
+            )?;
+            profile.source_label = format!("hf:{spec} (cached)");
+            return Ok((profile, is_gguf));
+        }
+        if spec.variant().is_some() {
+            let gguf_meta =
+                hub::fetch_remote_gguf_metadata_blocking(spec).map_err(|err| err.to_string())?;
+            return Ok((Self::from_remote_gguf_metadata(&gguf_meta, aux)?, true));
+        }
+        match hub::fetch_remote_repo_metadata_blocking(spec) {
+            Ok(meta) => Ok((Self::from_remote_metadata(&meta)?, false)),
+            Err(hub::HfDownloadError::GgufOnlyRepo { .. }) => {
+                let gguf_meta = hub::fetch_remote_gguf_metadata_blocking(spec)
+                    .map_err(|err| err.to_string())?;
+                Ok((Self::from_remote_gguf_metadata(&gguf_meta, aux)?, true))
+            }
+            Err(err) => Err(err.to_string()),
+        }
     }
 }
 
@@ -1494,12 +2152,17 @@ impl PlannerConstraints {
         &mut self,
         host: &HostProfile,
         model_dir: &Path,
+        extra_gguf_shards: &[PathBuf],
         profile: &ModelProfile,
         cold_dir: Option<&Path>,
     ) {
-        if let Some(hotset) =
-            probe_local_expert_hotset(model_dir, profile, self.expert_residency, cold_dir)
-        {
+        if let Some(hotset) = probe_local_expert_hotset(
+            model_dir,
+            extra_gguf_shards,
+            profile,
+            self.expert_residency,
+            cold_dir,
+        ) {
             self.hotset_profile = Some(hotset);
             self.hotset_knee_bandwidths =
                 Some(host.estimated_uma_and_nvme_bandwidth_bytes_per_sec());
@@ -1514,6 +2177,7 @@ impl PlannerConstraints {
 /// `cold_dir` is enabled, and the model supports expert streaming.
 pub fn probe_local_expert_hotset(
     model_dir: &Path,
+    extra_gguf_shards: &[PathBuf],
     profile: &ModelProfile,
     expert_residency: ExpertResidencyPolicy,
     cold_dir: Option<&Path>,
@@ -1597,7 +2261,11 @@ pub fn probe_local_expert_hotset(
         return None;
     }
 
-    let weights_digest = resolve_local_weights_digest_for_hotset(model_dir, profile.architecture)?;
+    let weights_digest = resolve_local_weights_digest_for_hotset(
+        model_dir,
+        extra_gguf_shards,
+        profile.architecture,
+    )?;
     for (_, path) in candidates {
         if let Some(loaded) = ExpertHotsetProfile::load_validated_with_top_k(
             &path,
@@ -1616,12 +2284,18 @@ pub fn probe_local_expert_hotset(
 
 fn resolve_local_weights_digest_for_hotset(
     model_dir: &Path,
+    extra_gguf_shards: &[PathBuf],
     arch: ModelArchitecture,
 ) -> Option<String> {
     match arch {
         ModelArchitecture::Qwen4Moe => qwen4::Qwen4Weights::open(model_dir)
             .ok()
-            .map(|w| w.weight_identity().to_string()),
+            .map(|w| w.weight_identity().to_string())
+            .or_else(|| {
+                qwen4::Qwen4GgufWeights::open_with_auxiliary(model_dir, extra_gguf_shards)
+                    .ok()
+                    .map(|w| engine::derive_qwen4_gguf_weights_key(&w))
+            }),
         ModelArchitecture::MiniCpm5Moe => minicpm5::MiniCpm5Config::load(model_dir)
             .ok()
             .and_then(|cfg| minicpm5::MiniCpm5Weights::open(model_dir, cfg).ok())
@@ -4372,40 +5046,68 @@ pub(crate) fn format_gguf_discovery_error(err: &blocks::gguf::GgufError) -> Stri
     }
 }
 
-fn format_gguf_weights_error(
-    model_path: &Path,
-    err: deepseek_v4_flash::DeepSeekV4WeightsError,
-) -> String {
-    match err {
-        deepseek_v4_flash::DeepSeekV4WeightsError::Gguf(ref gguf_err) => {
-            format_gguf_discovery_error(gguf_err)
-        }
-        other => format!("cannot open GGUF model '{}': {other}", model_path.display()),
-    }
-}
-
-/// Infer a concise quantization label (e.g. `IQ1_M`, `IQ2_XXS`, `Q8_0`, or `GGUF`)
-/// from a loaded GGUF shard set without reading any tensor payload bytes.
+/// Infer a concise quantization label (e.g. `IQ1_M`, `IQ3_S`, `IQ3_XXS`, `IQ2_XS`,
+/// `Q2_0`, `IQ4_NL`, `IQ4_XS`, `Q6_K`, `Q4_K`, `Q8_0`, or `GGUF`) from a loaded
+/// GGUF shard set by picking the byte-dominant routed MoE format (or byte-dominant
+/// quantized backbone format when no MoE tensors exist), without reading payload bytes.
 pub(crate) fn detect_gguf_quant_label(shards: &blocks::gguf::GgufShardSet) -> String {
+    let pick_dominant = |bytes_by_type: HashMap<blocks::gguf::GgmlType, u64>| -> Option<String> {
+        bytes_by_type
+            .into_iter()
+            .max_by(|(ty_a, bytes_a), (ty_b, bytes_b)| {
+                bytes_a
+                    .cmp(bytes_b)
+                    .then_with(|| ty_b.name().cmp(ty_a.name()))
+            })
+            .map(|(ty, _)| ty.name().to_ascii_uppercase())
+    };
+
+    let mut moe_bytes: HashMap<blocks::gguf::GgmlType, u64> = HashMap::new();
     for name in shards.tensor_names() {
         if name.contains("ffn_gate_exps")
             || name.contains("ffn_up_exps")
+            || name.contains("ffn_gate_up_exps")
             || name.contains("ffn_down_exps")
         {
             if let Some(tensor) = shards.tensor(name) {
-                return tensor.info.ggml_type.name().to_ascii_uppercase();
+                if !tensor.is_auxiliary {
+                    let entry = moe_bytes.entry(tensor.info.ggml_type).or_insert(0);
+                    *entry = entry.saturating_add(tensor.info.byte_len);
+                }
             }
         }
     }
+    if let Some(label) = pick_dominant(moe_bytes) {
+        return label;
+    }
+
+    let mut quant_bytes: HashMap<blocks::gguf::GgmlType, u64> = HashMap::new();
+    let mut float_bytes: HashMap<blocks::gguf::GgmlType, u64> = HashMap::new();
     for name in shards.tensor_names() {
         if name == blocks::gguf::PLE_TENSOR_NAME {
             continue;
         }
         if let Some(tensor) = shards.tensor(name) {
+            if tensor.is_auxiliary {
+                continue;
+            }
             if tensor.info.ggml_type.is_quantized() {
-                return tensor.info.ggml_type.name().to_ascii_uppercase();
+                let entry = quant_bytes.entry(tensor.info.ggml_type).or_insert(0);
+                *entry = entry.saturating_add(tensor.info.byte_len);
+            } else if matches!(
+                tensor.info.ggml_type,
+                blocks::gguf::GgmlType::Bf16 | blocks::gguf::GgmlType::F16
+            ) {
+                let entry = float_bytes.entry(tensor.info.ggml_type).or_insert(0);
+                *entry = entry.saturating_add(tensor.info.byte_len);
             }
         }
+    }
+    if let Some(label) = pick_dominant(quant_bytes) {
+        return label;
+    }
+    if let Some(label) = pick_dominant(float_bytes) {
+        return label;
     }
     "GGUF".to_string()
 }
@@ -8514,6 +9216,7 @@ pub(crate) mod tests {
 
         let probed = probe_local_expert_hotset(
             &q4_dir,
+            &[],
             &local_q4,
             ExpertResidencyPolicy::Auto,
             Some(&cold_dir),
@@ -8523,6 +9226,7 @@ pub(crate) mod tests {
         assert!(
             probe_local_expert_hotset(
                 &q4_dir,
+                &[],
                 &local_q4,
                 ExpertResidencyPolicy::ForceResident,
                 Some(&cold_dir),
@@ -8531,7 +9235,7 @@ pub(crate) mod tests {
             "ForceResident must never load expert-hotset.json"
         );
         assert!(
-            probe_local_expert_hotset(&q4_dir, &local_q4, ExpertResidencyPolicy::Auto, None)
+            probe_local_expert_hotset(&q4_dir, &[], &local_q4, ExpertResidencyPolicy::Auto, None)
                 .is_none(),
             "disabled cold_dir must not load expert-hotset.json"
         );
@@ -8539,7 +9243,7 @@ pub(crate) mod tests {
         let mut host_m5 = mock_host(64, true);
         host_m5.chip_name = "Apple M5 Max".to_string();
         let mut constraints = PlannerConstraints::default();
-        constraints.apply_local_expert_hotset(&host_m5, &q4_dir, &local_q4, Some(&cold_dir));
+        constraints.apply_local_expert_hotset(&host_m5, &q4_dir, &[], &local_q4, Some(&cold_dir));
         assert!(constraints.hotset_profile.is_some());
         assert_eq!(constraints.hotset_knee_bandwidths, Some((546.0e9, 6.0e9)));
 
@@ -9150,13 +9854,23 @@ pub(crate) mod tests {
         use std::io::Write;
         use std::path::{Path, PathBuf};
 
-        pub(crate) const GGML_TYPE_F32: u32 = 0;
-        pub(crate) const GGML_TYPE_Q8_0: u32 = 8;
-        pub(crate) const GGML_TYPE_IQ2_XXS: u32 = 16;
-        pub(crate) const GGML_TYPE_IQ4_NL: u32 = 20;
-        pub(crate) const GGML_TYPE_IQ1_M: u32 = 29;
-        pub(crate) const GGML_TYPE_BF16: u32 = 30;
-        pub(crate) const GGML_TYPE_MXFP4: u32 = 39;
+        pub(crate) const GGML_TYPE_F32: u32 = blocks::gguf::GgmlType::F32.as_u32();
+        #[allow(dead_code)]
+        pub(crate) const GGML_TYPE_Q4_K: u32 = blocks::gguf::GgmlType::Q4_K.as_u32();
+        pub(crate) const GGML_TYPE_Q6_K: u32 = blocks::gguf::GgmlType::Q6_K.as_u32();
+        pub(crate) const GGML_TYPE_Q8_0: u32 = blocks::gguf::GgmlType::Q8_0.as_u32();
+        pub(crate) const GGML_TYPE_IQ2_XXS: u32 = blocks::gguf::GgmlType::Iq2Xxs.as_u32();
+        pub(crate) const GGML_TYPE_IQ2_XS: u32 = blocks::gguf::GgmlType::Iq2Xs.as_u32();
+        pub(crate) const GGML_TYPE_IQ3_XXS: u32 = blocks::gguf::GgmlType::Iq3Xxs.as_u32();
+        pub(crate) const GGML_TYPE_IQ1_S: u32 = blocks::gguf::GgmlType::Iq1S.as_u32();
+        pub(crate) const GGML_TYPE_IQ4_NL: u32 = blocks::gguf::GgmlType::Iq4Nl.as_u32();
+        pub(crate) const GGML_TYPE_IQ3_S: u32 = blocks::gguf::GgmlType::Iq3S.as_u32();
+        #[allow(dead_code)]
+        pub(crate) const GGML_TYPE_IQ4_XS: u32 = blocks::gguf::GgmlType::Iq4Xs.as_u32();
+        pub(crate) const GGML_TYPE_IQ1_M: u32 = blocks::gguf::GgmlType::Iq1M.as_u32();
+        pub(crate) const GGML_TYPE_BF16: u32 = blocks::gguf::GgmlType::Bf16.as_u32();
+        pub(crate) const GGML_TYPE_MXFP4: u32 = blocks::gguf::GgmlType::Mxfp4.as_u32();
+        pub(crate) const GGML_TYPE_Q2_0: u32 = blocks::gguf::GgmlType::Q2_0.as_u32();
 
         enum KvVal {
             U16(u16),
@@ -9165,10 +9879,12 @@ pub(crate) mod tests {
             F32(f32),
             Bool(bool),
             Str(String),
+            ArrBool(Vec<bool>),
             ArrU32(Vec<u32>),
             ArrI32(Vec<i32>),
             ArrF32(Vec<f32>),
             ArrU64(Vec<u64>),
+            ArrI64(Vec<i64>),
             ArrStr(Vec<String>),
         }
 
@@ -9211,6 +9927,14 @@ pub(crate) mod tests {
                     buf.extend_from_slice(&8u32.to_le_bytes());
                     write_str(buf, s);
                 }
+                KvVal::ArrBool(v) => {
+                    buf.extend_from_slice(&9u32.to_le_bytes());
+                    buf.extend_from_slice(&7u32.to_le_bytes());
+                    buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                    for x in v {
+                        buf.push(u8::from(*x));
+                    }
+                }
                 KvVal::ArrU32(v) => {
                     buf.extend_from_slice(&9u32.to_le_bytes());
                     buf.extend_from_slice(&4u32.to_le_bytes());
@@ -9243,6 +9967,14 @@ pub(crate) mod tests {
                         buf.extend_from_slice(&x.to_le_bytes());
                     }
                 }
+                KvVal::ArrI64(v) => {
+                    buf.extend_from_slice(&9u32.to_le_bytes());
+                    buf.extend_from_slice(&11u32.to_le_bytes());
+                    buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                    for x in v {
+                        buf.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
                 KvVal::ArrStr(v) => {
                     buf.extend_from_slice(&9u32.to_le_bytes());
                     buf.extend_from_slice(&8u32.to_le_bytes());
@@ -9254,15 +9986,15 @@ pub(crate) mod tests {
             }
         }
 
-        fn write_gguf(path: &Path, kvs: &[(&str, KvVal)], tensors: &[TensorSpec]) {
+        fn build_gguf_bytes(kvs: &[(&str, KvVal)], tensors: &[TensorSpec]) -> Vec<u8> {
             let alignment: usize = 32;
-            let mut header = Vec::new();
-            header.extend_from_slice(b"GGUF");
-            header.extend_from_slice(&3u32.to_le_bytes());
-            header.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
-            header.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+            let mut out = Vec::new();
+            out.extend_from_slice(b"GGUF");
+            out.extend_from_slice(&3u32.to_le_bytes());
+            out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+            out.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
             for (k, v) in kvs {
-                write_kv(&mut header, k, v);
+                write_kv(&mut out, k, v);
             }
 
             let mut rel_offset = 0usize;
@@ -9274,29 +10006,33 @@ pub(crate) mod tests {
             }
 
             for (t, &off) in tensors.iter().zip(offsets.iter()) {
-                write_str(&mut header, &t.name);
-                header.extend_from_slice(&(t.dims.len() as u32).to_le_bytes());
+                write_str(&mut out, &t.name);
+                out.extend_from_slice(&(t.dims.len() as u32).to_le_bytes());
                 for &d in &t.dims {
-                    header.extend_from_slice(&d.to_le_bytes());
+                    out.extend_from_slice(&d.to_le_bytes());
                 }
-                header.extend_from_slice(&t.ggml_type.to_le_bytes());
-                header.extend_from_slice(&(off as u64).to_le_bytes());
+                out.extend_from_slice(&t.ggml_type.to_le_bytes());
+                out.extend_from_slice(&(off as u64).to_le_bytes());
             }
 
-            let data_start = header.len().div_ceil(alignment) * alignment;
-            header.resize(data_start, 0);
-
-            let mut file = File::create(path).expect("create synthetic GGUF");
-            file.write_all(&header).expect("write GGUF header");
+            let data_start = out.len().div_ceil(alignment) * alignment;
+            out.resize(data_start, 0);
             let mut cursor = 0usize;
             for (t, &off) in tensors.iter().zip(offsets.iter()) {
                 if off > cursor {
-                    file.write_all(&vec![0u8; off - cursor]).unwrap();
+                    out.resize(out.len() + (off - cursor), 0);
                     cursor = off;
                 }
-                file.write_all(&vec![0u8; t.byte_len]).unwrap();
+                out.resize(out.len() + t.byte_len, 0);
                 cursor += t.byte_len;
             }
+            out
+        }
+
+        fn write_gguf(path: &Path, kvs: &[(&str, KvVal)], tensors: &[TensorSpec]) {
+            let bytes = build_gguf_bytes(kvs, tensors);
+            let mut file = File::create(path).expect("create synthetic GGUF");
+            file.write_all(&bytes).expect("write GGUF bytes");
             file.flush().unwrap();
         }
 
@@ -9591,6 +10327,304 @@ pub(crate) mod tests {
             let bytes: u64 = tensors.iter().map(|t| t.byte_len as u64).sum();
             write_gguf(path, &kvs, &tensors);
             bytes
+        }
+
+        fn qwen4exp_base_kvs(
+            split_no: Option<u16>,
+            split_count: Option<u16>,
+            split_tensors_count: Option<i32>,
+            context_length: u32,
+            ple_rows_per_head: u64,
+        ) -> Vec<(&'static str, KvVal)> {
+            let head_vocab_sizes: Vec<u64> = (0..16).map(|_| ple_rows_per_head).collect();
+            let mut head_offsets = Vec::with_capacity(16);
+            let mut acc = 0u64;
+            for &sz in &head_vocab_sizes {
+                head_offsets.push(acc);
+                acc += sz;
+            }
+            let mut kvs = vec![
+                ("general.architecture", KvVal::Str("qwen4exp".to_owned())),
+                ("general.alignment", KvVal::U32(32)),
+            ];
+            if let Some(no) = split_no {
+                kvs.push(("split.no", KvVal::U16(no)));
+            }
+            if let Some(cnt) = split_count {
+                kvs.push(("split.count", KvVal::U16(cnt)));
+            }
+            if let Some(tc) = split_tensors_count {
+                kvs.push(("split.tensors.count", KvVal::I32(tc)));
+            }
+            kvs.extend([
+                ("qwen4exp.embedding_length", KvVal::U32(256)),
+                ("qwen4exp.block_count", KvVal::U32(4)),
+                ("qwen4exp.context_length", KvVal::U32(context_length)),
+                ("qwen4exp.vocab_size", KvVal::U32(64)),
+                ("qwen4exp.attention.head_count", KvVal::U32(4)),
+                ("qwen4exp.attention.head_count_kv", KvVal::U32(2)),
+                ("qwen4exp.attention.key_length", KvVal::U32(64)),
+                (
+                    "qwen4exp.attention.layer_norm_rms_epsilon",
+                    KvVal::F32(1e-6),
+                ),
+                ("qwen4exp.full_attention_interval", KvVal::U32(4)),
+                (
+                    "qwen4exp.attention.recurrent_layers",
+                    KvVal::ArrBool(vec![true, true, true, false]),
+                ),
+                (
+                    "qwen4exp.attention.compress_ratios",
+                    KvVal::ArrU32(vec![0, 0, 0, 4]),
+                ),
+                ("qwen4exp.ssm.conv_kernel", KvVal::U32(4)),
+                ("qwen4exp.ssm.inner_size", KvVal::U32(256)),
+                ("qwen4exp.ssm.state_size", KvVal::U32(64)),
+                ("qwen4exp.ssm.time_step_rank", KvVal::U32(4)),
+                ("qwen4exp.ssm.group_count", KvVal::U32(2)),
+                ("qwen4exp.attention.indexer.head_count", KvVal::U32(2)),
+                ("qwen4exp.attention.indexer.key_length", KvVal::U32(64)),
+                ("qwen4exp.attention.indexer.top_k", KvVal::U32(16)),
+                ("qwen4exp.expert_count", KvVal::U32(8)),
+                ("qwen4exp.expert_used_count", KvVal::U32(2)),
+                ("qwen4exp.expert_feed_forward_length", KvVal::U32(256)),
+                (
+                    "qwen4exp.expert_shared_feed_forward_length",
+                    KvVal::U32(256),
+                ),
+                ("qwen4exp.expert_weights_norm", KvVal::Bool(true)),
+                ("qwen4exp.hyper_connection.count", KvVal::U32(4)),
+                ("qwen4exp.hyper_connection.low_rank", KvVal::U32(64)),
+                ("qwen4exp.rope.freq_base", KvVal::F32(10_000_000.0)),
+                ("qwen4exp.rope.dimension_count", KvVal::U32(64)),
+                (
+                    "qwen4exp.rope.dimension_sections",
+                    KvVal::ArrU32(vec![11, 11, 10, 0]),
+                ),
+                ("qwen4exp.ple.layers", KvVal::ArrU32(vec![1])),
+                ("qwen4exp.ple.ngram_size", KvVal::U32(3)),
+                ("qwen4exp.ple.heads_per_ngram", KvVal::U32(8)),
+                ("qwen4exp.ple.conv_kernel", KvVal::U32(4)),
+                ("qwen4exp.embedding_length_per_layer_input", KvVal::U32(160)),
+                ("qwen4exp.ple.eos_token_id", KvVal::U32(1)),
+                ("qwen4exp.ple.image_token_id", KvVal::U32(2)),
+                ("tokenizer.ggml.eos_token_id", KvVal::U32(1)),
+                (
+                    "qwen4exp.ple.layer_multipliers",
+                    KvVal::ArrI64(vec![111_111, 222_223, 333_335]),
+                ),
+                ("qwen4exp.ple.head_offsets", KvVal::ArrU64(head_offsets)),
+                (
+                    "qwen4exp.ple.head_vocab_sizes",
+                    KvVal::ArrU64(head_vocab_sizes),
+                ),
+            ]);
+            kvs
+        }
+
+        /// Build raw GGUF bytes for a synthetic 2-shard split-PLE `qwen4exp` checkpoint:
+        /// Shard 1 holds backbone tensors (`token_embd`, `output`, and per-layer MoE
+        /// `gate`/`up`/`down`), and Shard 2 holds ONLY `per_layer_token_embd.weight` (`IQ4_NL`).
+        pub(crate) fn build_qwen4exp_split_ple_bytes(
+            gate_up_type: u32,
+            down_type: u32,
+            ple_rows_per_head: u64,
+        ) -> (Vec<u8>, Vec<u8>, u64, u64) {
+            let mut t1 = vec![
+                make_tensor("token_embd.weight", &[256, 64], GGML_TYPE_Q8_0),
+                make_tensor("output.weight", &[256, 64], GGML_TYPE_Q6_K),
+            ];
+            for layer in 0..4 {
+                t1.push(make_tensor(
+                    &format!("blk.{layer}.ffn_down_exps.weight"),
+                    &[256, 256, 8],
+                    down_type,
+                ));
+                t1.push(make_tensor(
+                    &format!("blk.{layer}.ffn_gate_exps.weight"),
+                    &[256, 256, 8],
+                    gate_up_type,
+                ));
+                t1.push(make_tensor(
+                    &format!("blk.{layer}.ffn_up_exps.weight"),
+                    &[256, 256, 8],
+                    gate_up_type,
+                ));
+            }
+            let total_tensors = (t1.len() + 1) as i32;
+            let kvs1 = qwen4exp_base_kvs(
+                Some(0),
+                Some(2),
+                Some(total_tensors),
+                262_144,
+                ple_rows_per_head,
+            );
+            let total_ple_rows = ple_rows_per_head * 16;
+            let t2 = vec![make_tensor(
+                blocks::gguf::PLE_TENSOR_NAME,
+                &[160, total_ple_rows],
+                GGML_TYPE_IQ4_NL,
+            )];
+            let kvs2 = vec![
+                ("general.architecture", KvVal::Str("qwen4exp".to_owned())),
+                ("general.alignment", KvVal::U32(32)),
+                ("split.no", KvVal::U16(1)),
+                ("split.count", KvVal::U16(2)),
+                ("split.tensors.count", KvVal::I32(total_tensors)),
+            ];
+            let backbone_bytes: u64 = t1.iter().map(|t| t.byte_len as u64).sum();
+            let ple_bytes: u64 = t2.iter().map(|t| t.byte_len as u64).sum();
+            let shard1_bytes = build_gguf_bytes(&kvs1, &t1);
+            let shard2_bytes = build_gguf_bytes(&kvs2, &t2);
+            (shard1_bytes, shard2_bytes, backbone_bytes, ple_bytes)
+        }
+
+        /// Write a synthetic 2-shard split-PLE `qwen4exp` checkpoint to `dir`
+        /// (`<prefix>-00001-of-00002.gguf` + `<prefix>-00002-of-00002.gguf`) and return
+        /// `(shard1_path, shard2_path, backbone_bytes, ple_bytes)`.
+        pub(crate) fn write_qwen4exp_split_ple_backbone(
+            dir: &Path,
+            prefix: &str,
+            gate_up_type: u32,
+            down_type: u32,
+        ) -> (PathBuf, PathBuf, u64, u64) {
+            std::fs::create_dir_all(dir).unwrap();
+            let (s1_bytes, s2_bytes, backbone_bytes, ple_bytes) =
+                build_qwen4exp_split_ple_bytes(gate_up_type, down_type, 2_048);
+            let shard1 = dir.join(format!("{prefix}-00001-of-00002.gguf"));
+            let shard2 = dir.join(format!("{prefix}-00002-of-00002.gguf"));
+            std::fs::write(&shard1, s1_bytes).unwrap();
+            std::fs::write(&shard2, s2_bytes).unwrap();
+            (shard1, shard2, backbone_bytes, ple_bytes)
+        }
+
+        /// Build raw GGUF bytes for a `qwen3vl_merger` `mmproj` file and return `(bytes, tensor_bytes)`.
+        pub(crate) fn build_qwen4exp_mmproj_bytes(
+            projection_dim: u32,
+            matrix_type: u32,
+            matrix_rows: u64,
+        ) -> (Vec<u8>, u64) {
+            let kvs = vec![
+                ("general.architecture", KvVal::Str("clip".to_owned())),
+                ("general.type", KvVal::Str("mmproj".to_owned())),
+                ("general.alignment", KvVal::U32(32)),
+                (
+                    "clip.projector_type",
+                    KvVal::Str(qwen4::QWEN3VL_MERGER_PROJECTOR_TYPE.to_owned()),
+                ),
+                ("clip.has_vision_encoder", KvVal::Bool(true)),
+                ("clip.vision.embedding_length", KvVal::U32(64)),
+                ("clip.vision.block_count", KvVal::U32(2)),
+                ("clip.vision.attention.head_count", KvVal::U32(4)),
+                ("clip.vision.feed_forward_length", KvVal::U32(128)),
+                ("clip.vision.patch_size", KvVal::U32(16)),
+                ("clip.vision.image_size", KvVal::U32(768)),
+                ("clip.vision.image_mean", KvVal::ArrF32(vec![0.5, 0.5, 0.5])),
+                ("clip.vision.image_std", KvVal::ArrF32(vec![0.5, 0.5, 0.5])),
+                ("clip.vision.spatial_merge_size", KvVal::U32(2)),
+                ("clip.vision.attention.layer_norm_epsilon", KvVal::F32(1e-6)),
+                ("clip.vision.projection_dim", KvVal::U32(projection_dim)),
+            ];
+            let tensors = vec![
+                make_tensor("v.blk.0.attn_qkv.weight", &[64, matrix_rows], matrix_type),
+                make_tensor("v.position_embd.weight", &[64, 16], GGML_TYPE_F32),
+                make_tensor("v.post_ln.weight", &[64], GGML_TYPE_F32),
+            ];
+            let tensor_bytes: u64 = tensors.iter().map(|t| t.byte_len as u64).sum();
+            (build_gguf_bytes(&kvs, &tensors), tensor_bytes)
+        }
+
+        /// Write a `qwen3vl_merger` `mmproj` GGUF file and return its exact tensor bytes.
+        pub(crate) fn write_qwen4exp_mmproj(
+            path: &Path,
+            projection_dim: u32,
+            matrix_type: u32,
+            matrix_rows: u64,
+        ) -> u64 {
+            let (bytes, tensor_bytes) =
+                build_qwen4exp_mmproj_bytes(projection_dim, matrix_type, matrix_rows);
+            std::fs::write(path, bytes).unwrap();
+            tensor_bytes
+        }
+
+        /// Write a standalone `qwen4exp` PLE-only GGUF shard (`per_layer_token_embd.weight`, `IQ4_NL`, `160` dim).
+        pub(crate) fn write_qwen4exp_ple_shard(path: &Path, total_rows: u64) -> u64 {
+            let kvs = vec![
+                ("general.architecture", KvVal::Str("qwen4exp".to_owned())),
+                ("general.alignment", KvVal::U32(32)),
+            ];
+            let tensor = make_tensor(
+                blocks::gguf::PLE_TENSOR_NAME,
+                &[160, total_rows],
+                GGML_TYPE_IQ4_NL,
+            );
+            let bytes = tensor.byte_len as u64;
+            write_gguf(path, &kvs, &[tensor]);
+            bytes
+        }
+
+        /// Build raw bytes for a single-shard `deepseek41` backbone, standalone PLE, and `deepseek41v` `mmproj`.
+        pub(crate) fn build_deepseek41_remote_fixture_bytes(
+            expert_type: u32,
+        ) -> (Vec<u8>, Vec<u8>, Vec<u8>, u64, u64, u64) {
+            let bb_kvs = deepseek41_base_kvs(None, None, None);
+            let bb_tensors = vec![
+                make_tensor("token_embd.weight", &[256, 32], GGML_TYPE_Q8_0),
+                make_tensor("blk.0.ffn_gate_exps.weight", &[256, 256, 8], expert_type),
+            ];
+            let bb_tensor_bytes: u64 = bb_tensors.iter().map(|t| t.byte_len as u64).sum();
+            let bb_bytes = build_gguf_bytes(&bb_kvs, &bb_tensors);
+
+            let ple_kvs = vec![
+                ("general.architecture", KvVal::Str("deepseek41".to_owned())),
+                ("general.alignment", KvVal::U32(32)),
+            ];
+            let ple_tensor = make_tensor(
+                blocks::gguf::PLE_TENSOR_NAME,
+                &[256, 16_384],
+                GGML_TYPE_IQ4_NL,
+            );
+            let ple_tensor_bytes = ple_tensor.byte_len as u64;
+            let ple_bytes = build_gguf_bytes(&ple_kvs, &[ple_tensor]);
+
+            let mm_kvs = vec![
+                ("general.architecture", KvVal::Str("clip".to_owned())),
+                ("general.type", KvVal::Str("mmproj".to_owned())),
+                ("general.alignment", KvVal::U32(32)),
+                (
+                    "clip.projector_type",
+                    KvVal::Str(deepseek_v4_flash::VISION_PROJECTOR_TYPE.to_owned()),
+                ),
+                ("clip.has_vision_encoder", KvVal::Bool(true)),
+                ("clip.vision.embedding_length", KvVal::U32(64)),
+                ("clip.vision.block_count", KvVal::U32(2)),
+                ("clip.vision.attention.head_count", KvVal::U32(4)),
+                ("clip.vision.feed_forward_length", KvVal::U32(128)),
+                ("clip.vision.patch_size", KvVal::U32(14)),
+                ("clip.vision.image_size", KvVal::U32(672)),
+                ("clip.vision.image_min_pixels", KvVal::U32(295_936)),
+                ("clip.vision.image_mean", KvVal::ArrF32(vec![0.5, 0.5, 0.5])),
+                ("clip.vision.image_std", KvVal::ArrF32(vec![0.5, 0.5, 0.5])),
+                ("clip.vision.attention.layer_norm_epsilon", KvVal::F32(1e-6)),
+                ("clip.vision.projector.scale_factor", KvVal::U32(3)),
+                ("clip.vision.projection_dim", KvVal::U32(256)),
+                ("clip.use_silu", KvVal::Bool(true)),
+            ];
+            let mm_tensors = vec![
+                make_tensor("v.blk.0.attn_qkv.weight", &[64, 256], GGML_TYPE_BF16),
+                make_tensor("v.post_ln.weight", &[64], GGML_TYPE_F32),
+            ];
+            let mm_tensor_bytes: u64 = mm_tensors.iter().map(|t| t.byte_len as u64).sum();
+            let mm_bytes = build_gguf_bytes(&mm_kvs, &mm_tensors);
+
+            (
+                bb_bytes,
+                ple_bytes,
+                mm_bytes,
+                bb_tensor_bytes,
+                ple_tensor_bytes,
+                mm_tensor_bytes,
+            )
         }
     }
 
@@ -10833,5 +11867,832 @@ pub(crate) mod tests {
             plan_external_pressure.fits_safe_budget,
             "clamped plan under moderate external pressure should still fit within safe budget"
         );
+    }
+
+    #[test]
+    fn qwen4exp_gguf_local_plan_separates_backbone_mmproj_and_nvme_ple_and_respects_no_vision() {
+        let dir = std::env::temp_dir().join(format!(
+            "genie-planner-qwen4exp-gguf-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let variant_dir = dir.join("IQ3_XXS");
+        std::fs::create_dir_all(&variant_dir).unwrap();
+
+        let (shard1, shard2, expected_backbone_bytes, expected_ple_bytes) =
+            gguf_test_fixtures::write_qwen4exp_split_ple_backbone(
+                &variant_dir,
+                "Qwen3.8-Flash-Next-IQ3_XXS",
+                gguf_test_fixtures::GGML_TYPE_IQ3_XXS,
+                gguf_test_fixtures::GGML_TYPE_Q2_0,
+            );
+        // Put compatible `qwen3vl_merger` mmproj in parent dir (real HF repo layout).
+        let mmproj_path = dir.join("mmproj-Qwen3.8-Flash-Next-BF16.gguf");
+        let expected_mmproj_bytes = gguf_test_fixtures::write_qwen4exp_mmproj(
+            &mmproj_path,
+            256,
+            gguf_test_fixtures::GGML_TYPE_BF16,
+            256,
+        );
+        assert!(
+            expected_ple_bytes > expected_backbone_bytes,
+            "NVMe PLE Shard 2 must be large enough that any UMA leakage is unmistakable"
+        );
+
+        // 1. Default inspection auto-discovers Shard 2 PLE (excluded from GPU UMA) + parent mmproj (included in GPU UMA).
+        let profile = ModelProfile::from_local_path(&shard1, &[])
+            .expect("from_local_path succeeds on 2-shard split-PLE qwen4exp GGUF");
+        assert_eq!(profile.architecture, ModelArchitecture::Qwen4Moe);
+        assert_eq!(profile.quant_label, "IQ3_XXS");
+        assert_eq!(profile.full_attention_layers, 1);
+        assert_eq!(profile.gdn_layers, 3);
+        assert_eq!(profile.max_position_embeddings, 262_144);
+        assert_eq!(
+            profile.resident_weight_bytes,
+            expected_backbone_bytes + expected_mmproj_bytes,
+            "resident GPU UMA weights must equal Shard 1 backbone + active mmproj (NEVER Shard 2 PLE)"
+        );
+        assert_eq!(profile.disk_backed_weight_bytes, expected_ple_bytes);
+        assert_eq!(profile.disk_backed_label, Some("PLE (NVMe IQ4_NL)"));
+        assert_eq!(profile.moe_layer_specs.len(), 4);
+        assert_eq!(
+            profile.non_expert_weight_bytes.unwrap() + profile.routed_expert_weight_bytes.unwrap(),
+            profile.resident_weight_bytes
+        );
+
+        // 2. `--no-vision` removes mmproj GPU bytes while keeping Shard 1 backbone and NVMe PLE intact.
+        let text_only = ModelProfile::from_local_path_with_gguf_options(
+            &shard1,
+            GgufAuxOptions {
+                extra_gguf_shards: &[],
+                mmproj_path: None,
+                disable_vision: true,
+            },
+        )
+        .expect("from_local_path_with_gguf_options with --no-vision succeeds");
+        assert_eq!(text_only.resident_weight_bytes, expected_backbone_bytes);
+        assert_eq!(text_only.disk_backed_weight_bytes, expected_ple_bytes);
+
+        // 3. Removing trailing Shard 2 + passing explicit `--ple` override succeeds cleanly.
+        std::fs::remove_file(&shard2).unwrap();
+        let override_ple = dir.join("custom-ple.gguf");
+        let override_ple_bytes =
+            gguf_test_fixtures::write_qwen4exp_ple_shard(&override_ple, 32_768);
+        let with_override = ModelProfile::from_local_path_with_gguf_options(
+            &shard1,
+            GgufAuxOptions {
+                extra_gguf_shards: std::slice::from_ref(&override_ple),
+                mmproj_path: Some(&mmproj_path),
+                disable_vision: false,
+            },
+        )
+        .expect("missing trailing Shard 2 + explicit --ple must plan cleanly");
+        assert_eq!(
+            with_override.resident_weight_bytes,
+            expected_backbone_bytes + expected_mmproj_bytes
+        );
+        assert_eq!(with_override.disk_backed_weight_bytes, override_ple_bytes);
+
+        // 4. Incompatible `--mmproj` (wrong projection_dim) is rejected.
+        let bad_mmproj = dir.join("mmproj-wrong-dim.gguf");
+        gguf_test_fixtures::write_qwen4exp_mmproj(
+            &bad_mmproj,
+            512,
+            gguf_test_fixtures::GGML_TYPE_BF16,
+            64,
+        );
+        let err = ModelProfile::from_local_path_with_gguf_options(
+            &shard1,
+            GgufAuxOptions {
+                extra_gguf_shards: std::slice::from_ref(&override_ple),
+                mmproj_path: Some(&bad_mmproj),
+                disable_vision: false,
+            },
+        )
+        .expect_err("incompatible mmproj projection_dim must fail");
+        assert!(err.contains("projection_dim"), "got: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_gguf_quant_label_picks_byte_dominant_moe_format() {
+        let dir = std::env::temp_dir().join(format!(
+            "genie-planner-gguf-quant-label-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Notice in `build_qwen4exp_split_ple_bytes`, `ffn_down_exps` is written BEFORE
+        // `ffn_gate_exps` and `ffn_up_exps`! Because `gate + up` has 2x the elements of
+        // `down`, byte-dominant selection must report the gate/up format cleanly whenever
+        // `gate + up` bytes exceed `down` bytes, regardless of tensor order.
+        let cases = [
+            (
+                "iq1m",
+                gguf_test_fixtures::GGML_TYPE_IQ1_M,
+                gguf_test_fixtures::GGML_TYPE_IQ1_M,
+                "IQ1_M",
+            ),
+            (
+                "iq3s",
+                gguf_test_fixtures::GGML_TYPE_IQ3_S,
+                gguf_test_fixtures::GGML_TYPE_IQ4_NL,
+                "IQ3_S",
+            ),
+            (
+                "iq3xxs",
+                gguf_test_fixtures::GGML_TYPE_IQ3_XXS,
+                gguf_test_fixtures::GGML_TYPE_Q2_0,
+                "IQ3_XXS",
+            ),
+            (
+                "iq2xs",
+                gguf_test_fixtures::GGML_TYPE_IQ2_XS,
+                gguf_test_fixtures::GGML_TYPE_Q2_0,
+                "IQ2_XS",
+            ),
+        ];
+
+        for (tag, gate_up_ty, down_ty, expected) in cases {
+            let sub = dir.join(tag);
+            let (shard1, shard2, _, _) = gguf_test_fixtures::write_qwen4exp_split_ple_backbone(
+                &sub,
+                &format!("Qwen3.8-{tag}"),
+                gate_up_ty,
+                down_ty,
+            );
+            let shards = blocks::gguf::GgufShardSet::open_explicit(&[shard1, shard2], &[]).unwrap();
+            assert_eq!(
+                detect_gguf_quant_label(&shards),
+                expected,
+                "case {tag} must pick byte-dominant MoE quant label {expected}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_gguf_range_header_plan_separates_qwen4exp_and_deepseek41_with_zero_payload_fetched() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicBool, AtomicU64, Ordering},
+            Arc, Mutex,
+        };
+
+        struct RangeMockServer {
+            endpoint: String,
+            stop: Arc<AtomicBool>,
+            addr: std::net::SocketAddr,
+            bytes_served_by_path: Arc<Mutex<HashMap<String, u64>>>,
+            range_headers: Arc<Mutex<Vec<(String, String)>>>,
+            full_get_count: Arc<AtomicU64>,
+            join: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl RangeMockServer {
+            fn start(repo_id: &str, sha: &str, files: HashMap<String, Vec<u8>>) -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let stop = Arc::new(AtomicBool::new(false));
+                let bytes_served_by_path = Arc::new(Mutex::new(HashMap::new()));
+                let range_headers = Arc::new(Mutex::new(Vec::new()));
+                let full_get_count = Arc::new(AtomicU64::new(0));
+
+                let s_repo = repo_id.to_string();
+                let s_sha = sha.to_string();
+                let s_files = Arc::new(files);
+                let s_stop = Arc::clone(&stop);
+                let s_served = Arc::clone(&bytes_served_by_path);
+                let s_ranges = Arc::clone(&range_headers);
+                let s_full = Arc::clone(&full_get_count);
+
+                let join = std::thread::spawn(move || {
+                    for stream in listener.incoming() {
+                        if s_stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let Ok(mut stream) = stream else {
+                            continue;
+                        };
+                        let mut req_buf = vec![0u8; 8192];
+                        let Ok(n) = stream.read(&mut req_buf) else {
+                            continue;
+                        };
+                        if n == 0 {
+                            continue;
+                        }
+                        let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                        let (head_part, body_part) = req_str
+                            .split_once("\r\n\r\n")
+                            .unwrap_or((req_str.as_ref(), ""));
+                        let mut lines = head_part.lines();
+                        let Some(first_line) = lines.next() else {
+                            continue;
+                        };
+                        let mut parts = first_line.split_whitespace();
+                        let method = parts.next().unwrap_or("GET");
+                        let raw_path = parts.next().unwrap_or("/");
+                        let path = raw_path.split('?').next().unwrap_or(raw_path);
+                        let mut range_hdr: Option<String> = None;
+                        let mut content_len: usize = 0;
+                        for line in lines {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("range") {
+                                    range_hdr = Some(v.trim().to_string());
+                                } else if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        let mut req_body = body_part.as_bytes().to_vec();
+                        while req_body.len() < content_len {
+                            let mut extra = vec![0u8; content_len - req_body.len()];
+                            match stream.read(&mut extra) {
+                                Ok(0) | Err(_) => break,
+                                Ok(m) => req_body.extend_from_slice(&extra[..m]),
+                            }
+                        }
+
+                        if method == "POST"
+                            && path.starts_with(&format!("/api/models/{s_repo}/paths-info/"))
+                        {
+                            let parsed = serde_json::from_slice::<Value>(&req_body).ok();
+                            let req_paths: Vec<String> = parsed
+                                .as_ref()
+                                .and_then(|v| v.get("paths"))
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|v| v.as_str().map(str::to_string))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let entries: Vec<Value> = req_paths
+                                .iter()
+                                .filter_map(|p| {
+                                    let data = s_files.get(p)?;
+                                    Some(json!({
+                                        "type": "file",
+                                        "oid": format!("etag-{}", p.len()),
+                                        "size": data.len() as u64,
+                                        "path": p,
+                                    }))
+                                })
+                                .collect();
+                            let body = Value::Array(entries).to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            continue;
+                        }
+
+                        if path.starts_with(&format!("/api/models/{s_repo}"))
+                            && !path.contains("/tree/")
+                            && !path.contains("/paths-info/")
+                        {
+                            let siblings: Vec<Value> = s_files
+                                .iter()
+                                .map(|(name, data)| {
+                                    json!({
+                                        "rfilename": name,
+                                        "size": data.len() as u64,
+                                    })
+                                })
+                                .collect();
+                            let body = json!({
+                                "id": s_repo,
+                                "sha": s_sha,
+                                "siblings": siblings,
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            continue;
+                        }
+
+                        if let Some(tree_rest) =
+                            path.strip_prefix(&format!("/api/models/{s_repo}/tree/{s_sha}"))
+                        {
+                            let prefix = tree_rest.trim_matches('/');
+                            let mut entries = Vec::new();
+                            let mut seen_dirs = std::collections::HashSet::new();
+                            for (name, data) in s_files.iter() {
+                                let rel = if prefix.is_empty() {
+                                    Some(name.as_str())
+                                } else {
+                                    name.strip_prefix(&format!("{prefix}/"))
+                                };
+                                let Some(rel) = rel else {
+                                    continue;
+                                };
+                                if let Some((dir_name, _)) = rel.split_once('/') {
+                                    let dir_path = if prefix.is_empty() {
+                                        dir_name.to_string()
+                                    } else {
+                                        format!("{prefix}/{dir_name}")
+                                    };
+                                    if seen_dirs.insert(dir_path.clone()) {
+                                        entries.push(json!({
+                                            "type": "directory",
+                                            "path": dir_path,
+                                        }));
+                                    }
+                                } else {
+                                    entries.push(json!({
+                                        "type": "file",
+                                        "path": name,
+                                        "size": data.len() as u64,
+                                    }));
+                                }
+                            }
+                            let body = Value::Array(entries).to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            continue;
+                        }
+
+                        let resolve_prefix = format!("/{s_repo}/resolve/{s_sha}/");
+                        if let Some(file_rel) = path.strip_prefix(&resolve_prefix) {
+                            if let Some(data) = s_files.get(file_rel) {
+                                let total = data.len();
+                                if let Some(ref rh) = range_hdr {
+                                    s_ranges
+                                        .lock()
+                                        .unwrap()
+                                        .push((file_rel.to_string(), rh.clone()));
+                                    let rest = rh.strip_prefix("bytes=").unwrap_or("0-0");
+                                    let (a, b) = rest.split_once('-').unwrap_or(("0", "0"));
+                                    let start: usize = a.parse().unwrap_or(0);
+                                    let end_req: usize = b.parse().unwrap_or(total - 1);
+                                    let end = end_req.min(total.saturating_sub(1));
+                                    let slice = &data[start..=end];
+                                    *s_served
+                                        .lock()
+                                        .unwrap()
+                                        .entry(file_rel.to_string())
+                                        .or_insert(0) += slice.len() as u64;
+                                    let head = format!(
+                                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        slice.len()
+                                    );
+                                    let _ = stream.write_all(head.as_bytes());
+                                    let _ = stream.write_all(slice);
+                                } else {
+                                    s_full.fetch_add(1, Ordering::SeqCst);
+                                    *s_served
+                                        .lock()
+                                        .unwrap()
+                                        .entry(file_rel.to_string())
+                                        .or_insert(0) += total as u64;
+                                    let head = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                                    );
+                                    let _ = stream.write_all(head.as_bytes());
+                                    let _ = stream.write_all(data);
+                                }
+                                continue;
+                            }
+                        }
+
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                });
+
+                Self {
+                    endpoint: format!("http://{addr}"),
+                    stop,
+                    addr,
+                    bytes_served_by_path,
+                    range_headers,
+                    full_get_count,
+                    join: Some(join),
+                }
+            }
+        }
+
+        impl Drop for RangeMockServer {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::SeqCst);
+                let _ = std::net::TcpStream::connect(self.addr);
+                if let Some(j) = self.join.take() {
+                    let _ = j.join();
+                }
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // --- Part 1: 2-shard split-PLE qwen4exp (`:IQ3_XXS`) + root qwen3vl_merger mmproj ---
+        // Use 2,048 rows/head * 16 heads = 32,768 rows (~2.95 MiB) for PLE Shard 2 so
+        // Shard 2 exceeds the 1 MiB initial Range window and proves 0 payload tail bytes are fetched.
+        let (q_s1_bytes, q_s2_bytes, q_bb_tensor_bytes, q_ple_tensor_bytes) =
+            gguf_test_fixtures::build_qwen4exp_split_ple_bytes(
+                gguf_test_fixtures::GGML_TYPE_IQ3_XXS,
+                gguf_test_fixtures::GGML_TYPE_Q2_0,
+                2_048,
+            );
+        let (q_mm_bytes, q_mm_tensor_bytes) = gguf_test_fixtures::build_qwen4exp_mmproj_bytes(
+            256,
+            gguf_test_fixtures::GGML_TYPE_BF16,
+            256,
+        );
+        assert!(
+            q_s2_bytes.len() > 2 * 1024 * 1024,
+            "Shard 2 PLE must exceed 2 MiB to prove bounded Range header fetch skips payload tail"
+        );
+
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut q_files = HashMap::new();
+        q_files.insert(
+            "IQ3_XXS/Qwen3.8-IQ3_XXS-00001-of-00002.gguf".to_string(),
+            q_s1_bytes.clone(),
+        );
+        q_files.insert(
+            "IQ3_XXS/Qwen3.8-IQ3_XXS-00002-of-00002.gguf".to_string(),
+            q_s2_bytes.clone(),
+        );
+        q_files.insert("mmproj-Qwen3.8-BF16.gguf".to_string(), q_mm_bytes.clone());
+
+        let q_server = RangeMockServer::start("owner/qwen4exp-gguf", sha, q_files);
+        let q_cache = std::env::temp_dir().join(format!(
+            "genie-planner-remote-qwen4-cache-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&q_cache);
+        let q_client = hf_hub::HFClient::builder()
+            .endpoint(&q_server.endpoint)
+            .cache_dir(&q_cache)
+            .retry_max_attempts(0)
+            .build()
+            .unwrap();
+
+        let q_spec = hub::parse_hf_repo_spec("owner/qwen4exp-gguf:IQ3_XXS").unwrap();
+        let q_meta = rt
+            .block_on(hub::fetch_remote_gguf_metadata_with_client_async(
+                &q_client, &q_spec,
+            ))
+            .expect("remote qwen4exp GGUF metadata fetch succeeds");
+
+        assert_eq!(
+            q_server.full_get_count.load(Ordering::SeqCst),
+            0,
+            "uncached remote GGUF planning must NEVER issue a full-file GET"
+        );
+        let served = q_server.bytes_served_by_path.lock().unwrap().clone();
+        let s2_served = served
+            .get("IQ3_XXS/Qwen3.8-IQ3_XXS-00002-of-00002.gguf")
+            .copied()
+            .unwrap_or(0);
+        assert!(
+            s2_served <= 1024 * 1024 && s2_served < q_s2_bytes.len() as u64,
+            "Shard 2 PLE Range fetch must stop at bounded header window (served={s2_served}, file_len={})",
+            q_s2_bytes.len()
+        );
+        assert!(
+            !q_server.range_headers.lock().unwrap().is_empty(),
+            "Range header requests must be recorded"
+        );
+
+        let q_profile = ModelProfile::from_remote_gguf_metadata(&q_meta, GgufAuxOptions::default())
+            .expect("from_remote_gguf_metadata for qwen4exp succeeds");
+        assert!(q_profile.is_remote);
+        assert_eq!(q_profile.architecture, ModelArchitecture::Qwen4Moe);
+        assert_eq!(q_profile.quant_label, "IQ3_XXS");
+        assert_eq!(
+            q_profile.resident_weight_bytes,
+            q_bb_tensor_bytes + q_mm_tensor_bytes
+        );
+        assert_eq!(q_profile.disk_backed_weight_bytes, q_ple_tensor_bytes);
+        assert_eq!(q_profile.disk_backed_label, Some("PLE (NVMe IQ4_NL)"));
+        assert_eq!(
+            q_profile.total_download_bytes,
+            q_s1_bytes.len() as u64 + q_s2_bytes.len() as u64 + q_mm_bytes.len() as u64
+        );
+
+        // `--no-vision` drops remote mmproj bytes from GPU UMA and download bytes.
+        let q_no_vision = ModelProfile::from_remote_gguf_metadata(
+            &q_meta,
+            GgufAuxOptions {
+                extra_gguf_shards: &[],
+                mmproj_path: None,
+                disable_vision: true,
+            },
+        )
+        .expect("from_remote_gguf_metadata with --no-vision succeeds");
+        assert_eq!(q_no_vision.resident_weight_bytes, q_bb_tensor_bytes);
+        assert_eq!(q_no_vision.disk_backed_weight_bytes, q_ple_tensor_bytes);
+        assert_eq!(
+            q_no_vision.total_download_bytes,
+            q_s1_bytes.len() as u64 + q_s2_bytes.len() as u64
+        );
+
+        // --- Part 2: Flat multi-quant deepseek41 (`:IQ1_S`) + shared Engram + mmproj ---
+        let (d_bb_bytes, d_ple_bytes, d_mm_bytes, d_bb_tensor, d_ple_tensor, d_mm_tensor) =
+            gguf_test_fixtures::build_deepseek41_remote_fixture_bytes(
+                gguf_test_fixtures::GGML_TYPE_IQ1_S,
+            );
+        let mut d_files = HashMap::new();
+        d_files.insert("DeepSeek-IQ1_S.gguf".to_string(), d_bb_bytes.clone());
+        d_files.insert("DeepSeek-IQ2_XXS.gguf".to_string(), d_bb_bytes.clone());
+        d_files.insert("Engram-IQ4_NL.gguf".to_string(), d_ple_bytes.clone());
+        d_files.insert("mmproj-DeepSeek-BF16.gguf".to_string(), d_mm_bytes.clone());
+
+        let d_server = RangeMockServer::start("owner/dsv4-gguf", sha, d_files);
+        let d_cache = std::env::temp_dir().join(format!(
+            "genie-planner-remote-dsv4-cache-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d_cache);
+        let d_client = hf_hub::HFClient::builder()
+            .endpoint(&d_server.endpoint)
+            .cache_dir(&d_cache)
+            .retry_max_attempts(0)
+            .build()
+            .unwrap();
+
+        let d_spec = hub::parse_hf_repo_spec("owner/dsv4-gguf:IQ1_S").unwrap();
+        let d_meta = rt
+            .block_on(hub::fetch_remote_gguf_metadata_with_client_async(
+                &d_client, &d_spec,
+            ))
+            .expect("remote deepseek41 GGUF metadata fetch succeeds");
+        assert_eq!(d_server.full_get_count.load(Ordering::SeqCst), 0);
+
+        let d_profile = ModelProfile::from_remote_gguf_metadata(&d_meta, GgufAuxOptions::default())
+            .expect("from_remote_gguf_metadata for deepseek41 succeeds");
+        assert!(d_profile.is_remote);
+        assert_eq!(d_profile.architecture, ModelArchitecture::DeepSeekV4Flash);
+        assert_eq!(d_profile.quant_label, "IQ1_S");
+        assert_eq!(d_profile.resident_weight_bytes, d_bb_tensor + d_mm_tensor);
+        assert_eq!(d_profile.disk_backed_weight_bytes, d_ple_tensor);
+
+        let _ = std::fs::remove_dir_all(&q_cache);
+        let _ = std::fs::remove_dir_all(&d_cache);
+    }
+
+    #[test]
+    fn qwen4_gguf_hotset_weights_digest_matches_engine_derive_key() {
+        let base = std::env::temp_dir().join(format!(
+            "genie-planner-qwen4-gguf-hotset-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let model_dir = base.join("IQ3_XXS");
+        let aux_dir = base.join("aux");
+        let cold_dir = base.join("cold");
+        let ns_dir = cold_dir.join("ns-qwen4-gguf");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::create_dir_all(&aux_dir).unwrap();
+        std::fs::create_dir_all(&ns_dir).unwrap();
+
+        let (shard1, shard2, _, _) = gguf_test_fixtures::write_qwen4exp_split_ple_backbone(
+            &model_dir,
+            "Qwen3.8-IQ3_XXS",
+            gguf_test_fixtures::GGML_TYPE_IQ3_XXS,
+            gguf_test_fixtures::GGML_TYPE_Q2_0,
+        );
+        // Move Shard 2 into an explicit auxiliary directory to prove `extra_gguf_shards`
+        // is threaded into `resolve_local_weights_digest_for_hotset` and `probe_local_expert_hotset`.
+        let external_ple = aux_dir.join("external-ple.gguf");
+        std::fs::rename(&shard2, &external_ple).unwrap();
+
+        let weights = qwen4::Qwen4GgufWeights::open_with_auxiliary(
+            &shard1,
+            std::slice::from_ref(&external_ple),
+        )
+        .expect("open synthetic qwen4exp GGUF with external PLE");
+        let expected_key = engine::derive_qwen4_gguf_weights_key(&weights);
+        let planner_key = resolve_local_weights_digest_for_hotset(
+            &shard1,
+            std::slice::from_ref(&external_ple),
+            ModelArchitecture::Qwen4Moe,
+        )
+        .expect("resolve_local_weights_digest_for_hotset must succeed for qwen4exp GGUF");
+        assert_eq!(
+            planner_key, expected_key,
+            "planner hotset weights_digest must match engine::derive_qwen4_gguf_weights_key verbatim"
+        );
+
+        let profile = ModelProfile::from_local_path_with_gguf_options(
+            &shard1,
+            GgufAuxOptions {
+                extra_gguf_shards: std::slice::from_ref(&external_ple),
+                mmproj_path: None,
+                disable_vision: true,
+            },
+        )
+        .expect("from_local_path_with_gguf_options must succeed");
+        assert!(!profile.moe_layer_specs.is_empty());
+        let num_layers = profile.moe_layer_specs.len();
+        let num_experts = profile.moe_layer_specs[0].num_experts;
+        let top_k = profile.moe_layer_specs[0].top_k;
+        let hotset = blocks::ExpertHotsetProfile {
+            version: 2,
+            weights_digest: expected_key.clone(),
+            num_layers,
+            num_experts,
+            layers: (0..num_layers)
+                .map(|layer| blocks::LayerHotset {
+                    layer,
+                    hot_experts: (0..top_k.min(num_experts) as u32).collect(),
+                    sorted_mass: vec![1.0 / (num_experts as f32); num_experts],
+                })
+                .collect(),
+        };
+        hotset
+            .save_atomic(&ns_dir.join(blocks::EXPERT_HOTSET_FILENAME))
+            .unwrap();
+
+        let probed = probe_local_expert_hotset(
+            &shard1,
+            std::slice::from_ref(&external_ple),
+            &profile,
+            ExpertResidencyPolicy::Auto,
+            Some(&cold_dir),
+        )
+        .expect("probe_local_expert_hotset must match persisted qwen4exp GGUF hotset");
+        assert_eq!(probed.weights_digest, expected_key);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remote_gguf_metadata_honors_explicit_local_ple_and_rejects_deepstack_mmproj() {
+        let base = std::env::temp_dir().join(format!(
+            "genie-planner-remote-ple-deepstack-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Build synthetic remote qwen4exp Shard 1 + Shard 2 (PLE).
+        let (s1_bytes, s2_bytes, bb_tensor_bytes, _remote_ple_tensor_bytes) =
+            gguf_test_fixtures::build_qwen4exp_split_ple_bytes(
+                gguf_test_fixtures::GGML_TYPE_IQ3_XXS,
+                gguf_test_fixtures::GGML_TYPE_Q2_0,
+                128,
+            );
+        let s1_file = blocks::gguf::GgufFile::from_bytes(&s1_bytes).unwrap();
+        let s2_file = blocks::gguf::GgufFile::from_bytes(&s2_bytes).unwrap();
+        let shard_set =
+            blocks::gguf::GgufShardSet::from_files(vec![s1_file], vec![s2_file]).unwrap();
+
+        // Write an explicit local PLE-only shard with a distinct row count so its byte_len differs.
+        let local_ple_path = base.join("local-ple.gguf");
+        let local_ple_tensor_bytes =
+            gguf_test_fixtures::write_qwen4exp_ple_shard(&local_ple_path, 4_096);
+
+        let remote_meta = hub::RemoteGgufMetadata {
+            spec: hub::parse_hf_repo_spec("owner/qwen4exp-gguf:IQ3_XXS").unwrap(),
+            revision: "main".to_string(),
+            primary_path: "IQ3_XXS/Qwen3.8-IQ3_XXS-00001-of-00002.gguf".to_string(),
+            primary_size_bytes: s1_bytes.len() as u64,
+            shard_set,
+            backbone_shards: vec![(
+                "IQ3_XXS/Qwen3.8-IQ3_XXS-00001-of-00002.gguf".to_string(),
+                s1_bytes.len() as u64,
+            )],
+            ple_path: Some("IQ3_XXS/Qwen3.8-IQ3_XXS-00002-of-00002.gguf".to_string()),
+            ple_size_bytes: Some(s2_bytes.len() as u64),
+            mmproj_path: None,
+            mmproj_file: None,
+            mmproj_size_bytes: None,
+        };
+
+        let profile = ModelProfile::from_remote_gguf_metadata(
+            &remote_meta,
+            GgufAuxOptions {
+                extra_gguf_shards: std::slice::from_ref(&local_ple_path),
+                mmproj_path: None,
+                disable_vision: true,
+            },
+        )
+        .expect("from_remote_gguf_metadata with explicit local --ple succeeds");
+        assert_eq!(profile.resident_weight_bytes, bb_tensor_bytes);
+        assert_eq!(profile.disk_backed_weight_bytes, local_ple_tensor_bytes);
+        assert_eq!(profile.disk_backed_label, Some("PLE (NVMe IQ4_NL)"));
+        assert_eq!(
+            profile.total_download_bytes,
+            s1_bytes.len() as u64,
+            "explicit local --ple must zero out remote ple_download_bytes"
+        );
+
+        // Build a qwen3vl_merger mmproj with a `v.deepstack.0.weight` tensor and verify
+        // both `validate_qwen4_mmproj_header` and `remote_mmproj_compatible_bytes` reject it.
+        let deepstack_path = base.join("mmproj-deepstack.gguf");
+        let mut ds_bytes = Vec::new();
+        {
+            use blocks::gguf::{GGUF_MAGIC, GGUF_VERSION_3};
+            let push_str = |buf: &mut Vec<u8>, s: &str| {
+                buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                buf.extend_from_slice(s.as_bytes());
+            };
+            let push_kv_str = |buf: &mut Vec<u8>, k: &str, v: &str| {
+                push_str(buf, k);
+                buf.extend_from_slice(&8u32.to_le_bytes()); // STRING
+                push_str(buf, v);
+            };
+            let push_kv_u64 = |buf: &mut Vec<u8>, k: &str, v: u64| {
+                push_str(buf, k);
+                buf.extend_from_slice(&10u32.to_le_bytes()); // UINT64 (tests as_u64_lossless!)
+                buf.extend_from_slice(&v.to_le_bytes());
+            };
+            let push_kv_bool = |buf: &mut Vec<u8>, k: &str, v: bool| {
+                push_str(buf, k);
+                buf.extend_from_slice(&7u32.to_le_bytes()); // BOOL
+                buf.push(u8::from(v));
+            };
+            let push_kv_f32 = |buf: &mut Vec<u8>, k: &str, v: f32| {
+                push_str(buf, k);
+                buf.extend_from_slice(&6u32.to_le_bytes()); // FLOAT32
+                buf.extend_from_slice(&v.to_le_bytes());
+            };
+            let push_kv_arr_f32 = |buf: &mut Vec<u8>, k: &str, vs: &[f32]| {
+                push_str(buf, k);
+                buf.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+                buf.extend_from_slice(&6u32.to_le_bytes()); // FLOAT32
+                buf.extend_from_slice(&(vs.len() as u64).to_le_bytes());
+                for v in vs {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+            };
+            ds_bytes.extend_from_slice(&GGUF_MAGIC);
+            ds_bytes.extend_from_slice(&GGUF_VERSION_3.to_le_bytes());
+            ds_bytes.extend_from_slice(&2u64.to_le_bytes()); // 2 tensors
+            ds_bytes.extend_from_slice(&15u64.to_le_bytes()); // 15 KV entries
+            push_kv_str(&mut ds_bytes, "general.type", "mmproj");
+            push_kv_str(&mut ds_bytes, "general.architecture", "clip");
+            push_kv_bool(&mut ds_bytes, "clip.has_vision_encoder", true);
+            push_kv_str(
+                &mut ds_bytes,
+                "clip.projector_type",
+                qwen4::QWEN3VL_MERGER_PROJECTOR_TYPE,
+            );
+            push_kv_u64(&mut ds_bytes, "clip.vision.projection_dim", 256);
+            push_kv_u64(&mut ds_bytes, "clip.vision.embedding_length", 128);
+            push_kv_u64(&mut ds_bytes, "clip.vision.feed_forward_length", 256);
+            push_kv_u64(&mut ds_bytes, "clip.vision.patch_size", 16);
+            push_kv_u64(&mut ds_bytes, "clip.vision.image_size", 768);
+            push_kv_arr_f32(&mut ds_bytes, "clip.vision.image_mean", &[0.5, 0.5, 0.5]);
+            push_kv_arr_f32(&mut ds_bytes, "clip.vision.image_std", &[0.5, 0.5, 0.5]);
+            push_kv_f32(
+                &mut ds_bytes,
+                "clip.vision.attention.layer_norm_epsilon",
+                1e-6,
+            );
+            push_kv_u64(&mut ds_bytes, "clip.vision.block_count", 1);
+            push_kv_u64(&mut ds_bytes, "clip.vision.attention.head_count", 4);
+            push_kv_u64(&mut ds_bytes, "clip.vision.spatial_merge_size", 2);
+            // Tensor 1: 2D vision matrix `v.blk.0.attn_qkv.weight`, shape [16, 16], BF16 (512 bytes), offset 0
+            push_str(&mut ds_bytes, "v.blk.0.attn_qkv.weight");
+            ds_bytes.extend_from_slice(&2u32.to_le_bytes());
+            ds_bytes.extend_from_slice(&16u64.to_le_bytes());
+            ds_bytes.extend_from_slice(&16u64.to_le_bytes());
+            ds_bytes.extend_from_slice(&gguf_test_fixtures::GGML_TYPE_BF16.to_le_bytes());
+            ds_bytes.extend_from_slice(&0u64.to_le_bytes());
+            // Tensor 2: `v.deepstack.0.weight`, shape [16], F32 (64 bytes), offset 512
+            push_str(&mut ds_bytes, "v.deepstack.0.weight");
+            ds_bytes.extend_from_slice(&1u32.to_le_bytes());
+            ds_bytes.extend_from_slice(&16u64.to_le_bytes());
+            ds_bytes.extend_from_slice(&0u32.to_le_bytes());
+            ds_bytes.extend_from_slice(&512u64.to_le_bytes());
+            let pad = (32 - (ds_bytes.len() % 32)) % 32;
+            ds_bytes.resize(ds_bytes.len() + pad, 0);
+            ds_bytes.resize(ds_bytes.len() + 512 + 64, 0);
+        }
+        std::fs::write(&deepstack_path, &ds_bytes).unwrap();
+
+        let ds_file = blocks::gguf::GgufFile::open(&deepstack_path).unwrap();
+        assert_eq!(
+            remote_mmproj_compatible_bytes(&ds_file, qwen4::QWEN3VL_MERGER_PROJECTOR_TYPE, 256),
+            0,
+            "remote_mmproj_compatible_bytes must reject deepstack mmproj"
+        );
+        let ds_meta = blocks::gguf::inspect_mmproj_gguf(&deepstack_path).unwrap();
+        let ds_err = validate_qwen4_mmproj_header(&deepstack_path, &ds_meta, 256)
+            .expect_err("validate_qwen4_mmproj_header must reject deepstack mmproj");
+        assert!(ds_err.contains("deepstack"), "got: {ds_err}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

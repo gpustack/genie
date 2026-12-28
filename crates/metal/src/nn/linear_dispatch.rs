@@ -20,15 +20,39 @@ use super::activation::{
     ensure_disjoint_buffers, F32Act, LinearInput,
 };
 use super::ggml_linear::{
-    GgmlLinearBackend, GgmlWeightFormat, GGML_Q5_K_DEQUANT_F16_TILED_KERNEL,
-    GGML_Q5_K_EMBED_GATHER_F32_KERNEL, GGML_Q5_K_F16_MATMUL_M64_KERNEL,
-    GGML_Q5_K_F16_MATMUL_TENSOR_M16_KERNEL, GGML_Q5_K_F16_MATMUL_TENSOR_M32_KERNEL,
-    GGML_Q5_K_F16_MATMUL_TENSOR_M64_KERNEL, GGML_Q5_K_F16_SKINNY_R8_KERNEL,
-    GGML_Q5_K_F32_GEMV_R1_KERNEL, GGML_Q5_K_F32_GEMV_R4_KERNEL, GGML_Q8_0_DEQUANT_F16_TILED_KERNEL,
-    GGML_Q8_0_EMBED_GATHER_F32_KERNEL, GGML_Q8_0_F16_MATMUL_M64_KERNEL,
-    GGML_Q8_0_F16_MATMUL_TENSOR_M16_KERNEL, GGML_Q8_0_F16_MATMUL_TENSOR_M32_KERNEL,
-    GGML_Q8_0_F16_MATMUL_TENSOR_M64_KERNEL, GGML_Q8_0_F16_SKINNY_R8_KERNEL,
-    GGML_Q8_0_F32_GEMV_R1_KERNEL, GGML_Q8_0_F32_GEMV_R4_KERNEL,
+    GgmlLinearBackend, GgmlWeightFormat, GGML_IQ3_S_DEQUANT_F16_TILED_KERNEL,
+    GGML_IQ3_S_EMBED_GATHER_F32_KERNEL, GGML_IQ3_S_F16_MATMUL_M64_KERNEL,
+    GGML_IQ3_S_F16_MATMUL_TENSOR_M16_KERNEL, GGML_IQ3_S_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_IQ3_S_F16_MATMUL_TENSOR_M64_KERNEL, GGML_IQ3_S_F16_SKINNY_R8_KERNEL,
+    GGML_IQ3_S_F32_GEMV_R1_KERNEL, GGML_IQ4_NL_DEQUANT_F16_TILED_KERNEL,
+    GGML_IQ4_NL_EMBED_GATHER_F32_KERNEL, GGML_IQ4_NL_F16_MATMUL_M64_KERNEL,
+    GGML_IQ4_NL_F16_MATMUL_TENSOR_M16_KERNEL, GGML_IQ4_NL_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_IQ4_NL_F16_MATMUL_TENSOR_M64_KERNEL, GGML_IQ4_NL_F16_SKINNY_R8_KERNEL,
+    GGML_IQ4_NL_F32_GEMV_R1_KERNEL, GGML_IQ4_NL_F32_GEMV_R4_KERNEL,
+    GGML_IQ4_XS_DEQUANT_F16_TILED_KERNEL, GGML_IQ4_XS_EMBED_GATHER_F32_KERNEL,
+    GGML_IQ4_XS_F16_MATMUL_M64_KERNEL, GGML_IQ4_XS_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_IQ4_XS_F16_MATMUL_TENSOR_M32_KERNEL, GGML_IQ4_XS_F16_MATMUL_TENSOR_M64_KERNEL,
+    GGML_IQ4_XS_F16_SKINNY_R8_KERNEL, GGML_IQ4_XS_F32_GEMV_R1_KERNEL,
+    GGML_Q2_0_DEQUANT_F16_TILED_KERNEL, GGML_Q2_0_EMBED_GATHER_F32_KERNEL,
+    GGML_Q2_0_F16_MATMUL_M64_KERNEL, GGML_Q2_0_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_Q2_0_F16_MATMUL_TENSOR_M32_KERNEL, GGML_Q2_0_F16_MATMUL_TENSOR_M64_KERNEL,
+    GGML_Q2_0_F16_SKINNY_R8_KERNEL, GGML_Q2_0_F32_GEMV_R1_KERNEL, GGML_Q2_0_F32_GEMV_R4_KERNEL,
+    GGML_Q4_K_DEQUANT_F16_TILED_KERNEL, GGML_Q4_K_EMBED_GATHER_F32_KERNEL,
+    GGML_Q4_K_F16_MATMUL_M64_KERNEL, GGML_Q4_K_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_Q4_K_F16_MATMUL_TENSOR_M32_KERNEL, GGML_Q4_K_F16_MATMUL_TENSOR_M64_KERNEL,
+    GGML_Q4_K_F16_SKINNY_R8_KERNEL, GGML_Q4_K_F32_GEMV_R1_KERNEL,
+    GGML_Q5_K_DEQUANT_F16_TILED_KERNEL, GGML_Q5_K_EMBED_GATHER_F32_KERNEL,
+    GGML_Q5_K_F16_MATMUL_M64_KERNEL, GGML_Q5_K_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_Q5_K_F16_MATMUL_TENSOR_M32_KERNEL, GGML_Q5_K_F16_MATMUL_TENSOR_M64_KERNEL,
+    GGML_Q5_K_F16_SKINNY_R8_KERNEL, GGML_Q5_K_F32_GEMV_R1_KERNEL, GGML_Q5_K_F32_GEMV_R4_KERNEL,
+    GGML_Q6_K_DEQUANT_F16_TILED_KERNEL, GGML_Q6_K_EMBED_GATHER_F32_KERNEL,
+    GGML_Q6_K_F16_MATMUL_M64_KERNEL, GGML_Q6_K_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_Q6_K_F16_MATMUL_TENSOR_M32_KERNEL, GGML_Q6_K_F16_MATMUL_TENSOR_M64_KERNEL,
+    GGML_Q6_K_F16_SKINNY_R8_KERNEL, GGML_Q6_K_F32_GEMV_R1_KERNEL,
+    GGML_Q8_0_DEQUANT_F16_TILED_KERNEL, GGML_Q8_0_EMBED_GATHER_F32_KERNEL,
+    GGML_Q8_0_F16_MATMUL_M64_KERNEL, GGML_Q8_0_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_Q8_0_F16_MATMUL_TENSOR_M32_KERNEL, GGML_Q8_0_F16_MATMUL_TENSOR_M64_KERNEL,
+    GGML_Q8_0_F16_SKINNY_R8_KERNEL, GGML_Q8_0_F32_GEMV_R1_KERNEL, GGML_Q8_0_F32_GEMV_R4_KERNEL,
 };
 use super::loop_ops::{
     encode_f32_matmul_row, MOE_PLAN_INDIRECT_GEMV_E512_KERNEL,
@@ -3462,7 +3486,7 @@ const fn build_embed_dispatch_table() -> [EmbedDispatchEntry; 6] {
 pub const EMBED_DISPATCH_TABLE: [EmbedDispatchEntry; 6] = build_embed_dispatch_table();
 
 // ---------------------------------------------------------------------------
-// GGML dense linear & embedding dispatch tables (2 x 5 x 3 = 30 cells + 2 embed)
+// GGML dense linear & embedding dispatch tables (8 x 5 x 3 = 120 cells + 8 embed)
 // ---------------------------------------------------------------------------
 
 /// One cell of the compile-time GGML dense 2D linear dispatch table.
@@ -3542,6 +3566,200 @@ const K_GGML_Q5_K_TENSOR_LARGE: &[&str] = &[
     F16_MATMUL_MMA_TILED_KERNEL,
 ];
 
+const K_GGML_Q6_K_GEMV_R1: &[&str] = &[GGML_Q6_K_F32_GEMV_R1_KERNEL];
+const K_GGML_Q6_K_SKINNY_R8: &[&str] = &[
+    GGML_Q6_K_F32_GEMV_R1_KERNEL,
+    MMA_F32_TO_F16_KERNEL,
+    GGML_Q6_K_F16_SKINNY_R8_KERNEL,
+];
+const K_GGML_Q6_K_MATMUL_M64: &[&str] = &[MMA_F32_TO_F16_KERNEL, GGML_Q6_K_F16_MATMUL_M64_KERNEL];
+const K_GGML_Q6_K_LARGE: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_Q6_K_F16_MATMUL_M64_KERNEL,
+    GGML_Q6_K_DEQUANT_F16_TILED_KERNEL,
+    F16_MATMUL_MMA_TILED_KERNEL,
+];
+const K_GGML_Q6_K_TENSOR_SMALL: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_Q6_K_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_Q6_K_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_Q6_K_F16_MATMUL_M64_KERNEL,
+];
+const K_GGML_Q6_K_TENSOR_MED: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_Q6_K_F16_MATMUL_TENSOR_M64_KERNEL,
+    GGML_Q6_K_F16_MATMUL_M64_KERNEL,
+];
+const K_GGML_Q6_K_TENSOR_LARGE: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_Q6_K_F16_MATMUL_TENSOR_M64_KERNEL,
+    GGML_Q6_K_F16_MATMUL_M64_KERNEL,
+    GGML_Q6_K_DEQUANT_F16_TILED_KERNEL,
+    F16_MATMUL_MMA_TILED_KERNEL,
+];
+
+const K_GGML_Q4_K_GEMV_R1: &[&str] = &[GGML_Q4_K_F32_GEMV_R1_KERNEL];
+const K_GGML_Q4_K_SKINNY_R8: &[&str] = &[
+    GGML_Q4_K_F32_GEMV_R1_KERNEL,
+    MMA_F32_TO_F16_KERNEL,
+    GGML_Q4_K_F16_SKINNY_R8_KERNEL,
+];
+const K_GGML_Q4_K_MATMUL_M64: &[&str] = &[MMA_F32_TO_F16_KERNEL, GGML_Q4_K_F16_MATMUL_M64_KERNEL];
+const K_GGML_Q4_K_LARGE: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_Q4_K_F16_MATMUL_M64_KERNEL,
+    GGML_Q4_K_DEQUANT_F16_TILED_KERNEL,
+    F16_MATMUL_MMA_TILED_KERNEL,
+];
+const K_GGML_Q4_K_TENSOR_SMALL: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_Q4_K_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_Q4_K_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_Q4_K_F16_MATMUL_M64_KERNEL,
+];
+const K_GGML_Q4_K_TENSOR_MED: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_Q4_K_F16_MATMUL_TENSOR_M64_KERNEL,
+    GGML_Q4_K_F16_MATMUL_M64_KERNEL,
+];
+const K_GGML_Q4_K_TENSOR_LARGE: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_Q4_K_F16_MATMUL_TENSOR_M64_KERNEL,
+    GGML_Q4_K_F16_MATMUL_M64_KERNEL,
+    GGML_Q4_K_DEQUANT_F16_TILED_KERNEL,
+    F16_MATMUL_MMA_TILED_KERNEL,
+];
+
+const K_GGML_IQ4_XS_GEMV_R1: &[&str] = &[GGML_IQ4_XS_F32_GEMV_R1_KERNEL];
+const K_GGML_IQ4_XS_SKINNY_R8: &[&str] = &[
+    GGML_IQ4_XS_F32_GEMV_R1_KERNEL,
+    MMA_F32_TO_F16_KERNEL,
+    GGML_IQ4_XS_F16_SKINNY_R8_KERNEL,
+];
+const K_GGML_IQ4_XS_MATMUL_M64: &[&str] =
+    &[MMA_F32_TO_F16_KERNEL, GGML_IQ4_XS_F16_MATMUL_M64_KERNEL];
+const K_GGML_IQ4_XS_LARGE: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_IQ4_XS_F16_MATMUL_M64_KERNEL,
+    GGML_IQ4_XS_DEQUANT_F16_TILED_KERNEL,
+    F16_MATMUL_MMA_TILED_KERNEL,
+];
+const K_GGML_IQ4_XS_TENSOR_SMALL: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_IQ4_XS_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_IQ4_XS_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_IQ4_XS_F16_MATMUL_M64_KERNEL,
+];
+const K_GGML_IQ4_XS_TENSOR_MED: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_IQ4_XS_F16_MATMUL_TENSOR_M64_KERNEL,
+    GGML_IQ4_XS_F16_MATMUL_M64_KERNEL,
+];
+const K_GGML_IQ4_XS_TENSOR_LARGE: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_IQ4_XS_F16_MATMUL_TENSOR_M64_KERNEL,
+    GGML_IQ4_XS_F16_MATMUL_M64_KERNEL,
+    GGML_IQ4_XS_DEQUANT_F16_TILED_KERNEL,
+    F16_MATMUL_MMA_TILED_KERNEL,
+];
+
+const K_GGML_IQ4_NL_GEMV_R1: &[&str] = &[GGML_IQ4_NL_F32_GEMV_R1_KERNEL];
+const K_GGML_IQ4_NL_SKINNY_R8: &[&str] = &[
+    GGML_IQ4_NL_F32_GEMV_R4_KERNEL,
+    MMA_F32_TO_F16_KERNEL,
+    GGML_IQ4_NL_F16_SKINNY_R8_KERNEL,
+];
+const K_GGML_IQ4_NL_MATMUL_M64: &[&str] =
+    &[MMA_F32_TO_F16_KERNEL, GGML_IQ4_NL_F16_MATMUL_M64_KERNEL];
+const K_GGML_IQ4_NL_LARGE: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_IQ4_NL_F16_MATMUL_M64_KERNEL,
+    GGML_IQ4_NL_DEQUANT_F16_TILED_KERNEL,
+    F16_MATMUL_MMA_TILED_KERNEL,
+];
+const K_GGML_IQ4_NL_TENSOR_SMALL: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_IQ4_NL_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_IQ4_NL_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_IQ4_NL_F16_MATMUL_M64_KERNEL,
+];
+const K_GGML_IQ4_NL_TENSOR_MED: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_IQ4_NL_F16_MATMUL_TENSOR_M64_KERNEL,
+    GGML_IQ4_NL_F16_MATMUL_M64_KERNEL,
+];
+const K_GGML_IQ4_NL_TENSOR_LARGE: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_IQ4_NL_F16_MATMUL_TENSOR_M64_KERNEL,
+    GGML_IQ4_NL_F16_MATMUL_M64_KERNEL,
+    GGML_IQ4_NL_DEQUANT_F16_TILED_KERNEL,
+    F16_MATMUL_MMA_TILED_KERNEL,
+];
+
+const K_GGML_IQ3_S_GEMV_R1: &[&str] = &[GGML_IQ3_S_F32_GEMV_R1_KERNEL];
+const K_GGML_IQ3_S_SKINNY_R8: &[&str] = &[
+    GGML_IQ3_S_F32_GEMV_R1_KERNEL,
+    MMA_F32_TO_F16_KERNEL,
+    GGML_IQ3_S_F16_SKINNY_R8_KERNEL,
+];
+const K_GGML_IQ3_S_MATMUL_M64: &[&str] = &[MMA_F32_TO_F16_KERNEL, GGML_IQ3_S_F16_MATMUL_M64_KERNEL];
+const K_GGML_IQ3_S_LARGE: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_IQ3_S_F16_MATMUL_M64_KERNEL,
+    GGML_IQ3_S_DEQUANT_F16_TILED_KERNEL,
+    F16_MATMUL_MMA_TILED_KERNEL,
+];
+const K_GGML_IQ3_S_TENSOR_SMALL: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_IQ3_S_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_IQ3_S_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_IQ3_S_F16_MATMUL_M64_KERNEL,
+];
+const K_GGML_IQ3_S_TENSOR_MED: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_IQ3_S_F16_MATMUL_TENSOR_M64_KERNEL,
+    GGML_IQ3_S_F16_MATMUL_M64_KERNEL,
+];
+const K_GGML_IQ3_S_TENSOR_LARGE: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_IQ3_S_F16_MATMUL_TENSOR_M64_KERNEL,
+    GGML_IQ3_S_F16_MATMUL_M64_KERNEL,
+    GGML_IQ3_S_DEQUANT_F16_TILED_KERNEL,
+    F16_MATMUL_MMA_TILED_KERNEL,
+];
+
+const K_GGML_Q2_0_GEMV_R1: &[&str] = &[GGML_Q2_0_F32_GEMV_R1_KERNEL];
+const K_GGML_Q2_0_SKINNY_R8: &[&str] = &[
+    GGML_Q2_0_F32_GEMV_R4_KERNEL,
+    MMA_F32_TO_F16_KERNEL,
+    GGML_Q2_0_F16_SKINNY_R8_KERNEL,
+];
+const K_GGML_Q2_0_MATMUL_M64: &[&str] = &[MMA_F32_TO_F16_KERNEL, GGML_Q2_0_F16_MATMUL_M64_KERNEL];
+const K_GGML_Q2_0_LARGE: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_Q2_0_F16_MATMUL_M64_KERNEL,
+    GGML_Q2_0_DEQUANT_F16_TILED_KERNEL,
+    F16_MATMUL_MMA_TILED_KERNEL,
+];
+const K_GGML_Q2_0_TENSOR_SMALL: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_Q2_0_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_Q2_0_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_Q2_0_F16_MATMUL_M64_KERNEL,
+];
+const K_GGML_Q2_0_TENSOR_MED: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_Q2_0_F16_MATMUL_TENSOR_M64_KERNEL,
+    GGML_Q2_0_F16_MATMUL_M64_KERNEL,
+];
+const K_GGML_Q2_0_TENSOR_LARGE: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_Q2_0_F16_MATMUL_TENSOR_M64_KERNEL,
+    GGML_Q2_0_F16_MATMUL_M64_KERNEL,
+    GGML_Q2_0_DEQUANT_F16_TILED_KERNEL,
+    F16_MATMUL_MMA_TILED_KERNEL,
+];
+
 const fn ggml_linear_entry(
     weight: GgmlWeightFormat,
     regime: RowRegime,
@@ -3563,7 +3781,7 @@ const fn ggml_linear_entry(
     }
 }
 
-/// Wildcard-free compile-time resolver covering all `2 × 5 × 3 = 30` cells of
+/// Wildcard-free compile-time resolver covering all `8 × 5 × 3 = 120` cells of
 /// `(GgmlWeightFormat, RowRegime, HardwareTier)`.
 pub const fn resolve_ggml_linear_entry(
     weight: GgmlWeightFormat,
@@ -3573,7 +3791,7 @@ pub const fn resolve_ggml_linear_entry(
     use ActivationFormat as Act;
     use EntryStatus::Optimal;
     use GgmlLinearBackend as Back;
-    use GgmlWeightFormat::{Q5K, Q8_0};
+    use GgmlWeightFormat::{Iq3S, Iq4Nl, Iq4Xs, Q2_0, Q4K, Q5K, Q6K, Q8_0};
     use HardwareTier::{BaselineMma, HalfMma, TensorOps};
     use RowRegime::{Decode, LargeBlock, MedBlock, Skinny, SmallBlock};
 
@@ -3863,16 +4081,850 @@ pub const fn resolve_ggml_linear_entry(
             Optimal,
             K_GGML_Q5_K_TENSOR_LARGE,
         ),
+
+        // =====================================================================
+        // 3. GGML Q6_K (15 cells)
+        // =====================================================================
+        (Q6K, Decode, BaselineMma) => ggml_linear_entry(
+            Q6K,
+            Decode,
+            BaselineMma,
+            Act::F32,
+            Back::Q6KGemvR1,
+            Optimal,
+            K_GGML_Q6_K_GEMV_R1,
+        ),
+        (Q6K, Decode, HalfMma) => ggml_linear_entry(
+            Q6K,
+            Decode,
+            HalfMma,
+            Act::F32,
+            Back::Q6KGemvR1,
+            Optimal,
+            K_GGML_Q6_K_GEMV_R1,
+        ),
+        (Q6K, Decode, TensorOps) => ggml_linear_entry(
+            Q6K,
+            Decode,
+            TensorOps,
+            Act::F32,
+            Back::Q6KGemvR1,
+            Optimal,
+            K_GGML_Q6_K_GEMV_R1,
+        ),
+        (Q6K, Skinny, BaselineMma) => ggml_linear_entry(
+            Q6K,
+            Skinny,
+            BaselineMma,
+            Act::F16,
+            Back::Q6KSkinnyR8,
+            Optimal,
+            K_GGML_Q6_K_SKINNY_R8,
+        ),
+        (Q6K, Skinny, HalfMma) => ggml_linear_entry(
+            Q6K,
+            Skinny,
+            HalfMma,
+            Act::F16,
+            Back::Q6KSkinnyR8,
+            Optimal,
+            K_GGML_Q6_K_SKINNY_R8,
+        ),
+        (Q6K, Skinny, TensorOps) => ggml_linear_entry(
+            Q6K,
+            Skinny,
+            TensorOps,
+            Act::F16,
+            Back::Q6KSkinnyR8,
+            Optimal,
+            K_GGML_Q6_K_SKINNY_R8,
+        ),
+        (Q6K, SmallBlock, BaselineMma) => ggml_linear_entry(
+            Q6K,
+            SmallBlock,
+            BaselineMma,
+            Act::F16,
+            Back::Q6KMatmulM64,
+            Optimal,
+            K_GGML_Q6_K_MATMUL_M64,
+        ),
+        (Q6K, SmallBlock, HalfMma) => ggml_linear_entry(
+            Q6K,
+            SmallBlock,
+            HalfMma,
+            Act::F16,
+            Back::Q6KMatmulM64,
+            Optimal,
+            K_GGML_Q6_K_MATMUL_M64,
+        ),
+        (Q6K, SmallBlock, TensorOps) => ggml_linear_entry(
+            Q6K,
+            SmallBlock,
+            TensorOps,
+            Act::F16,
+            Back::Q6KTensorM32,
+            Optimal,
+            K_GGML_Q6_K_TENSOR_SMALL,
+        ),
+        (Q6K, MedBlock, BaselineMma) => ggml_linear_entry(
+            Q6K,
+            MedBlock,
+            BaselineMma,
+            Act::F16,
+            Back::Q6KMatmulM64,
+            Optimal,
+            K_GGML_Q6_K_MATMUL_M64,
+        ),
+        (Q6K, MedBlock, HalfMma) => ggml_linear_entry(
+            Q6K,
+            MedBlock,
+            HalfMma,
+            Act::F16,
+            Back::Q6KMatmulM64,
+            Optimal,
+            K_GGML_Q6_K_MATMUL_M64,
+        ),
+        (Q6K, MedBlock, TensorOps) => ggml_linear_entry(
+            Q6K,
+            MedBlock,
+            TensorOps,
+            Act::F16,
+            Back::Q6KTensorM64,
+            Optimal,
+            K_GGML_Q6_K_TENSOR_MED,
+        ),
+        (Q6K, LargeBlock, BaselineMma) => ggml_linear_entry(
+            Q6K,
+            LargeBlock,
+            BaselineMma,
+            Act::F16,
+            Back::Q6KTiledF16,
+            Optimal,
+            K_GGML_Q6_K_LARGE,
+        ),
+        (Q6K, LargeBlock, HalfMma) => ggml_linear_entry(
+            Q6K,
+            LargeBlock,
+            HalfMma,
+            Act::F16,
+            Back::Q6KTiledF16,
+            Optimal,
+            K_GGML_Q6_K_LARGE,
+        ),
+        (Q6K, LargeBlock, TensorOps) => ggml_linear_entry(
+            Q6K,
+            LargeBlock,
+            TensorOps,
+            Act::F16,
+            Back::Q6KTensorM64,
+            Optimal,
+            K_GGML_Q6_K_TENSOR_LARGE,
+        ),
+
+        // =====================================================================
+        // 4. GGML Q4_K (15 cells)
+        // =====================================================================
+        (Q4K, Decode, BaselineMma) => ggml_linear_entry(
+            Q4K,
+            Decode,
+            BaselineMma,
+            Act::F32,
+            Back::Q4KGemvR1,
+            Optimal,
+            K_GGML_Q4_K_GEMV_R1,
+        ),
+        (Q4K, Decode, HalfMma) => ggml_linear_entry(
+            Q4K,
+            Decode,
+            HalfMma,
+            Act::F32,
+            Back::Q4KGemvR1,
+            Optimal,
+            K_GGML_Q4_K_GEMV_R1,
+        ),
+        (Q4K, Decode, TensorOps) => ggml_linear_entry(
+            Q4K,
+            Decode,
+            TensorOps,
+            Act::F32,
+            Back::Q4KGemvR1,
+            Optimal,
+            K_GGML_Q4_K_GEMV_R1,
+        ),
+        (Q4K, Skinny, BaselineMma) => ggml_linear_entry(
+            Q4K,
+            Skinny,
+            BaselineMma,
+            Act::F16,
+            Back::Q4KSkinnyR8,
+            Optimal,
+            K_GGML_Q4_K_SKINNY_R8,
+        ),
+        (Q4K, Skinny, HalfMma) => ggml_linear_entry(
+            Q4K,
+            Skinny,
+            HalfMma,
+            Act::F16,
+            Back::Q4KSkinnyR8,
+            Optimal,
+            K_GGML_Q4_K_SKINNY_R8,
+        ),
+        (Q4K, Skinny, TensorOps) => ggml_linear_entry(
+            Q4K,
+            Skinny,
+            TensorOps,
+            Act::F16,
+            Back::Q4KSkinnyR8,
+            Optimal,
+            K_GGML_Q4_K_SKINNY_R8,
+        ),
+        (Q4K, SmallBlock, BaselineMma) => ggml_linear_entry(
+            Q4K,
+            SmallBlock,
+            BaselineMma,
+            Act::F16,
+            Back::Q4KMatmulM64,
+            Optimal,
+            K_GGML_Q4_K_MATMUL_M64,
+        ),
+        (Q4K, SmallBlock, HalfMma) => ggml_linear_entry(
+            Q4K,
+            SmallBlock,
+            HalfMma,
+            Act::F16,
+            Back::Q4KMatmulM64,
+            Optimal,
+            K_GGML_Q4_K_MATMUL_M64,
+        ),
+        (Q4K, SmallBlock, TensorOps) => ggml_linear_entry(
+            Q4K,
+            SmallBlock,
+            TensorOps,
+            Act::F16,
+            Back::Q4KTensorM32,
+            Optimal,
+            K_GGML_Q4_K_TENSOR_SMALL,
+        ),
+        (Q4K, MedBlock, BaselineMma) => ggml_linear_entry(
+            Q4K,
+            MedBlock,
+            BaselineMma,
+            Act::F16,
+            Back::Q4KMatmulM64,
+            Optimal,
+            K_GGML_Q4_K_MATMUL_M64,
+        ),
+        (Q4K, MedBlock, HalfMma) => ggml_linear_entry(
+            Q4K,
+            MedBlock,
+            HalfMma,
+            Act::F16,
+            Back::Q4KMatmulM64,
+            Optimal,
+            K_GGML_Q4_K_MATMUL_M64,
+        ),
+        (Q4K, MedBlock, TensorOps) => ggml_linear_entry(
+            Q4K,
+            MedBlock,
+            TensorOps,
+            Act::F16,
+            Back::Q4KTensorM64,
+            Optimal,
+            K_GGML_Q4_K_TENSOR_MED,
+        ),
+        (Q4K, LargeBlock, BaselineMma) => ggml_linear_entry(
+            Q4K,
+            LargeBlock,
+            BaselineMma,
+            Act::F16,
+            Back::Q4KTiledF16,
+            Optimal,
+            K_GGML_Q4_K_LARGE,
+        ),
+        (Q4K, LargeBlock, HalfMma) => ggml_linear_entry(
+            Q4K,
+            LargeBlock,
+            HalfMma,
+            Act::F16,
+            Back::Q4KTiledF16,
+            Optimal,
+            K_GGML_Q4_K_LARGE,
+        ),
+        (Q4K, LargeBlock, TensorOps) => ggml_linear_entry(
+            Q4K,
+            LargeBlock,
+            TensorOps,
+            Act::F16,
+            Back::Q4KTensorM64,
+            Optimal,
+            K_GGML_Q4_K_TENSOR_LARGE,
+        ),
+
+        // =====================================================================
+        // 5. GGML IQ4_XS (15 cells)
+        // =====================================================================
+        (Iq4Xs, Decode, BaselineMma) => ggml_linear_entry(
+            Iq4Xs,
+            Decode,
+            BaselineMma,
+            Act::F32,
+            Back::Iq4XsGemvR1,
+            Optimal,
+            K_GGML_IQ4_XS_GEMV_R1,
+        ),
+        (Iq4Xs, Decode, HalfMma) => ggml_linear_entry(
+            Iq4Xs,
+            Decode,
+            HalfMma,
+            Act::F32,
+            Back::Iq4XsGemvR1,
+            Optimal,
+            K_GGML_IQ4_XS_GEMV_R1,
+        ),
+        (Iq4Xs, Decode, TensorOps) => ggml_linear_entry(
+            Iq4Xs,
+            Decode,
+            TensorOps,
+            Act::F32,
+            Back::Iq4XsGemvR1,
+            Optimal,
+            K_GGML_IQ4_XS_GEMV_R1,
+        ),
+        (Iq4Xs, Skinny, BaselineMma) => ggml_linear_entry(
+            Iq4Xs,
+            Skinny,
+            BaselineMma,
+            Act::F16,
+            Back::Iq4XsSkinnyR8,
+            Optimal,
+            K_GGML_IQ4_XS_SKINNY_R8,
+        ),
+        (Iq4Xs, Skinny, HalfMma) => ggml_linear_entry(
+            Iq4Xs,
+            Skinny,
+            HalfMma,
+            Act::F16,
+            Back::Iq4XsSkinnyR8,
+            Optimal,
+            K_GGML_IQ4_XS_SKINNY_R8,
+        ),
+        (Iq4Xs, Skinny, TensorOps) => ggml_linear_entry(
+            Iq4Xs,
+            Skinny,
+            TensorOps,
+            Act::F16,
+            Back::Iq4XsSkinnyR8,
+            Optimal,
+            K_GGML_IQ4_XS_SKINNY_R8,
+        ),
+        (Iq4Xs, SmallBlock, BaselineMma) => ggml_linear_entry(
+            Iq4Xs,
+            SmallBlock,
+            BaselineMma,
+            Act::F16,
+            Back::Iq4XsMatmulM64,
+            Optimal,
+            K_GGML_IQ4_XS_MATMUL_M64,
+        ),
+        (Iq4Xs, SmallBlock, HalfMma) => ggml_linear_entry(
+            Iq4Xs,
+            SmallBlock,
+            HalfMma,
+            Act::F16,
+            Back::Iq4XsMatmulM64,
+            Optimal,
+            K_GGML_IQ4_XS_MATMUL_M64,
+        ),
+        (Iq4Xs, SmallBlock, TensorOps) => ggml_linear_entry(
+            Iq4Xs,
+            SmallBlock,
+            TensorOps,
+            Act::F16,
+            Back::Iq4XsTensorM32,
+            Optimal,
+            K_GGML_IQ4_XS_TENSOR_SMALL,
+        ),
+        (Iq4Xs, MedBlock, BaselineMma) => ggml_linear_entry(
+            Iq4Xs,
+            MedBlock,
+            BaselineMma,
+            Act::F16,
+            Back::Iq4XsMatmulM64,
+            Optimal,
+            K_GGML_IQ4_XS_MATMUL_M64,
+        ),
+        (Iq4Xs, MedBlock, HalfMma) => ggml_linear_entry(
+            Iq4Xs,
+            MedBlock,
+            HalfMma,
+            Act::F16,
+            Back::Iq4XsMatmulM64,
+            Optimal,
+            K_GGML_IQ4_XS_MATMUL_M64,
+        ),
+        (Iq4Xs, MedBlock, TensorOps) => ggml_linear_entry(
+            Iq4Xs,
+            MedBlock,
+            TensorOps,
+            Act::F16,
+            Back::Iq4XsTensorM64,
+            Optimal,
+            K_GGML_IQ4_XS_TENSOR_MED,
+        ),
+        (Iq4Xs, LargeBlock, BaselineMma) => ggml_linear_entry(
+            Iq4Xs,
+            LargeBlock,
+            BaselineMma,
+            Act::F16,
+            Back::Iq4XsTiledF16,
+            Optimal,
+            K_GGML_IQ4_XS_LARGE,
+        ),
+        (Iq4Xs, LargeBlock, HalfMma) => ggml_linear_entry(
+            Iq4Xs,
+            LargeBlock,
+            HalfMma,
+            Act::F16,
+            Back::Iq4XsTiledF16,
+            Optimal,
+            K_GGML_IQ4_XS_LARGE,
+        ),
+        (Iq4Xs, LargeBlock, TensorOps) => ggml_linear_entry(
+            Iq4Xs,
+            LargeBlock,
+            TensorOps,
+            Act::F16,
+            Back::Iq4XsTensorM64,
+            Optimal,
+            K_GGML_IQ4_XS_TENSOR_LARGE,
+        ),
+
+        // =====================================================================
+        // 6. GGML IQ4_NL (15 cells)
+        // =====================================================================
+        (Iq4Nl, Decode, BaselineMma) => ggml_linear_entry(
+            Iq4Nl,
+            Decode,
+            BaselineMma,
+            Act::F32,
+            Back::Iq4NlGemvR1,
+            Optimal,
+            K_GGML_IQ4_NL_GEMV_R1,
+        ),
+        (Iq4Nl, Decode, HalfMma) => ggml_linear_entry(
+            Iq4Nl,
+            Decode,
+            HalfMma,
+            Act::F32,
+            Back::Iq4NlGemvR1,
+            Optimal,
+            K_GGML_IQ4_NL_GEMV_R1,
+        ),
+        (Iq4Nl, Decode, TensorOps) => ggml_linear_entry(
+            Iq4Nl,
+            Decode,
+            TensorOps,
+            Act::F32,
+            Back::Iq4NlGemvR1,
+            Optimal,
+            K_GGML_IQ4_NL_GEMV_R1,
+        ),
+        (Iq4Nl, Skinny, BaselineMma) => ggml_linear_entry(
+            Iq4Nl,
+            Skinny,
+            BaselineMma,
+            Act::F16,
+            Back::Iq4NlSkinnyR8,
+            Optimal,
+            K_GGML_IQ4_NL_SKINNY_R8,
+        ),
+        (Iq4Nl, Skinny, HalfMma) => ggml_linear_entry(
+            Iq4Nl,
+            Skinny,
+            HalfMma,
+            Act::F16,
+            Back::Iq4NlSkinnyR8,
+            Optimal,
+            K_GGML_IQ4_NL_SKINNY_R8,
+        ),
+        (Iq4Nl, Skinny, TensorOps) => ggml_linear_entry(
+            Iq4Nl,
+            Skinny,
+            TensorOps,
+            Act::F16,
+            Back::Iq4NlSkinnyR8,
+            Optimal,
+            K_GGML_IQ4_NL_SKINNY_R8,
+        ),
+        (Iq4Nl, SmallBlock, BaselineMma) => ggml_linear_entry(
+            Iq4Nl,
+            SmallBlock,
+            BaselineMma,
+            Act::F16,
+            Back::Iq4NlMatmulM64,
+            Optimal,
+            K_GGML_IQ4_NL_MATMUL_M64,
+        ),
+        (Iq4Nl, SmallBlock, HalfMma) => ggml_linear_entry(
+            Iq4Nl,
+            SmallBlock,
+            HalfMma,
+            Act::F16,
+            Back::Iq4NlMatmulM64,
+            Optimal,
+            K_GGML_IQ4_NL_MATMUL_M64,
+        ),
+        (Iq4Nl, SmallBlock, TensorOps) => ggml_linear_entry(
+            Iq4Nl,
+            SmallBlock,
+            TensorOps,
+            Act::F16,
+            Back::Iq4NlTensorM32,
+            Optimal,
+            K_GGML_IQ4_NL_TENSOR_SMALL,
+        ),
+        (Iq4Nl, MedBlock, BaselineMma) => ggml_linear_entry(
+            Iq4Nl,
+            MedBlock,
+            BaselineMma,
+            Act::F16,
+            Back::Iq4NlMatmulM64,
+            Optimal,
+            K_GGML_IQ4_NL_MATMUL_M64,
+        ),
+        (Iq4Nl, MedBlock, HalfMma) => ggml_linear_entry(
+            Iq4Nl,
+            MedBlock,
+            HalfMma,
+            Act::F16,
+            Back::Iq4NlMatmulM64,
+            Optimal,
+            K_GGML_IQ4_NL_MATMUL_M64,
+        ),
+        (Iq4Nl, MedBlock, TensorOps) => ggml_linear_entry(
+            Iq4Nl,
+            MedBlock,
+            TensorOps,
+            Act::F16,
+            Back::Iq4NlTensorM64,
+            Optimal,
+            K_GGML_IQ4_NL_TENSOR_MED,
+        ),
+        (Iq4Nl, LargeBlock, BaselineMma) => ggml_linear_entry(
+            Iq4Nl,
+            LargeBlock,
+            BaselineMma,
+            Act::F16,
+            Back::Iq4NlTiledF16,
+            Optimal,
+            K_GGML_IQ4_NL_LARGE,
+        ),
+        (Iq4Nl, LargeBlock, HalfMma) => ggml_linear_entry(
+            Iq4Nl,
+            LargeBlock,
+            HalfMma,
+            Act::F16,
+            Back::Iq4NlTiledF16,
+            Optimal,
+            K_GGML_IQ4_NL_LARGE,
+        ),
+        (Iq4Nl, LargeBlock, TensorOps) => ggml_linear_entry(
+            Iq4Nl,
+            LargeBlock,
+            TensorOps,
+            Act::F16,
+            Back::Iq4NlTensorM64,
+            Optimal,
+            K_GGML_IQ4_NL_TENSOR_LARGE,
+        ),
+
+        // =====================================================================
+        // 7. GGML IQ3_S (15 cells)
+        // =====================================================================
+        (Iq3S, Decode, BaselineMma) => ggml_linear_entry(
+            Iq3S,
+            Decode,
+            BaselineMma,
+            Act::F32,
+            Back::Iq3SGemvR1,
+            Optimal,
+            K_GGML_IQ3_S_GEMV_R1,
+        ),
+        (Iq3S, Decode, HalfMma) => ggml_linear_entry(
+            Iq3S,
+            Decode,
+            HalfMma,
+            Act::F32,
+            Back::Iq3SGemvR1,
+            Optimal,
+            K_GGML_IQ3_S_GEMV_R1,
+        ),
+        (Iq3S, Decode, TensorOps) => ggml_linear_entry(
+            Iq3S,
+            Decode,
+            TensorOps,
+            Act::F32,
+            Back::Iq3SGemvR1,
+            Optimal,
+            K_GGML_IQ3_S_GEMV_R1,
+        ),
+        (Iq3S, Skinny, BaselineMma) => ggml_linear_entry(
+            Iq3S,
+            Skinny,
+            BaselineMma,
+            Act::F16,
+            Back::Iq3SSkinnyR8,
+            Optimal,
+            K_GGML_IQ3_S_SKINNY_R8,
+        ),
+        (Iq3S, Skinny, HalfMma) => ggml_linear_entry(
+            Iq3S,
+            Skinny,
+            HalfMma,
+            Act::F16,
+            Back::Iq3SSkinnyR8,
+            Optimal,
+            K_GGML_IQ3_S_SKINNY_R8,
+        ),
+        (Iq3S, Skinny, TensorOps) => ggml_linear_entry(
+            Iq3S,
+            Skinny,
+            TensorOps,
+            Act::F16,
+            Back::Iq3SSkinnyR8,
+            Optimal,
+            K_GGML_IQ3_S_SKINNY_R8,
+        ),
+        (Iq3S, SmallBlock, BaselineMma) => ggml_linear_entry(
+            Iq3S,
+            SmallBlock,
+            BaselineMma,
+            Act::F16,
+            Back::Iq3SMatmulM64,
+            Optimal,
+            K_GGML_IQ3_S_MATMUL_M64,
+        ),
+        (Iq3S, SmallBlock, HalfMma) => ggml_linear_entry(
+            Iq3S,
+            SmallBlock,
+            HalfMma,
+            Act::F16,
+            Back::Iq3SMatmulM64,
+            Optimal,
+            K_GGML_IQ3_S_MATMUL_M64,
+        ),
+        (Iq3S, SmallBlock, TensorOps) => ggml_linear_entry(
+            Iq3S,
+            SmallBlock,
+            TensorOps,
+            Act::F16,
+            Back::Iq3STensorM32,
+            Optimal,
+            K_GGML_IQ3_S_TENSOR_SMALL,
+        ),
+        (Iq3S, MedBlock, BaselineMma) => ggml_linear_entry(
+            Iq3S,
+            MedBlock,
+            BaselineMma,
+            Act::F16,
+            Back::Iq3SMatmulM64,
+            Optimal,
+            K_GGML_IQ3_S_MATMUL_M64,
+        ),
+        (Iq3S, MedBlock, HalfMma) => ggml_linear_entry(
+            Iq3S,
+            MedBlock,
+            HalfMma,
+            Act::F16,
+            Back::Iq3SMatmulM64,
+            Optimal,
+            K_GGML_IQ3_S_MATMUL_M64,
+        ),
+        (Iq3S, MedBlock, TensorOps) => ggml_linear_entry(
+            Iq3S,
+            MedBlock,
+            TensorOps,
+            Act::F16,
+            Back::Iq3STensorM64,
+            Optimal,
+            K_GGML_IQ3_S_TENSOR_MED,
+        ),
+        (Iq3S, LargeBlock, BaselineMma) => ggml_linear_entry(
+            Iq3S,
+            LargeBlock,
+            BaselineMma,
+            Act::F16,
+            Back::Iq3STiledF16,
+            Optimal,
+            K_GGML_IQ3_S_LARGE,
+        ),
+        (Iq3S, LargeBlock, HalfMma) => ggml_linear_entry(
+            Iq3S,
+            LargeBlock,
+            HalfMma,
+            Act::F16,
+            Back::Iq3STiledF16,
+            Optimal,
+            K_GGML_IQ3_S_LARGE,
+        ),
+        (Iq3S, LargeBlock, TensorOps) => ggml_linear_entry(
+            Iq3S,
+            LargeBlock,
+            TensorOps,
+            Act::F16,
+            Back::Iq3STensorM64,
+            Optimal,
+            K_GGML_IQ3_S_TENSOR_LARGE,
+        ),
+
+        // =====================================================================
+        // 8. GGML Q2_0 (15 cells)
+        // =====================================================================
+        (Q2_0, Decode, BaselineMma) => ggml_linear_entry(
+            Q2_0,
+            Decode,
+            BaselineMma,
+            Act::F32,
+            Back::Q2_0GemvR1,
+            Optimal,
+            K_GGML_Q2_0_GEMV_R1,
+        ),
+        (Q2_0, Decode, HalfMma) => ggml_linear_entry(
+            Q2_0,
+            Decode,
+            HalfMma,
+            Act::F32,
+            Back::Q2_0GemvR1,
+            Optimal,
+            K_GGML_Q2_0_GEMV_R1,
+        ),
+        (Q2_0, Decode, TensorOps) => ggml_linear_entry(
+            Q2_0,
+            Decode,
+            TensorOps,
+            Act::F32,
+            Back::Q2_0GemvR1,
+            Optimal,
+            K_GGML_Q2_0_GEMV_R1,
+        ),
+        (Q2_0, Skinny, BaselineMma) => ggml_linear_entry(
+            Q2_0,
+            Skinny,
+            BaselineMma,
+            Act::F16,
+            Back::Q2_0SkinnyR8,
+            Optimal,
+            K_GGML_Q2_0_SKINNY_R8,
+        ),
+        (Q2_0, Skinny, HalfMma) => ggml_linear_entry(
+            Q2_0,
+            Skinny,
+            HalfMma,
+            Act::F16,
+            Back::Q2_0SkinnyR8,
+            Optimal,
+            K_GGML_Q2_0_SKINNY_R8,
+        ),
+        (Q2_0, Skinny, TensorOps) => ggml_linear_entry(
+            Q2_0,
+            Skinny,
+            TensorOps,
+            Act::F16,
+            Back::Q2_0SkinnyR8,
+            Optimal,
+            K_GGML_Q2_0_SKINNY_R8,
+        ),
+        (Q2_0, SmallBlock, BaselineMma) => ggml_linear_entry(
+            Q2_0,
+            SmallBlock,
+            BaselineMma,
+            Act::F16,
+            Back::Q2_0MatmulM64,
+            Optimal,
+            K_GGML_Q2_0_MATMUL_M64,
+        ),
+        (Q2_0, SmallBlock, HalfMma) => ggml_linear_entry(
+            Q2_0,
+            SmallBlock,
+            HalfMma,
+            Act::F16,
+            Back::Q2_0MatmulM64,
+            Optimal,
+            K_GGML_Q2_0_MATMUL_M64,
+        ),
+        (Q2_0, SmallBlock, TensorOps) => ggml_linear_entry(
+            Q2_0,
+            SmallBlock,
+            TensorOps,
+            Act::F16,
+            Back::Q2_0TensorM32,
+            Optimal,
+            K_GGML_Q2_0_TENSOR_SMALL,
+        ),
+        (Q2_0, MedBlock, BaselineMma) => ggml_linear_entry(
+            Q2_0,
+            MedBlock,
+            BaselineMma,
+            Act::F16,
+            Back::Q2_0MatmulM64,
+            Optimal,
+            K_GGML_Q2_0_MATMUL_M64,
+        ),
+        (Q2_0, MedBlock, HalfMma) => ggml_linear_entry(
+            Q2_0,
+            MedBlock,
+            HalfMma,
+            Act::F16,
+            Back::Q2_0MatmulM64,
+            Optimal,
+            K_GGML_Q2_0_MATMUL_M64,
+        ),
+        (Q2_0, MedBlock, TensorOps) => ggml_linear_entry(
+            Q2_0,
+            MedBlock,
+            TensorOps,
+            Act::F16,
+            Back::Q2_0TensorM64,
+            Optimal,
+            K_GGML_Q2_0_TENSOR_MED,
+        ),
+        (Q2_0, LargeBlock, BaselineMma) => ggml_linear_entry(
+            Q2_0,
+            LargeBlock,
+            BaselineMma,
+            Act::F16,
+            Back::Q2_0TiledF16,
+            Optimal,
+            K_GGML_Q2_0_LARGE,
+        ),
+        (Q2_0, LargeBlock, HalfMma) => ggml_linear_entry(
+            Q2_0,
+            LargeBlock,
+            HalfMma,
+            Act::F16,
+            Back::Q2_0TiledF16,
+            Optimal,
+            K_GGML_Q2_0_LARGE,
+        ),
+        (Q2_0, LargeBlock, TensorOps) => ggml_linear_entry(
+            Q2_0,
+            LargeBlock,
+            TensorOps,
+            Act::F16,
+            Back::Q2_0TensorM64,
+            Optimal,
+            K_GGML_Q2_0_TENSOR_LARGE,
+        ),
     }
 }
 
-const fn build_ggml_linear_dispatch_table() -> [GgmlLinearDispatchEntry; 30] {
+const fn build_ggml_linear_dispatch_table() -> [GgmlLinearDispatchEntry; 120] {
     let placeholder = resolve_ggml_linear_entry(
         GgmlWeightFormat::Q8_0,
         RowRegime::Decode,
         HardwareTier::BaselineMma,
     );
-    let mut table = [placeholder; 30];
+    let mut table = [placeholder; 120];
     let mut idx = 0;
     let mut wi = 0;
     while wi < GgmlWeightFormat::ALL.len() {
@@ -3895,8 +4947,8 @@ const fn build_ggml_linear_dispatch_table() -> [GgmlLinearDispatchEntry; 30] {
     table
 }
 
-/// Complete `2 × 5 × 3 = 30` compile-time GGML dense linear dispatch matrix.
-pub const GGML_LINEAR_DISPATCH_TABLE: [GgmlLinearDispatchEntry; 30] =
+/// Complete `8 × 5 × 3 = 120` compile-time GGML dense linear dispatch matrix.
+pub const GGML_LINEAR_DISPATCH_TABLE: [GgmlLinearDispatchEntry; 120] =
     build_ggml_linear_dispatch_table();
 
 /// One cell of the compile-time GGML embedding gather dispatch table.
@@ -3912,6 +4964,12 @@ pub const fn resolve_ggml_embed_entry(weight: GgmlWeightFormat) -> GgmlEmbedDisp
     let kernel = match weight {
         GgmlWeightFormat::Q8_0 => GGML_Q8_0_EMBED_GATHER_F32_KERNEL,
         GgmlWeightFormat::Q5K => GGML_Q5_K_EMBED_GATHER_F32_KERNEL,
+        GgmlWeightFormat::Q6K => GGML_Q6_K_EMBED_GATHER_F32_KERNEL,
+        GgmlWeightFormat::Q4K => GGML_Q4_K_EMBED_GATHER_F32_KERNEL,
+        GgmlWeightFormat::Iq4Xs => GGML_IQ4_XS_EMBED_GATHER_F32_KERNEL,
+        GgmlWeightFormat::Iq4Nl => GGML_IQ4_NL_EMBED_GATHER_F32_KERNEL,
+        GgmlWeightFormat::Iq3S => GGML_IQ3_S_EMBED_GATHER_F32_KERNEL,
+        GgmlWeightFormat::Q2_0 => GGML_Q2_0_EMBED_GATHER_F32_KERNEL,
     };
     GgmlEmbedDispatchEntry {
         weight,
@@ -3920,10 +4978,16 @@ pub const fn resolve_ggml_embed_entry(weight: GgmlWeightFormat) -> GgmlEmbedDisp
     }
 }
 
-/// Complete 2-cell compile-time GGML embedding gather dispatch table.
-pub const GGML_EMBED_DISPATCH_TABLE: [GgmlEmbedDispatchEntry; 2] = [
+/// Complete 8-cell compile-time GGML embedding gather dispatch table.
+pub const GGML_EMBED_DISPATCH_TABLE: [GgmlEmbedDispatchEntry; 8] = [
     resolve_ggml_embed_entry(GgmlWeightFormat::Q8_0),
     resolve_ggml_embed_entry(GgmlWeightFormat::Q5K),
+    resolve_ggml_embed_entry(GgmlWeightFormat::Q6K),
+    resolve_ggml_embed_entry(GgmlWeightFormat::Q4K),
+    resolve_ggml_embed_entry(GgmlWeightFormat::Iq4Xs),
+    resolve_ggml_embed_entry(GgmlWeightFormat::Iq4Nl),
+    resolve_ggml_embed_entry(GgmlWeightFormat::Iq3S),
+    resolve_ggml_embed_entry(GgmlWeightFormat::Q2_0),
 ];
 
 /// Return the deduplicated list of Metal kernel names needed to serve every
@@ -7983,6 +9047,7 @@ mod tests {
 
     #[test]
     fn ggml_linear_and_embed_dispatch_tables_are_exhaustive_and_universal() {
+        assert_eq!(GGML_LINEAR_DISPATCH_TABLE.len(), 120);
         assert_eq!(
             GGML_LINEAR_DISPATCH_TABLE.len(),
             GgmlWeightFormat::ALL.len() * RowRegime::ALL.len() * HardwareTier::ALL.len()
@@ -8014,6 +9079,7 @@ mod tests {
             }
         }
 
+        assert_eq!(GGML_EMBED_DISPATCH_TABLE.len(), 8);
         assert_eq!(GGML_EMBED_DISPATCH_TABLE.len(), GgmlWeightFormat::ALL.len());
         let mut embed_seen = HashSet::new();
         for entry in GGML_EMBED_DISPATCH_TABLE {
@@ -8029,6 +9095,12 @@ mod tests {
             assert!(lin.contains(&MMA_F32_TO_F16_KERNEL));
             assert!(lin.contains(&GGML_Q8_0_DEQUANT_F16_TILED_KERNEL));
             assert!(lin.contains(&GGML_Q5_K_DEQUANT_F16_TILED_KERNEL));
+            assert!(lin.contains(&GGML_Q6_K_DEQUANT_F16_TILED_KERNEL));
+            assert!(lin.contains(&GGML_Q4_K_DEQUANT_F16_TILED_KERNEL));
+            assert!(lin.contains(&GGML_IQ4_XS_DEQUANT_F16_TILED_KERNEL));
+            assert!(lin.contains(&GGML_IQ4_NL_DEQUANT_F16_TILED_KERNEL));
+            assert!(lin.contains(&GGML_IQ3_S_DEQUANT_F16_TILED_KERNEL));
+            assert!(lin.contains(&GGML_Q2_0_DEQUANT_F16_TILED_KERNEL));
             if tier == HardwareTier::TensorOps {
                 for &tk in crate::metallib::GGML_LINEAR_TENSOR_KERNELS {
                     assert!(
@@ -8039,9 +9111,15 @@ mod tests {
             }
         }
         let emb = required_ggml_embed_kernels(&GgmlWeightFormat::ALL);
-        assert_eq!(emb.len(), 2);
+        assert_eq!(emb.len(), 8);
         assert!(emb.contains(&GGML_Q8_0_EMBED_GATHER_F32_KERNEL));
         assert!(emb.contains(&GGML_Q5_K_EMBED_GATHER_F32_KERNEL));
+        assert!(emb.contains(&GGML_Q6_K_EMBED_GATHER_F32_KERNEL));
+        assert!(emb.contains(&GGML_Q4_K_EMBED_GATHER_F32_KERNEL));
+        assert!(emb.contains(&GGML_IQ4_XS_EMBED_GATHER_F32_KERNEL));
+        assert!(emb.contains(&GGML_IQ4_NL_EMBED_GATHER_F32_KERNEL));
+        assert!(emb.contains(&GGML_IQ3_S_EMBED_GATHER_F32_KERNEL));
+        assert!(emb.contains(&GGML_Q2_0_EMBED_GATHER_F32_KERNEL));
     }
 
     #[test]

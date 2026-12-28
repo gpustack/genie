@@ -40,6 +40,9 @@
 using namespace metal;
 using namespace mpp::tensor_ops;
 
+constant uint GDN_TILED_KV_FLAG = 0x80000000u;
+constant uint GDN_KEY_HEADS_MASK = 0x7FFFFFFFu;
+
 namespace {
 
 constant int MXU_FRAG_M = 16;
@@ -8061,14 +8064,16 @@ kernel void gdn_wy_prep_tensor_c64(device const float* conv [[buffer(0)]],
     const uint tokens = cfg.x;
     const uint value_heads = cfg.y;
     const uint key_dim = cfg.z;
-    const uint key_heads = cfg2.x;
+    const uint raw_key_heads = cfg2.x;
+    const bool tiled_kv = (raw_key_heads & GDN_TILED_KV_FLAG) != 0u;
+    const uint key_heads = raw_key_heads & GDN_KEY_HEADS_MASK;
     const uint num_chunks = cfg2.y;
     const uint conv_stride = cfg2.z;
     const uint key_total = cfg2.w;
 
     const uint key_head = group.x;
     const uint c_idx = group.y;
-    if (key_head >= key_heads || c_idx >= num_chunks || key_dim != 128u || value_heads % key_heads != 0u) {
+    if (key_heads == 0u || key_head >= key_heads || c_idx >= num_chunks || key_dim != 128u || value_heads % key_heads != 0u) {
         return;
     }
 
@@ -8144,7 +8149,7 @@ kernel void gdn_wy_prep_tensor_c64(device const float* conv [[buffer(0)]],
     threadgroup bfloat* tr_tile = wy_stage.tr_tile;
 
     for (uint rep = 0u; rep < key_repeat; ++rep) {
-        const uint head = key_head * key_repeat + rep;
+        const uint head = tiled_kv ? (rep * key_heads + key_head) : (key_head * key_repeat + rep);
         device float* g_dst = g_cum_out + ulong(c_idx * value_heads + head) * ulong(C);
         if (sg == 0u) {
             float g0 = 0.0f;
@@ -8420,7 +8425,9 @@ kernel void gdn_wy_scan_tensor_c64(device const float* conv [[buffer(0)]],
     const uint value_heads = cfg.y;
     const uint key_dim = cfg.z;
     const uint value_dim = cfg.w;
-    const uint key_heads = cfg2.x;
+    const uint raw_key_heads = cfg2.x;
+    const bool tiled_kv = (raw_key_heads & GDN_TILED_KV_FLAG) != 0u;
+    const uint key_heads = raw_key_heads & GDN_KEY_HEADS_MASK;
     const uint num_chunks = cfg2.y;
     const bool out_bf16 = (cfg2.z & 0x80000000u) != 0u;
     const uint conv_stride = cfg2.z & 0x7fffffffu;
@@ -8428,7 +8435,7 @@ kernel void gdn_wy_scan_tensor_c64(device const float* conv [[buffer(0)]],
 
     const uint hv = group.x;
     const uint v_base = group.y * BV;
-    if (hv >= value_heads || v_base >= value_dim || key_dim != 128u || value_heads % key_heads != 0u) {
+    if (key_heads == 0u || hv >= value_heads || v_base >= value_dim || key_dim != 128u || value_heads % key_heads != 0u) {
         return;
     }
 
@@ -8443,7 +8450,7 @@ kernel void gdn_wy_scan_tensor_c64(device const float* conv [[buffer(0)]],
     const uint vc_lo = cx * 4u;
     const uint vc_hi = 16u + cx * 4u;
     const bool v_all_valid = (v_base + BV <= value_dim);
-    const uint hk = hv / (value_heads / key_heads);
+    const uint hk = tiled_kv ? (hv % key_heads) : (hv / (value_heads / key_heads));
     const uint v_total = value_heads * value_dim;
     const uint role = sg >> 2u;          // `0` (`sg 0..3`): K/R/V_new, `1` (`sg 4..7`): Q/O
     const uint tok_sg = (sg & 3u) * 16u; // `0, 16, 32, 48`
@@ -9636,12 +9643,14 @@ kernel void gdn_step_tree_wy_deferred_w16(device const float* pending_conv [[buf
     const uint value_heads = cfg.y;
     const uint key_dim = cfg.z;
     const uint value_dim = cfg.w;
-    const uint key_heads = cfg2.x;
+    const uint raw_key_heads = cfg2.x;
+    const bool tiled_kv = (raw_key_heads & GDN_TILED_KV_FLAG) != 0u;
+    const uint key_heads = raw_key_heads & GDN_KEY_HEADS_MASK;
     const uint pending_tokens = cfg2.y;
     const uint key_total = cfg2.w;
     const uint head = group.x;
     const uint dv_tile = group.y * 32u;
-    if (head >= value_heads || dv_tile + 32u > value_dim || value_heads % key_heads != 0u
+    if (key_heads == 0u || head >= value_heads || dv_tile + 32u > value_dim || value_heads % key_heads != 0u
         || tokens > MAX_W || key_dim != 128u || tpg.x != 160u) {
         return;
     }
@@ -9649,7 +9658,7 @@ kernel void gdn_step_tree_wy_deferred_w16(device const float* pending_conv [[buf
     const uint sg = tid >> 5u;
     const uint l = tid & 31u;
     const uint key_repeat = value_heads / key_heads;
-    const uint key_head = head / key_repeat;
+    const uint key_head = tiled_kv ? (head % key_heads) : (head / key_repeat);
     const uint value_total = value_heads * value_dim;
     const uint row_stride = 2u * key_total + value_total;
     const uint owner_dv = (sg >= 1u) ? (dv_tile + (sg - 1u) * 8u) : dv_tile;
