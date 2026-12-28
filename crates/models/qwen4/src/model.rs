@@ -12,10 +12,11 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::mem::size_of;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use blocks::gguf::{discover_compatible_mmproj, MmprojDiscovery};
 use blocks::moe_cache::{
     plan_moe_residency_context_first, ContextFirstResidencyInputs, ExpertHotsetProfile,
     ExpertResidencyPolicy, LayerExpertSpec, MoeCacheError, MoeLayerCache, StepPhase,
@@ -36,29 +37,30 @@ use metal::nn::gated_hc::{
     encode_block_indexer_q_f32_mrope_bf16_batched8, encode_block_indexer_score_bf16_batched8,
     encode_block_indexer_topk_batched8, encode_block_sparse_gqa_tree_buf_tensor_r8_batched8,
     encode_capture_compact_tree_rows_batched8, encode_gdn_compact_tree_pending_batched30,
-    encode_gdn_decode_deferred_f32_batched8_into, encode_gdn_decode_prep_bf16_batched8_f32,
-    encode_gdn_decode_prep_f32, encode_gdn_decode_tree_wy_deferred_f32_batched8_into,
+    encode_gdn_decode_deferred_f32_batched8_with_shape_into,
+    encode_gdn_decode_prep_bf16_batched8_f32, encode_gdn_decode_prep_f32,
+    encode_gdn_decode_tree_wy_deferred_f32_batched8_with_shape_into,
     encode_gdn_deferred_prep_bf16_batched8, encode_gdn_deferred_prep_f32_batched8,
     encode_gdn_deferred_prep_tree_bf16, encode_gdn_deferred_prep_tree_f32_batched8,
     encode_gdn_norm_sigmoid_f32, encode_gdn_norm_sigmoid_to_f16_into,
-    encode_gdn_step_batched8_r1_f32, encode_gdn_step_deferred_batched8,
-    encode_gdn_step_tree_wy_deferred_batched8, encode_grouped_rmsnorm, encode_hc_inject_scale_add,
-    encode_ngram_hash_splitmix64_u32, encode_qsa_compact_tree_kv,
+    encode_gdn_step_batched8_r1_f32, encode_gdn_step_deferred_batched8_with_shape,
+    encode_gdn_step_tree_wy_deferred_batched8_with_shape, encode_grouped_rmsnorm,
+    encode_hc_inject_scale_add, encode_ngram_hash_splitmix64_u32, encode_qsa_compact_tree_kv,
     encode_qsa_compact_tree_kv_batched10, encode_qsa_decode_prep_bf16_batched4_with_idx_format,
     encode_qsa_multirow_prep_bf16_batched4_with_idx_format,
     encode_qsa_multirow_prep_int8_batched4_with_idx_format, encode_row_cache_gather_affine_g64_f32,
     encode_scalar_sigmoid_gate_add, encode_tree_verify_prep_gpu, gdn_deferred_slab_bytes,
     select_block_sparse_tree_r8_batched8_splits, BlockIndexerQPrepLane, BlockIndexerScoreBf16Lane,
     BlockIndexerTopkLane, BlockSparseTreeBufR8Batched8Config, BlockSparseTreeBufR8Lane,
-    CaptureCompactTreeLane, GdnCompactTreeSlabArg, GdnDecodeDeferredLaneArg,
-    GdnDecodeDeferredTreeLaneArg, GdnDecodePrepShape, GdnDecodeWarpSchedule, GdnDeferredLaneArg,
-    GdnDeferredTreeLaneArg, GroupedRmsNormShape, HcGatedMixShape, NgramHashLaneDesc,
-    NgramHashShape, QsaCompactTreeKvLayerArg, QsaDecodePrepShape, QsaMultirowLaneArg,
-    RowCacheGatherAffineG64Shape, TreeVerifyPrepShape, BF16_ROUTER_SHARED_GATE_F16X_KERNEL,
-    BLOCK_INDEXER_Q_F32_MROPE_BF16_BATCHED8_KERNEL, BLOCK_INDEXER_Q_F32_RMSNORM_MROPE_BF16_KERNEL,
-    BLOCK_INDEXER_Q_RMSNORM_MROPE_BF16_KERNEL, BLOCK_INDEXER_SCORE_BF16_BATCHED8_KERNEL,
-    BLOCK_INDEXER_SCORE_BF16_KERNEL, BLOCK_INDEXER_TOPK_BATCHED8_KERNEL,
-    BLOCK_POOL_RMSNORM_MROPE_BF16_KERNEL,
+    CaptureCompactTreeLane, GdnBatchedStepShape, GdnCompactTreeSlabArg, GdnDecodeDeferredLaneArg,
+    GdnDecodeDeferredShape, GdnDecodeDeferredTreeLaneArg, GdnDecodePrepShape,
+    GdnDecodeWarpSchedule, GdnDeferredLaneArg, GdnDeferredTreeLaneArg, GroupedRmsNormShape,
+    HcGatedMixShape, NgramHashLaneDesc, NgramHashShape, QsaCompactTreeKvLayerArg,
+    QsaDecodePrepShape, QsaMultirowLaneArg, RowCacheGatherAffineG64Shape, TreeVerifyPrepShape,
+    BF16_ROUTER_SHARED_GATE_F16X_KERNEL, BLOCK_INDEXER_Q_F32_MROPE_BF16_BATCHED8_KERNEL,
+    BLOCK_INDEXER_Q_F32_RMSNORM_MROPE_BF16_KERNEL, BLOCK_INDEXER_Q_RMSNORM_MROPE_BF16_KERNEL,
+    BLOCK_INDEXER_SCORE_BF16_BATCHED8_KERNEL, BLOCK_INDEXER_SCORE_BF16_KERNEL,
+    BLOCK_INDEXER_TOPK_BATCHED8_KERNEL, BLOCK_POOL_RMSNORM_MROPE_BF16_KERNEL,
     BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_BF16_R8_BATCHED8_KERNEL,
     BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_INT8_R8_BATCHED8_KERNEL,
     CAPTURE_COMPACT_TREE_ROWS_BATCHED8_KERNEL, GDN_COMPACT_TREE_PENDING_BATCHED30_KERNEL,
@@ -74,17 +76,26 @@ use metal::nn::gated_hc::{
     QSA_MULTIROW_PREP_INT8_BATCHED4_KERNEL, ROW_CACHE_GATHER_AFFINE_G64_F32_KERNEL,
     ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
 };
+use metal::nn::ggml_linear::{
+    encode_ggml_embed_gather, encode_ggml_f32_to_f16, encode_ggml_linear_f16,
+    encode_ggml_linear_f16_metal3, GgmlLinearShape, GgmlWeight, GGML_MAX_PANEL_BYTES,
+    GGML_TILED_DEQUANT_MIN_ROWS,
+};
 use metal::nn::host_step::{HostStepGpuMode, HostStepTicket, DEFAULT_HOST_STEP_AWAKE_SPIN_ITERS};
-use metal::nn::linear_dispatch::{required_moe_kernels, MoeWeightFormat};
+use metal::nn::ihc_engram::Iq4NlOutDtype;
+use metal::nn::linear_dispatch::{
+    required_ggml_embed_kernels, required_ggml_linear_kernels, required_moe_kernels,
+    MoeWeightFormat,
+};
 use metal::nn::loop_ops::{
     encode_bf16_matmul_f32_mma, encode_bf16_matmul_row_f32, encode_copy_f32, encode_moe_route_topk,
     required_loop_ops_kernels, MoeActivationKind, MoeExpertWeights, MoeGroupedWorkspace,
-    MoeScoringKind, BF16_MATMUL_F32_MMA_KERNEL, COPY_F32_KERNEL, COPY_VEC4_F32_KERNEL,
-    MAX_MOE_INDIRECT_GEMV_TOKENS, MOE_ROUTE_TOPK_E512_F32_KERNEL,
+    MoeRouterConfig, MoeRoutingFunc, MoeScoringKind, BF16_MATMUL_F32_MMA_KERNEL, COPY_F32_KERNEL,
+    COPY_VEC4_F32_KERNEL, MAX_MOE_INDIRECT_GEMV_TOKENS, MOE_ROUTE_TOPK_E512_F32_KERNEL,
 };
 use metal::nn::moe::{
-    can_piggyback_moe_shared_q4_r1, encode_copy_bf16_unpadded,
-    encode_moe_bucketed_gemm_tensor_w13_wave_with_options,
+    can_piggyback_moe_shared_q4_r1, encode_copy_bf16_unpadded, encode_ggml_moe,
+    encode_ggml_moe_wave, encode_moe_bucketed_gemm_tensor_w13_wave_with_options,
     encode_moe_bucketed_gemm_tensor_w13_with_options,
     encode_moe_bucketed_gemm_tensor_w4a8_w13_wave,
     encode_moe_bucketed_gemm_tensor_w4a8_w13_with_epilogue, encode_moe_bucketed_gemm_w13_wave,
@@ -100,14 +111,16 @@ use metal::nn::moe::{
     encode_q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_into,
     encode_q6_matmul_tensor_f16_fast_typed,
     encode_q8_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_into,
-    encode_q8_matmul_tensor_f16_fast_typed, moe_chained_r8_counters_bytes, MoeCombineEpilogue,
+    encode_q8_matmul_tensor_f16_fast_typed, moe_chained_r8_counters_bytes,
+    required_ggml_moe_kernels, GgmlMoeRouterLaunch, GgmlMoeWeightSlice, MoeCombineEpilogue,
     MoeSharedQ4Weights, MoeTensorDispatchOptions, MoeW13Weights, COPY_BF16_VEC4_KERNEL,
     EXTRA_SMALL_M_KERNELS, MOE_SPLIT_Q5_P4_KERNELS,
     Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
     Q8_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
 };
 use metal::nn::moe_pool::{
-    MoeLayerSlotPool, MoeSlotPool, MoeSlotWriteTarget, MoeStreamWorkspace, SLOT_ABSENT,
+    MoeLayerSlotPool, MoeSlotPool, MoeSlotPrecision, MoeSlotWriteTarget, MoeStreamWorkspace,
+    SLOT_ABSENT,
 };
 use metal::nn::quant_tensor::{
     bf16_planar_sibling_m16_schedule_and_kernel, encode_bf16_planar_gate_up_swiglu_gated_f16a_into,
@@ -144,55 +157,61 @@ use metal::nn::{
     encode_bf16_f16a_matmul_gate_up_swiglu_gated_tensor_sk8_m16_to_f16_into,
     encode_bf16_f16a_matmul_tensor_f16, encode_bf16_matmul_row_pair, encode_bf16_matmul_row_quad,
     encode_bf16_matmul_row_triple, encode_conv1d_silu, encode_conv1d_silu_deferred,
-    encode_conv1d_silu_tree_deferred, encode_embed_gather, encode_f32_to_f16_g64_into,
-    encode_f32_to_f16_into, encode_f32_to_i8_g64_into, encode_gdn_bf16_strided_prep_norm_zskip,
-    encode_gdn_compact_tree_pending, encode_gdn_gather_rows_f32,
-    encode_gdn_norm_sigmoid_to_bf16_into, encode_gdn_norm_sigmoid_to_f16_g64_zstrided,
-    encode_gdn_norm_sigmoid_to_i8_g64_zstrided, encode_gdn_step, encode_gdn_step_deferred,
-    encode_gdn_step_tree_deferred, encode_gdn_wy_prefill, encode_gdn_wy_tensor_prefill_ext,
-    encode_linear_typed, encode_mrope_k, encode_mrope_q, encode_mul_sigmoid_to_bf16_into,
-    encode_mul_sigmoid_to_f16, encode_mul_sigmoid_to_f16_g64, encode_mul_sigmoid_to_i8_g64,
-    encode_normalize_qk_warp_any_rows, encode_q4_decode_g64_f32,
-    encode_q4_decode_g64_gate_up_swiglu_f32, encode_q4_gemv_mxu, encode_q4_matmul_w4a16_mxu,
-    encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16, encode_q4_matmul_w4a8_mxu,
-    encode_q8_matmul_pair, encode_q8_matmul_quad, encode_q8_matmul_triple,
-    encode_qgate_split_qknorm_any_rows_f32, encode_split4_bf16_to_f32,
+    encode_conv1d_silu_tree_deferred, encode_dilated_conv1d_silu_add,
+    encode_dilated_conv1d_silu_add_tree, encode_embed_gather, encode_f32_to_f16_g64_into,
+    encode_f32_to_f16_into, encode_f32_to_i8_g64_into, encode_gated_broadcast_mul,
+    encode_gdn_bf16_strided_prep_norm_zskip, encode_gdn_compact_tree_pending,
+    encode_gdn_gather_rows_f32, encode_gdn_norm_sigmoid_to_bf16_into,
+    encode_gdn_norm_sigmoid_to_f16_g64_zstrided, encode_gdn_norm_sigmoid_to_i8_g64_zstrided,
+    encode_gdn_step, encode_gdn_step_deferred, encode_gdn_step_tree_deferred,
+    encode_gdn_wy_prefill, encode_gdn_wy_tensor_prefill_ext, encode_linear_typed, encode_mrope_k,
+    encode_mrope_q, encode_mul_sigmoid_to_bf16_into, encode_mul_sigmoid_to_f16,
+    encode_mul_sigmoid_to_f16_g64, encode_mul_sigmoid_to_i8_g64, encode_normalize_qk_warp_any_rows,
+    encode_q4_decode_g64_f32, encode_q4_decode_g64_gate_up_swiglu_f32, encode_q4_gemv_mxu,
+    encode_q4_matmul_w4a16_mxu, encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16,
+    encode_q4_matmul_w4a8_mxu, encode_q8_matmul_pair, encode_q8_matmul_quad,
+    encode_q8_matmul_triple, encode_qgate_split_qknorm_any_rows_f32, encode_split4_bf16_to_f32,
     encode_swiglu_concat_bf16_gated_to_f16_g64, encode_swiglu_concat_bf16_to_f16_g64,
     encode_swiglu_concat_bf16_to_i8_g64, gdn_wy_workspace_bytes, q4_tensor_padded_rows,
     required_embed_kernels, required_linear_kernels, supports_gdn_wy_tensor_prefill,
-    w4a8_codes_bytes, w4a8_scales_bytes, ActivationFormat, Buffer, Device, EmbedWeight,
-    EmbedWeightFormat, Encoder, F32Act, GdnDeferredShape, GdnStepShape, GdnTreeDeferredShape,
-    GpuError, HardwareTier, HostBufferMutView, HostBufferView, HostStepError, HostStepRunner,
-    LinearInput, LinearParams, LinearScratch, LinearWeight, MropeError, MropeShape, MxuEpilogue,
-    MxuF16G64Act, MxuQ4Weight, MxuSchedule, OutputFormat, RawBf16Act, RawF16Act, W4A8Int8Act,
-    WeightFormat, BF16_F16A_GATE_UP_SWIGLU_GATED_TENSOR_SK8_M16_TO_F16_KERNEL,
-    BF16_F16A_TENSOR_M64_KERNEL, BF16_F16A_TENSOR_SK4_M16_KERNEL,
-    BF16_F16A_TENSOR_SK4_N32_M16_KERNEL, BF16_F16A_TENSOR_SK4_R8_KERNEL,
-    BF16_F16A_TENSOR_SK8_N32_M16_KERNEL, BF16_F16A_TENSOR_SK8_R8_KERNEL, BF16_ROW_KERNELS,
-    CONV1D_SILU_DEFERRED_KERNEL, CONV1D_SILU_TREE_DEFERRED_KERNEL, GDN_COMPACT_TREE_PENDING_KERNEL,
-    GDN_GATHER_ROWS_F32_KERNEL, GDN_NORM_SIGMOID_TO_BF16_KERNEL, GDN_STEP_DEFERRED_KERNEL,
-    GDN_STEP_TREE_DEFERRED_KERNEL, GDN_STEP_TREE_DEFERRED_W16_KERNEL,
-    GDN_STEP_TREE_WY_DEFERRED_W16_KERNEL, GDN_WY_KERNELS, HC_INJECT_SCALE_ADD_RMSNORM_BF16_KERNEL,
-    MROPE_THETA, MUL_SIGMOID_TO_BF16_KERNEL, MUL_SIGMOID_TO_F16_KERNEL,
-    MUL_SIGMOID_TO_I8_G64_KERNEL, MXU_OUT_BLOCK, Q4_DECODE_G64_KERNELS, Q8_MULTI_PROJ_KERNELS,
-    QUANT_TENSOR_KERNELS,
+    w4a8_codes_bytes, w4a8_scales_bytes, ActivationFormat, Buffer, Device, DilatedConvShape,
+    EmbedWeight, EmbedWeightFormat, Encoder, F32Act, GatedBroadcastMulShape, GdnDeferredShape,
+    GdnStepShape, GdnTreeDeferredShape, GpuError, HardwareTier, HostBufferMutView, HostBufferView,
+    HostStepError, HostStepRunner, LinearInput, LinearParams, LinearScratch, LinearWeight,
+    MropeError, MropeShape, MxuEpilogue, MxuF16G64Act, MxuQ4Weight, MxuSchedule, OutputFormat,
+    RawBf16Act, RawF16Act, W4A8Int8Act, WeightFormat,
+    BF16_F16A_GATE_UP_SWIGLU_GATED_TENSOR_SK8_M16_TO_F16_KERNEL, BF16_F16A_TENSOR_M64_KERNEL,
+    BF16_F16A_TENSOR_SK4_M16_KERNEL, BF16_F16A_TENSOR_SK4_N32_M16_KERNEL,
+    BF16_F16A_TENSOR_SK4_R8_KERNEL, BF16_F16A_TENSOR_SK8_N32_M16_KERNEL,
+    BF16_F16A_TENSOR_SK8_R8_KERNEL, BF16_ROW_KERNELS, CONV1D_SILU_DEFERRED_KERNEL,
+    CONV1D_SILU_TREE_DEFERRED_KERNEL, GDN_COMPACT_TREE_PENDING_KERNEL, GDN_GATHER_ROWS_F32_KERNEL,
+    GDN_NORM_SIGMOID_TO_BF16_KERNEL, GDN_STEP_DEFERRED_KERNEL, GDN_STEP_TREE_DEFERRED_KERNEL,
+    GDN_STEP_TREE_DEFERRED_W16_KERNEL, GDN_STEP_TREE_WY_DEFERRED_W16_KERNEL, GDN_WY_KERNELS,
+    HC_INJECT_SCALE_ADD_RMSNORM_BF16_KERNEL, MROPE_THETA, MUL_SIGMOID_TO_BF16_KERNEL,
+    MUL_SIGMOID_TO_F16_KERNEL, MUL_SIGMOID_TO_I8_G64_KERNEL, MXU_OUT_BLOCK, Q4_DECODE_G64_KERNELS,
+    Q8_MULTI_PROJ_KERNELS, QUANT_TENSOR_KERNELS,
 };
 
 use crate::config::{
     OutputGateType, Qwen4Config, Qwen4LayerType, Qwen4TextConfig, QUANT_GROUP_128, QUANT_GROUP_64,
+    QWEN3VL_MERGER_PROJECTOR_TYPE,
 };
 use crate::hc::{
     as_bf16_projection, as_planar_bf16, as_planar_sibling_weight, as_q4g64_slices,
-    as_q8_projection, buffer_from_f32, encode_hc_inject_and_rmsnorm,
-    encode_hc_inject_and_rmsnorm_ext, encode_hc_inject_bf16_rows,
-    encode_hc_mix_prefill_with_options, encode_hc_mix_with_options, encode_repack_q4_slices_to_mxu,
-    f32_to_le_bytes, one_centered_norm_weights, read_buffer_f32, repack_linear_to_mxu_in_place,
-    required_hc_kernels, HcError, HcGpuScratch, HcGpuWeights, HcNormF16Target, StagedAct,
+    as_q8_projection, buffer_from_f32, encode_gpu_linear_pair_with_w_tiled,
+    encode_gpu_linear_with_w_tiled, encode_hc_inject_and_rmsnorm, encode_hc_inject_and_rmsnorm_ext,
+    encode_hc_inject_bf16_rows, encode_hc_mix_prefill_with_options_and_w_tiled,
+    encode_hc_mix_with_options, encode_repack_q4_slices_to_mxu, f32_to_le_bytes,
+    one_centered_norm_weights, read_buffer_f32, repack_linear_to_mxu_in_place, required_hc_kernels,
+    HcError, HcGpuScratch, HcGpuWeights, HcNormF16Target, StagedAct,
 };
 use crate::ple::{
-    encode_ple_residual_gpu, encode_ple_residual_gpu_segmented, encode_ple_residual_tree_gpu,
-    PackedPleTable, PleError, PleGpuScratch, PleGpuSlab, PleGpuWeights, PleHashSpec, PleHeadLookup,
-    PlePrefetchTicket, PleReadaheadTicket, PleRowCache, PleState, DEFAULT_PLE_CACHE_ROWS,
+    encode_ple_iq4_nl_unpack_gpu, encode_ple_residual_gpu, encode_ple_residual_gpu_segmented,
+    encode_ple_residual_tree_gpu, iq4_nl_row_bytes, ple_iq4_nl_unpack_kernel,
+    GgufPleReadaheadTicket, PackedPleTable, PleBackendReadaheadTicket, PleError, PleGpuScratch,
+    PleGpuSlab, PleGpuWeights, PleHashSpec, PleHeadLookup, PlePrefetchTicket, PleRowCache,
+    PleState, PleTableBackend, DEFAULT_GGUF_PLE_CACHE_BYTES, DEFAULT_GGUF_PLE_PREAD_THREADS,
+    DEFAULT_PLE_CACHE_ROWS, PLE_GATE_EPS,
 };
 use crate::qsa::{
     encode_qsa_attention_direct_gpu, encode_qsa_attention_tree_buf_direct_gpu,
@@ -209,10 +228,11 @@ use crate::vision::{
 };
 use crate::weights::{
     bf16_to_f32, cast_metadata_to_bf16, dequantize_affine_row_f32,
-    expand_g128_metadata_to_g64_bf16, f32_to_bf16_rne, Dtype, ExpertProjectionSpans,
-    GpuAffineWeight, GpuLinearWeight, HcSlotKind, LayerExpertDiskIndex, LinearFormat,
-    LoadedLinearBytes, MoeExpertLayout, PlanarRepackBatch, PlanarRepackBudget, PleMmapTable,
-    QuantBits, Qwen4UploadContext, Qwen4WeightError, Qwen4Weights, StackedLinearSpec,
+    expand_g128_metadata_to_g64_bf16, f32_to_bf16_rne, ssm_a_to_a_log, Dtype,
+    ExpertProjectionSpans, GgufMoeSliceSpec, GpuAffineWeight, GpuLinearWeight, HcSlotKind,
+    LayerExpertDiskIndex, LinearFormat, LoadedLinearBytes, MoeExpertLayout, PlanarRepackBatch,
+    PlanarRepackBudget, PleMmapTable, QuantBits, Qwen4GgufFormatSummary, Qwen4GgufUploadContext,
+    Qwen4GgufWeights, Qwen4UploadContext, Qwen4WeightError, Qwen4Weights, StackedLinearSpec,
     SCALE_BUFFER_ALIGNMENT, WEIGHT_BUFFER_ALIGNMENT,
 };
 
@@ -374,6 +394,10 @@ pub struct Qwen4RuntimeOptions {
     pub kv_format: KvFormat,
     pub activation_format: ActivationFormat,
     pub ple_cache_rows: usize,
+    /// Host-RAM Clock-LRU byte budget for GGUF NVMe `IQ4_NL` PLE tables.
+    pub ple_host_cache_bytes: usize,
+    /// Number of persistent per-worker-`fd` `F_NOCACHE` `pread` threads for GGUF `IQ4_NL` PLE.
+    pub ple_pread_threads: usize,
     pub load_vision: bool,
     pub disable_async_schedule: bool,
     /// When `true`, keep `self.lm_head` in native row-major `Bf16` / `AffineG64`
@@ -387,6 +411,11 @@ pub struct Qwen4RuntimeOptions {
     /// Optional pool byte cap applied strictly to [`ExpertResidencyPolicy::Auto`]
     /// (e.g. from `genie plan` or multi-model `ModelManager` co-residency caps).
     pub auto_expert_pool_cap_bytes: Option<usize>,
+    /// When `true`, allocate the shared Apple8 `w_tiled` (`<= GGML_MAX_PANEL_BYTES`)
+    /// panel-dequantization buffer and route `rows >= 320` GGML projections through
+    /// the Metal 3.1 `N`-paneled `dequant_f16_tiled` + `f16_matmul_mma_tiled` path
+    /// even on Apple10 devices (used for cross-tier parity verification).
+    pub force_ggml_w_tiled: bool,
     pub extra_kernels: &'static [&'static str],
 }
 
@@ -396,11 +425,14 @@ impl Default for Qwen4RuntimeOptions {
             kv_format: KvFormat::Bf16,
             activation_format: ActivationFormat::Bf16,
             ple_cache_rows: DEFAULT_PLE_CACHE_ROWS,
+            ple_host_cache_bytes: DEFAULT_GGUF_PLE_CACHE_BYTES,
+            ple_pread_threads: DEFAULT_GGUF_PLE_PREAD_THREADS,
             load_vision: true,
             disable_async_schedule: false,
             skip_lm_head_repack: false,
             expert_residency: ExpertResidencyPolicy::Auto,
             auto_expert_pool_cap_bytes: None,
+            force_ggml_w_tiled: false,
             extra_kernels: &[],
         }
     }
@@ -419,6 +451,16 @@ impl Qwen4RuntimeOptions {
 
     pub const fn with_ple_cache_rows(mut self, ple_cache_rows: usize) -> Self {
         self.ple_cache_rows = ple_cache_rows;
+        self
+    }
+
+    pub const fn with_ple_host_cache_bytes(mut self, ple_host_cache_bytes: usize) -> Self {
+        self.ple_host_cache_bytes = ple_host_cache_bytes;
+        self
+    }
+
+    pub const fn with_ple_pread_threads(mut self, ple_pread_threads: usize) -> Self {
+        self.ple_pread_threads = ple_pread_threads;
         self
     }
 
@@ -447,6 +489,11 @@ impl Qwen4RuntimeOptions {
         auto_expert_pool_cap_bytes: Option<usize>,
     ) -> Self {
         self.auto_expert_pool_cap_bytes = auto_expert_pool_cap_bytes;
+        self
+    }
+
+    pub const fn with_force_ggml_w_tiled(mut self, force_ggml_w_tiled: bool) -> Self {
+        self.force_ggml_w_tiled = force_ggml_w_tiled;
         self
     }
 
@@ -817,15 +864,150 @@ pub fn required_qwen4_kernels(
     out
 }
 
+/// Return the deduplicated list of Metal kernels required by a `qwen4exp` GGUF
+/// [`Qwen4Model`], scoped strictly to the GGML dense, embedding, MoE, PLE, and
+/// optional vision formats present in `formats` (never compiling unused DFlash2
+/// or affine-quantization drafter kernels).
+pub fn required_qwen4_gguf_kernels(
+    tier: HardwareTier,
+    formats: &Qwen4GgufFormatSummary,
+    include_vision: bool,
+    force_metal3_tiled: bool,
+) -> Vec<&'static str> {
+    let mut out = Vec::with_capacity(192);
+    let mut push_unique = |name: &'static str| {
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    };
+
+    if !formats.linear_formats.is_empty() {
+        for k in required_ggml_linear_kernels(&formats.linear_formats, tier) {
+            push_unique(k);
+        }
+        if force_metal3_tiled && tier == HardwareTier::TensorOps {
+            for k in required_ggml_linear_kernels(&formats.linear_formats, HardwareTier::HalfMma) {
+                push_unique(k);
+            }
+        }
+    }
+    if !formats.embed_formats.is_empty() {
+        for k in required_ggml_embed_kernels(&formats.embed_formats) {
+            push_unique(k);
+        }
+    }
+    if formats.has_bf16_linear {
+        for k in required_linear_kernels(&[WeightFormat::Bf16], tier, false) {
+            push_unique(k);
+        }
+    }
+    for k in required_embed_kernels(&[EmbedWeightFormat::Bf16, EmbedWeightFormat::F32]) {
+        push_unique(k);
+    }
+
+    for &fmt in &formats.moe_formats {
+        push_unique(fmt.gemv_gate_up_kernel());
+        push_unique(fmt.gemv_down_kernel());
+        push_unique(fmt.grouped_gate_up_kernel());
+        push_unique(fmt.grouped_down_kernel());
+        if tier == HardwareTier::TensorOps {
+            push_unique(fmt.grouped_gate_up_tensor_kernel());
+            push_unique(fmt.grouped_down_tensor_kernel());
+        }
+    }
+    if !formats.moe_formats.is_empty() {
+        for k in required_ggml_moe_kernels() {
+            // Skip format-specific GEMV/grouped/tensor kernels for formats not present in
+            // this checkpoint; keep all shared router/planner/histogram/combine/scatter kernels.
+            let is_per_format_ggml =
+                k.starts_with("ggml_moe_gemv_") || k.starts_with("ggml_moe_grouped_");
+            if !is_per_format_ggml {
+                push_unique(k);
+            }
+        }
+    }
+
+    for k in required_loop_ops_kernels() {
+        push_unique(k);
+    }
+    for k in required_hc_kernels() {
+        push_unique(k);
+    }
+    for k in required_qsa_kernels() {
+        push_unique(k);
+    }
+    for &k in Q4_AUX_KERNELS {
+        push_unique(k);
+    }
+    for &k in GDN_WY_KERNELS {
+        push_unique(k);
+    }
+    for &k in STATE_CODEC_KERNELS {
+        push_unique(k);
+    }
+    for &k in BF16_ROW_KERNELS {
+        push_unique(k);
+    }
+    for k in [
+        CONV1D_SILU_TREE_DEFERRED_KERNEL,
+        GDN_STEP_TREE_DEFERRED_KERNEL,
+        GDN_STEP_TREE_DEFERRED_W16_KERNEL,
+        GDN_STEP_TREE_WY_DEFERRED_W16_KERNEL,
+        GDN_COMPACT_TREE_PENDING_KERNEL,
+        GDN_GATHER_ROWS_F32_KERNEL,
+        SWIGLU_MUL_KERNEL,
+        MUL_SIGMOID_TO_F16_KERNEL,
+    ] {
+        push_unique(k);
+    }
+    if formats.has_ple_iq4_nl {
+        push_unique(ple_iq4_nl_unpack_kernel(Iq4NlOutDtype::F32));
+    }
+    if include_vision {
+        for k in required_vision_kernels(tier) {
+            push_unique(k);
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Internal GPU weight containers
 // ---------------------------------------------------------------------------
 
+enum PleStepPrefetch {
+    Safetensors(PlePrefetchTicket),
+    GgufIq4Nl {
+        lookups: Vec<PleHeadLookup>,
+        readahead: Option<GgufPleReadaheadTicket>,
+    },
+}
+
+impl PleStepPrefetch {
+    fn has_pending_io(&self) -> bool {
+        match self {
+            Self::Safetensors(t) => t.has_pending_io(),
+            Self::GgufIq4Nl { readahead, .. } => readahead.as_ref().is_some_and(|ra| !ra.is_done()),
+        }
+    }
+}
+
 struct LayerPleGpu {
     hash_spec: PleHashSpec,
     weights: PleGpuWeights,
-    row_cache: Arc<Mutex<PleRowCache<PackedPleTable<PleMmapTable>>>>,
+    backend: PleTableBackend,
     gpu_slab: Option<PleGpuSlab>,
+}
+
+impl LayerPleGpu {
+    fn safetensors_row_cache(
+        &self,
+    ) -> Option<&Arc<Mutex<PleRowCache<PackedPleTable<PleMmapTable>>>>> {
+        match &self.backend {
+            PleTableBackend::SafetensorsMmap { row_cache } => Some(row_cache),
+            PleTableBackend::GgufNvmeIq4Nl(_) => None,
+        }
+    }
 }
 
 struct GdnGpuWeights {
@@ -905,12 +1087,16 @@ enum StackedExpertsW13 {
         up_scales: Buffer,
         up_biases: Buffer,
     },
+    Ggml {
+        gate: GgufMoeSliceSpec,
+        up: GgufMoeSliceSpec,
+    },
 }
 
 impl StackedExpertsW13 {
-    fn as_moe_w13(&self) -> MoeW13Weights<'_> {
+    fn as_moe_w13(&self) -> Option<MoeW13Weights<'_>> {
         match self {
-            Self::SplitBf16 { gate, up } => MoeW13Weights::SplitBf16 { gate, up },
+            Self::SplitBf16 { gate, up } => Some(MoeW13Weights::SplitBf16 { gate, up }),
             Self::SplitAffine {
                 bits,
                 gate_packed,
@@ -919,7 +1105,7 @@ impl StackedExpertsW13 {
                 up_packed,
                 up_scales,
                 up_biases,
-            } => MoeW13Weights::SplitAffine {
+            } => Some(MoeW13Weights::SplitAffine {
                 bits: *bits,
                 gate_packed,
                 gate_scales,
@@ -927,7 +1113,30 @@ impl StackedExpertsW13 {
                 up_packed,
                 up_scales,
                 up_biases,
-            },
+            }),
+            Self::Ggml { .. } => None,
+        }
+    }
+
+    fn as_ggml_slices(&self) -> Option<(GgmlMoeWeightSlice<'_>, GgmlMoeWeightSlice<'_>)> {
+        match self {
+            Self::Ggml { gate, up } => Some((
+                GgmlMoeWeightSlice {
+                    buffer: &gate.buffer,
+                    format: gate.format,
+                    base_byte_offset: gate.byte_offset,
+                    expert_stride_bytes: gate.expert_stride_bytes,
+                    row_stride_bytes: gate.row_stride_bytes,
+                },
+                GgmlMoeWeightSlice {
+                    buffer: &up.buffer,
+                    format: up.format,
+                    base_byte_offset: up.byte_offset,
+                    expert_stride_bytes: up.expert_stride_bytes,
+                    row_stride_bytes: up.row_stride_bytes,
+                },
+            )),
+            _ => None,
         }
     }
 }
@@ -942,23 +1151,38 @@ enum StackedExpertsW2 {
         scales: Buffer,
         biases: Buffer,
     },
+    Ggml(GgufMoeSliceSpec),
 }
 
 impl StackedExpertsW2 {
-    fn as_moe_w2(&self) -> MoeExpertWeights<'_> {
+    fn as_moe_w2(&self) -> Option<MoeExpertWeights<'_>> {
         match self {
-            Self::Bf16 { weight } => MoeExpertWeights::Bf16 { weight },
+            Self::Bf16 { weight } => Some(MoeExpertWeights::Bf16 { weight }),
             Self::Affine {
                 bits,
                 packed,
                 scales,
                 biases,
-            } => MoeExpertWeights::Affine {
+            } => Some(MoeExpertWeights::Affine {
                 bits: *bits,
                 packed,
                 scales,
                 biases,
-            },
+            }),
+            Self::Ggml(_) => None,
+        }
+    }
+
+    fn as_ggml_slice(&self) -> Option<GgmlMoeWeightSlice<'_>> {
+        match self {
+            Self::Ggml(down) => Some(GgmlMoeWeightSlice {
+                buffer: &down.buffer,
+                format: down.format,
+                base_byte_offset: down.byte_offset,
+                expert_stride_bytes: down.expert_stride_bytes,
+                row_stride_bytes: down.row_stride_bytes,
+            }),
+            _ => None,
         }
     }
 }
@@ -1098,6 +1322,7 @@ struct QsaCacheScratch {
 }
 
 impl QsaCacheScratch {
+    #[allow(clippy::too_many_arguments)]
     fn allocate(
         device: &Device,
         cfg: &Qwen4TextConfig,
@@ -1142,13 +1367,19 @@ struct Qwen4GpuScratch {
     hc_scratch: HcGpuScratch,
     ple_scratch: Option<PleGpuScratch>,
     ple_emb_slots: Vec<Option<Buffer>>,
+    ple_iq4_raw_slots: Vec<Option<Buffer>>,
     ple_hashed_rows_buf: Vec<Option<Buffer>>,
     ple_slot_ids_buf: Vec<Option<Buffer>>,
     ple_host_bytes: Vec<u8>,
+    ple_iq4_host_bytes: Vec<u8>,
 
     // Shared linear staging
     linear_activation: Buffer,
     linear_row_sums: Buffer,
+    /// Shared Apple7-Apple9 FP16 panel-dequantization buffer (`<= GGML_MAX_PANEL_BYTES`),
+    /// skipped (`None`, `0 B`) on Apple10 when `supports_ggml_linear_tensor()` is true
+    /// unless `force_ggml_w_tiled` is enabled.
+    w_tiled: Option<Buffer>,
     w4a8_codes: Option<Buffer>,
     w4a8_scales: Option<Buffer>,
 
@@ -1211,6 +1442,7 @@ struct Qwen4GpuScratch {
 }
 
 impl Qwen4GpuScratch {
+    #[allow(clippy::too_many_arguments)]
     fn allocate(
         device: &Device,
         cfg: &Qwen4TextConfig,
@@ -1218,6 +1450,9 @@ impl Qwen4GpuScratch {
         max_qsa_cache_tokens: usize,
         max_logit_rows: usize,
         enable_w4a8: bool,
+        w_tiled_bytes: usize,
+        reuse_w_tiled: Option<Buffer>,
+        alloc_ple_iq4_raw: bool,
     ) -> Result<Self, Qwen4ModelError> {
         let max_tokens = max_tokens.max(1);
         let max_logit_rows = max_logit_rows.max(1);
@@ -1271,26 +1506,52 @@ impl Qwen4GpuScratch {
         };
         let ple_slot_bytes = (max_tokens * cfg.ple_embed_dim * size_of::<f32>()).max(64);
         let ple_ngram_heads = cfg.ngram_heads().max(1);
+        let ple_iq4_raw_bytes = if alloc_ple_iq4_raw {
+            let row_bytes = iq4_nl_row_bytes(cfg.ple_head_dim()).unwrap_or(0);
+            (max_tokens * ple_ngram_heads * row_bytes).max(64)
+        } else {
+            0
+        };
         let ple_hash_bytes = (max_tokens * ple_ngram_heads * 2 * size_of::<u32>()).max(64);
         let ple_ids_bytes = (max_tokens * ple_ngram_heads * size_of::<u32>()).max(64);
         let mut ple_emb_slots = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut ple_iq4_raw_slots = Vec::with_capacity(cfg.num_hidden_layers);
         let mut ple_hashed_rows_buf = Vec::with_capacity(cfg.num_hidden_layers);
         let mut ple_slot_ids_buf = Vec::with_capacity(cfg.num_hidden_layers);
         for layer_idx in 0..cfg.num_hidden_layers {
             if cfg.is_ple_layer(layer_idx) {
                 ple_emb_slots.push(Some(device.buffer(ple_slot_bytes)?));
+                if alloc_ple_iq4_raw {
+                    ple_iq4_raw_slots.push(Some(device.buffer(ple_iq4_raw_bytes)?));
+                } else {
+                    ple_iq4_raw_slots.push(None);
+                }
                 ple_hashed_rows_buf.push(Some(device.buffer(ple_hash_bytes)?));
                 ple_slot_ids_buf.push(Some(device.buffer(ple_ids_bytes)?));
             } else {
                 ple_emb_slots.push(None);
+                ple_iq4_raw_slots.push(None);
                 ple_hashed_rows_buf.push(None);
                 ple_slot_ids_buf.push(None);
             }
         }
-        let ple_host_bytes = if cfg.ple_layer_ids.is_empty() {
+        let ple_host_bytes = if cfg.ple_layer_ids.is_empty() || alloc_ple_iq4_raw {
             Vec::new()
         } else {
             vec![0u8; max_tokens * cfg.ple_embed_dim * size_of::<f32>()]
+        };
+        let ple_iq4_host_bytes = if alloc_ple_iq4_raw && !cfg.ple_layer_ids.is_empty() {
+            let row_bytes = iq4_nl_row_bytes(cfg.ple_head_dim()).unwrap_or(0);
+            vec![0u8; max_tokens * ple_ngram_heads * row_bytes]
+        } else {
+            Vec::new()
+        };
+        let w_tiled = if let Some(buf) = reuse_w_tiled {
+            Some(buf)
+        } else if w_tiled_bytes > 0 {
+            Some(device.buffer(w_tiled_bytes.min(GGML_MAX_PANEL_BYTES))?)
+        } else {
+            None
         };
 
         let (w4a8_codes, w4a8_scales) = if enable_w4a8 {
@@ -1377,11 +1638,14 @@ impl Qwen4GpuScratch {
             hc_scratch: HcGpuScratch::new(device, max_tokens, hc_count, h, cfg.hc_lowrank)?,
             ple_scratch,
             ple_emb_slots,
+            ple_iq4_raw_slots,
             ple_hashed_rows_buf,
             ple_slot_ids_buf,
             ple_host_bytes,
+            ple_iq4_host_bytes,
             linear_activation: device.buffer(padded_rows * padded_k * size_of::<u16>())?,
             linear_row_sums: device.buffer(row_sums_bytes)?,
+            w_tiled,
             w4a8_codes,
             w4a8_scales,
             gdn_qzba_row1: device.buffer((qzba_cols * size_of::<f32>()).max(64))?,
@@ -1541,11 +1805,17 @@ impl Qwen4GpuScratch {
         for slot in self.ple_emb_slots.iter().flatten() {
             total = total.saturating_add(slot.len() as u64);
         }
+        for slot in self.ple_iq4_raw_slots.iter().flatten() {
+            total = total.saturating_add(slot.len() as u64);
+        }
         for slot in self.ple_hashed_rows_buf.iter().flatten() {
             total = total.saturating_add(slot.len() as u64);
         }
         for slot in self.ple_slot_ids_buf.iter().flatten() {
             total = total.saturating_add(slot.len() as u64);
+        }
+        if let Some(b) = &self.w_tiled {
+            total = total.saturating_add(b.len() as u64);
         }
         if let Some(b) = &self.w4a8_codes {
             total = total.saturating_add(b.len() as u64);
@@ -5258,6 +5528,10 @@ pub struct Qwen4Model {
     device: Arc<Device>,
     config: Qwen4Config,
     options: Qwen4RuntimeOptions,
+    is_gguf: bool,
+    gguf_shard_buffers: Vec<Buffer>,
+    gguf_w_tiled_bytes: usize,
+    has_gguf_ple: bool,
     weight_identity: String,
     residency_plan: UmaResidencyPlan,
     moe_stream: Option<RefCell<Qwen4MoeStreamState>>,
@@ -5275,7 +5549,8 @@ pub struct Qwen4Model {
     host_step_enabled: bool,
     qsa_kv_pool: Arc<PagedArenaPool>,
     pending_ple_readahead_tokens: Option<Vec<u32>>,
-    active_ple_readahead: Option<Vec<Option<PleReadaheadTicket>>>,
+    pending_ple_readahead_vision_mask: Option<Vec<bool>>,
+    active_ple_readahead: Option<Vec<Option<PleBackendReadaheadTicket>>>,
     #[cfg(test)]
     full_scratch_alloc_count: usize,
     #[cfg(test)]
@@ -5620,6 +5895,9 @@ impl Qwen4Model {
             INITIAL_SCRATCH_TOKENS.max(text.indexer_budget),
             INITIAL_LOGIT_ROWS,
             enable_w4a8,
+            0,
+            None,
+            false,
         )?;
 
         let moe_stream = if is_streamed {
@@ -5701,6 +5979,10 @@ impl Qwen4Model {
             device,
             config,
             options,
+            is_gguf: false,
+            gguf_shard_buffers: Vec::new(),
+            gguf_w_tiled_bytes: 0,
+            has_gguf_ple: false,
             weight_identity: weights.weight_identity().to_owned(),
             residency_plan,
             moe_stream,
@@ -5718,12 +6000,464 @@ impl Qwen4Model {
             host_step_enabled,
             qsa_kv_pool,
             pending_ple_readahead_tokens: None,
+            pending_ple_readahead_vision_mask: None,
             active_ple_readahead: None,
             #[cfg(test)]
             full_scratch_alloc_count: 0,
             #[cfg(test)]
             qsa_cache_scratch_alloc_count: 0,
         })
+    }
+
+    /// Open a `qwen4exp` GGUF v3 checkpoint (directory or Shard 1 path), mapping
+    /// backbone shards zero-copy (`MAP_PRIVATE`, `16 KiB` aligned) while keeping
+    /// PLE Shard 2 (`per_layer_token_embd.weight`) strictly on NVMe SSD behind a
+    /// bounded host `IQ4_NL` Clock-LRU.
+    pub fn open_gguf(
+        path: impl AsRef<Path>,
+        options: Qwen4RuntimeOptions,
+    ) -> Result<Self, Qwen4ModelError> {
+        Self::open_gguf_with_auxiliary(path, &[], None, options)
+    }
+
+    /// Open a `qwen4exp` GGUF checkpoint with optional explicit auxiliary shards
+    /// (such as `--ple <path>`) and optional explicit `mmproj` vision projector path.
+    pub fn open_gguf_with_auxiliary(
+        path: impl AsRef<Path>,
+        auxiliary_shards: &[PathBuf],
+        mmproj_path: Option<&Path>,
+        options: Qwen4RuntimeOptions,
+    ) -> Result<Self, Qwen4ModelError> {
+        Self::open_gguf_with_hotset(path, auxiliary_shards, mmproj_path, options, &[], None)
+    }
+
+    /// Open a `qwen4exp` GGUF checkpoint with explicit auxiliary shards, optional
+    /// `mmproj`, extra Metal kernels, and an optional cold-tier v2 [`ExpertHotsetProfile`].
+    pub fn open_gguf_with_hotset(
+        path: impl AsRef<Path>,
+        auxiliary_shards: &[PathBuf],
+        mmproj_path: Option<&Path>,
+        options: Qwen4RuntimeOptions,
+        extra_kernels: &[&'static str],
+        hotset_profile: Option<&ExpertHotsetProfile>,
+    ) -> Result<Self, Qwen4ModelError> {
+        let weights = Qwen4GgufWeights::open_with_auxiliary(path, auxiliary_shards)?;
+        Self::from_gguf_weights_with_kernels_and_hotset(
+            &weights,
+            mmproj_path,
+            options,
+            extra_kernels,
+            hotset_profile,
+        )
+    }
+
+    /// Construct a Metal GPU [`Qwen4Model`] from an already-validated [`Qwen4GgufWeights`].
+    pub fn from_gguf_weights_with_kernels_and_hotset(
+        weights: &Qwen4GgufWeights,
+        mmproj_path: Option<&Path>,
+        options: Qwen4RuntimeOptions,
+        extra_kernels: &[&'static str],
+        hotset_profile: Option<&ExpertHotsetProfile>,
+    ) -> Result<Self, Qwen4ModelError> {
+        let mut config = weights.config().clone();
+        let text = config.text.clone();
+
+        // Discover optional `qwen3vl_merger` `mmproj` vision projector before opening Device.
+        let resolved_mmproj: Option<PathBuf> = if !options.load_vision {
+            None
+        } else if let Some(explicit) = mmproj_path {
+            Some(explicit.to_path_buf())
+        } else {
+            match discover_compatible_mmproj(
+                weights.source_path(),
+                QWEN3VL_MERGER_PROJECTOR_TYPE,
+                text.hidden_size,
+            ) {
+                Ok(MmprojDiscovery::Selected { path, .. }) => Some(path),
+                Ok(MmprojDiscovery::Disabled) => None,
+                Err(err) => {
+                    metal::log_warn!(
+                        metal::log::LogDomain::Engine,
+                        model = crate::MODEL_TYPE,
+                        "mmproj auto-discovery skipped for '{}': {err}",
+                        weights.source_path().display()
+                    );
+                    None
+                }
+            }
+        };
+        let has_vision = resolved_mmproj.is_some();
+
+        let format_summary = weights.collect_ggml_formats()?;
+        let probe = Device::open(&[])?;
+        let tier = HardwareTier::from_device(&probe);
+        let mut kernels = required_qwen4_gguf_kernels(
+            tier,
+            &format_summary,
+            has_vision,
+            options.force_ggml_w_tiled,
+        );
+        for &k in options.extra_kernels.iter().chain(extra_kernels.iter()) {
+            if !kernels.contains(&k) {
+                kernels.push(k);
+            }
+        }
+        let device = Arc::new(Device::open(&kernels)?);
+
+        // Load optional `qwen3vl_merger` `mmproj` vision tower BEFORE Context-First MoE
+        // residency planning so its resident GPU footprint (`~907.5 MB` on production
+        // checkpoints) is deducted from available UMA budget and reflected in
+        // `model.resident_bytes().gpu_weight_bytes`.
+        let vision = if let Some(ref mmproj) = resolved_mmproj {
+            let tower =
+                Qwen4VisionTower::from_mmproj_gguf(&device, mmproj, Some(text.hidden_size))?;
+            config.vision = Some(tower.config().clone());
+            Some(tower)
+        } else {
+            None
+        };
+        let vision_weight_bytes = vision
+            .as_ref()
+            .map_or(0, Qwen4VisionTower::resident_weight_bytes);
+
+        // Plan Context-First MoE residency from GGUF header metadata (0 payload reads).
+        let disk_index = weights.build_expert_disk_index()?;
+        let non_expert_weight_bytes = weights.non_expert_weight_bytes_from_index(&disk_index);
+        let layer_specs: Vec<LayerExpertSpec> = disk_index
+            .iter()
+            .map(|layer| LayerExpertSpec {
+                num_experts: layer.num_experts,
+                top_k: text.num_experts_per_tok,
+                bytes_per_expert: layer.bytes_per_expert,
+                visit_weight: 1,
+            })
+            .collect();
+        let recommended_max_working_set_bytes = device.recommended_max_working_set_bytes();
+        let total_uma_bytes =
+            metal::os::total_memory_bytes().unwrap_or(recommended_max_working_set_bytes);
+        let residency_inputs = ContextFirstResidencyInputs::new(
+            recommended_max_working_set_bytes,
+            total_uma_bytes,
+            non_expert_weight_bytes,
+            vision_weight_bytes,
+            layer_specs,
+            options.expert_residency,
+        )
+        .with_auto_expert_pool_cap_bytes(options.auto_expert_pool_cap_bytes)
+        .with_hotset_profile(hotset_profile);
+        let residency_plan = plan_moe_residency_context_first(&residency_inputs)?;
+        let is_streamed = residency_plan.is_streamed();
+
+        // Bind whole-shard zero-copy `MAP_PRIVATE` buffers (resident) or open `F_NOCACHE`
+        // dense-trunk `pread` handles (streamed). PLE Shard 2 is NEVER mapped into GPU UMA.
+        let ctx = weights.upload_context(&device, is_streamed)?;
+        let gguf_shard_buffers = ctx.shard_buffers();
+
+        // 1. Embeddings & LM head (supporting tied embeddings when `output.weight` is absent).
+        let embed_tokens =
+            ctx.upload_linear("token_embd.weight", text.vocab_size, text.hidden_size)?;
+        let lm_head = if ctx.has_tensor("output.weight") {
+            ctx.upload_linear("output.weight", text.vocab_size, text.hidden_size)?
+        } else {
+            ctx.upload_linear("token_embd.weight", text.vocab_size, text.hidden_size)?
+        };
+
+        // 2. Final MixOnly hyper-connection mixer (one-centered norm, no standalone output_norm).
+        let hyper_connection_mixer = HcGpuWeights::upload_gguf(
+            &device,
+            &ctx,
+            "output_hc",
+            true,
+            text.hc_count,
+            text.hidden_size,
+            text.hc_lowrank,
+            text.rms_norm_eps,
+        )?;
+
+        // 3. Interleaved 3D MRoPE selector.
+        let rotary_dim = text
+            .rope_parameters
+            .rotary_dim(text.head_dim)
+            .map_err(|e| Qwen4ModelError::InvalidShape {
+                context: "Qwen4Model::from_gguf_weights.rotary_dim",
+                detail: e.to_string(),
+            })?;
+        let mrope_section = [
+            text.rope_parameters.mrope_section[0] as u32,
+            text.rope_parameters.mrope_section[1] as u32,
+            text.rope_parameters.mrope_section[2] as u32,
+        ];
+        let selector_bytes = build_interleaved_mrope_selector(mrope_section, rotary_dim)?;
+        let mrope_selector = device.buffer_from_bytes(&selector_bytes)?;
+
+        // 4. Decoder layers (`blk.{l}.*`).
+        let mut layers = Vec::with_capacity(text.num_hidden_layers);
+        for layer_idx in 0..text.num_hidden_layers {
+            let ple = if text.is_ple_layer(layer_idx) {
+                let ple_tensor =
+                    weights
+                        .ple_tensor()
+                        .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                            name: blocks::gguf::PLE_TENSOR_NAME.to_owned(),
+                        })?;
+                Some(load_ple_layer_gguf(
+                    &device,
+                    &ctx,
+                    &text,
+                    layer_idx,
+                    ple_tensor,
+                    options.ple_host_cache_bytes,
+                    options.ple_pread_threads,
+                )?)
+            } else {
+                None
+            };
+
+            let attn_hc = HcGpuWeights::upload_gguf(
+                &device,
+                &ctx,
+                &format!("blk.{layer_idx}.hc_attn"),
+                false,
+                text.hc_count,
+                text.hidden_size,
+                text.hc_lowrank,
+                text.rms_norm_eps,
+            )?;
+
+            let attn = match text.layer_types[layer_idx] {
+                Qwen4LayerType::LinearAttention => {
+                    LayerAttnGpuWeights::Gdn(load_gdn_layer_gguf(&device, &ctx, &text, layer_idx)?)
+                }
+                Qwen4LayerType::QwenSparseAttention => {
+                    LayerAttnGpuWeights::Qsa(load_qsa_layer_gguf(&device, &ctx, &text, layer_idx)?)
+                }
+            };
+
+            let mlp_hc = HcGpuWeights::upload_gguf(
+                &device,
+                &ctx,
+                &format!("blk.{layer_idx}.hc_ffn"),
+                false,
+                text.hc_count,
+                text.hidden_size,
+                text.hc_lowrank,
+                text.rms_norm_eps,
+            )?;
+
+            let mlp = load_moe_layer_gguf(&ctx, &text, layer_idx, !is_streamed)?;
+
+            layers.push(DecoderLayerGpuWeights {
+                ple,
+                attn_hc,
+                attn,
+                mlp_hc,
+                mlp,
+            });
+        }
+        drop(ctx);
+
+        // 5. Compute shared Apple7-Apple9 `w_tiled` panel scratch (`<= GGML_MAX_PANEL_BYTES`),
+        //    skipped (`0 B`, `None`) on Apple10 when `supports_ggml_linear_tensor()` unless
+        //    `force_ggml_w_tiled` is requested.
+        let need_w_tiled = format_summary.has_ggml_linear
+            && (!device.supports_ggml_linear_tensor() || options.force_ggml_w_tiled);
+        let gguf_w_tiled_bytes = if need_w_tiled {
+            compute_qwen4_ggml_w_tiled_bytes(&text)
+        } else {
+            0
+        };
+        let has_gguf_ple = weights.ple_tensor().is_some();
+
+        let scratch = Qwen4GpuScratch::allocate(
+            &device,
+            &text,
+            INITIAL_SCRATCH_TOKENS,
+            INITIAL_SCRATCH_TOKENS.max(text.indexer_budget),
+            INITIAL_LOGIT_ROWS,
+            false,
+            gguf_w_tiled_bytes,
+            None,
+            has_gguf_ple,
+        )?;
+
+        let moe_stream = if is_streamed {
+            let mut layer_pools = Vec::with_capacity(disk_index.len());
+            let mut caches = Vec::with_capacity(disk_index.len());
+            for (l, layer_meta) in disk_index.iter().enumerate() {
+                let slot_count = residency_plan.layer_slots[l];
+                let layer_pool =
+                    MoeLayerSlotPool::allocate_split(&device, slot_count, layer_meta.precision)?;
+                let cache = MoeLayerCache::new(layer_meta.num_experts, slot_count)?;
+                layer_pools.push(layer_pool);
+                caches.push(cache);
+            }
+            let pool = MoeSlotPool::new(&device, layer_pools, None)?;
+            let transport = AnyIoTransport::open_auto(&device, weights.backbone_shard_paths())?;
+            let is_pread = matches!(transport, AnyIoTransport::Pread(_));
+            let stream_ws = MoeStreamWorkspace::allocate(
+                &device,
+                INITIAL_SCRATCH_TOKENS,
+                text.num_experts_per_tok,
+                text.hidden_size,
+            )?;
+            let promoted_resident = vec![false; disk_index.len()];
+            Some(RefCell::new(Qwen4MoeStreamState {
+                disk_index,
+                pool,
+                caches,
+                promoted_resident,
+                stream_ws,
+                transport,
+                is_pread,
+                meta_pread: None,
+                meta_scratch: None,
+                topk_scratch: Vec::new(),
+                topk_weights_scratch: Vec::new(),
+                lookahead_topk_scratch: Vec::new(),
+                pending_prefetch: None,
+                lookahead_enabled: prefill_lookahead_enabled(),
+                t_gpu_ewma_secs: 0.0,
+                nvme_bw_ewma_bytes_per_sec: DEFAULT_NVME_BW_BYTES_PER_SEC,
+                poisoned: false,
+                #[cfg(test)]
+                fault_countdown: None,
+                #[cfg(test)]
+                lookahead_fault_countdown: None,
+                #[cfg(test)]
+                lookahead_submissions: 0,
+                #[cfg(test)]
+                lookahead_rollbacks: 0,
+            }))
+        } else {
+            None
+        };
+
+        let host_step_runner = Arc::new(if !options.disable_async_schedule {
+            let awake_mode = HostStepGpuMode::Awake {
+                max_spin_iters: DEFAULT_HOST_STEP_AWAKE_SPIN_ITERS,
+            };
+            HostStepRunner::new_with_gpu_mode(&device, awake_mode)
+                .or_else(|_| HostStepRunner::new(&device))?
+        } else {
+            HostStepRunner::disabled()
+        });
+        let host_step_enabled = host_step_runner.is_enabled();
+        let qsa_kv_pool = PagedArenaPool::new(DEFAULT_PAGED_ARENA_PAGE_TOKENS, None)?;
+        let gpu_weight_bytes = if is_streamed {
+            non_expert_weight_bytes as u64
+        } else {
+            weights.gpu_weight_bytes()
+        }
+        .saturating_add(vision_weight_bytes as u64);
+
+        Ok(Self {
+            device,
+            config,
+            options,
+            is_gguf: true,
+            gguf_shard_buffers,
+            gguf_w_tiled_bytes,
+            has_gguf_ple,
+            weight_identity: weights.weight_identity().to_owned(),
+            residency_plan,
+            moe_stream,
+            gpu_weight_bytes,
+            ple_disk_bytes: weights.ple_disk_bytes(),
+            embed_tokens,
+            layers,
+            hyper_connection_mixer,
+            lm_head,
+            mrope_selector,
+            vision,
+            scratch,
+            external_capture: None,
+            host_step_runner,
+            host_step_enabled,
+            qsa_kv_pool,
+            pending_ple_readahead_tokens: None,
+            pending_ple_readahead_vision_mask: None,
+            active_ple_readahead: None,
+            #[cfg(test)]
+            full_scratch_alloc_count: 0,
+            #[cfg(test)]
+            qsa_cache_scratch_alloc_count: 0,
+        })
+    }
+
+    /// Returns `true` when this model was loaded from a `qwen4exp` GGUF checkpoint.
+    pub const fn is_gguf(&self) -> bool {
+        self.is_gguf
+    }
+
+    /// Returns `true` when the shared Apple7-Apple9 `w_tiled` GGML panel scratch
+    /// buffer is allocated on this model.
+    pub const fn has_ggml_w_tiled_scratch(&self) -> bool {
+        self.scratch.w_tiled.is_some()
+    }
+
+    /// Number of whole-shard zero-copy GGUF backbone `MTLBuffer`s retained.
+    pub fn gguf_shard_buffer_count(&self) -> usize {
+        self.gguf_shard_buffers.len()
+    }
+
+    /// Total resident host-RAM bytes currently held in PLE row caches across all PLE layers.
+    pub fn ple_host_cache_resident_bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .filter_map(|l| l.ple.as_ref())
+            .map(|p| p.backend.host_cache_resident_bytes())
+            .fold(0usize, usize::saturating_add)
+    }
+
+    /// Total configured host-RAM Clock-LRU byte budget across all PLE layers.
+    pub fn ple_host_cache_budget_bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .filter_map(|l| l.ple.as_ref())
+            .map(|p| p.backend.host_cache_budget_bytes())
+            .fold(0usize, usize::saturating_add)
+    }
+
+    /// Shed at least `bytes_to_free` host-cache payload bytes from PLE row caches
+    /// under macOS memory pressure (`Warn` / `Critical`), returning bytes freed.
+    pub fn shed_ple_host_cache_bytes(&self, bytes_to_free: usize) -> usize {
+        let mut remaining = bytes_to_free;
+        let mut freed = 0usize;
+        for layer in &self.layers {
+            if remaining == 0 {
+                break;
+            }
+            if let Some(ple) = &layer.ple {
+                let f = ple.backend.shed_host_cache_bytes(remaining);
+                freed = freed.saturating_add(f);
+                remaining = remaining.saturating_sub(f);
+            }
+        }
+        freed
+    }
+
+    /// Shrink host-RAM PLE Clock-LRU capacity to `max_bytes` under critical memory
+    /// pressure, returning bytes freed.
+    pub fn shrink_ple_host_cache_to_bytes(&self, max_bytes: usize) -> usize {
+        let ple_layers = self.layers.iter().filter(|l| l.ple.is_some()).count();
+        if ple_layers == 0 {
+            return 0;
+        }
+        let per_layer_cap = max_bytes / ple_layers;
+        self.layers
+            .iter()
+            .filter_map(|l| l.ple.as_ref())
+            .map(|p| p.backend.shrink_host_cache_to_bytes(per_layer_cap))
+            .fold(0usize, usize::saturating_add)
+    }
+
+    /// Clear all host-cached PLE rows across every PLE layer.
+    pub fn clear_ple_host_cache(&self) {
+        for layer in &self.layers {
+            if let Some(ple) = &layer.ple {
+                ple.backend.clear_host_cache();
+            }
+        }
     }
 
     pub fn config(&self) -> &Qwen4Config {
@@ -5958,10 +6692,11 @@ impl Qwen4Model {
     fn ensure_ple_headroom(&mut self, max_tokens: usize) -> Result<(), Qwen4ModelError> {
         for layer in &mut self.layers {
             if let Some(ple_gpu) = layer.ple.as_mut() {
-                if let Some(gpu_slab) = ple_gpu.gpu_slab.as_mut() {
+                if let (Some(gpu_slab), PleTableBackend::SafetensorsMmap { row_cache }) =
+                    (ple_gpu.gpu_slab.as_mut(), &ple_gpu.backend)
+                {
                     let max_new = max_tokens * ple_gpu.hash_spec.ngram_heads;
-                    let mut cache = ple_gpu
-                        .row_cache
+                    let mut cache = row_cache
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     cache.ensure_headroom(&self.device, gpu_slab, max_new)?;
@@ -6019,6 +6754,18 @@ impl Qwen4Model {
                 w.out_features,
                 false,
             ),
+            GpuLinearWeight::F32 {
+                out_features,
+                weight,
+                ..
+            } => (
+                Qwen4VocabHead::Linear(LinearWeight::F32 { weight }),
+                *out_features,
+                false,
+            ),
+            GpuLinearWeight::Ggml { .. } => {
+                unreachable!("vocabulary_parts is not supported for GGUF GGML lm_head (no DFlash2 drafter on GGUF v1)")
+            }
         };
         Qwen4VocabularyParts {
             device: &self.device,
@@ -6370,6 +7117,30 @@ impl Qwen4Model {
         rows: usize,
     ) -> Result<(), GpuError> {
         let hidden = self.config.text.hidden_size;
+        if let GpuLinearWeight::Ggml {
+            format,
+            byte_offset,
+            weight,
+            out_features,
+            in_features,
+            ..
+        } = &self.lm_head
+        {
+            if *in_features != hidden {
+                return Err(GpuError::Encode(format!(
+                    "lm_head in_features ({in_features}) != hidden_size ({hidden})"
+                )));
+            }
+            return encode_ggml_embed_gather(
+                encoder,
+                GgmlWeight::new(*format, weight, *byte_offset),
+                tokens,
+                out,
+                rows,
+                *out_features,
+                hidden,
+            );
+        }
         let (vocab, embed_weight) = match &self.lm_head {
             GpuLinearWeight::Bf16 {
                 out_features,
@@ -6383,6 +7154,19 @@ impl Qwen4Model {
                 }
                 (*out_features, EmbedWeight::Bf16 { table: weight })
             }
+            GpuLinearWeight::F32 {
+                out_features,
+                in_features,
+                weight,
+            } => {
+                if *in_features != hidden {
+                    return Err(GpuError::Encode(format!(
+                        "lm_head in_features ({in_features}) != hidden_size ({hidden})"
+                    )));
+                }
+                (*out_features, EmbedWeight::F32 { table: weight })
+            }
+            GpuLinearWeight::Ggml { .. } => unreachable!("handled above"),
             GpuLinearWeight::AffineG64(aff) => {
                 if aff.in_features != hidden || aff.group_size != QUANT_GROUP_64 {
                     return Err(GpuError::Encode(format!(
@@ -7151,19 +7935,31 @@ impl Qwen4Model {
                         .hash_tokens(lane.token_ids, &mut ple_state.token_context)?;
                     all_lookups.extend_from_slice(&lane_lookups);
                 }
-                if let Some(gpu_slab) = ple_gpu.gpu_slab.as_mut() {
-                    let mut cache = ple_gpu
-                        .row_cache
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    cache.ensure_headroom(&self.device, gpu_slab, total_rows * ngram_heads)?;
+                match &ple_gpu.backend {
+                    PleTableBackend::SafetensorsMmap { row_cache } => {
+                        if let Some(gpu_slab) = ple_gpu.gpu_slab.as_mut() {
+                            let mut cache = row_cache
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            cache.ensure_headroom(
+                                &self.device,
+                                gpu_slab,
+                                total_rows * ngram_heads,
+                            )?;
+                        }
+                        let ticket = row_cache
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .prefetch_embeddings(total_rows, ngram_heads, &all_lookups)?;
+                        ple_tickets.push(Some(PleStepPrefetch::Safetensors(ticket)));
+                    }
+                    PleTableBackend::GgufNvmeIq4Nl(_) => {
+                        ple_tickets.push(Some(PleStepPrefetch::GgufIq4Nl {
+                            lookups: all_lookups,
+                            readahead: None,
+                        }));
+                    }
                 }
-                let ticket = ple_gpu
-                    .row_cache
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .prefetch_embeddings(total_rows, ngram_heads, &all_lookups)?;
-                ple_tickets.push(Some(ticket));
             } else {
                 ple_tickets.push(None);
             }
@@ -7452,7 +8248,8 @@ impl Qwen4Model {
                     &self.scratch.gdn_conv_out,
                     gdn_state.active_conv_state(),
                 )?;
-                let def_shape = GdnDeferredShape::new(p_rows, 0, hv, dv, dk, hk, key_dim)?;
+                let def_shape = GdnDeferredShape::new(p_rows, 0, hv, dv, dk, hk, key_dim)?
+                    .with_tiled_kv_heads(self.gdn_tiled_kv_heads());
                 encode_gdn_step_deferred(
                     &encoder,
                     def_shape,
@@ -8074,8 +8871,13 @@ impl Qwen4Model {
                         })?;
                     let hashed_view = HostBufferView::from_buffer(hashed_buf, 0, num_lookups * 8)?;
                     let slots_view = HostBufferMutView::from_buffer(slots_buf, 0, num_lookups * 4)?;
+                    let row_cache = ple_gpu.safetensors_row_cache().ok_or_else(|| {
+                        Qwen4ModelError::InvalidSession(format!(
+                            "1-sync GPU PLE gather requires SafetensorsMmap backend at layer {layer_idx}"
+                        ))
+                    })?;
                     stage_tasks.push((
-                        Arc::clone(&ple_gpu.row_cache),
+                        Arc::clone(row_cache),
                         hashed_view,
                         num_lookups,
                         ngram_heads,
@@ -9621,7 +10423,7 @@ impl Qwen4Model {
         }
 
         // Dispatch parallel NVMe `pread` prefetch for PLE layers before opening GPU command buffer.
-        let mut ple_tickets = self.start_ple_single_prefetch(session, input_ids)?;
+        let mut ple_tickets = self.start_ple_single_prefetch(session, input_ids, vision)?;
 
         self.scratch
             .tokens_u32
@@ -9713,13 +10515,17 @@ impl Qwen4Model {
             let next_tokens = needed_tokens
                 .next_power_of_two()
                 .max(self.scratch.max_tokens);
+            let reuse_w_tiled = self.scratch.w_tiled.take();
             self.scratch = Qwen4GpuScratch::allocate(
                 &self.device,
                 &self.config.text,
                 next_tokens,
                 next_cache,
                 next_logit_rows,
-                self.options.activation_format.uses_w4a8_prefill(),
+                !self.is_gguf && self.options.activation_format.uses_w4a8_prefill(),
+                self.gguf_w_tiled_bytes,
+                reuse_w_tiled,
+                self.has_gguf_ple,
             )?;
             #[cfg(test)]
             {
@@ -9755,10 +10561,22 @@ impl Qwen4Model {
     /// Passing an empty slice clears any pending request (no-op for single-chunk
     /// prompts).
     pub fn schedule_next_chunk_ple_readahead(&mut self, next_chunk_tokens: &[u32]) {
+        self.schedule_next_chunk_ple_readahead_with_vision_mask(next_chunk_tokens, None);
+    }
+
+    /// Like [`Self::schedule_next_chunk_ple_readahead`], also forwarding an
+    /// optional per-position vision mask for `ple.image_token_id` substitution.
+    pub fn schedule_next_chunk_ple_readahead_with_vision_mask(
+        &mut self,
+        next_chunk_tokens: &[u32],
+        vision_positions: Option<&[bool]>,
+    ) {
         if next_chunk_tokens.is_empty() || !self.layers.iter().any(|l| l.ple.is_some()) {
             self.pending_ple_readahead_tokens = None;
+            self.pending_ple_readahead_vision_mask = None;
         } else {
             self.pending_ple_readahead_tokens = Some(next_chunk_tokens.to_vec());
+            self.pending_ple_readahead_vision_mask = vision_positions.map(|m| m.to_vec());
         }
     }
 
@@ -9769,34 +10587,57 @@ impl Qwen4Model {
         session: &Qwen4Session,
         next_chunk_tokens: &[u32],
     ) -> Result<(), Qwen4ModelError> {
+        self.start_ple_chunk_readahead_with_vision_mask(session, next_chunk_tokens, None)
+    }
+
+    /// Like [`Self::start_ple_chunk_readahead`], substituting `ple.image_token_id`
+    /// at positions where `vision_positions[i]` is `true`.
+    pub fn start_ple_chunk_readahead_with_vision_mask(
+        &mut self,
+        session: &Qwen4Session,
+        next_chunk_tokens: &[u32],
+        vision_positions: Option<&[bool]>,
+    ) -> Result<(), Qwen4ModelError> {
         self.cancel_ple_chunk_readahead();
         if next_chunk_tokens.is_empty() || !self.layers.iter().any(|l| l.ple.is_some()) {
             return Ok(());
         }
-        self.launch_ple_chunk_readahead_for_tokens(session, next_chunk_tokens)
+        self.launch_ple_chunk_readahead_for_tokens(session, next_chunk_tokens, vision_positions)
     }
 
-    fn harvest_ple_readahead_tickets(&mut self, tickets: Vec<Option<PleReadaheadTicket>>) {
+    fn harvest_ple_readahead_tickets(&mut self, tickets: Vec<Option<PleBackendReadaheadTicket>>) {
         for (layer_idx, ticket_opt) in tickets.into_iter().enumerate() {
             let Some(ticket) = ticket_opt else {
                 continue;
             };
-            if let Some(Some(ple_gpu)) = self.layers.get_mut(layer_idx).map(|l| l.ple.as_mut()) {
-                let mut cache = ple_gpu
-                    .row_cache
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let _ = cache.harvest_chunk_readahead(ticket);
-            } else {
-                ticket.cancel();
+            match ticket {
+                PleBackendReadaheadTicket::Safetensors(st_ticket) => {
+                    if let Some(row_cache) = self
+                        .layers
+                        .get(layer_idx)
+                        .and_then(|l| l.ple.as_ref())
+                        .and_then(LayerPleGpu::safetensors_row_cache)
+                    {
+                        let _ = row_cache
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .harvest_chunk_readahead(st_ticket);
+                    } else {
+                        st_ticket.cancel();
+                    }
+                }
+                PleBackendReadaheadTicket::GgufIq4Nl(gguf_ticket) => {
+                    gguf_ticket.cancel();
+                }
             }
         }
     }
 
     /// Cancel any queued or in-flight cross-chunk PLE read-ahead work immediately,
-    /// harvesting any already-completed rows into each layer's [`PleRowCache`].
+    /// harvesting any already-completed rows into each layer's PLE cache.
     pub fn cancel_ple_chunk_readahead(&mut self) {
         self.pending_ple_readahead_tokens = None;
+        self.pending_ple_readahead_vision_mask = None;
         if let Some(tickets) = self.active_ple_readahead.take() {
             self.harvest_ple_readahead_tickets(tickets);
         }
@@ -9814,6 +10655,7 @@ impl Qwen4Model {
         &mut self,
         session: &Qwen4Session,
         next_chunk_tokens: &[u32],
+        vision_positions: Option<&[bool]>,
     ) -> Result<(), Qwen4ModelError> {
         if let Some(prev) = self.active_ple_readahead.take() {
             self.harvest_ple_readahead_tickets(prev);
@@ -9829,19 +10671,21 @@ impl Qwen4Model {
                     ))
                 })?;
                 let need_rows = next_chunk_tokens.len() * ple_gpu.hash_spec.ngram_heads;
-                let mut cache = ple_gpu
-                    .row_cache
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(gpu_slab) = ple_gpu.gpu_slab.as_mut() {
-                    cache.ensure_headroom(&self.device, gpu_slab, need_rows)?;
-                } else {
-                    cache.prefault_slab_headroom(need_rows);
+                if let PleTableBackend::SafetensorsMmap { row_cache } = &ple_gpu.backend {
+                    let mut cache = row_cache
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(gpu_slab) = ple_gpu.gpu_slab.as_mut() {
+                        cache.ensure_headroom(&self.device, gpu_slab, need_rows)?;
+                    } else {
+                        cache.prefault_slab_headroom(need_rows);
+                    }
                 }
-                let ra_ticket = cache.prefetch_chunk_readahead(
+                let ra_ticket = ple_gpu.backend.prefetch_chunk_readahead(
                     &ple_gpu.hash_spec,
                     &ple_state.token_context,
                     next_chunk_tokens,
+                    vision_positions,
                 )?;
                 out.push(Some(ra_ticket));
             } else {
@@ -9858,18 +10702,30 @@ impl Qwen4Model {
         &mut self,
         session: &mut Qwen4Session,
         input_ids: &[u32],
-    ) -> Result<Vec<Option<PlePrefetchTicket>>, Qwen4ModelError> {
+        vision: Option<Qwen4VisionInput<'_>>,
+    ) -> Result<Vec<Option<PleStepPrefetch>>, Qwen4ModelError> {
+        let vision_mask = vision_positions_from_input(input_ids.len(), vision);
         let mut readahead = self.active_ple_readahead.take();
         if let Some(tickets) = readahead.as_ref() {
             let mut all_match = tickets.len() == self.layers.len();
             if all_match {
                 for (layer_idx, layer) in self.layers.iter().enumerate() {
-                    if layer.ple.is_some() {
+                    if let Some(ple_gpu) = layer.ple.as_ref() {
+                        let effective_ids = effective_ple_token_ids(
+                            &ple_gpu.hash_spec,
+                            input_ids,
+                            vision_mask.as_deref(),
+                        );
                         let matched = match (
                             tickets[layer_idx].as_ref(),
                             session.ple_states[layer_idx].as_ref(),
                         ) {
-                            (Some(ra), Some(st)) => ra.matches(&st.token_context, input_ids),
+                            (Some(PleBackendReadaheadTicket::Safetensors(ra)), Some(st)) => {
+                                ra.matches(&st.token_context, &effective_ids)
+                            }
+                            (Some(PleBackendReadaheadTicket::GgufIq4Nl(ra)), Some(st)) => {
+                                ra.matches(&st.token_context, &effective_ids)
+                            }
                             _ => false,
                         };
                         if !matched {
@@ -9895,49 +10751,81 @@ impl Qwen4Model {
                     ))
                 })?;
                 let need_rows = input_ids.len() * ple_gpu.hash_spec.ngram_heads;
-                let consumed_ticket = if let Some(ra_ticket) =
-                    readahead.as_mut().and_then(|vec| vec[layer_idx].take())
-                {
-                    let mut cache = ple_gpu
-                        .row_cache
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if let Some(gpu_slab) = ple_gpu.gpu_slab.as_mut() {
-                        cache.ensure_headroom(&self.device, gpu_slab, need_rows)?;
-                    } else {
-                        cache.prefault_slab_headroom(need_rows);
-                    }
-                    cache.consume_chunk_readahead(
-                        ra_ticket,
-                        &mut ple_state.token_context,
-                        input_ids,
-                    )?
-                } else {
-                    None
-                };
+                let maybe_ra = readahead.as_mut().and_then(|vec| vec[layer_idx].take());
+                match &ple_gpu.backend {
+                    PleTableBackend::SafetensorsMmap { row_cache } => {
+                        let effective_ids = effective_ple_token_ids(
+                            &ple_gpu.hash_spec,
+                            input_ids,
+                            vision_mask.as_deref(),
+                        );
+                        let consumed_ticket = match maybe_ra {
+                            Some(PleBackendReadaheadTicket::Safetensors(ra_ticket)) => {
+                                let mut cache = row_cache
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                if let Some(gpu_slab) = ple_gpu.gpu_slab.as_mut() {
+                                    cache.ensure_headroom(&self.device, gpu_slab, need_rows)?;
+                                } else {
+                                    cache.prefault_slab_headroom(need_rows);
+                                }
+                                cache.consume_chunk_readahead(
+                                    ra_ticket,
+                                    &mut ple_state.token_context,
+                                    &effective_ids,
+                                )?
+                            }
+                            Some(other) => {
+                                other.cancel();
+                                None
+                            }
+                            None => None,
+                        };
 
-                let ticket = if let Some(hit_ticket) = consumed_ticket {
-                    hit_ticket
-                } else {
-                    let lookups = ple_gpu
-                        .hash_spec
-                        .hash_tokens(input_ids, &mut ple_state.token_context)?;
-                    let mut cache = ple_gpu
-                        .row_cache
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if let Some(gpu_slab) = ple_gpu.gpu_slab.as_mut() {
-                        cache.ensure_headroom(&self.device, gpu_slab, need_rows)?;
-                    } else {
-                        cache.prefault_slab_headroom(need_rows);
+                        let ticket = if let Some(hit_ticket) = consumed_ticket {
+                            hit_ticket
+                        } else {
+                            let lookups = ple_gpu.hash_spec.hash_tokens_with_vision_mask(
+                                input_ids,
+                                vision_mask.as_deref(),
+                                &mut ple_state.token_context,
+                            )?;
+                            let mut cache = row_cache
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if let Some(gpu_slab) = ple_gpu.gpu_slab.as_mut() {
+                                cache.ensure_headroom(&self.device, gpu_slab, need_rows)?;
+                            } else {
+                                cache.prefault_slab_headroom(need_rows);
+                            }
+                            cache.prefetch_embeddings(
+                                input_ids.len(),
+                                ple_gpu.hash_spec.ngram_heads,
+                                &lookups,
+                            )?
+                        };
+                        out.push(Some(PleStepPrefetch::Safetensors(ticket)));
                     }
-                    cache.prefetch_embeddings(
-                        input_ids.len(),
-                        ple_gpu.hash_spec.ngram_heads,
-                        &lookups,
-                    )?
-                };
-                out.push(Some(ticket));
+                    PleTableBackend::GgufNvmeIq4Nl(_) => {
+                        let lookups = ple_gpu.hash_spec.hash_tokens_with_vision_mask(
+                            input_ids,
+                            vision_mask.as_deref(),
+                            &mut ple_state.token_context,
+                        )?;
+                        let gguf_ra = match maybe_ra {
+                            Some(PleBackendReadaheadTicket::GgufIq4Nl(ra)) => Some(ra),
+                            Some(other) => {
+                                other.cancel();
+                                None
+                            }
+                            None => None,
+                        };
+                        out.push(Some(PleStepPrefetch::GgufIq4Nl {
+                            lookups,
+                            readahead: gguf_ra,
+                        }));
+                    }
+                }
             } else {
                 out.push(None);
             }
@@ -9949,7 +10837,7 @@ impl Qwen4Model {
         &mut self,
         sessions: &mut [&mut Qwen4Session],
         token_ids: &[u32],
-    ) -> Result<Vec<Option<PlePrefetchTicket>>, Qwen4ModelError> {
+    ) -> Result<Vec<Option<PleStepPrefetch>>, Qwen4ModelError> {
         self.cancel_ple_chunk_readahead();
         let mut out = Vec::with_capacity(self.layers.len());
         let lanes = sessions.len();
@@ -9968,19 +10856,27 @@ impl Qwen4Model {
                         .hash_tokens(&[token_ids[lane]], &mut ple_state.token_context)?;
                     all_lookups.extend_from_slice(&lane_lookups);
                 }
-                if let Some(gpu_slab) = ple_gpu.gpu_slab.as_mut() {
-                    let mut cache = ple_gpu
-                        .row_cache
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    cache.ensure_headroom(&self.device, gpu_slab, lanes * ngram_heads)?;
+                match &ple_gpu.backend {
+                    PleTableBackend::SafetensorsMmap { row_cache } => {
+                        if let Some(gpu_slab) = ple_gpu.gpu_slab.as_mut() {
+                            let mut cache = row_cache
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            cache.ensure_headroom(&self.device, gpu_slab, lanes * ngram_heads)?;
+                        }
+                        let ticket = row_cache
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .prefetch_embeddings(lanes, ngram_heads, &all_lookups)?;
+                        out.push(Some(PleStepPrefetch::Safetensors(ticket)));
+                    }
+                    PleTableBackend::GgufNvmeIq4Nl(_) => {
+                        out.push(Some(PleStepPrefetch::GgufIq4Nl {
+                            lookups: all_lookups,
+                            readahead: None,
+                        }));
+                    }
                 }
-                let ticket = ple_gpu
-                    .row_cache
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .prefetch_embeddings(lanes, ngram_heads, &all_lookups)?;
-                out.push(Some(ticket));
             } else {
                 out.push(None);
             }
@@ -10013,19 +10909,21 @@ impl Qwen4Model {
                     let lane_lookups = ple_gpu.hash_spec.hash_tokens(&[anchor], &mut tmp_ctx)?;
                     all_lookups.extend_from_slice(&lane_lookups);
                 }
-                if let Some(gpu_slab) = ple_gpu.gpu_slab.as_mut() {
-                    let mut cache = ple_gpu
-                        .row_cache
+                if let PleTableBackend::SafetensorsMmap { row_cache } = &ple_gpu.backend {
+                    if let Some(gpu_slab) = ple_gpu.gpu_slab.as_mut() {
+                        let mut cache = row_cache
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        cache.ensure_headroom(&self.device, gpu_slab, items.len() * ngram_heads)?;
+                    }
+                    let ticket = row_cache
                         .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    cache.ensure_headroom(&self.device, gpu_slab, items.len() * ngram_heads)?;
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .prefetch_embeddings(items.len(), ngram_heads, &all_lookups)?;
+                    out.push(Some(ticket));
+                } else {
+                    out.push(None);
                 }
-                let ticket = ple_gpu
-                    .row_cache
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .prefetch_embeddings(items.len(), ngram_heads, &all_lookups)?;
-                out.push(Some(ticket));
             } else {
                 out.push(None);
             }
@@ -10041,9 +10939,13 @@ impl Qwen4Model {
     ) -> Result<(), Qwen4ModelError> {
         for (layer_idx, maybe_ticket) in tickets.into_iter().enumerate() {
             if let Some(ticket) = maybe_ticket {
-                if let Some(ple_gpu) = self.layers.get_mut(layer_idx).and_then(|l| l.ple.as_mut()) {
-                    ple_gpu
-                        .row_cache
+                if let Some(row_cache) = self
+                    .layers
+                    .get(layer_idx)
+                    .and_then(|l| l.ple.as_ref())
+                    .and_then(LayerPleGpu::safetensors_row_cache)
+                {
+                    row_cache
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .finish_prefetch_warmup(ticket)?;
@@ -10057,7 +10959,7 @@ impl Qwen4Model {
         &mut self,
         lanes: &mut [Qwen4SpecLaneInput<'_>],
         total_rows: usize,
-    ) -> Result<Vec<Option<PlePrefetchTicket>>, Qwen4ModelError> {
+    ) -> Result<Vec<Option<PleStepPrefetch>>, Qwen4ModelError> {
         self.cancel_ple_chunk_readahead();
         let mut out = Vec::with_capacity(self.layers.len());
         for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
@@ -10083,36 +10985,106 @@ impl Qwen4Model {
                     backup.step_tokens.clear();
                     backup.step_tokens.extend_from_slice(lane.token_ids);
                     let lane_lookups = if let Some(tree) = lane.tree {
-                        ple_gpu.hash_spec.hash_tokens_tree(
+                        ple_gpu.hash_spec.hash_tokens_tree_with_vision_mask(
                             lane.token_ids,
                             tree.parents,
+                            None,
                             &ple_state.token_context,
                         )?
                     } else {
-                        ple_gpu
-                            .hash_spec
-                            .hash_tokens(lane.token_ids, &mut ple_state.token_context)?
+                        ple_gpu.hash_spec.hash_tokens_with_vision_mask(
+                            lane.token_ids,
+                            None,
+                            &mut ple_state.token_context,
+                        )?
                     };
                     all_lookups.extend_from_slice(&lane_lookups);
                 }
-                if let Some(gpu_slab) = ple_gpu.gpu_slab.as_mut() {
-                    let mut cache = ple_gpu
-                        .row_cache
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    cache.ensure_headroom(&self.device, gpu_slab, total_rows * ngram_heads)?;
+                match &ple_gpu.backend {
+                    PleTableBackend::SafetensorsMmap { row_cache } => {
+                        if let Some(gpu_slab) = ple_gpu.gpu_slab.as_mut() {
+                            let mut cache = row_cache
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            cache.ensure_headroom(
+                                &self.device,
+                                gpu_slab,
+                                total_rows * ngram_heads,
+                            )?;
+                        }
+                        let ticket = row_cache
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .prefetch_embeddings(total_rows, ngram_heads, &all_lookups)?;
+                        out.push(Some(PleStepPrefetch::Safetensors(ticket)));
+                    }
+                    PleTableBackend::GgufNvmeIq4Nl(_) => {
+                        out.push(Some(PleStepPrefetch::GgufIq4Nl {
+                            lookups: all_lookups,
+                            readahead: None,
+                        }));
+                    }
                 }
-                let ticket = ple_gpu
-                    .row_cache
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .prefetch_embeddings(total_rows, ngram_heads, &all_lookups)?;
-                out.push(Some(ticket));
             } else {
                 out.push(None);
             }
         }
         Ok(out)
+    }
+
+    fn encode_embed_lookup(
+        &self,
+        enc: &Encoder<'_>,
+        total_rows: usize,
+        vocab_size: usize,
+        h: usize,
+    ) -> Result<(), GpuError> {
+        match &self.embed_tokens {
+            GpuLinearWeight::Ggml {
+                format,
+                byte_offset,
+                weight,
+                out_features,
+                in_features,
+                ..
+            } => encode_ggml_embed_gather(
+                enc,
+                GgmlWeight::new(*format, weight, *byte_offset),
+                &self.scratch.tokens_u32,
+                &self.scratch.embed_out,
+                total_rows,
+                *out_features,
+                *in_features,
+            ),
+            GpuLinearWeight::F32 {
+                out_features,
+                in_features,
+                weight,
+            } => {
+                let _ = encode_embed_gather(
+                    enc,
+                    total_rows,
+                    *out_features,
+                    *in_features,
+                    EmbedWeight::F32 { table: weight },
+                    &self.scratch.tokens_u32,
+                    &self.scratch.embed_out,
+                )?;
+                Ok(())
+            }
+            _ => {
+                let _ = encode_embed_gather(
+                    enc,
+                    total_rows,
+                    vocab_size,
+                    h,
+                    gpu_linear_as_embed(&self.embed_tokens),
+                    &self.scratch.tokens_u32,
+                    &self.scratch.embed_out,
+                )?;
+                Ok(())
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10128,15 +11100,7 @@ impl Qwen4Model {
         normed: &mut bool,
         norm_f16_slot: &mut Option<StagedAct>,
     ) -> Result<(), Qwen4ModelError> {
-        encode_embed_gather(
-            enc,
-            total_rows,
-            vocab_size,
-            h,
-            gpu_linear_as_embed(&self.embed_tokens),
-            &self.scratch.tokens_u32,
-            &self.scratch.embed_out,
-        )?;
+        self.encode_embed_lookup(enc, total_rows, vocab_size, h)?;
         if !self.layers.is_empty() && self.layers[0].ple.is_none() {
             let norm_f16_target = use_hc_f16
                 .then(|| {
@@ -10253,7 +11217,7 @@ impl Qwen4Model {
         lane_specs: &[LaneRunSpec],
         total_rows: usize,
         vision: Option<Qwen4VisionInput<'_>>,
-        ple_tickets: &mut [Option<PlePrefetchTicket>],
+        ple_tickets: &mut [Option<PleStepPrefetch>],
         last_only: bool,
         speculative_deferred: bool,
         skip_lm_head: bool,
@@ -10274,6 +11238,7 @@ impl Qwen4Model {
             &[]
         };
         let mut pending_next_chunk = self.pending_ple_readahead_tokens.take();
+        let pending_next_chunk_vision = self.pending_ple_readahead_vision_mask.take();
         let last_ple_layer = ple_tickets
             .iter()
             .enumerate()
@@ -10334,15 +11299,7 @@ impl Qwen4Model {
             // 1. Token embedding gather -> optional vision embedding injection -> 4-stream HC expand.
             {
                 let enc = &encoder;
-                encode_embed_gather(
-                    enc,
-                    total_rows,
-                    vocab_size,
-                    h,
-                    gpu_linear_as_embed(&self.embed_tokens),
-                    &self.scratch.tokens_u32,
-                    &self.scratch.embed_out,
-                )?;
+                self.encode_embed_lookup(enc, total_rows, vocab_size, h)?;
 
                 if let Some(vis) = vision {
                     let row_bytes = h * size_of::<f32>();
@@ -10452,29 +11409,97 @@ impl Qwen4Model {
                     if layer_idx > 0 && ticket.has_pending_io() {
                         encoder.flush_nonblocking()?;
                     }
-                    let need_bytes = total_rows * ple_embed_dim * size_of::<f32>();
-                    {
-                        let ple_gpu = self.layers[layer_idx].ple.as_mut().ok_or_else(|| {
-                            Qwen4ModelError::InvalidSession(format!(
-                                "missing PLE weights at layer {layer_idx}"
-                            ))
-                        })?;
-                        let scratch = &mut self.scratch;
-                        ple_gpu
-                            .row_cache
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .finish_prefetch_into_le_bytes(
-                                ticket,
-                                &mut scratch.ple_host_bytes[..need_bytes],
-                            )?;
-                        let dst_buf =
-                            scratch.ple_emb_slots[layer_idx].as_mut().ok_or_else(|| {
+                    match ticket {
+                        PleStepPrefetch::Safetensors(st_ticket) => {
+                            let need_bytes = total_rows * ple_embed_dim * size_of::<f32>();
+                            let ple_gpu = self.layers[layer_idx].ple.as_mut().ok_or_else(|| {
                                 Qwen4ModelError::InvalidSession(format!(
-                                    "missing PLE embedding buffer at layer {layer_idx}"
+                                    "missing PLE weights at layer {layer_idx}"
                                 ))
                             })?;
-                        dst_buf.write_range(0, &scratch.ple_host_bytes[..need_bytes])?;
+                            let row_cache = ple_gpu.safetensors_row_cache().ok_or_else(|| {
+                                Qwen4ModelError::InvalidSession(format!(
+                                    "expected Safetensors PLE backend at layer {layer_idx}"
+                                ))
+                            })?;
+                            let scratch = &mut self.scratch;
+                            row_cache
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .finish_prefetch_into_le_bytes(
+                                    st_ticket,
+                                    &mut scratch.ple_host_bytes[..need_bytes],
+                                )?;
+                            let dst_buf =
+                                scratch.ple_emb_slots[layer_idx].as_mut().ok_or_else(|| {
+                                    Qwen4ModelError::InvalidSession(format!(
+                                        "missing PLE embedding buffer at layer {layer_idx}"
+                                    ))
+                                })?;
+                            dst_buf.write_range(0, &scratch.ple_host_bytes[..need_bytes])?;
+                        }
+                        PleStepPrefetch::GgufIq4Nl { lookups, readahead } => {
+                            if let Some(ra) = readahead {
+                                let _ = ra.wait()?;
+                            }
+                            let (ngram_heads, ple_head_dim, row_bytes) = {
+                                let ple_gpu =
+                                    self.layers[layer_idx].ple.as_ref().ok_or_else(|| {
+                                        Qwen4ModelError::InvalidSession(format!(
+                                            "missing PLE weights at layer {layer_idx}"
+                                        ))
+                                    })?;
+                                let store = ple_gpu.backend.as_gguf_iq4_nl().ok_or_else(|| {
+                                    Qwen4ModelError::InvalidSession(format!(
+                                        "expected GgufNvmeIq4Nl PLE backend at layer {layer_idx}"
+                                    ))
+                                })?;
+                                let rb = store.row_bytes();
+                                let need_raw = lookups.len() * rb;
+                                let scratch = &mut self.scratch;
+                                if scratch.ple_iq4_host_bytes.len() < need_raw {
+                                    scratch.ple_iq4_host_bytes.resize(need_raw, 0);
+                                }
+                                let _ = store.gather_raw_iq4_nl_into(
+                                    &lookups,
+                                    &mut scratch.ple_iq4_host_bytes[..need_raw],
+                                )?;
+                                let raw_buf = scratch.ple_iq4_raw_slots[layer_idx]
+                                    .as_mut()
+                                    .ok_or_else(|| {
+                                        Qwen4ModelError::InvalidSession(format!(
+                                            "missing PLE IQ4_NL raw buffer at layer {layer_idx}"
+                                        ))
+                                    })?;
+                                raw_buf.write_range(0, &scratch.ple_iq4_host_bytes[..need_raw])?;
+                                (
+                                    ple_gpu.hash_spec.ngram_heads,
+                                    ple_gpu.hash_spec.ple_head_dim,
+                                    rb,
+                                )
+                            };
+                            let _ = row_bytes;
+                            let raw_buf = self.scratch.ple_iq4_raw_slots[layer_idx]
+                                .as_ref()
+                                .expect("checked Some above");
+                            let dst_buf = self.scratch.ple_emb_slots[layer_idx]
+                                .as_ref()
+                                .ok_or_else(|| {
+                                    Qwen4ModelError::InvalidSession(format!(
+                                        "missing PLE embedding buffer at layer {layer_idx}"
+                                    ))
+                                })?;
+                            encode_ple_iq4_nl_unpack_gpu(
+                                &encoder,
+                                total_rows,
+                                ngram_heads,
+                                ple_head_dim,
+                                Iq4NlOutDtype::F32,
+                                raw_buf,
+                                0,
+                                dst_buf,
+                            )?;
+                        }
                     }
 
                     let ple_gpu = self.layers[layer_idx]
@@ -10503,6 +11528,7 @@ impl Qwen4Model {
                                 self.launch_ple_chunk_readahead_for_tokens(
                                     sessions[0],
                                     &next_chunk_tokens,
+                                    pending_next_chunk_vision.as_deref(),
                                 )?;
                             }
                         }
@@ -10559,7 +11585,7 @@ impl Qwen4Model {
                                     .zip(self.scratch.w4a8_scales.as_ref())
                             })
                             .flatten();
-                        let _ = encode_hc_mix_prefill_with_options(
+                        let _ = encode_hc_mix_prefill_with_options_and_w_tiled(
                             enc,
                             &self.hyper_connection_mixer,
                             total_rows,
@@ -10573,6 +11599,7 @@ impl Qwen4Model {
                             hc_w4a8_scratch,
                             None,
                             use_bf16_pipeline.then_some((&self.scratch.mixed_bf16, true)),
+                            self.scratch.w_tiled.as_ref(),
                         )?;
                         if let Some(cap) = self
                             .external_capture
@@ -10733,7 +11760,7 @@ impl Qwen4Model {
                                 .zip(self.scratch.w4a8_scales.as_ref())
                         })
                         .flatten();
-                    let final_mixed_act = encode_hc_mix_prefill_with_options(
+                    let final_mixed_act = encode_hc_mix_prefill_with_options_and_w_tiled(
                         enc,
                         &self.hyper_connection_mixer,
                         total_rows,
@@ -10748,6 +11775,7 @@ impl Qwen4Model {
                         mixed_f16_dst,
                         (use_bf16_pipeline && !last_only)
                             .then_some((&self.scratch.mixed_bf16, true)),
+                        self.scratch.w_tiled.as_ref(),
                     )?;
                     if let Some(cap) = self
                         .external_capture
@@ -10794,7 +11822,11 @@ impl Qwen4Model {
             if let Some(next_chunk_tokens) = pending_next_chunk {
                 if sessions.len() == 1 && !next_chunk_tokens.is_empty() {
                     encoder.flush_nonblocking()?;
-                    self.launch_ple_chunk_readahead_for_tokens(sessions[0], &next_chunk_tokens)?;
+                    self.launch_ple_chunk_readahead_for_tokens(
+                        sessions[0],
+                        &next_chunk_tokens,
+                        pending_next_chunk_vision.as_deref(),
+                    )?;
                 }
             }
 
@@ -10901,23 +11933,40 @@ impl Qwen4Model {
                     ple_state.conv_state_len * ple_state.channels,
                 )?;
             }
+            let use_w_tiled_ple = self.scratch.w_tiled.is_some()
+                && (ple_gpu.weights.key_proj.is_ggml() || ple_gpu.weights.value_proj.is_ggml());
             if spec.tree_anc_masks.is_some() {
                 let tree_meta = sessions[spec.lane_idx].tree_meta.as_ref().ok_or_else(|| {
                     Qwen4ModelError::InvalidSession(format!(
                         "missing tree metadata buffers at PLE layer {layer_idx}"
                     ))
                 })?;
-                encode_ple_residual_tree_gpu(
-                    enc,
-                    &ple_gpu.weights,
-                    spec.rows,
-                    &in_view,
-                    &emb_view,
-                    &ple_state.conv_state,
-                    &tree_meta.ple_conv_idx_buf,
-                    &out_view,
-                    ple_scratch,
-                )?;
+                if use_w_tiled_ple {
+                    encode_ple_residual_tree_gpu_with_w_tiled(
+                        enc,
+                        &ple_gpu.weights,
+                        spec.rows,
+                        &in_view,
+                        &emb_view,
+                        &ple_state.conv_state,
+                        &tree_meta.ple_conv_idx_buf,
+                        &out_view,
+                        ple_scratch,
+                        self.scratch.w_tiled.as_ref(),
+                    )?;
+                } else {
+                    encode_ple_residual_tree_gpu(
+                        enc,
+                        &ple_gpu.weights,
+                        spec.rows,
+                        &in_view,
+                        &emb_view,
+                        &ple_state.conv_state,
+                        &tree_meta.ple_conv_idx_buf,
+                        &out_view,
+                        ple_scratch,
+                    )?;
+                }
             } else if !speculative_deferred
                 && lane_specs.len() == 1
                 && !in_loop_checkpoints.is_empty()
@@ -10925,7 +11974,54 @@ impl Qwen4Model {
                 let boundaries: Vec<usize> =
                     in_loop_checkpoints.iter().map(|c| c.row_end).collect();
                 let mut capture_err: Option<Qwen4ModelError> = None;
-                encode_ple_residual_gpu_segmented(
+                let on_boundary = |row_end: usize, enc_seg: &Encoder<'_>, _: &Buffer| {
+                    if capture_err.is_some() {
+                        return Ok(());
+                    }
+                    if let Some(ckpt) = in_loop_checkpoints.iter().find(|c| c.row_end == row_end) {
+                        if let Err(err) = sessions[spec.lane_idx].encode_gpu_ple_layer_capture_at(
+                            enc_seg,
+                            layer_idx,
+                            ckpt.capture,
+                        ) {
+                            capture_err = Some(err);
+                        }
+                    }
+                    Ok(())
+                };
+                if use_w_tiled_ple {
+                    encode_ple_residual_gpu_segmented_with_w_tiled(
+                        enc,
+                        &ple_gpu.weights,
+                        spec.rows,
+                        &in_view,
+                        &emb_view,
+                        &ple_state.conv_state,
+                        &out_view,
+                        ple_scratch,
+                        self.scratch.w_tiled.as_ref(),
+                        &boundaries,
+                        on_boundary,
+                    )?;
+                } else {
+                    encode_ple_residual_gpu_segmented(
+                        enc,
+                        &ple_gpu.weights,
+                        spec.rows,
+                        &in_view,
+                        &emb_view,
+                        &ple_state.conv_state,
+                        &out_view,
+                        ple_scratch,
+                        &boundaries,
+                        on_boundary,
+                    )?;
+                }
+                if let Some(err) = capture_err {
+                    return Err(err);
+                }
+            } else if use_w_tiled_ple {
+                encode_ple_residual_gpu_with_w_tiled(
                     enc,
                     &ple_gpu.weights,
                     spec.rows,
@@ -10934,26 +12030,8 @@ impl Qwen4Model {
                     &ple_state.conv_state,
                     &out_view,
                     ple_scratch,
-                    &boundaries,
-                    |row_end, enc_seg, _| {
-                        if capture_err.is_some() {
-                            return Ok(());
-                        }
-                        if let Some(ckpt) =
-                            in_loop_checkpoints.iter().find(|c| c.row_end == row_end)
-                        {
-                            if let Err(err) = sessions[spec.lane_idx]
-                                .encode_gpu_ple_layer_capture_at(enc_seg, layer_idx, ckpt.capture)
-                            {
-                                capture_err = Some(err);
-                            }
-                        }
-                        Ok(())
-                    },
+                    self.scratch.w_tiled.as_ref(),
                 )?;
-                if let Some(err) = capture_err {
-                    return Err(err);
-                }
             } else {
                 encode_ple_residual_gpu(
                     enc,
@@ -11055,7 +12133,7 @@ impl Qwen4Model {
             } else {
                 &self.scratch.hyper_a
             };
-            encode_hc_mix_prefill_with_options(
+            encode_hc_mix_prefill_with_options_and_w_tiled(
                 enc,
                 &layer.attn_hc,
                 total_rows,
@@ -11069,6 +12147,7 @@ impl Qwen4Model {
                 hc_w4a8_scratch,
                 mixed_f16_dst,
                 use_bf16_pipeline.then_some((&self.scratch.mixed_bf16, need_attn_mixed_f32)),
+                self.scratch.w_tiled.as_ref(),
             )?
         };
         if let Some(cap) = self
@@ -11173,7 +12252,7 @@ impl Qwen4Model {
             } else {
                 &self.scratch.hyper_a
             };
-            encode_hc_mix_prefill_with_options(
+            encode_hc_mix_prefill_with_options_and_w_tiled(
                 enc,
                 &layer.mlp_hc,
                 total_rows,
@@ -11187,6 +12266,7 @@ impl Qwen4Model {
                 hc_w4a8_scratch,
                 mixed_f16_dst,
                 use_bf16_pipeline.then_some((&self.scratch.mixed_bf16, true)),
+                self.scratch.w_tiled.as_ref(),
             )?
         };
 
@@ -11442,6 +12522,7 @@ impl Qwen4Model {
                 prefer_w4a8 && has_w4a8 && mxu.in_features.is_multiple_of(64)
             }
             GpuLinearWeight::PlanarBf16(w) => w.in_features.is_multiple_of(64),
+            GpuLinearWeight::Ggml { .. } | GpuLinearWeight::F32 { .. } => false,
         }
     }
 
@@ -11628,6 +12709,11 @@ impl Qwen4Model {
         seg_start == total_rows || (total_rows - seg_start) >= 64
     }
 
+    const fn gdn_tiled_kv_heads(&self) -> bool {
+        self.is_gguf
+            && self.config.text.linear_num_value_heads != self.config.text.linear_num_key_heads
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn encode_gdn_bf16_strided_segment_prep_and_step(
         &self,
@@ -11767,7 +12853,8 @@ impl Qwen4Model {
             }
         }
 
-        let seg_shape = GdnStepShape::new(seg_rows, hv, dv, dk, hk, key_dim)?;
+        let seg_shape = GdnStepShape::new(seg_rows, hv, dv, dk, hk, key_dim)?
+            .with_tiled_kv_heads(self.gdn_tiled_kv_heads());
         if wy_bf16_out && (seg_rows < 64 || !supports_gdn_wy_tensor_prefill(seg_shape)) {
             return Err(Qwen4ModelError::InvalidShape {
                 context: "encode_gdn_bf16_strided_segment_prep_and_step",
@@ -11829,6 +12916,7 @@ impl Qwen4Model {
         let key_dim = hk * dk;
         let val_dim = hv * dv;
         let conv_dim = text.gdn_conv_dim();
+        let tiled_kv_heads = self.gdn_tiled_kv_heads();
 
         // Fast Path A: Single-token (`total_rows == 1`) fused decode.
         if !speculative_deferred
@@ -11850,7 +12938,8 @@ impl Qwen4Model {
                 }
             };
             let prep_shape = GdnDecodePrepShape::new(conv_dim, hv, hk, dk, 1e-6)?;
-            let step_shape = GdnStepShape::new(1, hv, dv, dk, hk, key_dim)?;
+            let step_shape =
+                GdnStepShape::new(1, hv, dv, dk, hk, key_dim)?.with_tiled_kv_heads(tiled_kv_heads);
 
             if let Some(ref qzba) = gdn.qzba_mxu {
                 if hv.is_multiple_of(4) {
@@ -12036,7 +13125,8 @@ impl Qwen4Model {
                 let qzba_cols = conv_dim + val_dim + 2 * hv;
                 if qzba_cols.is_multiple_of(4) {
                     let prep_shape = GdnDecodePrepShape::new(conv_dim, hv, hk, dk, 1e-6)?;
-                    let step_shape = GdnStepShape::new(1, hv, dv, dk, hk, key_dim)?;
+                    let step_shape = GdnStepShape::new(1, hv, dv, dk, hk, key_dim)?
+                        .with_tiled_kv_heads(tiled_kv_heads);
                     let mxu_act = match mixed_act {
                         Some(StagedAct::MxuG64(act))
                             if act.rows() == total_rows && act.cols() == h =>
@@ -12245,14 +13335,11 @@ impl Qwen4Model {
                                 &gdn.a_log,
                                 &gdn.dt_bias,
                             )?;
-                            encode_gdn_step_deferred_batched8(
+                            encode_gdn_step_deferred_batched8_with_shape(
                                 enc,
                                 &gdn_lanes,
-                                total_rows,
-                                hv,
-                                dv,
-                                dk,
-                                hk,
+                                GdnBatchedStepShape::new(total_rows, hv, dv, dk, hk)?
+                                    .with_tiled_kv_heads(tiled_kv_heads),
                                 &self.scratch.gdn_delta_out,
                             )?;
                         }
@@ -12319,7 +13406,8 @@ impl Qwen4Model {
                                     dk,
                                     hk,
                                     key_dim,
-                                )?;
+                                )?
+                                .with_tiled_kv_heads(tiled_kv_heads);
                                 encode_gdn_step_tree_deferred(
                                     enc,
                                     tree_shape,
@@ -12349,14 +13437,11 @@ impl Qwen4Model {
                                     &gdn.a_log,
                                     &gdn.dt_bias,
                                 )?;
-                                encode_gdn_step_deferred_batched8(
+                                encode_gdn_step_deferred_batched8_with_shape(
                                     enc,
                                     &single,
-                                    total_rows,
-                                    hv,
-                                    dv,
-                                    dk,
-                                    hk,
+                                    GdnBatchedStepShape::new(total_rows, hv, dv, dk, hk)?
+                                        .with_tiled_kv_heads(tiled_kv_heads),
                                     &self.scratch.gdn_delta_out,
                                 )?;
                             }
@@ -12476,7 +13561,8 @@ impl Qwen4Model {
                         )?;
                     }
                     let wy_tensor_supported = lane_specs.len() == 1 && total_rows >= 48 && {
-                        let full_shape = GdnStepShape::new(total_rows, hv, dv, dk, hk, key_dim)?;
+                        let full_shape = GdnStepShape::new(total_rows, hv, dv, dk, hk, key_dim)?
+                            .with_tiled_kv_heads(tiled_kv_heads);
                         supports_gdn_wy_tensor_prefill(full_shape)
                     };
                     let wy_bf16_out = wy_tensor_supported
@@ -12582,7 +13668,8 @@ impl Qwen4Model {
                                         .to_owned(),
                                 });
                             }
-                            let lane_shape = GdnStepShape::new(spec.rows, hv, dv, dk, hk, key_dim)?;
+                            let lane_shape = GdnStepShape::new(spec.rows, hv, dv, dk, hk, key_dim)?
+                                .with_tiled_kv_heads(tiled_kv_heads);
                             if wy_bf16_out {
                                 encode_gdn_wy_tensor_prefill_ext(
                                     enc,
@@ -12827,7 +13914,8 @@ impl Qwen4Model {
                             let wy_tensor_supported =
                                 lane_specs.len() == 1 && total_rows >= 48 && {
                                     let full_shape =
-                                        GdnStepShape::new(total_rows, hv, dv, dk, hk, key_dim)?;
+                                        GdnStepShape::new(total_rows, hv, dv, dk, hk, key_dim)?
+                                            .with_tiled_kv_heads(tiled_kv_heads);
                                     supports_gdn_wy_tensor_prefill(full_shape)
                                 };
                             let wy_bf16_out = wy_tensor_supported
@@ -12936,7 +14024,8 @@ impl Qwen4Model {
                                         });
                                     }
                                     let lane_shape =
-                                        GdnStepShape::new(spec.rows, hv, dv, dk, hk, key_dim)?;
+                                        GdnStepShape::new(spec.rows, hv, dv, dk, hk, key_dim)?
+                                            .with_tiled_kv_heads(tiled_kv_heads);
                                     if wy_bf16_out {
                                         encode_gdn_wy_tensor_prefill_ext(
                                             enc,
@@ -13177,7 +14266,9 @@ impl Qwen4Model {
                 GpuLinearWeight::PlanarBf16(w) => {
                     w.in_features == val_dim && w.in_features >= 1024 && w.out_features >= 256
                 }
-                GpuLinearWeight::MxuQ4(_) => false,
+                GpuLinearWeight::MxuQ4(_)
+                | GpuLinearWeight::Ggml { .. }
+                | GpuLinearWeight::F32 { .. } => false,
             }
             && self.scratch.linear_activation.len()
                 >= q4_tensor_padded_rows(total_rows) * val_dim * size_of::<u16>();
@@ -13277,15 +14368,18 @@ impl Qwen4Model {
                         pending_slab: &pending.slab,
                     });
                 }
-                last_raw = Some(encode_gdn_decode_deferred_f32_batched8_into(
+                last_raw = Some(encode_gdn_decode_deferred_f32_batched8_with_shape_into(
                     enc,
                     &gdn_lanes,
-                    GdnDecodeWarpSchedule::Auto,
-                    total_rows,
-                    conv_dim,
-                    hv,
-                    hk,
-                    text.rms_norm_eps,
+                    GdnDecodeDeferredShape::new(
+                        GdnDecodeWarpSchedule::Auto,
+                        total_rows,
+                        conv_dim,
+                        hv,
+                        hk,
+                        text.rms_norm_eps,
+                    )?
+                    .with_tiled_kv_heads(tiled_kv_heads),
                     &self.scratch.gdn_qkv,
                     &self.scratch.gdn_z,
                     &self.scratch.gdn_a,
@@ -13348,25 +14442,30 @@ impl Qwen4Model {
                         parents,
                     });
                 }
-                last_raw = Some(encode_gdn_decode_tree_wy_deferred_f32_batched8_into(
-                    enc,
-                    &tree_lanes,
-                    GdnDecodeWarpSchedule::Auto,
-                    total_rows,
-                    conv_dim,
-                    hv,
-                    hk,
-                    text.rms_norm_eps,
-                    &self.scratch.gdn_qkv,
-                    &self.scratch.gdn_z,
-                    &self.scratch.gdn_a,
-                    &self.scratch.gdn_b,
-                    &gdn.conv1d_weight_bf16,
-                    &gdn.a_log,
-                    &gdn.dt_bias,
-                    &gdn.norm_weight,
-                    &self.scratch.linear_activation,
-                )?);
+                last_raw = Some(
+                    encode_gdn_decode_tree_wy_deferred_f32_batched8_with_shape_into(
+                        enc,
+                        &tree_lanes,
+                        GdnDecodeDeferredShape::new(
+                            GdnDecodeWarpSchedule::Auto,
+                            total_rows,
+                            conv_dim,
+                            hv,
+                            hk,
+                            text.rms_norm_eps,
+                        )?
+                        .with_tiled_kv_heads(tiled_kv_heads),
+                        &self.scratch.gdn_qkv,
+                        &self.scratch.gdn_z,
+                        &self.scratch.gdn_a,
+                        &self.scratch.gdn_b,
+                        &gdn.conv1d_weight_bf16,
+                        &gdn.a_log,
+                        &gdn.dt_bias,
+                        &gdn.norm_weight,
+                        &self.scratch.linear_activation,
+                    )?,
+                );
             }
             fused_gdn_conv_flip_layers.push(layer_idx);
             fused_raw_f16_out = last_raw;
@@ -13414,14 +14513,11 @@ impl Qwen4Model {
                     &gdn.a_log,
                     &gdn.dt_bias,
                 )?;
-                encode_gdn_step_deferred_batched8(
+                encode_gdn_step_deferred_batched8_with_shape(
                     enc,
                     &gdn_lanes,
-                    total_rows,
-                    hv,
-                    dv,
-                    dk,
-                    hk,
+                    GdnBatchedStepShape::new(total_rows, hv, dv, dk, hk)?
+                        .with_tiled_kv_heads(tiled_kv_heads),
                     &self.scratch.gdn_delta_out,
                 )?;
             }
@@ -13487,14 +14583,11 @@ impl Qwen4Model {
                     &gdn.a_log,
                     &gdn.dt_bias,
                 )?;
-                encode_gdn_step_tree_wy_deferred_batched8(
+                encode_gdn_step_tree_wy_deferred_batched8_with_shape(
                     enc,
                     &tree_lanes,
-                    total_rows,
-                    hv,
-                    dv,
-                    dk,
-                    hk,
+                    GdnBatchedStepShape::new(total_rows, hv, dv, dk, hk)?
+                        .with_tiled_kv_heads(tiled_kv_heads),
                     &self.scratch.gdn_delta_out,
                 )?;
             }
@@ -13632,7 +14725,8 @@ impl Qwen4Model {
                             ))
                         })?;
                         let tree_shape =
-                            GdnTreeDeferredShape::new(p_rows, spec.rows, hv, dv, dk, hk, key_dim)?;
+                            GdnTreeDeferredShape::new(p_rows, spec.rows, hv, dv, dk, hk, key_dim)?
+                                .with_tiled_kv_heads(tiled_kv_heads);
                         encode_gdn_step_tree_deferred(
                             enc,
                             tree_shape,
@@ -13648,7 +14742,8 @@ impl Qwen4Model {
                         )?;
                     } else {
                         let def_shape =
-                            GdnDeferredShape::new(p_rows, spec.rows, hv, dv, dk, hk, key_dim)?;
+                            GdnDeferredShape::new(p_rows, spec.rows, hv, dv, dk, hk, key_dim)?
+                                .with_tiled_kv_heads(tiled_kv_heads);
                         encode_gdn_step_deferred(
                             enc,
                             def_shape,
@@ -13726,7 +14821,8 @@ impl Qwen4Model {
                         s0 * val_row_bytes,
                         seg_rows * val_row_bytes,
                     )?;
-                    let step_shape = GdnStepShape::new(seg_rows, hv, dv, dk, hk, key_dim)?;
+                    let step_shape = GdnStepShape::new(seg_rows, hv, dv, dk, hk, key_dim)?
+                        .with_tiled_kv_heads(tiled_kv_heads);
                     if seg_rows <= 16 {
                         encode_gdn_step(
                             enc,
@@ -13847,7 +14943,8 @@ impl Qwen4Model {
                         spec.row_offset * val_row_bytes,
                         spec.rows * val_row_bytes,
                     )?;
-                    let step_shape = GdnStepShape::new(spec.rows, hv, dv, dk, hk, key_dim)?;
+                    let step_shape = GdnStepShape::new(spec.rows, hv, dv, dk, hk, key_dim)?
+                        .with_tiled_kv_heads(tiled_kv_heads);
                     let small_single_lane = (1..=16).contains(&total_rows) && lane_specs.len() == 1;
                     if small_single_lane {
                         encode_gdn_step(
@@ -15982,8 +17079,33 @@ impl Qwen4Model {
                 experts_w13,
                 experts_w2,
             } => {
-                let w13 = experts_w13.as_moe_w13();
-                let w2 = experts_w2.as_moe_w2();
+                if let (Some((gate, up)), Some(down)) =
+                    (experts_w13.as_ggml_slices(), experts_w2.as_ggml_slice())
+                {
+                    return self.encode_ggml_moe_layer_resident_slices(
+                        enc,
+                        &self.layers[layer_idx].mlp,
+                        gate,
+                        up,
+                        down,
+                        total_rows,
+                        prefer_w4a8,
+                    );
+                }
+                let w13 =
+                    experts_w13
+                        .as_moe_w13()
+                        .ok_or_else(|| Qwen4ModelError::InvalidShape {
+                            context: "Qwen4Model::encode_moe_layer",
+                            detail: "mismatched GGML/non-GGML experts_w13 and experts_w2"
+                                .to_owned(),
+                        })?;
+                let w2 = experts_w2
+                    .as_moe_w2()
+                    .ok_or_else(|| Qwen4ModelError::InvalidShape {
+                        context: "Qwen4Model::encode_moe_layer",
+                        detail: "mismatched GGML/non-GGML experts_w13 and experts_w2".to_owned(),
+                    })?;
                 self.encode_moe_layer_resident_views(
                     enc,
                     &self.layers[layer_idx].mlp,
@@ -15997,10 +17119,45 @@ impl Qwen4Model {
             }
             Qwen4ExpertsBackend::Streamed { pool_layer_idx } => {
                 let pool_layer_idx = *pool_layer_idx;
-                let promoted = self
-                    .moe_stream
-                    .as_ref()
-                    .is_some_and(|stream| stream.borrow().promoted_resident[pool_layer_idx]);
+                let (promoted, is_raw_split) =
+                    self.moe_stream.as_ref().map_or((false, false), |stream| {
+                        let st = stream.borrow();
+                        (
+                            st.promoted_resident[pool_layer_idx],
+                            matches!(
+                                st.disk_index[pool_layer_idx].precision,
+                                MoeSlotPrecision::RawSplit { .. }
+                            ),
+                        )
+                    });
+                if is_raw_split {
+                    if promoted {
+                        let stream_ref = self.moe_stream.as_ref().ok_or_else(|| {
+                            Qwen4ModelError::InvalidSession(
+                                "missing moe_stream state on promoted GGML MoE layer".to_owned(),
+                            )
+                        })?;
+                        let st = stream_ref.borrow();
+                        let (gate, up, down) = ggml_raw_split_pool_slices(&st, pool_layer_idx)?;
+                        return self.encode_ggml_moe_layer_resident_slices(
+                            enc,
+                            &self.layers[layer_idx].mlp,
+                            gate,
+                            up,
+                            down,
+                            total_rows,
+                            prefer_w4a8,
+                        );
+                    }
+                    return self.encode_ggml_moe_layer_streamed(
+                        enc,
+                        layer_idx,
+                        pool_layer_idx,
+                        total_rows,
+                        prefer_w4a8,
+                        step_phase,
+                    );
+                }
                 if promoted {
                     let stream_ref = self.moe_stream.as_ref().ok_or_else(|| {
                         Qwen4ModelError::InvalidSession(
@@ -16038,6 +17195,321 @@ impl Qwen4Model {
                 )
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_ggml_moe_layer_resident_slices(
+        &self,
+        enc: &Encoder<'_>,
+        moe: &MoeGpuWeights,
+        gate: GgmlMoeWeightSlice<'_>,
+        up: GgmlMoeWeightSlice<'_>,
+        down: GgmlMoeWeightSlice<'_>,
+        total_rows: usize,
+        prefer_w4a8: bool,
+    ) -> Result<usize, Qwen4ModelError> {
+        let text = &self.config.text;
+        let h = text.hidden_size;
+        let num_experts = text.num_experts;
+        let top_k = text.num_experts_per_tok;
+        let moe_inter = text.moe_intermediate_size;
+        let shared_inter = text.shared_expert_intermediate_size;
+
+        self.encode_model_linear_siblings(
+            enc,
+            total_rows,
+            &self.scratch.mixed,
+            &[
+                (&moe.router_gate, &self.scratch.router_logits),
+                (&moe.shared_expert_gate, &self.scratch.shared_scalar_gate),
+            ],
+            prefer_w4a8,
+        )?;
+        let router_launch = GgmlMoeRouterLaunch {
+            logits: &self.scratch.router_logits,
+            bias: None,
+            config: MoeRouterConfig::new(MoeRoutingFunc::Softmax, 1.0, text.norm_topk_prob),
+        };
+        encode_ggml_moe(
+            enc,
+            Some(router_launch),
+            &self.scratch.mixed,
+            gate,
+            up,
+            down,
+            &self.scratch.moe_ws,
+            total_rows,
+            num_experts,
+            top_k,
+            h,
+            moe_inter,
+            MoeActivationKind::SwiGlu,
+            MoeCombineEpilogue::PlainOut(&self.scratch.mlp_branch),
+        )?;
+
+        self.encode_ggml_shared_expert_add(enc, moe, total_rows, shared_inter, h, prefer_w4a8)?;
+        Ok(0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_ggml_moe_layer_streamed(
+        &mut self,
+        enc: &Encoder<'_>,
+        layer_idx: usize,
+        pool_layer_idx: usize,
+        total_rows: usize,
+        prefer_w4a8: bool,
+        step_phase: StepPhase,
+    ) -> Result<usize, Qwen4ModelError> {
+        let text = &self.config.text;
+        let h = text.hidden_size;
+        let num_experts = text.num_experts;
+        let top_k = text.num_experts_per_tok;
+        let moe_inter = text.moe_intermediate_size;
+        let shared_inter = text.shared_expert_intermediate_size;
+        let norm_topk_prob = text.norm_topk_prob;
+        let total_assign =
+            total_rows
+                .checked_mul(top_k)
+                .ok_or_else(|| Qwen4ModelError::InvalidShape {
+                    context: "Qwen4Model::encode_ggml_moe_layer_streamed",
+                    detail: "total_rows * top_k overflow".to_owned(),
+                })?;
+
+        {
+            let stream_ref = self.moe_stream.as_ref().ok_or_else(|| {
+                Qwen4ModelError::InvalidSession(
+                    "missing moe_stream state on streamed GGML MoE layer".to_owned(),
+                )
+            })?;
+            let mut st = stream_ref.borrow_mut();
+            if st.poisoned {
+                return Err(Qwen4ModelError::Gpu(GpuError::Encode(
+                    "streamed MoE slot pool is poisoned after a failed GPU drain".to_owned(),
+                )));
+            }
+            if total_rows > st.stream_ws.max_tokens() {
+                st.stream_ws = MoeStreamWorkspace::allocate(&self.device, total_rows, top_k, h)?;
+            }
+        }
+
+        // 1. Router + shared_expert_gate + top-K routing on GPU, then drain to read `topk_ids`.
+        {
+            let moe = &self.layers[layer_idx].mlp;
+            self.encode_model_linear_siblings(
+                enc,
+                total_rows,
+                &self.scratch.mixed,
+                &[
+                    (&moe.router_gate, &self.scratch.router_logits),
+                    (&moe.shared_expert_gate, &self.scratch.shared_scalar_gate),
+                ],
+                prefer_w4a8,
+            )?;
+            encode_moe_route_topk(
+                enc,
+                &self.scratch.router_logits,
+                None,
+                &self.scratch.moe_ws.topk_ids,
+                &self.scratch.moe_ws.topk_weights,
+                total_rows,
+                num_experts,
+                top_k,
+                MoeScoringKind::Softmax,
+                1.0,
+                norm_topk_prob,
+            )?;
+        }
+        enc.flush_and_wait()?;
+
+        // 2. Plan execution waves & reserve monotonic GPU epochs.
+        let (waves, slot_count) = {
+            let stream_ref = self.moe_stream.as_ref().expect("checked Some");
+            let mut st = stream_ref.borrow_mut();
+            st.topk_scratch.clear();
+            st.topk_scratch.reserve(total_assign);
+            let raw_bytes = self
+                .scratch
+                .moe_ws
+                .topk_ids
+                .read_range(0, total_assign * size_of::<u32>())?;
+            for &chunk in raw_bytes.as_chunks::<4>().0 {
+                st.topk_scratch.push(u32::from_le_bytes(chunk));
+            }
+            let done_epoch = st.pool.fence().completed_epoch();
+            st.caches[pool_layer_idx].advance_completed_epoch(done_epoch);
+            let start_epoch = st.pool.fence_mut().next_epoch();
+            let waves = {
+                let Qwen4MoeStreamState {
+                    ref mut caches,
+                    ref topk_scratch,
+                    ..
+                } = *st;
+                caches[pool_layer_idx].plan_step_waves_with_phase(
+                    topk_scratch,
+                    total_rows,
+                    top_k,
+                    start_epoch,
+                    step_phase,
+                )?
+            };
+            for _ in 1..waves.len() {
+                let _ = st.pool.fence_mut().next_epoch();
+            }
+            let slot_count = st.caches[pool_layer_idx].slot_count();
+            (waves, slot_count)
+        };
+
+        // 3. Execute waves: NVMe load misses -> `encode_ggml_moe_wave` -> scatter -> signal epoch.
+        let mut next_unverified_wave = 0usize;
+        let waves_res: Result<(), Qwen4ModelError> = (|| {
+            for (wave_idx, wave) in waves.iter().enumerate() {
+                let mut required_gpu_epoch = 0u64;
+                if wave.requires_fence_before_load {
+                    required_gpu_epoch = required_gpu_epoch.max(wave.wait_epoch);
+                }
+                if wave_idx >= 2 {
+                    required_gpu_epoch = required_gpu_epoch.max(waves[wave_idx - 2].wave_epoch);
+                }
+                {
+                    let stream_ref = self.moe_stream.as_ref().expect("checked Some");
+                    let mut st = stream_ref.borrow_mut();
+                    if required_gpu_epoch > 0
+                        && st.pool.fence().completed_epoch() < required_gpu_epoch
+                    {
+                        if st.is_pread || wave_idx >= 2 {
+                            enc.flush_and_wait()?;
+                            let done = st.pool.fence().completed_epoch().max(required_gpu_epoch);
+                            st.caches[pool_layer_idx].advance_completed_epoch(done);
+                        } else {
+                            enc.flush_command_buffer()?;
+                        }
+                    }
+
+                    if !wave.loads.is_empty() {
+                        let wait_ep = if !st.is_pread && wave.requires_fence_before_load {
+                            Some(wave.wait_epoch)
+                        } else {
+                            None
+                        };
+                        load_experts_sync_into_pool(
+                            &self.device,
+                            &mut st,
+                            pool_layer_idx,
+                            &wave.loads,
+                            wait_ep,
+                        )?;
+                    }
+                    next_unverified_wave = wave_idx + 1;
+
+                    let (w_slots, w_assign) = wave.remap_topk_ids(&st.topk_scratch, num_experts);
+                    st.stream_ws.write_wave_topk_ids(wave_idx, &w_slots)?;
+
+                    let (g_slice, u_slice, d_slice) =
+                        ggml_raw_split_pool_slices(&st, pool_layer_idx)?;
+                    encode_ggml_moe_wave(
+                        enc,
+                        st.stream_ws.wave_topk_buffer(wave_idx),
+                        &self.scratch.mixed,
+                        g_slice,
+                        u_slice,
+                        d_slice,
+                        &self.scratch.moe_ws,
+                        total_rows,
+                        slot_count,
+                        top_k,
+                        w_assign,
+                        h,
+                        moe_inter,
+                        MoeActivationKind::SwiGlu,
+                    )?;
+                    if w_assign > 0 {
+                        st.stream_ws.encode_scatter_wave_y(
+                            enc,
+                            st.stream_ws.wave_topk_buffer(wave_idx),
+                            &self.scratch.moe_ws.assign_to_grouped,
+                            &self.scratch.moe_ws.expert_y,
+                            total_assign,
+                            h,
+                            false,
+                        )?;
+                    }
+                    st.pool.fence().signal_gpu_epoch(enc, wave.wave_epoch)?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = waves_res {
+            let stream_ref = self.moe_stream.as_ref().expect("checked Some");
+            let mut st = stream_ref.borrow_mut();
+            rollback_remaining_waves(&mut st, pool_layer_idx, &waves[next_unverified_wave..]);
+            return Err(err);
+        }
+
+        // 4. Canonical FP32 top-K combine matching `ForceResident` accumulation order.
+        {
+            let stream_ref = self.moe_stream.as_ref().expect("checked Some");
+            let mut st = stream_ref.borrow_mut();
+            encode_moe_combine_canonical(
+                enc,
+                &st.stream_ws.wave_expert_y,
+                &st.stream_ws.identity_assign_to_grouped,
+                total_rows,
+                h,
+                top_k,
+                false,
+                MoeCombineEpilogue::PlainOut(&self.scratch.mlp_branch),
+            )?;
+            try_promote_layer_resident(&self.device, &mut st, pool_layer_idx);
+        }
+
+        // 5. Shared expert + sigmoid scalar gate add.
+        let moe = &self.layers[layer_idx].mlp;
+        self.encode_ggml_shared_expert_add(enc, moe, total_rows, shared_inter, h, prefer_w4a8)?;
+        Ok(0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_ggml_shared_expert_add(
+        &self,
+        enc: &Encoder<'_>,
+        moe: &MoeGpuWeights,
+        total_rows: usize,
+        shared_inter: usize,
+        h: usize,
+        prefer_w4a8: bool,
+    ) -> Result<(), Qwen4ModelError> {
+        self.encode_model_linear_siblings(
+            enc,
+            total_rows,
+            &self.scratch.mixed,
+            &[
+                (&moe.shared_gate_proj, &self.scratch.shared_gate),
+                (&moe.shared_up_proj, &self.scratch.shared_up),
+            ],
+            prefer_w4a8,
+        )?;
+        enc.bind(0, &self.scratch.shared_gate);
+        enc.bind(1, &self.scratch.shared_up);
+        enc.bind(2, &self.scratch.shared_act);
+        enc.dispatch(SWIGLU_MUL_KERNEL, total_rows * shared_inter, 1, 1)?;
+        self.encode_model_linear(
+            enc,
+            total_rows,
+            &moe.shared_down_proj,
+            &self.scratch.shared_act,
+            &self.scratch.shared_out,
+            prefer_w4a8,
+        )?;
+        encode_scalar_sigmoid_gate_add(
+            enc,
+            total_rows,
+            h,
+            &self.scratch.mlp_branch,
+            &self.scratch.shared_out,
+            &self.scratch.shared_scalar_gate,
+        )?;
+        Ok(())
     }
 
     fn drain_pending_prefetch_for_layer(&self, target_layer: usize) -> Result<(), Qwen4ModelError> {
@@ -20326,6 +21798,59 @@ impl Qwen4Model {
         mxu_act: Option<MxuF16G64Act>,
     ) -> Result<Option<MxuF16G64Act>, Qwen4ModelError> {
         debug_assert!(legs.len() <= 4);
+        if rows >= 5 && legs.len() >= 2 && legs.iter().all(|&(w, _)| w.is_ggml()) {
+            let first_in = legs[0].0.shape().1;
+            if first_in > 0
+                && legs.iter().all(|&(w, _)| w.shape().1 == first_in)
+                && self.scratch.linear_activation.len() >= rows * first_in * size_of::<u16>()
+            {
+                let x_half = &self.scratch.linear_activation;
+                encode_ggml_f32_to_f16(enc, rows, first_in, input, x_half)?;
+                enc.memory_barrier_buffers();
+                let use_metal3_tiled = rows >= GGML_TILED_DEQUANT_MIN_ROWS
+                    && self.scratch.w_tiled.is_some()
+                    && enc.supports_f16_matmul_mma_tiled();
+                for &(weight, out) in legs {
+                    if let GpuLinearWeight::Ggml {
+                        format,
+                        byte_offset,
+                        weight: shard_buf,
+                        out_features,
+                        in_features,
+                        ..
+                    } = weight
+                    {
+                        let shape =
+                            GgmlLinearShape::new(*format, rows, *out_features, *in_features)?;
+                        let ggml_w = GgmlWeight::new(*format, shard_buf, *byte_offset);
+                        if use_metal3_tiled {
+                            let _ = encode_ggml_linear_f16_metal3(
+                                enc,
+                                shape,
+                                x_half,
+                                ggml_w,
+                                out,
+                                self.scratch.w_tiled.as_ref(),
+                            )?;
+                            enc.memory_barrier_buffers();
+                        } else {
+                            let _ = encode_ggml_linear_f16(
+                                enc,
+                                shape,
+                                x_half,
+                                ggml_w,
+                                out,
+                                self.scratch.w_tiled.as_ref(),
+                            )?;
+                            if self.scratch.w_tiled.is_some() {
+                                enc.memory_barrier_buffers();
+                            }
+                        }
+                    }
+                }
+                return Ok(None);
+            }
+        }
         if rows <= 8 && enc.supports_q8_multi_proj() {
             let mut q8_in: Option<usize> = None;
             let mut q8_legs = Vec::with_capacity(legs.len());
@@ -20641,7 +22166,9 @@ impl Qwen4Model {
             return Ok(None);
         }
         let weight_in = |w: &GpuLinearWeight| match w {
-            GpuLinearWeight::Bf16 { in_features, .. } => *in_features,
+            GpuLinearWeight::Bf16 { in_features, .. }
+            | GpuLinearWeight::Ggml { in_features, .. }
+            | GpuLinearWeight::F32 { in_features, .. } => *in_features,
             GpuLinearWeight::AffineG64(a) => a.in_features,
             GpuLinearWeight::MxuQ4(m) => m.in_features,
             GpuLinearWeight::PlanarBf16(p) => p.in_features,
@@ -20703,7 +22230,9 @@ impl Qwen4Model {
                         let (_, req) = bf16_planar_m16_schedule_and_kernel(rows, w.out_features);
                         enc.device().max_threads_per_threadgroup(req).is_some()
                     }
-                    GpuLinearWeight::MxuQ4(_) => false,
+                    GpuLinearWeight::MxuQ4(_)
+                    | GpuLinearWeight::Ggml { .. }
+                    | GpuLinearWeight::F32 { .. } => false,
                 });
             if all_read_only_raw_f16 {
                 enc.with_concurrent(|| {
@@ -20762,7 +22291,9 @@ impl Qwen4Model {
                                     self.default_linear_scratch(),
                                 )?;
                             }
-                            GpuLinearWeight::MxuQ4(_) => unreachable!(),
+                            GpuLinearWeight::MxuQ4(_)
+                            | GpuLinearWeight::Ggml { .. }
+                            | GpuLinearWeight::F32 { .. } => unreachable!(),
                         }
                     }
                     Ok(())
@@ -21091,6 +22622,21 @@ impl Qwen4Model {
             }
         }
 
+        if let GpuLinearWeight::Ggml { .. } | GpuLinearWeight::F32 { .. } = weight {
+            encode_gpu_linear_with_w_tiled(
+                enc,
+                rows,
+                weight,
+                input,
+                out,
+                Some(&self.scratch.linear_activation),
+                Some(&self.scratch.linear_row_sums),
+                None,
+                self.scratch.w_tiled.as_ref(),
+            )?;
+            return Ok(None);
+        }
+
         let scratch = self.default_linear_scratch();
         match weight {
             GpuLinearWeight::Bf16 {
@@ -21192,7 +22738,11 @@ impl Qwen4Model {
                     scratch,
                 )?;
             }
-            GpuLinearWeight::MxuQ4(_) => unreachable!("handled above"),
+            GpuLinearWeight::MxuQ4(_)
+            | GpuLinearWeight::Ggml { .. }
+            | GpuLinearWeight::F32 { .. } => {
+                unreachable!("handled above")
+            }
         }
         Ok(None)
     }
@@ -21287,6 +22837,10 @@ fn gpu_linear_as_embed(w: &GpuLinearWeight) -> EmbedWeight<'_> {
         GpuLinearWeight::MxuQ4(_) => unreachable!("embedding table is never MXU-repacked"),
         GpuLinearWeight::PlanarBf16(_) => {
             unreachable!("embedding table is never planar-repacked")
+        }
+        GpuLinearWeight::F32 { weight, .. } => EmbedWeight::F32 { table: weight },
+        GpuLinearWeight::Ggml { .. } => {
+            unreachable!("GGML embed tables dispatch through encode_ggml_embed_gather")
         }
     }
 }
@@ -21555,6 +23109,61 @@ fn slice_linear_rows(
             context: "slice_linear_rows",
             detail: "cannot row-slice an already repacked PlanarBf16Weight".to_owned(),
         }),
+        GpuLinearWeight::Ggml {
+            format,
+            shard_index,
+            byte_offset,
+            weight,
+            out_features,
+            in_features,
+        } => {
+            if row_start + row_count > *out_features {
+                return Err(Qwen4ModelError::InvalidShape {
+                    context: "slice_linear_rows",
+                    detail: format!(
+                        "rows {row_start}..{} out of bounds for {out_features}",
+                        row_start + row_count
+                    ),
+                });
+            }
+            let row_bytes = format.row_bytes(*in_features)?;
+            Ok(GpuLinearWeight::Ggml {
+                format: *format,
+                shard_index: *shard_index,
+                byte_offset: byte_offset + (row_start * row_bytes) as u64,
+                weight: weight.clone(),
+                out_features: row_count,
+                in_features: *in_features,
+            })
+        }
+        GpuLinearWeight::F32 {
+            out_features,
+            in_features,
+            weight: buf,
+        } => {
+            if row_start + row_count > *out_features {
+                return Err(Qwen4ModelError::InvalidShape {
+                    context: "slice_linear_rows",
+                    detail: format!(
+                        "rows {row_start}..{} out of bounds for {out_features}",
+                        row_start + row_count
+                    ),
+                });
+            }
+            let row_bytes = in_features * size_of::<f32>();
+            let sliced = slice_buffer_aligned(
+                device,
+                buf,
+                row_start * row_bytes,
+                row_count * row_bytes,
+                WEIGHT_BUFFER_ALIGNMENT,
+            )?;
+            Ok(GpuLinearWeight::F32 {
+                out_features: row_count,
+                in_features: *in_features,
+                weight: sliced,
+            })
+        }
     }
 }
 
@@ -21568,7 +23177,10 @@ fn load_ple_layer(
     mut planar: Option<&mut (PlanarRepackBatch<'_>, PlanarRepackBudget)>,
 ) -> Result<LayerPleGpu, Qwen4ModelError> {
     let table = weights.open_ple_table(layer_idx)?;
-    let hash_spec = PleHashSpec::from_config_and_table(text, &table)?;
+    let mut hash_spec = PleHashSpec::from_config_and_table(text, &table)?;
+    if weights.config().image_token_id != 0 {
+        hash_spec = hash_spec.with_image_token_id(Some(weights.config().image_token_id));
+    }
     let prefix = format!("layers.{layer_idx}.ple");
     let hc_hidden = text.hc_hidden_size();
 
@@ -21650,7 +23262,7 @@ fn load_ple_layer(
     Ok(LayerPleGpu {
         hash_spec,
         weights: ple_weights,
-        row_cache: Arc::new(Mutex::new(row_cache)),
+        backend: PleTableBackend::from_safetensors(Arc::new(Mutex::new(row_cache))),
         gpu_slab,
     })
 }
@@ -22336,6 +23948,36 @@ fn push_projection_dma_ops<'a>(
                     .saturating_add(biases_bytes);
             }
             Ok(total)
+        }
+        (
+            ExpertProjectionSpans::Ggml {
+                span,
+                slot_stride_bytes,
+                ..
+            },
+            MoeSlotWriteTarget::Dense {
+                weight: dst_weight,
+                weight_offset,
+                weight_bytes,
+            },
+        ) => {
+            if span.byte_len > weight_bytes || slot_stride_bytes != weight_bytes {
+                return Err(Qwen4ModelError::InvalidShape {
+                    context: "push_projection_dma_ops",
+                    detail: format!(
+                        "GGML expert span {} B (slot stride {} B) incompatible with slot {} B",
+                        span.byte_len, slot_stride_bytes, weight_bytes
+                    ),
+                });
+            }
+            ops.push(IoBatchOp {
+                span: ShardReadSpan {
+                    dst_offset: weight_offset,
+                    ..span
+                },
+                dst: dst_weight,
+            });
+            Ok(span.byte_len)
         }
         _ => Err(Qwen4ModelError::InvalidShape {
             context: "push_projection_dma_ops",
@@ -23239,6 +24881,721 @@ fn positions_to_le_bytes(positions: &[[i32; 3]]) -> Vec<u8> {
     out
 }
 
+/// Derive a per-position boolean vision mask from [`Qwen4VisionInput`] so PLE
+/// n-gram hashing substitutes `ple.image_token_id` (`248056`, or `ple_eos_token_id`
+/// fallback) at every visual embedding position across sequential, tree-verify,
+/// and cross-chunk read-ahead paths.
+fn effective_ple_token_ids(
+    spec: &PleHashSpec,
+    input_ids: &[u32],
+    vision_positions: Option<&[bool]>,
+) -> Vec<u32> {
+    let Some(mask) = vision_positions else {
+        return input_ids.to_vec();
+    };
+    let img_tok = spec.effective_image_token_id();
+    input_ids
+        .iter()
+        .enumerate()
+        .map(|(i, &tok)| {
+            if mask.get(i).copied().unwrap_or(false) {
+                img_tok
+            } else {
+                tok
+            }
+        })
+        .collect()
+}
+
+fn vision_positions_from_input(
+    tokens: usize,
+    vision: Option<Qwen4VisionInput<'_>>,
+) -> Option<Vec<bool>> {
+    match vision? {
+        Qwen4VisionInput::Host(inj) => {
+            if inj.token_indices.is_empty() {
+                return None;
+            }
+            let mut mask = vec![false; tokens];
+            for &idx in inj.token_indices {
+                if idx < tokens {
+                    mask[idx] = true;
+                }
+            }
+            Some(mask)
+        }
+        Qwen4VisionInput::GpuSpans(spans) => {
+            if spans.is_empty() {
+                return None;
+            }
+            let mut mask = vec![false; tokens];
+            for span in spans {
+                let end = span.dst_token_offset.saturating_add(span.rows).min(tokens);
+                for slot in &mut mask[span.dst_token_offset.min(tokens)..end] {
+                    *slot = true;
+                }
+            }
+            Some(mask)
+        }
+    }
+}
+
+/// Size the single shared Apple7-Apple9 `w_tiled` FP16 panel-dequantization buffer
+/// (`<= GGML_MAX_PANEL_BYTES` = `160 MiB`) from the largest dense linear projection
+/// in `cfg`.
+fn compute_qwen4_ggml_w_tiled_bytes(cfg: &Qwen4TextConfig) -> usize {
+    let h = cfg.hidden_size;
+    let hc_hidden = cfg.hc_hidden_size();
+    let max_k = h
+        .max(hc_hidden)
+        .max(cfg.gdn_value_dim())
+        .max(cfg.num_attention_heads * cfg.head_dim)
+        .max(cfg.shared_expert_intermediate_size)
+        .max(cfg.ple_embed_dim);
+    let max_n = cfg
+        .vocab_size
+        .max(hc_hidden)
+        .max(cfg.gdn_conv_dim())
+        .max(2 * cfg.num_attention_heads * cfg.head_dim)
+        .max(cfg.shared_expert_intermediate_size);
+    let min_panel = 64usize
+        .saturating_mul(max_k)
+        .saturating_mul(size_of::<u16>());
+    let ideal = max_n.saturating_mul(max_k).saturating_mul(size_of::<u16>());
+    ideal.max(min_panel).min(GGML_MAX_PANEL_BYTES)
+}
+
+/// Borrow `(gate, up, down)` [`GgmlMoeWeightSlice`] views backed by a
+/// [`MoeSlotPrecision::RawSplit`] layer slot pool.
+fn ggml_raw_split_pool_slices<'a>(
+    st: &'a Qwen4MoeStreamState,
+    pool_layer_idx: usize,
+) -> Result<
+    (
+        GgmlMoeWeightSlice<'a>,
+        GgmlMoeWeightSlice<'a>,
+        GgmlMoeWeightSlice<'a>,
+    ),
+    Qwen4ModelError,
+> {
+    let layer_meta = &st.disk_index[pool_layer_idx];
+    let first = layer_meta.experts.first().ok_or_else(|| {
+        Qwen4ModelError::InvalidSession(format!("empty GGML disk index on layer {pool_layer_idx}"))
+    })?;
+    let (
+        ExpertProjectionSpans::Ggml {
+            format: g_fmt,
+            slot_stride_bytes: g_stride,
+            row_stride_bytes: g_row,
+            ..
+        },
+        ExpertProjectionSpans::Ggml {
+            format: u_fmt,
+            slot_stride_bytes: u_stride,
+            row_stride_bytes: u_row,
+            ..
+        },
+        ExpertProjectionSpans::Ggml {
+            format: d_fmt,
+            slot_stride_bytes: d_stride,
+            row_stride_bytes: d_row,
+            ..
+        },
+    ) = (first.gate, first.up, first.down)
+    else {
+        return Err(Qwen4ModelError::InvalidShape {
+            context: "ggml_raw_split_pool_slices",
+            detail: format!("layer {pool_layer_idx} disk index is not GGML RawSplit"),
+        });
+    };
+    let layer_pool = st.pool.layer(pool_layer_idx).ok_or_else(|| {
+        Qwen4ModelError::InvalidSession(format!(
+            "missing MoeLayerSlotPool for layer {pool_layer_idx}"
+        ))
+    })?;
+    let (g_buf, u_buf, d_buf) = layer_pool.raw_split_buffers()?;
+    Ok((
+        GgmlMoeWeightSlice {
+            buffer: g_buf,
+            format: g_fmt,
+            base_byte_offset: 0,
+            expert_stride_bytes: g_stride as u64,
+            row_stride_bytes: g_row,
+        },
+        GgmlMoeWeightSlice {
+            buffer: u_buf,
+            format: u_fmt,
+            base_byte_offset: 0,
+            expert_stride_bytes: u_stride as u64,
+            row_stride_bytes: u_row,
+        },
+        GgmlMoeWeightSlice {
+            buffer: d_buf,
+            format: d_fmt,
+            base_byte_offset: 0,
+            expert_stride_bytes: d_stride as u64,
+            row_stride_bytes: d_row,
+        },
+    ))
+}
+
+/// Encode PLE `key_proj`/`value_proj` + grouped RMSNorms + broadcast gate while
+/// threading Apple8 `w_tiled` panel scratch into GGML PLE projections.
+#[allow(clippy::too_many_arguments)]
+fn encode_ple_prefix_with_w_tiled(
+    encoder: &Encoder<'_>,
+    weights: &PleGpuWeights,
+    tokens: usize,
+    hyper_in: &Buffer,
+    ple_embeddings: &Buffer,
+    scratch: &PleGpuScratch,
+    w_tiled: Option<&Buffer>,
+) -> Result<(), PleError> {
+    encode_gpu_linear_pair_with_w_tiled(
+        encoder,
+        tokens,
+        ple_embeddings,
+        &weights.key_proj,
+        &scratch.keys_raw,
+        &weights.value_proj,
+        &scratch.values,
+        Some(&scratch.linear_activation),
+        Some(&scratch.linear_row_sums),
+        w_tiled,
+    )?;
+
+    let norm_shape = GroupedRmsNormShape::new(
+        tokens,
+        weights.hc_count,
+        weights.hidden_size,
+        weights.rms_norm_eps,
+    )?;
+    encode_grouped_rmsnorm(
+        encoder,
+        norm_shape,
+        &scratch.keys_raw,
+        &weights.norm_key_one_centered,
+        &scratch.keys_normed,
+    )?;
+    encode_grouped_rmsnorm(
+        encoder,
+        norm_shape,
+        hyper_in,
+        &weights.norm_query_one_centered,
+        &scratch.queries_normed,
+    )?;
+
+    let gate_shape =
+        GatedBroadcastMulShape::new(tokens, weights.hc_count, weights.hidden_size, PLE_GATE_EPS)?;
+    encode_gated_broadcast_mul(
+        encoder,
+        gate_shape,
+        &scratch.keys_normed,
+        &scratch.queries_normed,
+        &scratch.values,
+        &scratch.gated,
+    )?;
+
+    encode_grouped_rmsnorm(
+        encoder,
+        norm_shape,
+        &scratch.gated,
+        &weights.norm_conv_one_centered,
+        &scratch.normed_conv,
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_ple_residual_gpu_with_w_tiled(
+    encoder: &Encoder<'_>,
+    weights: &PleGpuWeights,
+    tokens: usize,
+    hyper_in: &Buffer,
+    ple_embeddings: &Buffer,
+    conv_state: &Buffer,
+    hyper_out: &Buffer,
+    scratch: &PleGpuScratch,
+    w_tiled: Option<&Buffer>,
+) -> Result<(), PleError> {
+    encode_ple_prefix_with_w_tiled(
+        encoder,
+        weights,
+        tokens,
+        hyper_in,
+        ple_embeddings,
+        scratch,
+        w_tiled,
+    )?;
+    let conv_shape = DilatedConvShape::new(
+        tokens,
+        weights.hc_count * weights.hidden_size,
+        weights.ple_conv_kernel_size,
+        weights.ngram_size,
+    )?;
+    encode_dilated_conv1d_silu_add(
+        encoder,
+        conv_shape,
+        &scratch.normed_conv,
+        &weights.conv1d_weight,
+        conv_state,
+        hyper_in,
+        &scratch.gated,
+        hyper_out,
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_ple_residual_gpu_segmented_with_w_tiled<F>(
+    encoder: &Encoder<'_>,
+    weights: &PleGpuWeights,
+    tokens: usize,
+    hyper_in: &Buffer,
+    ple_embeddings: &Buffer,
+    conv_state: &Buffer,
+    hyper_out: &Buffer,
+    scratch: &PleGpuScratch,
+    w_tiled: Option<&Buffer>,
+    boundary_ends: &[usize],
+    mut on_boundary: F,
+) -> Result<(), PleError>
+where
+    F: FnMut(usize, &Encoder<'_>, &Buffer) -> Result<(), PleError>,
+{
+    if boundary_ends.is_empty() {
+        return encode_ple_residual_gpu_with_w_tiled(
+            encoder,
+            weights,
+            tokens,
+            hyper_in,
+            ple_embeddings,
+            conv_state,
+            hyper_out,
+            scratch,
+            w_tiled,
+        );
+    }
+    let mut prev_end = 0usize;
+    for &b in boundary_ends {
+        if b == 0 || b <= prev_end || b > tokens {
+            return Err(PleError::InvalidShape {
+                context: "encode_ple_residual_gpu_segmented_with_w_tiled",
+                detail: format!("boundary_end {b} must be strictly ascending within 1..={tokens}"),
+            });
+        }
+        prev_end = b;
+    }
+    encode_ple_prefix_with_w_tiled(
+        encoder,
+        weights,
+        tokens,
+        hyper_in,
+        ple_embeddings,
+        scratch,
+        w_tiled,
+    )?;
+    let hc_channels = weights.hc_count * weights.hidden_size;
+    let hc_row_bytes = hc_channels * size_of::<f32>();
+    let device = encoder.device();
+    let encode_seg = |start: usize, end: usize| -> Result<(), PleError> {
+        let seg_rows = end - start;
+        let byte_off = start * hc_row_bytes;
+        let byte_len = seg_rows * hc_row_bytes;
+        let nc_v = device.buffer_view(&scratch.normed_conv, byte_off, byte_len)?;
+        let hin_v = device.buffer_view(hyper_in, byte_off, byte_len)?;
+        let gate_v = device.buffer_view(&scratch.gated, byte_off, byte_len)?;
+        let hout_v = device.buffer_view(hyper_out, byte_off, byte_len)?;
+        let conv_shape = DilatedConvShape::new(
+            seg_rows,
+            hc_channels,
+            weights.ple_conv_kernel_size,
+            weights.ngram_size,
+        )?;
+        encode_dilated_conv1d_silu_add(
+            encoder,
+            conv_shape,
+            &nc_v,
+            &weights.conv1d_weight,
+            conv_state,
+            &hin_v,
+            &gate_v,
+            &hout_v,
+        )?;
+        Ok(())
+    };
+    let mut seg_start = 0usize;
+    for &b in boundary_ends {
+        encode_seg(seg_start, b)?;
+        on_boundary(b, encoder, conv_state)?;
+        seg_start = b;
+    }
+    if seg_start < tokens {
+        encode_seg(seg_start, tokens)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_ple_residual_tree_gpu_with_w_tiled(
+    encoder: &Encoder<'_>,
+    weights: &PleGpuWeights,
+    tokens: usize,
+    hyper_in: &Buffer,
+    ple_embeddings: &Buffer,
+    conv_state: &Buffer,
+    conv_idx: &Buffer,
+    hyper_out: &Buffer,
+    scratch: &PleGpuScratch,
+    w_tiled: Option<&Buffer>,
+) -> Result<(), PleError> {
+    encode_ple_prefix_with_w_tiled(
+        encoder,
+        weights,
+        tokens,
+        hyper_in,
+        ple_embeddings,
+        scratch,
+        w_tiled,
+    )?;
+    let conv_shape = DilatedConvShape::new(
+        tokens,
+        weights.hc_count * weights.hidden_size,
+        weights.ple_conv_kernel_size,
+        weights.ngram_size,
+    )?;
+    encode_dilated_conv1d_silu_add_tree(
+        encoder,
+        conv_shape,
+        &scratch.normed_conv,
+        &weights.conv1d_weight,
+        conv_state,
+        conv_idx,
+        hyper_in,
+        &scratch.gated,
+        hyper_out,
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// GGUF `qwen4exp` per-layer weight loaders
+// ---------------------------------------------------------------------------
+
+fn load_ple_layer_gguf(
+    device: &Device,
+    ctx: &Qwen4GgufUploadContext<'_>,
+    text: &Qwen4TextConfig,
+    layer_idx: usize,
+    ple_tensor: &crate::ple::GgufIq4NlPleTensor,
+    host_cache_bytes: usize,
+    pread_threads: usize,
+) -> Result<LayerPleGpu, Qwen4ModelError> {
+    let hash_spec = PleHashSpec::from_config(text, layer_idx)?;
+    ple_tensor.validate_against_hash_spec(&hash_spec)?;
+    let hc_hidden = text.hc_hidden_size();
+
+    let key_proj = ctx.upload_linear(
+        &format!("blk.{layer_idx}.ple_key.weight"),
+        hc_hidden,
+        text.ple_embed_dim,
+    )?;
+    let value_proj = ctx.upload_linear(
+        &format!("blk.{layer_idx}.ple_value.weight"),
+        text.hidden_size,
+        text.ple_embed_dim,
+    )?;
+
+    // GGUF `qwen4exp` norms are already one-centered (`1 + w` pre-folded at conversion time).
+    let norm_dims: [&[u64]; 2] = [
+        &[text.hidden_size as u64, text.hc_count as u64],
+        &[hc_hidden as u64],
+    ];
+    let norm_key =
+        ctx.read_tensor_f32_dims(&format!("blk.{layer_idx}.ple_norm_key.weight"), &norm_dims)?;
+    let norm_query = ctx.read_tensor_f32_dims(
+        &format!("blk.{layer_idx}.ple_norm_query.weight"),
+        &norm_dims,
+    )?;
+    let norm_conv =
+        ctx.read_tensor_f32_dims(&format!("blk.{layer_idx}.ple_norm_conv.weight"), &norm_dims)?;
+
+    // GGUF stores `blk.{l}.ple_conv1d.weight` as `F16` (`{kernel, hc_hidden}` or
+    // `{kernel, 1, hc_hidden}` -> row-major `[hc_hidden, kernel]`); convert to `F32` at
+    // load time for `dilated_conv1d_silu_add` while rejecting transposed `[hc_hidden, kernel]` dims.
+    let conv1d = ctx.read_tensor_f32_dims(
+        &format!("blk.{layer_idx}.ple_conv1d.weight"),
+        &[
+            &[text.ple_conv_kernel_size as u64, hc_hidden as u64],
+            &[text.ple_conv_kernel_size as u64, 1, hc_hidden as u64],
+        ],
+    )?;
+
+    let ple_weights = PleGpuWeights {
+        hc_count: text.hc_count,
+        hidden_size: text.hidden_size,
+        ple_embed_dim: text.ple_embed_dim,
+        ple_conv_kernel_size: text.ple_conv_kernel_size,
+        ngram_size: text.ngram_size,
+        rms_norm_eps: text.rms_norm_eps,
+        key_proj,
+        value_proj,
+        norm_key_one_centered: buffer_from_f32(device, &norm_key)?,
+        norm_query_one_centered: buffer_from_f32(device, &norm_query)?,
+        norm_conv_one_centered: buffer_from_f32(device, &norm_conv)?,
+        conv1d_weight: buffer_from_f32(device, &conv1d)?,
+    };
+
+    let backend =
+        PleTableBackend::open_gguf_iq4_nl(ple_tensor.clone(), host_cache_bytes, pread_threads)?;
+
+    Ok(LayerPleGpu {
+        hash_spec,
+        weights: ple_weights,
+        backend,
+        gpu_slab: None,
+    })
+}
+
+fn load_gdn_layer_gguf(
+    device: &Device,
+    ctx: &Qwen4GgufUploadContext<'_>,
+    text: &Qwen4TextConfig,
+    layer_idx: usize,
+) -> Result<GdnGpuWeights, Qwen4ModelError> {
+    let h = text.hidden_size;
+    let conv_dim = text.gdn_conv_dim();
+    let val_dim = text.gdn_value_dim();
+    let hv = text.linear_num_value_heads;
+    let dv = text.linear_value_head_dim;
+
+    if text.linear_conv_kernel_dim != 4 {
+        return Err(Qwen4ModelError::InvalidShape {
+            context: "load_gdn_layer_gguf.conv_kernel_dim",
+            detail: format!(
+                "Metal GDN conv1d_silu requires kernel_dim == 4, got {}",
+                text.linear_conv_kernel_dim
+            ),
+        });
+    }
+
+    let merged_qkvz = format!("blk.{layer_idx}.attn_qkv_gate.weight");
+    let (in_proj_qkv, in_proj_z) = if ctx.has_tensor(&merged_qkvz) {
+        let mut parts = ctx.upload_linear_row_splits(&merged_qkvz, &[conv_dim, val_dim], h)?;
+        let z = parts.remove(1);
+        let qkv = parts.remove(0);
+        (qkv, z)
+    } else {
+        let qkv = ctx.upload_linear(&format!("blk.{layer_idx}.attn_qkv.weight"), conv_dim, h)?;
+        let z = ctx.upload_linear(&format!("blk.{layer_idx}.attn_gate.weight"), val_dim, h)?;
+        (qkv, z)
+    };
+
+    // NOTE: In `llama.cpp/src/models/qwen4exp.cpp`, merged `ssm_beta_alpha` stores
+    // `beta` (`in_proj_b`) in the leading `hv` rows and `alpha` (`in_proj_a`) in the
+    // trailing `hv` rows.
+    let merged_ba = format!("blk.{layer_idx}.ssm_beta_alpha.weight");
+    let (in_proj_b, in_proj_a) = if ctx.has_tensor(&merged_ba) {
+        let mut parts = ctx.upload_linear_row_splits(&merged_ba, &[hv, hv], h)?;
+        let a = parts.remove(1);
+        let b = parts.remove(0);
+        (b, a)
+    } else {
+        let b = ctx.upload_linear(&format!("blk.{layer_idx}.ssm_beta.weight"), hv, h)?;
+        let a = ctx.upload_linear(&format!("blk.{layer_idx}.ssm_alpha.weight"), hv, h)?;
+        (b, a)
+    };
+
+    let out_proj = ctx.upload_linear(&format!("blk.{layer_idx}.ssm_out.weight"), h, val_dim)?;
+
+    let conv_f32 = ctx.read_tensor_f32_dims(
+        &format!("blk.{layer_idx}.ssm_conv1d.weight"),
+        &[
+            &[text.linear_conv_kernel_dim as u64, conv_dim as u64],
+            &[text.linear_conv_kernel_dim as u64, 1, conv_dim as u64],
+        ],
+    )?;
+    let conv1d_weight_bf16 = device.buffer_from_bytes(&f32_slice_to_bf16_le_bytes(&conv_f32))?;
+
+    // GGUF stores `blk.{l}.ssm_a = -exp(A_log) < 0` (no `.weight` suffix); convert to
+    // `a_log[h] = (-ssm_a[h]).ln()` for `nn_gdn.metal` (`exp(-exp(a_log) * softplus(...))`).
+    let ssm_a_name = format!("blk.{layer_idx}.ssm_a");
+    let raw_ssm_a = ctx.read_tensor_f32(&ssm_a_name, hv)?;
+    let a_log_vals = ssm_a_to_a_log(&raw_ssm_a, &ssm_a_name)?;
+
+    let dt_bias_vals = ctx.read_tensor_f32(&format!("blk.{layer_idx}.ssm_dt.bias"), hv)?;
+    let norm_vals = ctx.read_tensor_f32(&format!("blk.{layer_idx}.ssm_norm.weight"), dv)?;
+    let mut norm_tiled = Vec::with_capacity(hv * dv);
+    for _ in 0..hv {
+        norm_tiled.extend_from_slice(&norm_vals);
+    }
+
+    Ok(GdnGpuWeights {
+        in_proj_qkv,
+        in_proj_z,
+        in_proj_a,
+        in_proj_b,
+        in_proj_qkv_planar: None,
+        in_proj_z_planar: None,
+        in_proj_a_planar: None,
+        in_proj_b_planar: None,
+        qzba_mxu: None,
+        out_proj,
+        out_proj_planar: None,
+        conv1d_weight_bf16,
+        a_log: buffer_from_f32(device, &a_log_vals)?,
+        dt_bias: buffer_from_f32(device, &dt_bias_vals)?,
+        norm_weight: buffer_from_f32(device, &norm_vals)?,
+        norm_weight_tiled: buffer_from_f32(device, &norm_tiled)?,
+    })
+}
+
+fn load_qsa_layer_gguf(
+    device: &Device,
+    ctx: &Qwen4GgufUploadContext<'_>,
+    text: &Qwen4TextConfig,
+    layer_idx: usize,
+) -> Result<QsaGpuWeights, Qwen4ModelError> {
+    let h = text.hidden_size;
+    let nq = text.num_attention_heads;
+    let nkv = text.num_key_value_heads;
+    let hd = text.head_dim;
+
+    let merged_qkv = format!("blk.{layer_idx}.attn_qkv.weight");
+    let (q_proj, k_proj, v_proj) = if ctx.has_tensor(&merged_qkv) {
+        let mut parts =
+            ctx.upload_linear_row_splits(&merged_qkv, &[2 * nq * hd, nkv * hd, nkv * hd], h)?;
+        let v = parts.remove(2);
+        let k = parts.remove(1);
+        let q = parts.remove(0);
+        (q, k, v)
+    } else {
+        let q = ctx.upload_linear(&format!("blk.{layer_idx}.attn_q.weight"), 2 * nq * hd, h)?;
+        let k = ctx.upload_linear(&format!("blk.{layer_idx}.attn_k.weight"), nkv * hd, h)?;
+        let v = ctx.upload_linear(&format!("blk.{layer_idx}.attn_v.weight"), nkv * hd, h)?;
+        (q, k, v)
+    };
+    let o_proj = ctx.upload_linear(&format!("blk.{layer_idx}.attn_output.weight"), h, nq * hd)?;
+
+    // GGUF norms are pre-folded `1 + w` (`NormWeightCentering::OneCentered`).
+    let q_norm = ctx.read_tensor_f32(&format!("blk.{layer_idx}.attn_q_norm.weight"), hd)?;
+    let mut q_norm_tiled = Vec::with_capacity(nq * hd);
+    for _ in 0..nq {
+        q_norm_tiled.extend_from_slice(&q_norm);
+    }
+    let k_norm = ctx.read_tensor_f32(&format!("blk.{layer_idx}.attn_k_norm.weight"), hd)?;
+    let mut k_norm_tiled = Vec::with_capacity(nkv * hd);
+    for _ in 0..nkv {
+        k_norm_tiled.extend_from_slice(&k_norm);
+    }
+
+    let indexer_cfg = QsaIndexerConfig::from_text_config(text)?;
+    let idx_hd = indexer_cfg.head_dim;
+    let idx_q_rows = indexer_cfg.num_heads * idx_hd;
+    let index_q_proj = ctx.upload_linear(
+        &format!("blk.{layer_idx}.indexer.q_proj.weight"),
+        idx_q_rows,
+        h,
+    )?;
+    let index_k_proj =
+        ctx.upload_linear(&format!("blk.{layer_idx}.indexer.k_proj.weight"), idx_hd, h)?;
+
+    let idx_q_norm =
+        ctx.read_tensor_f32(&format!("blk.{layer_idx}.indexer.q_norm.weight"), idx_hd)?;
+    let mut idx_q_norm_tiled = Vec::with_capacity(idx_q_rows);
+    for _ in 0..indexer_cfg.num_heads {
+        idx_q_norm_tiled.extend_from_slice(&idx_q_norm);
+    }
+    let idx_k_norm =
+        ctx.read_tensor_f32(&format!("blk.{layer_idx}.indexer.k_norm.weight"), idx_hd)?;
+
+    Ok(QsaGpuWeights {
+        q_proj,
+        k_proj,
+        v_proj,
+        q_proj_planar: None,
+        k_proj_planar: None,
+        v_proj_planar: None,
+        qkv_idx_mxu: None,
+        o_proj,
+        o_proj_planar: None,
+        q_norm_one_centered: buffer_from_f32(device, &q_norm)?,
+        k_norm_one_centered: buffer_from_f32(device, &k_norm)?,
+        q_norm_tiled_one_centered: buffer_from_f32(device, &q_norm_tiled)?,
+        k_norm_tiled_one_centered: buffer_from_f32(device, &k_norm_tiled)?,
+        indexer_cfg,
+        index_q_proj,
+        index_k_proj,
+        index_q_proj_planar: None,
+        index_k_proj_planar: None,
+        index_q_norm_tiled_one_centered: buffer_from_f32(device, &idx_q_norm_tiled)?,
+        index_k_norm_one_centered: buffer_from_f32(device, &idx_k_norm)?,
+    })
+}
+
+fn load_moe_layer_gguf(
+    ctx: &Qwen4GgufUploadContext<'_>,
+    text: &Qwen4TextConfig,
+    layer_idx: usize,
+    resident: bool,
+) -> Result<MoeGpuWeights, Qwen4ModelError> {
+    let h = text.hidden_size;
+    let num_experts = text.num_experts;
+    let moe_inter = text.moe_intermediate_size;
+    let shared_inter = text.shared_expert_intermediate_size;
+
+    let router_gate = ctx.upload_linear(
+        &format!("blk.{layer_idx}.ffn_gate_inp.weight"),
+        num_experts,
+        h,
+    )?;
+    let shared_expert_gate =
+        ctx.upload_linear(&format!("blk.{layer_idx}.ffn_gate_inp_shexp.weight"), 1, h)?;
+    let shared_gate_proj = ctx.upload_linear(
+        &format!("blk.{layer_idx}.ffn_gate_shexp.weight"),
+        shared_inter,
+        h,
+    )?;
+    let shared_up_proj = ctx.upload_linear(
+        &format!("blk.{layer_idx}.ffn_up_shexp.weight"),
+        shared_inter,
+        h,
+    )?;
+    let shared_down_proj = ctx.upload_linear(
+        &format!("blk.{layer_idx}.ffn_down_shexp.weight"),
+        h,
+        shared_inter,
+    )?;
+
+    let experts = if resident {
+        let (gate, up, down) =
+            ctx.bind_routed_experts_resident(layer_idx, num_experts, h, moe_inter)?;
+        Qwen4ExpertsBackend::Resident {
+            experts_w13: StackedExpertsW13::Ggml { gate, up },
+            experts_w2: StackedExpertsW2::Ggml(down),
+        }
+    } else {
+        Qwen4ExpertsBackend::Streamed {
+            pool_layer_idx: layer_idx,
+        }
+    };
+
+    Ok(MoeGpuWeights {
+        router_gate,
+        router_and_shared_gate_bf16: None,
+        experts,
+        shared_gate_proj,
+        shared_up_proj,
+        shared_down_proj,
+        shared_gate_proj_planar: None,
+        shared_up_proj_planar: None,
+        shared_down_proj_planar: None,
+        shared_gate_up_mxu: None,
+        shared_down_mxu: None,
+        shared_expert_gate,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Device-free unit tests (codec & kernel list contracts)
 // ---------------------------------------------------------------------------
@@ -23991,8 +26348,9 @@ mod tests {
             }
         }"#;
         let cfg = Qwen4Config::from_json_str(cfg_json).unwrap().text;
-        let mut scratch = Qwen4GpuScratch::allocate(&device, &cfg, 64, 2_048, 16, false)
-            .expect("allocate initial scratch");
+        let mut scratch =
+            Qwen4GpuScratch::allocate(&device, &cfg, 64, 2_048, 16, false, 0, None, false)
+                .expect("allocate initial scratch");
         let main_embed_addr = scratch.embed_out.gpu_address();
         let main_moe_addr = scratch.router_logits.gpu_address();
         let orig_scores_len = scratch.qsa_cache.qsa_scores.len();
@@ -24430,7 +26788,7 @@ mod tests {
         let cfg = Qwen4Config::from_json_str(cfg_json).unwrap().text;
 
         // 1. Verify pre-populated static 16-word causal-chain ancestor mask `[0x1, 0x3, ..., 0xFFFF]`.
-        let scratch = Qwen4GpuScratch::allocate(&device, &cfg, 16, 64, 4, false)
+        let scratch = Qwen4GpuScratch::allocate(&device, &cfg, 16, 64, 4, false, 0, None, false)
             .expect("allocate Qwen4GpuScratch");
         let raw = scratch
             .qsa_linear_anc_masks
@@ -25874,5 +28232,70 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn ple_residual_segmented_with_w_tiled_rejects_invalid_boundaries() {
+        let device = Device::open(&[]).expect("open Metal device");
+        let hc_count = 4usize;
+        let hidden_size = 16usize;
+        let hc_hidden = hc_count * hidden_size;
+        let ple_embed_dim = 16usize;
+        let kernel_size = 4usize;
+        let ngram_size = 3usize;
+        let tokens = 8usize;
+
+        let zeros = |len: usize| device.buffer(len * size_of::<f32>()).expect("alloc buffer");
+        let weights = PleGpuWeights {
+            hc_count,
+            hidden_size,
+            ple_embed_dim,
+            ple_conv_kernel_size: kernel_size,
+            ngram_size,
+            rms_norm_eps: 1e-6,
+            key_proj: GpuLinearWeight::F32 {
+                out_features: hc_hidden,
+                in_features: ple_embed_dim,
+                weight: zeros(hc_hidden * ple_embed_dim),
+            },
+            value_proj: GpuLinearWeight::F32 {
+                out_features: hidden_size,
+                in_features: ple_embed_dim,
+                weight: zeros(hidden_size * ple_embed_dim),
+            },
+            norm_key_one_centered: zeros(hc_hidden),
+            norm_query_one_centered: zeros(hc_hidden),
+            norm_conv_one_centered: zeros(hc_hidden),
+            conv1d_weight: zeros(hc_hidden * kernel_size),
+        };
+        let scratch =
+            PleGpuScratch::new(&device, tokens, hc_count, hidden_size, ple_embed_dim).unwrap();
+        let hyper_in = zeros(tokens * hc_hidden);
+        let ple_embeddings = zeros(tokens * ple_embed_dim);
+        let conv_state = zeros((kernel_size - 1) * ngram_size * hc_hidden);
+        let hyper_out = zeros(tokens * hc_hidden);
+
+        let encoder = device.encode().expect("create encoder");
+        for bad_boundaries in [&[0usize][..], &[4, 2], &[3, 3], &[tokens + 1], &[2, 9]] {
+            let err = encode_ple_residual_gpu_segmented_with_w_tiled(
+                &encoder,
+                &weights,
+                tokens,
+                &hyper_in,
+                &ple_embeddings,
+                &conv_state,
+                &hyper_out,
+                &scratch,
+                None,
+                bad_boundaries,
+                |_, _, _| Ok(()),
+            )
+            .expect_err("invalid boundary_ends must return PleError::InvalidShape");
+            assert!(
+                matches!(err, PleError::InvalidShape { .. }),
+                "expected PleError::InvalidShape for {bad_boundaries:?}, got {err:?}"
+            );
+        }
     }
 }

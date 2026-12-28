@@ -6151,6 +6151,7 @@ pub const fn supports_gdn_wy_tensor_prefill(shape: super::GdnStepShape) -> bool 
         && shape.value_dim > 0
         && shape.value_dim.is_multiple_of(GDN_WY_TENSOR_BV)
         && shape.key_heads > 0
+        && shape.key_heads < super::GDN_TILED_KV_FLAG as usize
         && shape.value_heads.is_multiple_of(shape.key_heads)
 }
 
@@ -6294,7 +6295,7 @@ pub fn encode_gdn_wy_tensor_prefill_ext(
 
     let cfg = shape.config();
     let cfg2 = [
-        shape.key_heads as u32,
+        super::encode_gdn_key_heads(shape.key_heads, shape.tiled_kv_heads),
         num_chunks as u32,
         conv_stride as u32,
         shape.key_total as u32,
@@ -14240,6 +14241,143 @@ mod tests {
                 );
             }
             assert!(max_out_diff < 1.5e-2 && max_st_diff < 1.5e-2);
+        }
+
+        // Verify `tiled_kv_heads = true` (`kh = vh % key_heads`) on tiled-permuted inputs
+        // matches `tiled_kv_heads = false` (`kh = vh / key_repeat`) on grouped inputs to `<= 1e-5`,
+        // and diverges when `tiled_kv_heads = false` is run on tiled inputs.
+        {
+            let tokens = 72usize;
+            let k_heads = 2usize;
+            let v_heads = 4usize;
+            let key_repeat = v_heads / k_heads;
+            let dk = 128usize;
+            let dv = 128usize;
+            let key_total = k_heads * dk;
+            let val_total = v_heads * dv;
+            let conv_stride = 2 * key_total + val_total;
+            let tiled_to_grouped = |vh_t: usize| (vh_t % k_heads) * key_repeat + (vh_t / k_heads);
+
+            let mut conv_g = prng_f32(tokens * conv_stride, 0xA1B2_C3D4, 0.25);
+            for t in 0..tokens {
+                let row = &mut conv_g[t * conv_stride..(t + 1) * conv_stride];
+                for kh in 0..k_heads {
+                    let bias = if kh == 0 { 0.2 } else { -0.2 };
+                    for d in 0..dk {
+                        row[kh * dk + d] = (row[kh * dk + d] + bias) * 0.2;
+                        row[key_total + kh * dk + d] = (row[key_total + kh * dk + d] - bias) * 0.2;
+                    }
+                }
+            }
+            let g_g: Vec<f32> = prng_f32(tokens * v_heads, 0xB2C3_D4E5, 0.5)
+                .into_iter()
+                .map(|x| (-0.05 - x.abs()).exp())
+                .collect();
+            let beta_g: Vec<f32> = prng_f32(tokens * v_heads, 0xC3D4_E5F6, 1.5)
+                .into_iter()
+                .map(|x| 1.0 / (1.0 + (-x).exp()))
+                .collect();
+            let state_g = prng_f32(v_heads * dv * dk, 0xD4E5_F607, 0.2);
+
+            let mut conv_t = conv_g.clone();
+            let mut g_t = vec![0.0f32; g_g.len()];
+            let mut beta_t = vec![0.0f32; beta_g.len()];
+            let mut state_t = vec![0.0f32; state_g.len()];
+            for t in 0..tokens {
+                let srow = &conv_g[t * conv_stride..(t + 1) * conv_stride];
+                let drow = &mut conv_t[t * conv_stride..(t + 1) * conv_stride];
+                for vh_t in 0..v_heads {
+                    let vh_g = tiled_to_grouped(vh_t);
+                    drow[2 * key_total + vh_t * dv..2 * key_total + (vh_t + 1) * dv]
+                        .copy_from_slice(
+                            &srow[2 * key_total + vh_g * dv..2 * key_total + (vh_g + 1) * dv],
+                        );
+                    g_t[t * v_heads + vh_t] = g_g[t * v_heads + vh_g];
+                    beta_t[t * v_heads + vh_t] = beta_g[t * v_heads + vh_g];
+                }
+            }
+            for vh_t in 0..v_heads {
+                let vh_g = tiled_to_grouped(vh_t);
+                state_t[vh_t * dv * dk..(vh_t + 1) * dv * dk]
+                    .copy_from_slice(&state_g[vh_g * dv * dk..(vh_g + 1) * dv * dk]);
+            }
+
+            let shape_g = GdnStepShape::new(tokens, v_heads, dv, dk, k_heads, key_total).unwrap();
+            let shape_t = shape_g.with_tiled_kv_heads(true);
+            assert!(supports_gdn_wy_tensor_prefill(shape_t));
+            let ws_bytes =
+                gdn_wy_workspace_bytes(tokens, v_heads, dv, dk, k_heads, key_total).unwrap();
+            let b_ws = device.buffer(ws_bytes).unwrap();
+            let b_cg = device.buffer_from_bytes(&f32_bytes(&conv_g)).unwrap();
+            let b_gg = device.buffer_from_bytes(&f32_bytes(&g_g)).unwrap();
+            let b_bg = device.buffer_from_bytes(&f32_bytes(&beta_g)).unwrap();
+            let b_sg = device.buffer_from_bytes(&f32_bytes(&state_g)).unwrap();
+            let b_og = device.buffer(tokens * val_total * 4).unwrap();
+
+            let b_ct = device.buffer_from_bytes(&f32_bytes(&conv_t)).unwrap();
+            let b_gt = device.buffer_from_bytes(&f32_bytes(&g_t)).unwrap();
+            let b_bt = device.buffer_from_bytes(&f32_bytes(&beta_t)).unwrap();
+            let b_st = device.buffer_from_bytes(&f32_bytes(&state_t)).unwrap();
+            let b_ot = device.buffer(tokens * val_total * 4).unwrap();
+
+            let b_s_neg = device.buffer_from_bytes(&f32_bytes(&state_t)).unwrap();
+            let b_o_neg = device.buffer(tokens * val_total * 4).unwrap();
+
+            {
+                let enc = device.encode().unwrap();
+                encode_gdn_wy_tensor_prefill(
+                    &enc, shape_g, &b_cg, &b_gg, &b_bg, &b_sg, &b_og, &b_ws,
+                )
+                .unwrap();
+                encode_gdn_wy_tensor_prefill(
+                    &enc, shape_t, &b_ct, &b_gt, &b_bt, &b_st, &b_ot, &b_ws,
+                )
+                .unwrap();
+                encode_gdn_wy_tensor_prefill(
+                    &enc, shape_g, &b_ct, &b_gt, &b_bt, &b_s_neg, &b_o_neg, &b_ws,
+                )
+                .unwrap();
+                enc.finish().unwrap();
+            }
+
+            let out_g = b_og.read_f32().unwrap();
+            let out_t = b_ot.read_f32().unwrap();
+            let out_neg = b_o_neg.read_f32().unwrap();
+            let st_g = b_sg.read_f32().unwrap();
+            let st_t = b_st.read_f32().unwrap();
+
+            let mut max_out = 0.0f32;
+            for t in 0..tokens {
+                for vh_t in 0..v_heads {
+                    let vh_g = tiled_to_grouped(vh_t);
+                    for d in 0..dv {
+                        let a = out_t[(t * v_heads + vh_t) * dv + d];
+                        let b = out_g[(t * v_heads + vh_g) * dv + d];
+                        max_out = max_out.max((a - b).abs());
+                    }
+                }
+            }
+            let mut max_st = 0.0f32;
+            for vh_t in 0..v_heads {
+                let vh_g = tiled_to_grouped(vh_t);
+                for i in 0..(dv * dk) {
+                    max_st =
+                        max_st.max((st_t[vh_t * dv * dk + i] - st_g[vh_g * dv * dk + i]).abs());
+                }
+            }
+            assert!(
+                max_out <= 1e-5 && max_st <= 1e-5,
+                "gdn_wy_tensor_c64 tiled_kv_heads parity failed: max_out={max_out}, max_st={max_st}"
+            );
+            let neg_diff = out_t
+                .iter()
+                .zip(out_neg.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                neg_diff > 1e-3,
+                "gdn_wy_tensor_c64 tiled_kv_heads negative control failed: diff={neg_diff}"
+            );
         }
 
         // Microbenchmark canonical `qwen3.8-27b` 1024-token GDN layer (`48` v_heads, `16` k_heads, `128` dim):

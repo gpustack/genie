@@ -16,6 +16,11 @@
 use std::fmt;
 
 use metal::nn::gated_hc::encode_hc_inject_scale_add_rmsnorm_f16_only_into;
+use metal::nn::ggml_linear::{
+    encode_ggml_f32_to_f16, encode_ggml_linear, encode_ggml_linear_f16,
+    encode_ggml_linear_f16_metal3, GgmlLinearScratch, GgmlLinearShape, GGML_TILED_DEQUANT_MIN_ROWS,
+};
+use metal::nn::loop_ops::encode_f32_matmul_row;
 use metal::nn::moe::{
     encode_hc_up_gated_mix_q8_g64_m16_typed, encode_hc_up_gated_mix_q8_g64_r32_typed,
     encode_q8_matmul_sg_tensor_m16_sk8_part_typed, encode_q8_matmul_sg_tensor_r32_sk8_part_typed,
@@ -75,7 +80,7 @@ use metal::nn::{
 
 use crate::weights::{
     GpuLinearWeight, HcLayerSpec, HcProjectionLayout, PlanarRepackBatch, PlanarRepackBudget,
-    QuantBits, Qwen4UploadContext, Qwen4WeightError, Qwen4Weights,
+    QuantBits, Qwen4GgufUploadContext, Qwen4UploadContext, Qwen4WeightError, Qwen4Weights,
 };
 
 /// Errors produced by hyper-connection validation, CPU reference execution, or
@@ -671,6 +676,40 @@ pub fn encode_gpu_linear_ext(
     row_sums_scratch: Option<&Buffer>,
     w4a8_scratch: Option<(&Buffer, &Buffer)>,
 ) -> Result<LinearBackend, GpuError> {
+    encode_gpu_linear_with_w_tiled(
+        encoder,
+        rows,
+        weight,
+        input,
+        out,
+        activation_scratch,
+        row_sums_scratch,
+        w4a8_scratch,
+        None,
+    )
+}
+
+/// Extended [`encode_gpu_linear_ext`] that also accepts an optional shared Apple8
+/// `w_tiled` FP16 panel-dequantization buffer (`<= GGML_MAX_PANEL_BYTES`) for wide-M
+/// (`rows >= 320`) GGML prefill.
+///
+/// When `w_tiled_scratch` is `Some` and `rows >= GGML_TILED_DEQUANT_MIN_ROWS`,
+/// routes through `encode_ggml_linear_f16_metal3` so both Apple8 production hosts
+/// and Apple10 tiled-path parity tests exercise the `N`-paneled `dequant_f16_tiled` +
+/// `f16_matmul_mma_tiled` path. On Apple10 production runs `w_tiled_scratch` is `None`
+/// and `encode_ggml_linear` selects Apple10 Metal 4 `matmul2d` directly.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gpu_linear_with_w_tiled(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    weight: &GpuLinearWeight,
+    input: &Buffer,
+    out: &Buffer,
+    activation_scratch: Option<&Buffer>,
+    row_sums_scratch: Option<&Buffer>,
+    w4a8_scratch: Option<(&Buffer, &Buffer)>,
+    w_tiled_scratch: Option<&Buffer>,
+) -> Result<LinearBackend, GpuError> {
     if let GpuLinearWeight::MxuQ4(mxu) = weight {
         return encode_mxu_q4_f32(
             encoder,
@@ -682,6 +721,71 @@ pub fn encode_gpu_linear_ext(
             row_sums_scratch,
             w4a8_scratch,
         );
+    }
+
+    if let GpuLinearWeight::Ggml {
+        format,
+        byte_offset,
+        weight: shard_buf,
+        out_features,
+        in_features,
+        ..
+    } = weight
+    {
+        let shape = GgmlLinearShape::new(*format, rows, *out_features, *in_features)?;
+        let ggml_w = metal::nn::ggml_linear::GgmlWeight::new(*format, shard_buf, *byte_offset);
+        if rows >= GGML_TILED_DEQUANT_MIN_ROWS
+            && w_tiled_scratch.is_some()
+            && encoder.supports_f16_matmul_mma_tiled()
+        {
+            let x_half = activation_scratch.ok_or_else(|| {
+                GpuError::Encode(
+                    "ggml tiled linear with rows >= 320 requires activation_scratch".into(),
+                )
+            })?;
+            encode_ggml_f32_to_f16(encoder, rows, *in_features, input, x_half)?;
+            encoder.memory_barrier_buffers();
+            let _ = encode_ggml_linear_f16_metal3(
+                encoder,
+                shape,
+                x_half,
+                ggml_w,
+                out,
+                w_tiled_scratch,
+            )?;
+            encoder.memory_barrier_buffers();
+            return Ok(LinearBackend::F32Row);
+        }
+        let _ = encode_ggml_linear(
+            encoder,
+            shape,
+            input,
+            ggml_w,
+            out,
+            GgmlLinearScratch {
+                x_half: (rows >= 5).then_some(activation_scratch).flatten(),
+                w_tiled: w_tiled_scratch,
+            },
+        )?;
+        return Ok(LinearBackend::F32Row);
+    }
+
+    if let GpuLinearWeight::F32 {
+        out_features,
+        in_features,
+        weight: w_f32,
+    } = weight
+    {
+        encode_f32_matmul_row(
+            encoder,
+            rows,
+            *out_features,
+            *in_features,
+            input,
+            w_f32,
+            out,
+        )?;
+        return Ok(LinearBackend::F32Row);
     }
 
     let scratch = LinearScratch::new()
@@ -767,7 +871,9 @@ pub fn encode_gpu_linear_ext(
             out,
             scratch,
         ),
-        GpuLinearWeight::MxuQ4(_) => unreachable!("handled above"),
+        GpuLinearWeight::MxuQ4(_) | GpuLinearWeight::Ggml { .. } | GpuLinearWeight::F32 { .. } => {
+            unreachable!("handled above")
+        }
     }
 }
 
@@ -1118,6 +1224,100 @@ pub fn encode_gpu_linear_pair(
     activation_scratch: Option<&Buffer>,
     row_sums_scratch: Option<&Buffer>,
 ) -> Result<(), GpuError> {
+    encode_gpu_linear_pair_with_w_tiled(
+        encoder,
+        rows,
+        input,
+        weight0,
+        out0,
+        weight1,
+        out1,
+        activation_scratch,
+        row_sums_scratch,
+        None,
+    )
+}
+
+/// Like [`encode_gpu_linear_pair`], threading an optional shared Apple8 `w_tiled`
+/// scratch buffer and sharing one `f32 -> f16` activation conversion across
+/// sibling GGML projections when `rows >= 5`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gpu_linear_pair_with_w_tiled(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    input: &Buffer,
+    weight0: &GpuLinearWeight,
+    out0: &Buffer,
+    weight1: &GpuLinearWeight,
+    out1: &Buffer,
+    activation_scratch: Option<&Buffer>,
+    row_sums_scratch: Option<&Buffer>,
+    w_tiled_scratch: Option<&Buffer>,
+) -> Result<(), GpuError> {
+    if rows >= 5 {
+        if let (
+            Some(x_half),
+            GpuLinearWeight::Ggml {
+                format: f0,
+                byte_offset: o0,
+                weight: b0,
+                out_features: n0,
+                in_features: k0,
+                ..
+            },
+            GpuLinearWeight::Ggml {
+                format: f1,
+                byte_offset: o1,
+                weight: b1,
+                out_features: n1,
+                in_features: k1,
+                ..
+            },
+        ) = (activation_scratch, weight0, weight1)
+        {
+            if *k0 == *k1 {
+                let s0 = GgmlLinearShape::new(*f0, rows, *n0, *k0)?;
+                let s1 = GgmlLinearShape::new(*f1, rows, *n1, *k1)?;
+                let w0 = metal::nn::ggml_linear::GgmlWeight::new(*f0, b0, *o0);
+                let w1 = metal::nn::ggml_linear::GgmlWeight::new(*f1, b1, *o1);
+                encode_ggml_f32_to_f16(encoder, rows, *k0, input, x_half)?;
+                encoder.memory_barrier_buffers();
+                if rows >= GGML_TILED_DEQUANT_MIN_ROWS
+                    && w_tiled_scratch.is_some()
+                    && encoder.supports_f16_matmul_mma_tiled()
+                {
+                    let _ = encode_ggml_linear_f16_metal3(
+                        encoder,
+                        s0,
+                        x_half,
+                        w0,
+                        out0,
+                        w_tiled_scratch,
+                    )?;
+                    encoder.memory_barrier_buffers();
+                    let _ = encode_ggml_linear_f16_metal3(
+                        encoder,
+                        s1,
+                        x_half,
+                        w1,
+                        out1,
+                        w_tiled_scratch,
+                    )?;
+                    encoder.memory_barrier_buffers();
+                } else {
+                    let _ = encode_ggml_linear_f16(encoder, s0, x_half, w0, out0, w_tiled_scratch)?;
+                    if w_tiled_scratch.is_some() {
+                        encoder.memory_barrier_buffers();
+                    }
+                    let _ = encode_ggml_linear_f16(encoder, s1, x_half, w1, out1, w_tiled_scratch)?;
+                    if w_tiled_scratch.is_some() {
+                        encoder.memory_barrier_buffers();
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
     if rows <= 8 && encoder.supports_q8_multi_proj() {
         if let (Some((in0, leg0)), Some((in1, leg1))) = (
             as_q8_projection(weight0, out0),
@@ -1162,7 +1362,7 @@ pub fn encode_gpu_linear_pair(
             }
         }
     }
-    encode_gpu_linear(
+    encode_gpu_linear_with_w_tiled(
         encoder,
         rows,
         weight0,
@@ -1170,8 +1370,10 @@ pub fn encode_gpu_linear_pair(
         out0,
         activation_scratch,
         row_sums_scratch,
+        None,
+        w_tiled_scratch,
     )?;
-    encode_gpu_linear(
+    encode_gpu_linear_with_w_tiled(
         encoder,
         rows,
         weight1,
@@ -1179,6 +1381,8 @@ pub fn encode_gpu_linear_pair(
         out1,
         activation_scratch,
         row_sums_scratch,
+        None,
+        w_tiled_scratch,
     )?;
     Ok(())
 }
@@ -1328,6 +1532,64 @@ impl HcGpuWeights {
             HcProjectionLayout::MixOnly { down } => HcGpuLayout::MixOnly {
                 down: ctx.upload_linear(down)?,
             },
+        };
+        Ok(Self {
+            hc_count,
+            hidden_size,
+            hc_lowrank,
+            rms_norm_eps,
+            hc_norm_one_centered,
+            input_mix_up,
+            input_mix_up_mxu: None,
+            down_and_inject_mxu: None,
+            input_mix_up_planar: None,
+            down_and_inject_planar: None,
+            inject_planar: None,
+            layout,
+        })
+    }
+
+    /// Upload a `qwen4exp` GGUF hyper-connection module (`output_hc` for `MixOnly`
+    /// or `blk.{l}.hc_{attn,ffn}` for `Folded` / `Separate`).
+    ///
+    /// GGUF `qwen4exp` checkpoints always store one-centered (`1 + w`) norm weights,
+    /// so no `+1.0` shift is applied here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_gguf(
+        device: &Device,
+        ctx: &Qwen4GgufUploadContext<'_>,
+        prefix: &str,
+        mix_only: bool,
+        hc_count: usize,
+        hidden_size: usize,
+        hc_lowrank: usize,
+        rms_norm_eps: f32,
+    ) -> Result<Self, HcError> {
+        let hc_hidden = hc_count * hidden_size;
+        let norm_vals = ctx.read_tensor_f32_dims(
+            &format!("{prefix}_norm.weight"),
+            &[&[hidden_size as u64, hc_count as u64], &[hc_hidden as u64]],
+        )?;
+        let hc_norm_one_centered = buffer_from_f32(device, &norm_vals)?;
+        let input_mix_up =
+            ctx.upload_linear(&format!("{prefix}_up.weight"), hc_hidden, hc_lowrank)?;
+        let layout = if mix_only {
+            let down =
+                ctx.upload_linear(&format!("{prefix}_down.weight"), hc_lowrank, hc_hidden)?;
+            HcGpuLayout::MixOnly { down }
+        } else {
+            let merged_name = format!("{prefix}_down_inject.weight");
+            if ctx.has_tensor(&merged_name) {
+                let down_and_inject =
+                    ctx.upload_linear(&merged_name, hc_lowrank + hc_count, hc_hidden)?;
+                HcGpuLayout::Folded { down_and_inject }
+            } else {
+                let down =
+                    ctx.upload_linear(&format!("{prefix}_down.weight"), hc_lowrank, hc_hidden)?;
+                let inject =
+                    ctx.upload_linear(&format!("{prefix}_inject.weight"), hc_count, hc_hidden)?;
+                HcGpuLayout::Separate { down, inject }
+            }
         };
         Ok(Self {
             hc_count,
@@ -1623,7 +1885,9 @@ fn weight_supports_hc_bf16(
         GpuLinearWeight::PlanarBf16(w) => {
             w.in_features.is_multiple_of(64) && encoder.supports_w4a8_mxu()
         }
-        GpuLinearWeight::MxuQ4(_) => false,
+        GpuLinearWeight::MxuQ4(_) | GpuLinearWeight::Ggml { .. } | GpuLinearWeight::F32 { .. } => {
+            false
+        }
     }
 }
 
@@ -2073,6 +2337,44 @@ pub fn encode_hc_mix_prefill_with_options(
     w4a8_scratch: Option<(&Buffer, &Buffer)>,
     mixed_f16_out: Option<(&Buffer, &Buffer)>,
     mixed_bf16_out: Option<(&Buffer, bool)>,
+) -> Result<Option<StagedAct>, HcError> {
+    encode_hc_mix_prefill_with_options_and_w_tiled(
+        encoder,
+        weights,
+        tokens,
+        hyper_in,
+        mixed_out,
+        inject_w_out,
+        scratch,
+        normed_ready,
+        norm_f16,
+        prefer_w8a8,
+        w4a8_scratch,
+        mixed_f16_out,
+        mixed_bf16_out,
+        None,
+    )
+}
+
+/// Like [`encode_hc_mix_prefill_with_options`], threading an optional shared Apple8
+/// `w_tiled` FP16 dequantization scratch buffer (`<= GGML_MAX_PANEL_BYTES`) into
+/// GGML HC linear projections.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_mix_prefill_with_options_and_w_tiled(
+    encoder: &Encoder<'_>,
+    weights: &HcGpuWeights,
+    tokens: usize,
+    hyper_in: &Buffer,
+    mixed_out: &Buffer,
+    inject_w_out: Option<&Buffer>,
+    scratch: &HcGpuScratch,
+    normed_ready: bool,
+    norm_f16: Option<StagedAct>,
+    prefer_w8a8: bool,
+    w4a8_scratch: Option<(&Buffer, &Buffer)>,
+    mixed_f16_out: Option<(&Buffer, &Buffer)>,
+    mixed_bf16_out: Option<(&Buffer, bool)>,
+    w_tiled_scratch: Option<&Buffer>,
 ) -> Result<Option<StagedAct>, HcError> {
     let want_bf16_prefill = match &norm_f16 {
         Some(StagedAct::RawBf16(_)) => true,
@@ -3279,7 +3581,7 @@ pub fn encode_hc_mix_prefill_with_options(
                         inject_dst,
                     )?;
                 } else {
-                    encode_gpu_linear_pair(
+                    encode_gpu_linear_pair_with_w_tiled(
                         encoder,
                         tokens,
                         &scratch.normed,
@@ -3289,6 +3591,7 @@ pub fn encode_hc_mix_prefill_with_options(
                         &scratch.inject_raw,
                         act_scratch,
                         rs_scratch,
+                        w_tiled_scratch,
                     )?;
                     let silu_shape = StridedUnaryScaleShape::new(
                         tokens,
@@ -3314,7 +3617,7 @@ pub fn encode_hc_mix_prefill_with_options(
                     encode_hc_inject_gate(encoder, inj_shape, &scratch.inject_raw, inject_dst)?;
                 }
             } else {
-                encode_gpu_linear_pair(
+                encode_gpu_linear_pair_with_w_tiled(
                     encoder,
                     tokens,
                     &scratch.normed,
@@ -3324,6 +3627,7 @@ pub fn encode_hc_mix_prefill_with_options(
                     &scratch.inject_raw,
                     act_scratch,
                     rs_scratch,
+                    w_tiled_scratch,
                 )?;
                 let silu_shape = StridedUnaryScaleShape::new(
                     tokens,
@@ -3362,7 +3666,7 @@ pub fn encode_hc_mix_prefill_with_options(
                         w4a8_scratch,
                     )?;
                 } else {
-                    encode_gpu_linear_ext(
+                    encode_gpu_linear_with_w_tiled(
                         encoder,
                         tokens,
                         down_and_inject,
@@ -3371,10 +3675,11 @@ pub fn encode_hc_mix_prefill_with_options(
                         act_scratch,
                         rs_scratch,
                         w4a8_scratch,
+                        w_tiled_scratch,
                     )?;
                 }
             } else {
-                encode_gpu_linear_ext(
+                encode_gpu_linear_with_w_tiled(
                     encoder,
                     tokens,
                     down_and_inject,
@@ -3383,6 +3688,7 @@ pub fn encode_hc_mix_prefill_with_options(
                     act_scratch,
                     rs_scratch,
                     w4a8_scratch,
+                    w_tiled_scratch,
                 )?;
             }
             let stride = weights.hc_lowrank + weights.hc_count;
@@ -3440,7 +3746,7 @@ pub fn encode_hc_mix_prefill_with_options(
                         w4a8_scratch,
                     )?;
                 } else {
-                    encode_gpu_linear_ext(
+                    encode_gpu_linear_with_w_tiled(
                         encoder,
                         tokens,
                         down,
@@ -3449,10 +3755,11 @@ pub fn encode_hc_mix_prefill_with_options(
                         act_scratch,
                         rs_scratch,
                         w4a8_scratch,
+                        w_tiled_scratch,
                     )?;
                 }
             } else {
-                encode_gpu_linear_ext(
+                encode_gpu_linear_with_w_tiled(
                     encoder,
                     tokens,
                     down,
@@ -3461,6 +3768,7 @@ pub fn encode_hc_mix_prefill_with_options(
                     act_scratch,
                     rs_scratch,
                     w4a8_scratch,
+                    w_tiled_scratch,
                 )?;
             }
             let silu_shape = StridedUnaryScaleShape::new(
@@ -3559,7 +3867,7 @@ pub fn encode_hc_mix_prefill_with_options(
         }
     }
 
-    encode_gpu_linear_ext(
+    encode_gpu_linear_with_w_tiled(
         encoder,
         tokens,
         &weights.input_mix_up,
@@ -3568,6 +3876,7 @@ pub fn encode_hc_mix_prefill_with_options(
         act_scratch,
         rs_scratch,
         w4a8_scratch,
+        w_tiled_scratch,
     )?;
 
     let mix_shape = HcGatedMixShape::new(tokens, weights.hc_count, weights.hidden_size)?;

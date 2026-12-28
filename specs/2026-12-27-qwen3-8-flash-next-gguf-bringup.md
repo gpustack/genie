@@ -261,7 +261,7 @@ Wave parallelism summary: `T0`/`T1`/`T2` run in parallel (Wave 0); `T3` and `T4`
       Acceptance: Extend `ggml_dense_linear` and `ggml_moe_iq_and_router` to verify all 6 new dense/embed formats and 5 new MoE formats across Metal 3.1 and Apple10 Metal 4 against FP64/FP16 references, including `K = 640`, `% 4 == 2` (`K in {96, 160, 192, 256, 768}`), `N = 324`, `> 4 GiB` offsets, `0x7E00` NaN-tail isolation, PSO occupancy/SRAM checks, `RawSplit` waves, and `--negative-control` perturbation rejection.
       Verify: `make verify && make verify negative-control`
 
-- [ ] **T6 · `qwen4` GGUF zero-copy loader, `ssm_a` / `F32` routers, Apple8 `w_tiled` scratch & `RawSplit` MoE streaming**
+- [x] **T6 · `qwen4` GGUF zero-copy loader, `ssm_a` / `F32` routers, Apple8 `w_tiled` scratch & `RawSplit` MoE streaming**
       Blocked by: T3, T4
       Owns: `crates/models/qwen4/src/weights.rs`, `crates/models/qwen4/src/hc.rs`, `crates/models/qwen4/src/model.rs`, `crates/models/qwen4/src/lib.rs`, `crates/models/qwen4/tests/gguf_parity.rs`
       Gate: review

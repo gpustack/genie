@@ -13,6 +13,8 @@ constant uint GATED_HC_MAX_SIMDGROUPS = 32u;
 constant uint DILATED_CONV_MAX_STATE = 32u;
 constant uint BLOCK_SPARSE_SG_COUNT = 8u;
 constant uint BLOCK_SPARSE_MAX_PER_LANE = 8u; // supports head_dim up to 256
+constant uint GDN_TILED_KV_FLAG = 0x80000000u;
+constant uint GDN_KEY_HEADS_MASK = 0x7FFFFFFFu;
 
 struct GroupedRmsNormParams {
     uint tokens;
@@ -4336,8 +4338,13 @@ kernel void gdn_step_batched8_r1_f32(
     const uint value_heads = p.value_heads;
     const uint value_dim = p.value_dim;
     const uint key_dim = p.key_dim;
-    const uint key_heads = p.key_heads;
+    const uint raw_key_heads = p.key_heads;
+    const bool tiled_kv = (raw_key_heads & GDN_TILED_KV_FLAG) != 0u;
+    const uint key_heads = raw_key_heads & GDN_KEY_HEADS_MASK;
     const uint key_total = p.key_total;
+    if (key_heads == 0u || (value_heads % key_heads) != 0u) {
+        return;
+    }
     const uint value_total = value_heads * value_dim;
     const uint conv_stride = 2u * key_total + value_total;
 
@@ -4356,7 +4363,7 @@ kernel void gdn_step_batched8_r1_f32(
         }
 
         const uint key_repeat = value_heads / key_heads;
-        const uint key_head = head / key_repeat;
+        const uint key_head = tiled_kv ? (head % key_heads) : (head / key_repeat);
         device float* srow0 = state + ulong(head * value_dim + value_head + 0u) * 128ul;
         device float* srow1 = state + ulong(head * value_dim + value_head + 1u) * 128ul;
         device float* srow2 = state + ulong(head * value_dim + value_head + 2u) * 128ul;
@@ -4446,7 +4453,7 @@ kernel void gdn_step_batched8_r1_f32(
     }
 
     const uint key_repeat = value_heads / key_heads;
-    const uint key_head = head / key_repeat;
+    const uint key_head = tiled_kv ? (head % key_heads) : (head / key_repeat);
     device float* srow = state + ulong(head * value_dim + value_head) * ulong(key_dim);
     device const float* q = base + key_head * key_dim;
     device const float* k = base + key_total + key_head * key_dim;
@@ -6401,7 +6408,9 @@ kernel void gdn_step_deferred_batched8_f32(
     const uint value_heads = p.value_heads;
     const uint value_dim = p.value_dim;
     const uint key_dim = p.key_dim;
-    const uint key_heads = p.key_heads;
+    const uint raw_key_heads = p.key_heads;
+    const bool tiled_kv = (raw_key_heads & GDN_TILED_KV_FLAG) != 0u;
+    const uint key_heads = raw_key_heads & GDN_KEY_HEADS_MASK;
     const uint key_total = p.key_total;
     if (key_heads == 0u || (value_heads % key_heads) != 0u) {
         return;
@@ -6433,7 +6442,7 @@ kernel void gdn_step_deferred_batched8_f32(
         }
 
         const uint key_repeat = value_heads / key_heads;
-        const uint key_head = head / key_repeat;
+        const uint key_head = tiled_kv ? (head % key_heads) : (head / key_repeat);
         device float* srow0 = state + ulong(head * value_dim + value_head + 0u) * 128ul;
         device float* srow1 = state + ulong(head * value_dim + value_head + 1u) * 128ul;
         device float* srow2 = state + ulong(head * value_dim + value_head + 2u) * 128ul;
@@ -6574,7 +6583,7 @@ kernel void gdn_step_deferred_batched8_f32(
     }
 
     const uint key_repeat = value_heads / key_heads;
-    const uint key_head = head / key_repeat;
+    const uint key_head = tiled_kv ? (head % key_heads) : (head / key_repeat);
     device float* srow = state + ulong(head * value_dim + value_head) * ulong(key_dim);
     float s[8];
     uint i = 0u;
@@ -7158,7 +7167,9 @@ kernel void gdn_step_tree_wy_deferred_batched8(
     const uint value_heads = p.value_heads;
     const uint value_dim = p.value_dim;
     const uint key_dim = p.key_dim;
-    const uint key_heads = p.key_heads;
+    const uint raw_key_heads = p.key_heads;
+    const bool tiled_kv = (raw_key_heads & GDN_TILED_KV_FLAG) != 0u;
+    const uint key_heads = raw_key_heads & GDN_KEY_HEADS_MASK;
     const uint key_total = p.key_total;
     const uint head = group.x;
     const uint dv_tile = group.y * 32u;
@@ -7170,7 +7181,7 @@ kernel void gdn_step_tree_wy_deferred_batched8(
     const uint sg = tid >> 5u;
     const uint l = tid & 31u;
     const uint key_repeat = value_heads / key_heads;
-    const uint key_head = head / key_repeat;
+    const uint key_head = tiled_kv ? (head % key_heads) : (head / key_repeat);
     const uint value_total = value_heads * value_dim;
     const uint row_stride = 2u * key_total + value_total;
     const uint owner_dv = (sg >= 1u) ? (dv_tile + (sg - 1u) * 8u) : dv_tile;
@@ -8623,7 +8634,9 @@ static inline __attribute__((always_inline)) void gdn_decode_deferred_f32_batche
 
     const uint conv_dim = p.conv_dim;
     const uint value_heads = p.value_heads;
-    const uint key_heads = p.key_heads;
+    const uint raw_key_heads = p.key_heads;
+    const bool tiled_kv = (raw_key_heads & GDN_TILED_KV_FLAG) != 0u;
+    const uint key_heads = raw_key_heads & GDN_KEY_HEADS_MASK;
     if (key_heads == 0u || (value_heads % key_heads) != 0u || (conv_dim & 3u) != 0u) {
         return;
     }
@@ -8644,8 +8657,8 @@ static inline __attribute__((always_inline)) void gdn_decode_deferred_f32_batche
     const uint sg = tid >> 5u;
     const uint l = tid & 31u;
     const uint key_repeat = value_heads / key_heads;
-    const uint key_head = head / key_repeat;
-    const bool shared_writer = (head == key_head * key_repeat);
+    const uint key_head = tiled_kv ? (head % key_heads) : (head / key_repeat);
+    const bool shared_writer = tiled_kv ? (head == key_head) : (head == key_head * key_repeat);
     const uint key_total = key_heads * 128u;
     const uint value_total = value_heads * 128u;
     const uint c_quads = conv_dim >> 2u;
@@ -9054,7 +9067,9 @@ static inline __attribute__((always_inline)) void gdn_decode_tree_wy_deferred_f3
 
     const uint conv_dim = p.conv_dim;
     const uint value_heads = p.value_heads;
-    const uint key_heads = p.key_heads;
+    const uint raw_key_heads = p.key_heads;
+    const bool tiled_kv = (raw_key_heads & GDN_TILED_KV_FLAG) != 0u;
+    const uint key_heads = raw_key_heads & GDN_KEY_HEADS_MASK;
     if (key_heads == 0u || (value_heads % key_heads) != 0u || (conv_dim & 3u) != 0u) {
         return;
     }
@@ -9077,8 +9092,8 @@ static inline __attribute__((always_inline)) void gdn_decode_tree_wy_deferred_f3
     const uint sg = tid >> 5u;
     const uint l = tid & 31u;
     const uint key_repeat = value_heads / key_heads;
-    const uint key_head = head / key_repeat;
-    const bool shared_writer = (head == key_head * key_repeat);
+    const uint key_head = tiled_kv ? (head % key_heads) : (head / key_repeat);
+    const bool shared_writer = tiled_kv ? (head == key_head) : (head == key_head * key_repeat);
     const uint key_total = key_heads * 128u;
     const uint value_total = value_heads * 128u;
     const uint c_quads = conv_dim >> 2u;
