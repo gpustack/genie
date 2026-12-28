@@ -252,6 +252,11 @@ impl GgufPreTokenizer {
         self.name
     }
 
+    /// Whether whole-word vocabulary matches bypass BPE merges (`llama.cpp` `ignore_merges`).
+    pub const fn ignore_merges(&self) -> bool {
+        self.ignore_merges
+    }
+
     /// Split `text` sequentially across all pre-tokenizer regex stages, preserving
     /// unmatched intervening spans identically to `llama_vocab_regex_split`.
     pub fn split<'a>(&self, text: &'a str) -> Result<Vec<&'a str>, GgufTokenizerError> {

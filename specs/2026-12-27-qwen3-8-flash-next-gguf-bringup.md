@@ -220,7 +220,7 @@ Existing reusable touchpoints referenced in this spec: [crates/models/blocks/src
 
 Wave parallelism summary: `T0`/`T1`/`T2` run in parallel (Wave 0); `T3` and `T4` run in parallel (Wave 1); `T5` and `T6` run in parallel (Wave 2); `T7` then `T8` integrate engine, server, and CLI (Wave 3); `T9` then `T10` run live M2 Ultra / M5 Max verification, `AgentX` benchmarks, docs, and living-KB updates (Wave 4). Parallel tasks own strictly disjoint paths.
 
-- [ ] **T0 · Wave-0 `blocks::gguf` split-PLE partitioning, `qwen3vl_merger` `mmproj` & `qwen35`/`qwen4` tokenizer parity**
+- [x] **T0 · Wave-0 `blocks::gguf` split-PLE partitioning, `qwen3vl_merger` `mmproj` & `qwen35`/`qwen4` tokenizer parity**
       Blocked by: None
       Owns: `crates/models/blocks/src/gguf.rs`, `crates/models/blocks/src/gguf_tokenizer.rs`, `crates/models/blocks/tests/gguf_loader.rs`
       Gate: review
