@@ -7,9 +7,10 @@ use metal::nn::loop_ops::{
 use metal::nn::moe::{
     encode_ggml_moe, encode_ggml_moe_grouped_hmma, encode_ggml_moe_grouped_hmma_metal3,
     encode_ggml_moe_grouped_hmma_wave, encode_ggml_moe_indirect_gemv,
-    encode_ggml_moe_route_and_plan_4b_small, encode_moe_indirect_gemv_w13_with_epilogue,
-    encode_pre_clamped_swiglu, required_ggml_moe_kernels, GgmlMoeFormat, GgmlMoeRouterLaunch,
-    GgmlMoeWeightSlice, MoeCombineEpilogue, MoeW13Weights,
+    encode_ggml_moe_route_and_plan_4b_small, encode_ggml_moe_wave,
+    encode_moe_indirect_gemv_w13_with_epilogue, encode_pre_clamped_swiglu,
+    required_ggml_moe_kernels, GgmlMoeFormat, GgmlMoeRouterLaunch, GgmlMoeWeightSlice,
+    MoeCombineEpilogue, MoeW13Weights,
 };
 use metal::nn::relpos_prefill::MoeTensorPrefillScratch;
 use metal::nn::{Buffer, Device};
@@ -20,6 +21,101 @@ const ALL_FORMATS: [GgmlMoeFormat; 5] = [
     GgmlMoeFormat::Iq2Xxs,
     GgmlMoeFormat::Iq2Xs,
     GgmlMoeFormat::Iq2S,
+];
+
+const NEW_FORMATS: [GgmlMoeFormat; 5] = [
+    GgmlMoeFormat::Iq3Xxs,
+    GgmlMoeFormat::Iq3S,
+    GgmlMoeFormat::Iq4Xs,
+    GgmlMoeFormat::Iq4Nl,
+    GgmlMoeFormat::Q2_0,
+];
+
+#[rustfmt::skip]
+static IQ3XXS_GRID: [u32; 256] = [
+    0x04040404, 0x04040414, 0x04040424, 0x04040c0c, 0x04040c1c, 0x04040c3e, 0x04041404, 0x04041414,
+    0x04041c0c, 0x04042414, 0x04043e1c, 0x04043e2c, 0x040c040c, 0x040c041c, 0x040c0c04, 0x040c0c14,
+    0x040c140c, 0x040c142c, 0x040c1c04, 0x040c1c14, 0x040c240c, 0x040c2c24, 0x040c3e04, 0x04140404,
+    0x04140414, 0x04140424, 0x04140c0c, 0x04141404, 0x04141414, 0x04141c0c, 0x04141c1c, 0x04141c3e,
+    0x04142c0c, 0x04142c3e, 0x04143e2c, 0x041c040c, 0x041c043e, 0x041c0c04, 0x041c0c14, 0x041c142c,
+    0x041c3e04, 0x04240c1c, 0x04241c3e, 0x04242424, 0x04242c3e, 0x04243e1c, 0x04243e2c, 0x042c040c,
+    0x042c043e, 0x042c1c14, 0x042c2c14, 0x04341c2c, 0x04343424, 0x043e0c04, 0x043e0c24, 0x043e0c34,
+    0x043e241c, 0x043e340c, 0x0c04040c, 0x0c04041c, 0x0c040c04, 0x0c040c14, 0x0c04140c, 0x0c04141c,
+    0x0c041c04, 0x0c041c14, 0x0c041c24, 0x0c04243e, 0x0c042c04, 0x0c0c0404, 0x0c0c0414, 0x0c0c0c0c,
+    0x0c0c1404, 0x0c0c1414, 0x0c14040c, 0x0c14041c, 0x0c140c04, 0x0c140c14, 0x0c14140c, 0x0c141c04,
+    0x0c143e14, 0x0c1c0404, 0x0c1c0414, 0x0c1c1404, 0x0c1c1c0c, 0x0c1c2434, 0x0c1c3434, 0x0c24040c,
+    0x0c24042c, 0x0c242c04, 0x0c2c1404, 0x0c2c1424, 0x0c2c2434, 0x0c2c3e0c, 0x0c34042c, 0x0c3e1414,
+    0x0c3e2404, 0x14040404, 0x14040414, 0x14040c0c, 0x14040c1c, 0x14041404, 0x14041414, 0x14041434,
+    0x14041c0c, 0x14042414, 0x140c040c, 0x140c041c, 0x140c042c, 0x140c0c04, 0x140c0c14, 0x140c140c,
+    0x140c1c04, 0x140c341c, 0x140c343e, 0x140c3e04, 0x14140404, 0x14140414, 0x14140c0c, 0x14140c3e,
+    0x14141404, 0x14141414, 0x14141c3e, 0x14142404, 0x14142c2c, 0x141c040c, 0x141c0c04, 0x141c0c24,
+    0x141c3e04, 0x141c3e24, 0x14241c2c, 0x14242c1c, 0x142c041c, 0x142c143e, 0x142c240c, 0x142c3e24,
+    0x143e040c, 0x143e041c, 0x143e0c34, 0x143e242c, 0x1c04040c, 0x1c040c04, 0x1c040c14, 0x1c04140c,
+    0x1c04141c, 0x1c042c04, 0x1c04342c, 0x1c043e14, 0x1c0c0404, 0x1c0c0414, 0x1c0c1404, 0x1c0c1c0c,
+    0x1c0c2424, 0x1c0c2434, 0x1c14040c, 0x1c14041c, 0x1c140c04, 0x1c14142c, 0x1c142c14, 0x1c143e14,
+    0x1c1c0c0c, 0x1c1c1c1c, 0x1c241c04, 0x1c24243e, 0x1c243e14, 0x1c2c0404, 0x1c2c0434, 0x1c2c1414,
+    0x1c2c2c2c, 0x1c340c24, 0x1c341c34, 0x1c34341c, 0x1c3e1c1c, 0x1c3e3404, 0x24040424, 0x24040c3e,
+    0x24041c2c, 0x24041c3e, 0x24042c1c, 0x24042c3e, 0x240c3e24, 0x24141404, 0x24141c3e, 0x24142404,
+    0x24143404, 0x24143434, 0x241c043e, 0x241c242c, 0x24240424, 0x24242c0c, 0x24243424, 0x242c142c,
+    0x242c241c, 0x242c3e04, 0x243e042c, 0x243e0c04, 0x243e0c14, 0x243e1c04, 0x2c040c14, 0x2c04240c,
+    0x2c043e04, 0x2c0c0404, 0x2c0c0434, 0x2c0c1434, 0x2c0c2c2c, 0x2c140c24, 0x2c141c14, 0x2c143e14,
+    0x2c1c0414, 0x2c1c2c1c, 0x2c240c04, 0x2c24141c, 0x2c24143e, 0x2c243e14, 0x2c2c0414, 0x2c2c1c0c,
+    0x2c342c04, 0x2c3e1424, 0x2c3e2414, 0x34041424, 0x34042424, 0x34042434, 0x34043424, 0x340c140c,
+    0x340c340c, 0x34140c3e, 0x34143424, 0x341c1c04, 0x341c1c34, 0x34242424, 0x342c042c, 0x342c2c14,
+    0x34341c1c, 0x343e041c, 0x343e140c, 0x3e04041c, 0x3e04042c, 0x3e04043e, 0x3e040c04, 0x3e041c14,
+    0x3e042c14, 0x3e0c1434, 0x3e0c2404, 0x3e140c14, 0x3e14242c, 0x3e142c14, 0x3e1c0404, 0x3e1c0c2c,
+    0x3e1c1c1c, 0x3e1c3404, 0x3e24140c, 0x3e24240c, 0x3e2c0404, 0x3e2c0414, 0x3e2c1424, 0x3e341c04,
+];
+
+#[rustfmt::skip]
+static IQ3_S_GRID: [u16; 512] = [
+    0x1111, 0x1113, 0x1115, 0x111b, 0x111f, 0x1131, 0x1133, 0x1135, 0x1139, 0x113d, 0x1151, 0x1153,
+    0x115b, 0x1177, 0x1191, 0x1195, 0x119b, 0x119f, 0x11b3, 0x11b7, 0x11d1, 0x11d5, 0x11f3, 0x11f9,
+    0x11ff, 0x1311, 0x1313, 0x1315, 0x1319, 0x1331, 0x1333, 0x133b, 0x1351, 0x1357, 0x135f, 0x1373,
+    0x137b, 0x1399, 0x13d3, 0x13db, 0x13f5, 0x1511, 0x1513, 0x151b, 0x151f, 0x1531, 0x1537, 0x153d,
+    0x1553, 0x155b, 0x1571, 0x1579, 0x1595, 0x159b, 0x159f, 0x15b3, 0x15b7, 0x15f1, 0x15f7, 0x1717,
+    0x1733, 0x173b, 0x1751, 0x1755, 0x1773, 0x1777, 0x177d, 0x1799, 0x17b1, 0x17b5, 0x17df, 0x17f3,
+    0x17fb, 0x1911, 0x1937, 0x193f, 0x1953, 0x1959, 0x1975, 0x1991, 0x1997, 0x19b3, 0x19f1, 0x1b15,
+    0x1b19, 0x1b51, 0x1b55, 0x1b5d, 0x1b77, 0x1b93, 0x1b9b, 0x1b9f, 0x1bdd, 0x1bf7, 0x1d1d, 0x1d33,
+    0x1d37, 0x1d73, 0x1db5, 0x1df3, 0x1f11, 0x1f15, 0x1f19, 0x1f51, 0x1f55, 0x1f5d, 0x1f77, 0x1fb1,
+    0x1fb9, 0x3111, 0x3113, 0x3115, 0x3119, 0x3131, 0x3133, 0x3137, 0x313b, 0x313f, 0x3151, 0x3155,
+    0x3173, 0x3179, 0x317d, 0x31b9, 0x31bd, 0x31d3, 0x31f5, 0x3311, 0x3313, 0x3317, 0x331d, 0x3331,
+    0x3339, 0x3353, 0x3371, 0x3377, 0x3393, 0x33b1, 0x33b5, 0x33f1, 0x33fd, 0x3511, 0x3535, 0x353b,
+    0x353f, 0x3551, 0x3559, 0x3575, 0x3591, 0x3597, 0x35bb, 0x35d1, 0x35f5, 0x3713, 0x3719, 0x371f,
+    0x3731, 0x3737, 0x3753, 0x375f, 0x3771, 0x3779, 0x3793, 0x37d5, 0x37f1, 0x3917, 0x391b, 0x3935,
+    0x3939, 0x3973, 0x3977, 0x3995, 0x399d, 0x39b1, 0x39b9, 0x3b13, 0x3b31, 0x3b37, 0x3b53, 0x3b71,
+    0x3b75, 0x3bb3, 0x3d51, 0x3d59, 0x3d5f, 0x3d99, 0x3d9d, 0x3f13, 0x3f17, 0x3f31, 0x3f35, 0x3f53,
+    0x3f7b, 0x3f93, 0x3fd5, 0x3ff1, 0x5111, 0x5113, 0x5117, 0x511b, 0x511f, 0x5131, 0x5135, 0x5139,
+    0x513d, 0x5153, 0x5157, 0x515f, 0x5171, 0x5175, 0x5193, 0x5197, 0x519b, 0x51b1, 0x51b5, 0x51df,
+    0x51f1, 0x51f7, 0x51fb, 0x5311, 0x5315, 0x5331, 0x5337, 0x533f, 0x5355, 0x535b, 0x5373, 0x5379,
+    0x5395, 0x53b3, 0x5513, 0x5519, 0x551f, 0x5553, 0x5557, 0x5571, 0x557f, 0x5593, 0x55b7, 0x55bf,
+    0x55f3, 0x55f9, 0x5711, 0x5715, 0x571b, 0x5733, 0x5755, 0x5759, 0x5773, 0x5777, 0x5795, 0x57b1,
+    0x57dd, 0x5913, 0x591f, 0x5951, 0x5957, 0x5975, 0x597b, 0x5993, 0x59f5, 0x59fb, 0x5b19, 0x5b33,
+    0x5b55, 0x5b7f, 0x5b91, 0x5bb7, 0x5bf1, 0x5d11, 0x5d15, 0x5d1f, 0x5d53, 0x5dbb, 0x5dd3, 0x5f1b,
+    0x5f33, 0x5f5d, 0x5f71, 0x5f97, 0x5fb1, 0x7115, 0x7133, 0x7137, 0x713b, 0x713f, 0x7155, 0x7173,
+    0x7177, 0x717b, 0x7195, 0x7199, 0x719f, 0x71b3, 0x71d7, 0x71f3, 0x7313, 0x7317, 0x731b, 0x7339,
+    0x7353, 0x7357, 0x7391, 0x73d1, 0x73f5, 0x73fd, 0x7511, 0x7535, 0x7551, 0x7575, 0x7579, 0x75b1,
+    0x7713, 0x7731, 0x7739, 0x7753, 0x7757, 0x775f, 0x7771, 0x7793, 0x7797, 0x779f, 0x77bb, 0x77f7,
+    0x7917, 0x7933, 0x793d, 0x7955, 0x7973, 0x79b5, 0x79d1, 0x79d9, 0x7b13, 0x7b31, 0x7b35, 0x7b5b,
+    0x7b75, 0x7b99, 0x7bbd, 0x7bf7, 0x7d3d, 0x7d93, 0x7f13, 0x7f17, 0x7f51, 0x7f55, 0x7f7b, 0x9111,
+    0x9119, 0x9135, 0x9151, 0x9159, 0x915f, 0x9175, 0x9193, 0x91b1, 0x91f1, 0x9315, 0x931f, 0x9333,
+    0x9337, 0x9355, 0x9371, 0x937b, 0x9397, 0x93b3, 0x93bb, 0x9513, 0x9517, 0x9531, 0x953b, 0x9553,
+    0x9577, 0x9591, 0x95bf, 0x95d5, 0x95f1, 0x9719, 0x9733, 0x9737, 0x9751, 0x9755, 0x9773, 0x977b,
+    0x9911, 0x9915, 0x9959, 0x997f, 0x9991, 0x99f3, 0x9b1b, 0x9b1f, 0x9b53, 0x9bd5, 0x9d37, 0x9d79,
+    0x9dd1, 0x9f31, 0x9f3b, 0x9f71, 0x9f97, 0x9fb3, 0xb115, 0xb131, 0xb139, 0xb155, 0xb191, 0xb199,
+    0xb19f, 0xb1b5, 0xb1dd, 0xb1f9, 0xb313, 0xb317, 0xb31b, 0xb335, 0xb353, 0xb375, 0xb3f5, 0xb511,
+    0xb533, 0xb557, 0xb571, 0xb57d, 0xb5b7, 0xb715, 0xb71f, 0xb731, 0xb75f, 0xb799, 0xb7b3, 0xb7db,
+    0xb7f7, 0xb913, 0xb919, 0xb951, 0xb975, 0xb99d, 0xbb35, 0xbb5d, 0xbbb3, 0xbbb7, 0xbd95, 0xbf15,
+    0xbf19, 0xbf55, 0xd133, 0xd137, 0xd13b, 0xd173, 0xd177, 0xd1d1, 0xd311, 0xd351, 0xd35f, 0xd3d9,
+    0xd535, 0xd579, 0xd595, 0xd5bb, 0xd5d5, 0xd5f1, 0xd711, 0xd739, 0xd753, 0xd791, 0xd95b, 0xd997,
+    0xd9d5, 0xdb11, 0xdb17, 0xdb79, 0xdbd1, 0xdd1b, 0xdd91, 0xdf33, 0xdf37, 0xf111, 0xf119, 0xf11f,
+    0xf151, 0xf155, 0xf17d, 0xf191, 0xf1b9, 0xf1d5, 0xf315, 0xf333, 0xf359, 0xf397, 0xf39b, 0xf513,
+    0xf519, 0xf531, 0xf53d, 0xf553, 0xf571, 0xf5b3, 0xf715, 0xf775, 0xf77b, 0xf7b7, 0xf913, 0xf91b,
+    0xf937, 0xf951, 0xf9b1, 0xfb55, 0xfb95, 0xfd15, 0xfd73, 0xff11,
+];
+
+static KVALUES_IQ4_NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 ];
 
 #[rustfmt::skip]
@@ -481,6 +577,34 @@ fn dequant_ggml_row_f64(format: GgmlMoeFormat, row_bytes: &[u8], cols: usize) ->
         }
         return out;
     }
+    if format == GgmlMoeFormat::Iq4Nl {
+        for b in 0..nb {
+            let block = &row_bytes[b * blk_b..(b + 1) * blk_b];
+            let d = f16_bits_to_f64(read_u16_le(block, 0));
+            let base = b * 32;
+            for j in 0..16 {
+                let byte = block[2 + j];
+                out[base + j] = d * f64::from(KVALUES_IQ4_NL[usize::from(byte & 0x0f)]);
+                out[base + j + 16] = d * f64::from(KVALUES_IQ4_NL[usize::from(byte >> 4)]);
+            }
+        }
+        return out;
+    }
+    if format == GgmlMoeFormat::Q2_0 {
+        for b in 0..nb {
+            let block = &row_bytes[b * blk_b..(b + 1) * blk_b];
+            let d = f16_bits_to_f64(read_u16_le(block, 0));
+            let base = b * 64;
+            for j in 0..16 {
+                let byte = block[2 + j];
+                for s in 0..4 {
+                    let q = i32::from((byte >> (2 * s)) & 3) - 1;
+                    out[base + 4 * j + s] = d * f64::from(q);
+                }
+            }
+        }
+        return out;
+    }
     for sb in 0..nb {
         let block = &row_bytes[sb * blk_b..(sb + 1) * blk_b];
         let base = sb * 256;
@@ -593,7 +717,84 @@ fn dequant_ggml_row_f64(format: GgmlMoeFormat, row_bytes: &[u8], cols: usize) ->
                     }
                 }
             }
-            GgmlMoeFormat::Mxfp4 => unreachable!("handled above"),
+            GgmlMoeFormat::Iq3Xxs => {
+                let d = f16_bits_to_f64(read_u16_le(block, 0));
+                for ib32 in 0..8 {
+                    let aux32 = read_u32_le(block, 66 + 4 * ib32);
+                    let db = d * (0.5 + (aux32 >> 28) as f64) * 0.5;
+                    for g in 0..4 {
+                        let signs = decode_iq2_signs((aux32 >> (7 * g)) & 127);
+                        let grid0 = IQ3XXS_GRID[block[2 + 8 * ib32 + 2 * g] as usize];
+                        let grid1 = IQ3XXS_GRID[block[2 + 8 * ib32 + 2 * g + 1] as usize];
+                        let oct = 4 * ib32 + g;
+                        for w in 0..4 {
+                            let mag = ((grid0 >> (8 * w)) & 0xff) as f64;
+                            let sgn = if ((signs >> w) & 1) != 0 { -1.0 } else { 1.0 };
+                            out[base + oct * 8 + w] = db * mag * sgn;
+                        }
+                        for w in 0..4 {
+                            let mag = ((grid1 >> (8 * w)) & 0xff) as f64;
+                            let sgn = if ((signs >> (w + 4)) & 1) != 0 {
+                                -1.0
+                            } else {
+                                1.0
+                            };
+                            out[base + oct * 8 + 4 + w] = db * mag * sgn;
+                        }
+                    }
+                }
+            }
+            GgmlMoeFormat::Iq3S => {
+                let d = f16_bits_to_f64(read_u16_le(block, 0));
+                for ib32 in 0..8 {
+                    let sc4 = ((block[106 + (ib32 >> 1)] >> (4 * (ib32 & 1))) & 0x0f) as u32;
+                    let db = d * (1 + 2 * sc4) as f64;
+                    let qh_byte = block[66 + ib32] as usize;
+                    for g in 0..4 {
+                        let oct = 4 * ib32 + g;
+                        let signs = block[74 + oct] as u32;
+                        let idx0 =
+                            (block[2 + 2 * oct] as usize) | (((qh_byte >> (2 * g)) & 1) << 8);
+                        let idx1 = (block[2 + 2 * oct + 1] as usize)
+                            | (((qh_byte >> (2 * g + 1)) & 1) << 8);
+                        let g0 = IQ3_S_GRID[idx0];
+                        let g1 = IQ3_S_GRID[idx1];
+                        for w in 0..4 {
+                            let mag = ((g0 >> (4 * w)) & 0x0f) as f64;
+                            let sgn = if ((signs >> w) & 1) != 0 { -1.0 } else { 1.0 };
+                            out[base + oct * 8 + w] = db * mag * sgn;
+                        }
+                        for w in 0..4 {
+                            let mag = ((g1 >> (4 * w)) & 0x0f) as f64;
+                            let sgn = if ((signs >> (w + 4)) & 1) != 0 {
+                                -1.0
+                            } else {
+                                1.0
+                            };
+                            out[base + oct * 8 + 4 + w] = db * mag * sgn;
+                        }
+                    }
+                }
+            }
+            GgmlMoeFormat::Iq4Xs => {
+                let d = f16_bits_to_f64(read_u16_le(block, 0));
+                let scales_h = read_u16_le(block, 2) as u32;
+                for ib32 in 0..8 {
+                    let ls = u32::from((block[4 + (ib32 >> 1)] >> (4 * (ib32 & 1))) & 0x0f)
+                        | (((scales_h >> (2 * ib32)) & 3) << 4);
+                    let dl = d * (ls as i32 - 32) as f64;
+                    for j in 0..16 {
+                        let byte = block[8 + 16 * ib32 + j];
+                        out[base + 32 * ib32 + j] =
+                            dl * f64::from(KVALUES_IQ4_NL[usize::from(byte & 0x0f)]);
+                        out[base + 32 * ib32 + 16 + j] =
+                            dl * f64::from(KVALUES_IQ4_NL[usize::from(byte >> 4)]);
+                    }
+                }
+            }
+            GgmlMoeFormat::Iq4Nl | GgmlMoeFormat::Q2_0 | GgmlMoeFormat::Mxfp4 => {
+                unreachable!("handled above")
+            }
         }
     }
     out
@@ -1151,33 +1352,52 @@ fn test_ggml_moe_pso_static_tg_sram_and_supports_flag() {
     assert!(enc.supports_ggml_moe());
     drop(enc);
 
-    for fmt in ALL_FORMATS {
+    for fmt in GgmlMoeFormat::ALL {
         for &kernel in &[fmt.grouped_gate_up_kernel(), fmt.grouped_down_kernel()] {
             let sram_bytes = device
                 .kernel_static_threadgroup_memory_length(kernel)
                 .unwrap_or_else(|| panic!("missing PSO for {kernel}"));
-            println!("{kernel}: static_threadgroup_memory_length = {sram_bytes} B");
+            let max_tg = device
+                .max_threads_per_threadgroup(kernel)
+                .unwrap_or_else(|| panic!("missing max_tg for {kernel}"));
+            println!(
+                "{kernel}: max_threads_per_threadgroup={max_tg}, static_tg_mem={sram_bytes} B"
+            );
+            assert!(
+                max_tg >= 256,
+                "{kernel} occupancy regression: maxTotalThreadsPerThreadgroup={max_tg} < 256"
+            );
             assert!(
                 sram_bytes <= 9_216,
                 "{kernel} exceeds 9,216 B static TG SRAM ceiling (got {sram_bytes} B)"
             );
-            assert_eq!(
-                sram_bytes, 5_760,
-                "{kernel} expected exact 5,760 B (`w_tile[64][36]` + `x_tile[16][36]`), got {sram_bytes} B"
+            if fmt != GgmlMoeFormat::Mxfp4 {
+                assert_eq!(
+                    sram_bytes, 5_760,
+                    "{kernel} expected exact 5,760 B (`w_tile[64][36]` + `x_tile[16][36]`), got {sram_bytes} B"
+                );
+            } else {
+                assert!(
+                    sram_bytes <= 5_760,
+                    "{kernel} expected <= 5,760 B static TG SRAM, got {sram_bytes} B"
+                );
+            }
+        }
+        for &kernel in &[fmt.gemv_gate_up_kernel(), fmt.gemv_down_kernel()] {
+            let max_tg = device
+                .max_threads_per_threadgroup(kernel)
+                .unwrap_or_else(|| panic!("missing GEMV PSO for {kernel}"));
+            let sram_bytes = device
+                .kernel_static_threadgroup_memory_length(kernel)
+                .unwrap_or_else(|| panic!("missing GEMV SRAM for {kernel}"));
+            println!(
+                "{kernel}: max_threads_per_threadgroup={max_tg}, static_tg_mem={sram_bytes} B"
+            );
+            assert!(
+                max_tg >= 256,
+                "{kernel} GEMV occupancy regression: maxTotalThreadsPerThreadgroup={max_tg} < 256"
             );
         }
-        assert!(
-            device
-                .kernel_static_threadgroup_memory_length(fmt.gemv_gate_up_kernel())
-                .is_some(),
-            "missing GEMV gate_up PSO for {fmt:?}"
-        );
-        assert!(
-            device
-                .kernel_static_threadgroup_memory_length(fmt.gemv_down_kernel())
-                .is_some(),
-            "missing GEMV down PSO for {fmt:?}"
-        );
     }
 }
 
@@ -1621,6 +1841,10 @@ fn test_ggml_moe_all_5_formats_indirect_gemv_and_grouped_hmma_fp64_parity() {
         let scale_mag = match fmt {
             GgmlMoeFormat::Iq1S | GgmlMoeFormat::Iq1M => 0.025,
             GgmlMoeFormat::Iq2Xxs | GgmlMoeFormat::Iq2Xs | GgmlMoeFormat::Iq2S => 0.01,
+            GgmlMoeFormat::Iq3Xxs | GgmlMoeFormat::Iq3S => 0.005,
+            GgmlMoeFormat::Iq4Xs => 0.0005,
+            GgmlMoeFormat::Iq4Nl => 0.005,
+            GgmlMoeFormat::Q2_0 => 0.03,
             GgmlMoeFormat::Mxfp4 => 0.03,
         };
         const ROW_PERIOD: usize = 128;
@@ -2145,6 +2369,7 @@ fn test_iq_2bit_grid_tables_match_metal_kernel_source() {
             .map(str::trim)
             .filter(|tok| !tok.is_empty())
             .map(|tok| {
+                let tok = tok.trim_end_matches(['u', 'U']);
                 let hex = tok
                     .strip_prefix("0x")
                     .or_else(|| tok.strip_prefix("0X"))
@@ -2153,6 +2378,59 @@ fn test_iq_2bit_grid_tables_match_metal_kernel_source() {
                     });
                 u16::from_str_radix(hex, 16).unwrap_or_else(|e| {
                     panic!("invalid hex literal `{tok}` in `{decl_prefix}`: {e}")
+                })
+            })
+            .collect()
+    }
+    fn extract_u32_table(msl: &str, decl_prefix: &str) -> Vec<u32> {
+        let start = msl
+            .find(decl_prefix)
+            .unwrap_or_else(|| panic!("missing Metal table declaration `{decl_prefix}`"));
+        let after_brace = msl[start..]
+            .find('{')
+            .map(|i| start + i + 1)
+            .expect("opening brace for Metal grid table");
+        let end_brace = msl[after_brace..]
+            .find("};")
+            .map(|i| after_brace + i)
+            .expect("closing brace for Metal grid table");
+        msl[after_brace..end_brace]
+            .split(',')
+            .map(str::trim)
+            .filter(|tok| !tok.is_empty())
+            .map(|tok| {
+                let tok = tok.trim_end_matches(['u', 'U']);
+                let hex = tok
+                    .strip_prefix("0x")
+                    .or_else(|| tok.strip_prefix("0X"))
+                    .unwrap_or_else(|| {
+                        panic!("expected hex u32 literal in `{decl_prefix}`, got `{tok}`")
+                    });
+                u32::from_str_radix(hex, 16).unwrap_or_else(|e| {
+                    panic!("invalid hex literal `{tok}` in `{decl_prefix}`: {e}")
+                })
+            })
+            .collect()
+    }
+    fn extract_i8_table(msl: &str, decl_prefix: &str) -> Vec<i8> {
+        let start = msl
+            .find(decl_prefix)
+            .unwrap_or_else(|| panic!("missing Metal table declaration `{decl_prefix}`"));
+        let after_brace = msl[start..]
+            .find('{')
+            .map(|i| start + i + 1)
+            .expect("opening brace for Metal grid table");
+        let end_brace = msl[after_brace..]
+            .find("};")
+            .map(|i| after_brace + i)
+            .expect("closing brace for Metal grid table");
+        msl[after_brace..end_brace]
+            .split(',')
+            .map(str::trim)
+            .filter(|tok| !tok.is_empty())
+            .map(|tok| {
+                tok.parse::<i8>().unwrap_or_else(|e| {
+                    panic!("invalid i8 literal `{tok}` in `{decl_prefix}`: {e}")
                 })
             })
             .collect()
@@ -2178,6 +2456,21 @@ fn test_iq_2bit_grid_tables_match_metal_kernel_source() {
         extract_u16_table(msl, "static constant ushort GGML_IQ2S_GRID_2BIT[1024]"),
         IQ2S_GRID_2BIT.as_slice(),
         "test IQ2S_GRID_2BIT drifted from crates/metal/kernels/nn_ggml_moe.metal"
+    );
+    assert_eq!(
+        extract_u32_table(msl, "static constant uint GGML_IQ3XXS_GRID[256]"),
+        IQ3XXS_GRID.as_slice(),
+        "test IQ3XXS_GRID drifted from crates/metal/kernels/nn_ggml_moe.metal"
+    );
+    assert_eq!(
+        extract_u16_table(msl, "static constant ushort GGML_IQ3_S_GRID[512]"),
+        IQ3_S_GRID.as_slice(),
+        "test IQ3_S_GRID drifted from crates/metal/kernels/nn_ggml_moe.metal"
+    );
+    assert_eq!(
+        extract_i8_table(msl, "static constant char GGML_KVALUES_IQ4_NL[16]"),
+        KVALUES_IQ4_NL.as_slice(),
+        "test KVALUES_IQ4_NL drifted from crates/metal/kernels/nn_ggml_moe.metal"
     );
 
     let tensor_msl = include_str!("../kernels/nn_ggml_moe_tensor.metal");
@@ -2212,6 +2505,24 @@ fn test_iq_2bit_grid_tables_match_metal_kernel_source() {
         ),
         IQ2S_GRID_2BIT.as_slice(),
         "test IQ2S_GRID_2BIT drifted from crates/metal/kernels/nn_ggml_moe_tensor.metal"
+    );
+    assert_eq!(
+        extract_u32_table(tensor_msl, "static constant uint GGML_IQ3XXS_GRID[256]"),
+        IQ3XXS_GRID.as_slice(),
+        "test IQ3XXS_GRID drifted from crates/metal/kernels/nn_ggml_moe_tensor.metal"
+    );
+    assert_eq!(
+        extract_u16_table(tensor_msl, "static constant ushort GGML_IQ3_S_GRID[512]"),
+        IQ3_S_GRID.as_slice(),
+        "test IQ3_S_GRID drifted from crates/metal/kernels/nn_ggml_moe_tensor.metal"
+    );
+    assert_eq!(
+        extract_i8_table(
+            tensor_msl,
+            "static constant char GGML_MOET_KVALUES_IQ4_NL[16]"
+        ),
+        KVALUES_IQ4_NL.as_slice(),
+        "test KVALUES_IQ4_NL drifted from crates/metal/kernels/nn_ggml_moe_tensor.metal"
     );
 }
 
@@ -3894,5 +4205,1357 @@ fn bench_ggml_moe_mxfp4() {
             m4_ms,
             m3_ms / m4_ms
         );
+    }
+}
+
+// Golden raw-block fixtures and exact IEEE-754 FP32 bit outputs generated directly from
+// `ggml-org/llama.cpp` (`HEAD fd36a77cf`, `ggml-quants.c`).
+#[rustfmt::skip]
+const GOLDEN_IQ3_XXS_BYTES: [u8; 98] = [
+    0x00, 0x29, 0xb3, 0x49, 0x13, 0x27, 0x38, 0xea, 0xf6, 0xa0, 0x1e, 0x87, 0x4c, 0x14, 0x19, 0xda,
+    0x4f, 0x68, 0x4c, 0x10, 0xec, 0xfe, 0x76, 0x9a, 0x7e, 0x19, 0xf8, 0x65, 0xbf, 0x9c, 0xba, 0x7c,
+    0xcd, 0x57, 0x46, 0xcc, 0xd8, 0x73, 0xce, 0xd9, 0x41, 0x4a, 0x16, 0xc5, 0x2b, 0x02, 0xc8, 0xb0,
+    0x62, 0xf1, 0xfd, 0x27, 0x22, 0x38, 0xac, 0xb6, 0x29, 0xdd, 0x93, 0xf7, 0x72, 0xa1, 0x27, 0x49,
+    0x24, 0x2b, 0x15, 0x04, 0x08, 0x80, 0xb4, 0x96, 0x6e, 0x5f, 0xf8, 0x47, 0x54, 0x71, 0x6e, 0x68,
+    0x4d, 0x25, 0xff, 0x5d, 0xea, 0xaf, 0xe9, 0x37, 0xf4, 0x63, 0x3a, 0xa3, 0x33, 0x7c, 0x67, 0xcf,
+    0x78, 0xec,
+];
+#[rustfmt::skip]
+const GOLDEN_IQ3_XXS_F32_BITS: [u32; 256] = [
+    0xc124b000, 0x40e9c000, 0xbf2a0000, 0x40bf4000, 0xc0548000, 0x40548000, 0x3fff0000, 0xbfff0000,
+    0x40548000, 0x4094c000, 0x3fff0000, 0xbf2a0000, 0x40e9c000, 0x40548000, 0x4094c000, 0xbf2a0000,
+    0x4094c000, 0x40bf4000, 0x4124b000, 0x3f2a0000, 0x3fff0000, 0xc0548000, 0x4124b000, 0xc10a2000,
+    0x3f2a0000, 0x3f2a0000, 0x4094c000, 0x4124b000, 0x3fff0000, 0x3fff0000, 0x4094c000, 0x4094c000,
+    0x40408000, 0x40408000, 0xc0098000, 0x3edc0000, 0xc0778000, 0xc0d52000, 0x40974000, 0xc0098000,
+    0xbedc0000, 0x3fa50000, 0xc0098000, 0xbfa50000, 0x3fa50000, 0xc0778000, 0x3fa50000, 0x3edc0000,
+    0x40778000, 0xbedc0000, 0x40098000, 0xbedc0000, 0xc0098000, 0xc0778000, 0x40d52000, 0x40974000,
+    0xbedc0000, 0xc0408000, 0x40098000, 0xbfa50000, 0xbfa50000, 0xc0408000, 0xbedc0000, 0x40098000,
+    0x3f160000, 0x3fe10000, 0x403b8000, 0xbfe10000, 0xbfe10000, 0xc03b8000, 0xbfe10000, 0x3f160000,
+    0xc0ce4000, 0xbf160000, 0xbf160000, 0xc1115000, 0x40a8c000, 0x403b8000, 0x40ce4000, 0x41115000,
+    0xbfe10000, 0x3fe10000, 0x403b8000, 0x403b8000, 0xbfe10000, 0x3f160000, 0xc03b8000, 0xc0834000,
+    0x3f160000, 0xbfe10000, 0x40834000, 0xc03b8000, 0x40a8c000, 0x3f160000, 0x403b8000, 0x3f160000,
+    0x3faf0000, 0xbfaf0000, 0xbfaf0000, 0xc041c000, 0x3e480000, 0xbf7a0000, 0xbe480000, 0xbf7a0000,
+    0x40098000, 0x3f7a0000, 0x40098000, 0x3fe10000, 0xbe480000, 0x3f160000, 0xbf7a0000, 0x3faf0000,
+    0xc041c000, 0x3e480000, 0xbfaf0000, 0x3fe10000, 0xc0098000, 0xc0098000, 0x3f7a0000, 0x3f7a0000,
+    0x3fe10000, 0xbf160000, 0x3f7a0000, 0xc0098000, 0x3f160000, 0xbe480000, 0x3fe10000, 0xbf160000,
+    0xc0834000, 0xbf520000, 0xc01d8000, 0xc01d8000, 0xc1106000, 0xc1106000, 0xc01d8000, 0xc1106000,
+    0xbf520000, 0xc1106000, 0x412aa000, 0xc1106000, 0xbf520000, 0xc14b7000, 0x401d8000, 0xc0834000,
+    0xc0834000, 0x40b7c000, 0x40834000, 0xc1106000, 0x40ec4000, 0xc0834000, 0x414b7000, 0xc1106000,
+    0xc0834000, 0xc0b7c000, 0xbf520000, 0xc01d8000, 0xc01d8000, 0xbf520000, 0xc0834000, 0xc01d8000,
+    0xbf020000, 0x40fbe000, 0x3fc30000, 0xbf020000, 0x3f020000, 0xc0638000, 0xc0fbe000, 0x40924000,
+    0xc0924000, 0xc0924000, 0xc0924000, 0xbf020000, 0x40924000, 0xbf020000, 0xbf020000, 0x3f020000,
+    0x3f020000, 0x40fbe000, 0x3f020000, 0x40b2c000, 0xc0b2c000, 0x40638000, 0xbf020000, 0x40924000,
+    0xc0228000, 0xbf020000, 0xbf020000, 0xc0228000, 0xc0d34000, 0x40228000, 0x3fc30000, 0xc0fbe000,
+    0x403b8000, 0xbf160000, 0x40ce4000, 0xc1115000, 0xc0ce4000, 0xc03b8000, 0x40834000, 0x3f160000,
+    0x40ce4000, 0xc1115000, 0xc03b8000, 0x3f160000, 0x40834000, 0x40a8c000, 0xc1115000, 0xbf160000,
+    0x40834000, 0xc0834000, 0xc1115000, 0xc0834000, 0x41115000, 0x40834000, 0xc03b8000, 0x40a8c000,
+    0xc0834000, 0x3fe10000, 0x40a8c000, 0x3f160000, 0x40f3c000, 0xc0a8c000, 0xbf160000, 0xc0f3c000,
+    0xc0b54000, 0xc18c7800, 0xbf910000, 0x40fdc000, 0x41476000, 0xc0598000, 0xc0fdc000, 0xc18c7800,
+    0x418c7800, 0xc16ba000, 0xc0598000, 0xc0b54000, 0xc0fdc000, 0x40fdc000, 0x40fdc000, 0x40fdc000,
+    0xc1476000, 0xc0b54000, 0x40fdc000, 0x3f910000, 0x40b54000, 0xc0b54000, 0xc0598000, 0x40598000,
+    0xc18c7800, 0xbf910000, 0x40fdc000, 0x3f910000, 0x41232000, 0xc1232000, 0xc1232000, 0x3f910000,
+];
+#[rustfmt::skip]
+const GOLDEN_IQ3_S_BYTES: [u8; 110] = [
+    0x00, 0x29, 0xbe, 0x45, 0x7c, 0x17, 0xb1, 0x9f, 0x52, 0x61, 0x3a, 0xb3, 0x08, 0x4c, 0x6e, 0x67,
+    0x39, 0x00, 0xb5, 0xdb, 0x1b, 0x39, 0x24, 0x09, 0x65, 0x6e, 0x62, 0x04, 0xa3, 0xe5, 0xb8, 0x12,
+    0x76, 0xb6, 0x23, 0x52, 0xf3, 0x16, 0x50, 0x07, 0x66, 0xe2, 0xdd, 0x01, 0x3c, 0x12, 0x2d, 0xc0,
+    0x57, 0xc5, 0xa6, 0x73, 0xce, 0x42, 0x25, 0xe5, 0x1c, 0xa3, 0xdf, 0x95, 0xb7, 0x71, 0x0b, 0x8d,
+    0xc4, 0x0d, 0xba, 0xd0, 0xe5, 0x10, 0x7e, 0x9a, 0x98, 0xfb, 0x5f, 0x2a, 0x23, 0x4d, 0xd7, 0xa9,
+    0x67, 0x78, 0xdb, 0x01, 0xe2, 0x98, 0x40, 0x55, 0x94, 0x06, 0x61, 0x8e, 0x28, 0x25, 0x6f, 0x5c,
+    0xf2, 0xa4, 0xc8, 0x25, 0x0a, 0x75, 0x29, 0xb8, 0x9c, 0x27, 0xdd, 0xf5, 0x46, 0xc3,
+];
+#[rustfmt::skip]
+const GOLDEN_IQ3_S_F32_BITS: [u32; 256] = [
+    0xc0a8c000, 0xc04a8000, 0xc17d2000, 0xc04a8000, 0xc04a8000, 0x404a8000, 0xc117e000, 0x40ec4000,
+    0x415b6000, 0xc139a000, 0x3f870000, 0xc04a8000, 0x40ec4000, 0xc117e000, 0x417d2000, 0x40a8c000,
+    0xc04a8000, 0xbf870000, 0x4117e000, 0x4139a000, 0x40a8c000, 0xc04a8000, 0x404a8000, 0x4139a000,
+    0xbf870000, 0x417d2000, 0xc117e000, 0xbf870000, 0x40a8c000, 0x40ec4000, 0xbf870000, 0x4117e000,
+    0xc0ec4000, 0xc17d2000, 0xc0a8c000, 0x3f870000, 0xbf870000, 0x40ec4000, 0xc139a000, 0xc04a8000,
+    0xc117e000, 0x404a8000, 0x3f870000, 0xbf870000, 0x404a8000, 0xc0a8c000, 0x4117e000, 0xbf870000,
+    0xc139a000, 0xc139a000, 0xc04a8000, 0x4117e000, 0x3f870000, 0xc0a8c000, 0xc17d2000, 0x3f870000,
+    0x3f870000, 0x404a8000, 0x40ec4000, 0xc0ec4000, 0xc0ec4000, 0xc0a8c000, 0xc117e000, 0x40a8c000,
+    0xc0b2c000, 0xc0778000, 0x40778000, 0xc0974000, 0xbedc0000, 0x3edc0000, 0xbfa50000, 0xc0098000,
+    0xc0408000, 0x3fa50000, 0x3edc0000, 0x40408000, 0x3edc0000, 0x40ce4000, 0x40098000, 0x3edc0000,
+    0x40974000, 0xc0408000, 0x3fa50000, 0x3edc0000, 0x40ce4000, 0xc0408000, 0xc0974000, 0xc0098000,
+    0x40098000, 0x3edc0000, 0x3fa50000, 0xc0778000, 0xc0974000, 0x40974000, 0x3fa50000, 0xc0778000,
+    0x40c1c000, 0x41552000, 0x417be000, 0x3f9b0000, 0x41915000, 0x3f9b0000, 0xbf9b0000, 0x3f9b0000,
+    0xc0c1c000, 0x417be000, 0xc107a000, 0x40688000, 0xc0688000, 0x41552000, 0xc0688000, 0x40c1c000,
+    0x40688000, 0x41552000, 0xc1552000, 0x41552000, 0xc0688000, 0x41552000, 0x3f9b0000, 0xbf9b0000,
+    0x3f9b0000, 0xc0c1c000, 0xbf9b0000, 0x40688000, 0x3f9b0000, 0x40c1c000, 0x417be000, 0x40688000,
+    0xbfc30000, 0x40638000, 0x3fc30000, 0x3f020000, 0x40d34000, 0xc0b2c000, 0xc0b2c000, 0x40638000,
+    0x40228000, 0xc0638000, 0xc0638000, 0xc0f3c000, 0x3f020000, 0x40638000, 0x40f3c000, 0xc0228000,
+    0x40228000, 0x40638000, 0x40b2c000, 0xc0638000, 0x3fc30000, 0xbfc30000, 0x40b2c000, 0x40228000,
+    0xc0f3c000, 0x3f020000, 0xbfc30000, 0x40924000, 0x3fc30000, 0xc0638000, 0x3fc30000, 0x40228000,
+    0xbeb40000, 0xbf870000, 0xbf870000, 0xbfe10000, 0x3fe10000, 0xc01d8000, 0xc04a8000, 0x3fe10000,
+    0x3f870000, 0x3f870000, 0xc01d8000, 0xbeb40000, 0xbf870000, 0x40924000, 0xc0924000, 0x3fe10000,
+    0x401d8000, 0xbfe10000, 0x3f870000, 0x401d8000, 0xc0778000, 0xc01d8000, 0xc0a8c000, 0xbf870000,
+    0x40924000, 0x3fe10000, 0xc0778000, 0x3eb40000, 0x3eb40000, 0xbfe10000, 0x3f870000, 0xc0924000,
+    0x40408000, 0x3e8c0000, 0x401d8000, 0xbf520000, 0x3ff50000, 0x3f520000, 0xbe8c0000, 0xbf520000,
+    0xbff50000, 0x3faf0000, 0xbe8c0000, 0x3faf0000, 0x40408000, 0xc0408000, 0x3ff50000, 0x3ff50000,
+    0x3f520000, 0xc0408000, 0x3e8c0000, 0xbff50000, 0x3f520000, 0x40408000, 0x3f520000, 0x3faf0000,
+    0xc01d8000, 0x3e8c0000, 0xbf520000, 0x3e8c0000, 0xbe8c0000, 0xbe8c0000, 0xbfaf0000, 0x40408000,
+    0xc16a6000, 0x3f7a0000, 0x3f7a0000, 0xc16a6000, 0x409c4000, 0xc09c4000, 0x3f7a0000, 0x412be000,
+    0x410ca000, 0x409c4000, 0x414b2000, 0xc03b8000, 0xbf7a0000, 0xc03b8000, 0x409c4000, 0xc10ca000,
+    0x40dac000, 0x412be000, 0xc12be000, 0xc09c4000, 0xbf7a0000, 0x403b8000, 0x416a6000, 0xc10ca000,
+    0xbf7a0000, 0xbf7a0000, 0xc03b8000, 0x414b2000, 0x3f7a0000, 0xbf7a0000, 0x414b2000, 0x409c4000,
+];
+#[rustfmt::skip]
+const GOLDEN_IQ4_XS_BYTES: [u8; 136] = [
+    0x00, 0x29, 0xc9, 0x40, 0xe5, 0x08, 0x2b, 0x55, 0xad, 0x21, 0x57, 0xde, 0xc4, 0x84, 0xc3, 0xf5,
+    0x22, 0x99, 0x1e, 0xa6, 0x4a, 0x74, 0xd2, 0x77, 0x4c, 0xc4, 0xcc, 0xa3, 0x86, 0x2e, 0xb6, 0xa8,
+    0x20, 0x14, 0x01, 0xd7, 0x0e, 0xba, 0xd3, 0x35, 0x8b, 0x79, 0xa4, 0x3d, 0x4e, 0x22, 0x92, 0xcf,
+    0x4c, 0x99, 0x4f, 0xbf, 0x7a, 0x4b, 0x9e, 0x14, 0x10, 0x6a, 0x2b, 0x32, 0xfd, 0x42, 0xf0, 0xd1,
+    0x65, 0xee, 0x5f, 0x9c, 0xc1, 0xa0, 0x48, 0x9e, 0xc1, 0x96, 0xc7, 0x0d, 0xf1, 0x2a, 0x3f, 0xea,
+    0x80, 0xcc, 0xb6, 0xa5, 0xd9, 0x82, 0x96, 0x74, 0x34, 0xa9, 0x88, 0x79, 0x1d, 0xce, 0x77, 0xe9,
+    0x6b, 0x5c, 0x07, 0xa7, 0x06, 0xbe, 0x68, 0x8e, 0xa4, 0xda, 0x79, 0x22, 0x4f, 0xda, 0xb1, 0xde,
+    0xe8, 0x39, 0x6c, 0xb7, 0x82, 0x83, 0x92, 0x34, 0x60, 0xa2, 0x9d, 0xed, 0xe0, 0x88, 0x03, 0x7e,
+    0x9c, 0x6c, 0x6e, 0xeb, 0x48, 0xd6, 0x03, 0x06,
+];
+#[rustfmt::skip]
+const GOLDEN_IQ4_XS_F32_BITS: [u32; 256] = [
+    0xc1ed3000, 0x4232c000, 0x40898000, 0xc218f800, 0x41a87000, 0x41a87000, 0x41df7000, 0x4170a000,
+    0x420ea800, 0xc0b2c000, 0xc218f800, 0x41174000, 0xc12be000, 0x41a87000, 0x420ea800, 0x40898000,
+    0xc12be000, 0x420ea800, 0x4170a000, 0xc1ed3000, 0xc1b63000, 0xbedc0000, 0xc1b63000, 0xc2423800,
+    0x420ea800, 0xc0b2c000, 0x4232c000, 0xc12be000, 0x41a87000, 0x40898000, 0xc1ed3000, 0x40898000,
+    0x41e7e000, 0xc1d66000, 0x41e7e000, 0xc20e3000, 0xc1408000, 0x4242b000, 0xc1408000, 0x3f0c0000,
+    0xc28ae800, 0xc1d66000, 0xc2638000, 0xc0af0000, 0x4242b000, 0x415ac000, 0xc20e3000, 0xc1992000,
+    0xc1d66000, 0x41e7e000, 0x41e7e000, 0x415ac000, 0x3f0c0000, 0xc2359000, 0x41a64000, 0x415ac000,
+    0xc2359000, 0xc2638000, 0xc28ae800, 0x4216f000, 0xc28ae800, 0x41a64000, 0x4216f000, 0xc20e3000,
+    0xc20e8000, 0xc1430000, 0x4237c000, 0xc2816000, 0xc2a6e000, 0x429ba000, 0x429ba000, 0xc2d3e000,
+    0xc246c000, 0xc1430000, 0xc2d3e000, 0xc2d3e000, 0xc1bb8000, 0xc20e8000, 0xc2a6e000, 0x4237c000,
+    0xbf700000, 0x41160000, 0xc1bb8000, 0x4273c000, 0x4237c000, 0x429ba000, 0xc1430000, 0xc246c000,
+    0x4237c000, 0xc1430000, 0x4237c000, 0xc20e8000, 0x41160000, 0x4237c000, 0xc1430000, 0x42c30000,
+    0xc29ec000, 0x417a0000, 0x41be0000, 0xc24f8000, 0x422c8000, 0xc24f8000, 0xc29ec000, 0xc2820000,
+    0xc1af0000, 0x425e8000, 0x428d4000, 0x42048000, 0xc2820000, 0xc29ec000, 0x3f200000, 0x425e8000,
+    0xc2820000, 0xc15c0000, 0xc24f8000, 0xc2228000, 0x428d4000, 0xc1f50000, 0x428d4000, 0x422c8000,
+    0xc15c0000, 0x425e8000, 0xc1af0000, 0x41020000, 0x42048000, 0x417a0000, 0xc1f50000, 0x41020000,
+    0x42aaa000, 0x41906000, 0x41034000, 0xc2626800, 0x42aaa000, 0xc1a41000, 0xc2b96400, 0xc1a41000,
+    0x42d05c00, 0xc22de800, 0x41906000, 0x41e5b000, 0xc12aa000, 0x42882c00, 0x41906000, 0x4220c800,
+    0xc22de800, 0xc12aa000, 0xc22de800, 0x42d05c00, 0xc2b96400, 0x42882c00, 0x42554800, 0xc2920400,
+    0xbf520000, 0xc22de800, 0xc1f96000, 0xc1a41000, 0xc2626800, 0xbf520000, 0xc12aa000, 0x41034000,
+    0x4265b000, 0xc173c000, 0xbf960000, 0xc173c000, 0xc2a1b800, 0xc2d09800, 0x413b8000, 0xc173c000,
+    0xc2322000, 0xc2787000, 0x413b8000, 0x413b8000, 0x41ce4000, 0xc2d09800, 0xbf960000, 0xc2d09800,
+    0x42985800, 0xc1ea6000, 0xbf960000, 0x413b8000, 0x42f3c000, 0xc2787000, 0x413b8000, 0xc2d09800,
+    0x41ce4000, 0x42241000, 0x4314d400, 0xc1ea6000, 0x4314d400, 0xc2322000, 0x41ce4000, 0xbf960000,
+    0x424eb800, 0xc1d2f000, 0xc15b6000, 0x42af1400, 0xc2ee5c00, 0xc1d2f000, 0x42db6000, 0xc2bbbc00,
+    0xbf870000, 0xc15b6000, 0xc25f9800, 0x4128c000, 0x42af1400, 0x42891c00, 0x42af1400, 0x424eb800,
+    0xc1d2f000, 0xc2918c00, 0x4128c000, 0x42af1400, 0x424eb800, 0xc2918c00, 0xc2205000, 0xc2918c00,
+    0xc2bbbc00, 0x42891c00, 0x41b9a000, 0xc2205000, 0xbf870000, 0xbf870000, 0xc15b6000, 0x42891c00,
+    0x425a4800, 0x420ea800, 0xc1ed3000, 0xc1ed3000, 0x425a4800, 0xbedc0000, 0x41df7000, 0xc218f800,
+    0xc1b63000, 0xc1b63000, 0xc218f800, 0xc182a000, 0xbedc0000, 0x41174000, 0x41df7000, 0x41174000,
+    0x41174000, 0xc12be000, 0xc0b2c000, 0xc218f800, 0xc218f800, 0xbedc0000, 0x425a4800, 0x40898000,
+    0xc0b2c000, 0x41174000, 0x41174000, 0xc218f800, 0x41a87000, 0xc1ed3000, 0x425a4800, 0x425a4800,
+];
+#[rustfmt::skip]
+const GOLDEN_IQ4_NL_BYTES: [u8; 18] = [
+    0x00, 0x29, 0xd4, 0x3b, 0x4f, 0xf8, 0xa4, 0x0b, 0x08, 0xe2, 0x74, 0x0a, 0x80, 0xbd, 0x17, 0x82,
+    0x0b, 0x32,
+];
+#[rustfmt::skip]
+const GOLDEN_IQ4_NL_F32_BITS: [u32; 32] = [
+    0xbff50000, 0x3fbe0000, 0x408d4000, 0x3d200000, 0xbff50000, 0x3fbe0000, 0x3d200000, 0xc04f8000,
+    0xbff50000, 0x3f7a0000, 0xc09ec000, 0x402c8000, 0xbec80000, 0xc04f8000, 0x3fbe0000, 0xc04f8000,
+    0x402c8000, 0xc0228000, 0xbff50000, 0x408d4000, 0x3f7a0000, 0xc09ec000, 0xc09ec000, 0x405e8000,
+    0xbec80000, 0xc09ec000, 0x3d200000, 0x3fbe0000, 0xc0820000, 0x3d200000, 0xc09ec000, 0xc0228000,
+];
+#[rustfmt::skip]
+const GOLDEN_Q2_0_BYTES: [u8; 18] = [
+    0x00, 0x29, 0xdf, 0x36, 0xb8, 0xe9, 0x1e, 0xc0, 0x64, 0xa2, 0x91, 0x36, 0x3c, 0xf5, 0x6c, 0x0f,
+    0xf5, 0xcb,
+];
+#[rustfmt::skip]
+const GOLDEN_Q2_0_F32_BITS: [u32; 64] = [
+    0x3da00000, 0x3da00000, 0x00000000, 0x3da00000, 0x3d200000, 0x00000000, 0x3da00000, 0xbd200000,
+    0xbd200000, 0x3d200000, 0x3da00000, 0x3d200000, 0x00000000, 0x3d200000, 0x3d200000, 0x3da00000,
+    0x3d200000, 0x3da00000, 0x00000000, 0xbd200000, 0xbd200000, 0xbd200000, 0xbd200000, 0x3da00000,
+    0xbd200000, 0x00000000, 0x3d200000, 0x00000000, 0x3d200000, 0xbd200000, 0x3d200000, 0x3d200000,
+    0x00000000, 0xbd200000, 0x00000000, 0x3d200000, 0x3d200000, 0x00000000, 0x3da00000, 0xbd200000,
+    0xbd200000, 0x3da00000, 0x3da00000, 0xbd200000, 0x00000000, 0x00000000, 0x3da00000, 0x3da00000,
+    0xbd200000, 0x3da00000, 0x3d200000, 0x00000000, 0x3da00000, 0x3da00000, 0xbd200000, 0xbd200000,
+    0x00000000, 0x00000000, 0x3da00000, 0x3da00000, 0x3da00000, 0x3d200000, 0xbd200000, 0x3da00000,
+];
+
+#[test]
+fn test_ggml_moe_iq3_iq4_q2_0_golden_llama_cpp_parity() {
+    let cases: [(GgmlMoeFormat, &[u8], &[u32]); 5] = [
+        (
+            GgmlMoeFormat::Iq3Xxs,
+            &GOLDEN_IQ3_XXS_BYTES,
+            &GOLDEN_IQ3_XXS_F32_BITS,
+        ),
+        (
+            GgmlMoeFormat::Iq3S,
+            &GOLDEN_IQ3_S_BYTES,
+            &GOLDEN_IQ3_S_F32_BITS,
+        ),
+        (
+            GgmlMoeFormat::Iq4Xs,
+            &GOLDEN_IQ4_XS_BYTES,
+            &GOLDEN_IQ4_XS_F32_BITS,
+        ),
+        (
+            GgmlMoeFormat::Iq4Nl,
+            &GOLDEN_IQ4_NL_BYTES,
+            &GOLDEN_IQ4_NL_F32_BITS,
+        ),
+        (
+            GgmlMoeFormat::Q2_0,
+            &GOLDEN_Q2_0_BYTES,
+            &GOLDEN_Q2_0_F32_BITS,
+        ),
+    ];
+
+    // 1. 0-ULP CPU dequantizer match against `llama.cpp` `fd36a77cf` golden outputs.
+    for &(fmt, raw_block, golden_bits) in &cases {
+        assert_eq!(raw_block.len(), fmt.block_bytes());
+        assert_eq!(golden_bits.len(), fmt.block_elems());
+        let decoded = dequant_ggml_row_f64(fmt, raw_block, fmt.block_elems());
+        for (i, (&val, &exp_bits)) in decoded.iter().zip(golden_bits.iter()).enumerate() {
+            let got_bits = (val as f32).to_bits();
+            assert_eq!(
+                got_bits,
+                exp_bits,
+                "golden 0-ULP mismatch for {fmt:?}[{i}]: got={} (0x{got_bits:08x}) vs llama.cpp={} (0x{exp_bits:08x})",
+                val as f32,
+                f32::from_bits(exp_bits)
+            );
+        }
+    }
+
+    // 2. Live GPU golden-block execution across `_r16` indirect GEMV, Metal 3.1 `bk32_constlut_m64`,
+    //    and Apple10 Metal 4 `matmul2d`, comparing directly against outputs derived from `GOLDEN_*_F32_BITS`.
+    let device = Device::open(&required_ggml_moe_kernels())
+        .expect("open Metal device with required_ggml_moe_kernels()");
+    let activation = MoeActivationKind::SwiGlu;
+
+    for &(fmt, raw_block, golden_bits) in &cases {
+        let blk = fmt.block_elems();
+        let golden_f64: Vec<f64> = golden_bits
+            .iter()
+            .map(|&b| f64::from(f32::from_bits(b)))
+            .collect();
+        // Repeat the exact golden block across all rows (`hidden = blk, inter = blk`, `E = 1, top_k = 1`).
+        let mut mat_bytes = Vec::with_capacity(blk * raw_block.len());
+        for _ in 0..blk {
+            mat_bytes.extend_from_slice(raw_block);
+        }
+        let w_buf = device.buffer_from_bytes(&mat_bytes).unwrap();
+        let w_slice = GgmlMoeWeightSlice::new(&w_buf, fmt, blk, blk).unwrap();
+
+        // Scale down `x` for large-dynamic-range formats (`IQ4_XS` reaches ~149.0) so FP16 intermediates stay in range.
+        let x_scale = match fmt {
+            GgmlMoeFormat::Iq4Xs => 0.002f32,
+            GgmlMoeFormat::Iq3Xxs | GgmlMoeFormat::Iq3S => 0.02f32,
+            GgmlMoeFormat::Iq4Nl => 0.05f32,
+            GgmlMoeFormat::Q2_0 => 0.25f32,
+            _ => 0.05f32,
+        };
+
+        // 2a. 1-hot + dense probe via `_r16` indirect GEMV (`M = 16`) covering every sub-block/lane.
+        let m_gemv = 16usize;
+        let mut x_gemv = vec![0.0f32; m_gemv * blk];
+        for tok in 0..m_gemv {
+            if tok < 8 {
+                // Single 1-hot probe at strided indices across the entire block `0..blk`.
+                let k = (tok * (blk / 8) + (tok % 4)) % blk;
+                x_gemv[tok * blk + k] = x_scale;
+            } else {
+                // Dense varying signs exercising every single weight element in the golden block.
+                for k in 0..blk {
+                    let s = if ((k + tok * 5) % 3) == 0 {
+                        -1.0f32
+                    } else {
+                        1.0f32
+                    };
+                    x_gemv[tok * blk + k] = s * x_scale * (((k % 7) as f32 + 1.0) * 0.125);
+                }
+            }
+        }
+        let x_gemv_buf = buf_from_f32(&device, &x_gemv);
+        let mut ws = MoeGroupedWorkspace::allocate(&device, 20, 1, 1, blk, blk).unwrap();
+        ws.topk_ids.write_u32(&vec![0u32; m_gemv]).unwrap();
+        ws.topk_weights.write_f32(&vec![1.0f32; m_gemv]).unwrap();
+
+        let eval_golden = |x_in: &[f32], num_t: usize, emulate_f16: bool| -> Vec<f64> {
+            let q16 = |v: f64| -> f64 {
+                if emulate_f16 {
+                    f16_bits_to_f64(f32_to_f16_bits((v as f32).clamp(-65504.0, 65504.0)))
+                } else {
+                    v
+                }
+            };
+            let w_q: Vec<f64> = golden_f64.iter().map(|&v| q16(v)).collect();
+            let down_sum: f64 = w_q.iter().sum();
+            let mut expected = vec![0.0f64; num_t * blk];
+            for tok in 0..num_t {
+                let mut dot = 0.0f64;
+                for k in 0..blk {
+                    dot += w_q[k] * q16(f64::from(x_in[tok * blk + k]));
+                }
+                let act = q16(eval_activation_f64(dot, dot, activation));
+                let y = down_sum * act;
+                for c in 0..blk {
+                    expected[tok * blk + c] = y;
+                }
+            }
+            expected
+        };
+
+        let out_gemv = device.buffer(m_gemv * blk * 4).unwrap();
+        let enc = device.encode().unwrap();
+        encode_ggml_moe_indirect_gemv(
+            &enc,
+            None,
+            &x_gemv_buf,
+            w_slice,
+            w_slice,
+            w_slice,
+            &ws,
+            m_gemv,
+            1,
+            1,
+            blk,
+            blk,
+            activation,
+            MoeCombineEpilogue::PlainOut(&out_gemv),
+        )
+        .unwrap();
+        enc.finish().unwrap();
+        let got_gemv = read_f32_vec(&out_gemv, m_gemv * blk);
+        let ref_gemv = eval_golden(&x_gemv, m_gemv, false);
+        assert_close(
+            &format!("Golden llama.cpp GEMV {fmt:?}"),
+            &got_gemv,
+            &ref_gemv,
+            blk,
+            1.0e-4,
+            1.0e-3,
+        );
+
+        // 2b. Grouped Metal 3.1 `bk32_constlut_m64` and Apple10 Metal 4 `matmul2d` (`M = 20`).
+        let m_grp = 20usize;
+        let mut x_grp = vec![0.0f32; m_grp * blk];
+        for tok in 0..m_grp {
+            for k in 0..blk {
+                let v = (((k * 13 + tok * 7) % 19) as f32 - 9.0) * 0.05 * x_scale;
+                x_grp[tok * blk + k] = v;
+            }
+        }
+        let x_grp_buf = buf_from_f32(&device, &x_grp);
+        ws.topk_ids.write_u32(&vec![0u32; m_grp]).unwrap();
+        ws.topk_weights.write_f32(&vec![1.0f32; m_grp]).unwrap();
+        let ref_grp_f16 = eval_golden(&x_grp, m_grp, true);
+
+        let out_m3 = device.buffer(m_grp * blk * 4).unwrap();
+        let enc_m3 = device.encode().unwrap();
+        encode_ggml_moe_grouped_hmma_metal3(
+            &enc_m3,
+            None,
+            &x_grp_buf,
+            w_slice,
+            w_slice,
+            w_slice,
+            &ws,
+            m_grp,
+            1,
+            1,
+            blk,
+            blk,
+            activation,
+            MoeCombineEpilogue::PlainOut(&out_m3),
+        )
+        .unwrap();
+        enc_m3.finish().unwrap();
+        let got_m3 = read_f32_vec(&out_m3, m_grp * blk);
+        assert_close(
+            &format!("Golden llama.cpp M3 HMMA {fmt:?}"),
+            &got_m3,
+            &ref_grp_f16,
+            blk,
+            1.0e-3,
+            5.0e-3,
+        );
+
+        if device.supports_ggml_moe_tensor() {
+            let out_m4 = device.buffer(m_grp * blk * 4).unwrap();
+            let enc_m4 = device.encode().unwrap();
+            encode_ggml_moe_grouped_hmma(
+                &enc_m4,
+                None,
+                &x_grp_buf,
+                w_slice,
+                w_slice,
+                w_slice,
+                &ws,
+                m_grp,
+                1,
+                1,
+                blk,
+                blk,
+                activation,
+                MoeCombineEpilogue::PlainOut(&out_m4),
+            )
+            .unwrap();
+            enc_m4.finish().unwrap();
+            let got_m4 = read_f32_vec(&out_m4, m_grp * blk);
+            assert_close(
+                &format!("Golden llama.cpp M4 TensorOps {fmt:?}"),
+                &got_m4,
+                &ref_grp_f16,
+                blk,
+                1.0e-3,
+                5.0e-3,
+            );
+        }
+    }
+}
+
+#[test]
+fn test_ggml_moe_new_5_formats_gemv_m3_m4_mod4_eq_2_and_nan_tail() {
+    let device = Device::open(&required_ggml_moe_kernels())
+        .expect("open Metal device with required_ggml_moe_kernels()");
+    assert!(device.supports_ggml_moe());
+
+    // 1. 3-regime K-divisibility and 2-byte alignment contracts + negative controls.
+    assert_eq!(GgmlMoeFormat::Iq3Xxs.block_elems(), 256);
+    assert_eq!(GgmlMoeFormat::Iq3Xxs.block_bytes(), 98);
+    assert_eq!(GgmlMoeFormat::Iq3Xxs.row_stride_bytes(256).unwrap(), 98);
+    assert!(GgmlMoeFormat::Iq3Xxs.row_stride_bytes(640).is_err());
+
+    assert_eq!(GgmlMoeFormat::Iq3S.block_elems(), 256);
+    assert_eq!(GgmlMoeFormat::Iq3S.block_bytes(), 110);
+    assert_eq!(GgmlMoeFormat::Iq3S.row_stride_bytes(256).unwrap(), 110);
+    assert!(GgmlMoeFormat::Iq3S.row_stride_bytes(640).is_err());
+
+    assert_eq!(GgmlMoeFormat::Iq4Xs.block_elems(), 256);
+    assert_eq!(GgmlMoeFormat::Iq4Xs.block_bytes(), 136);
+    assert_eq!(GgmlMoeFormat::Iq4Xs.row_stride_bytes(256).unwrap(), 136);
+    assert!(GgmlMoeFormat::Iq4Xs.row_stride_bytes(640).is_err());
+
+    assert_eq!(GgmlMoeFormat::Iq4Nl.block_elems(), 32);
+    assert_eq!(GgmlMoeFormat::Iq4Nl.block_bytes(), 18);
+    assert_eq!(GgmlMoeFormat::Iq4Nl.row_stride_bytes(160).unwrap(), 90);
+    assert_eq!(GgmlMoeFormat::Iq4Nl.row_stride_bytes(640).unwrap(), 360);
+    assert!(GgmlMoeFormat::Iq4Nl.row_stride_bytes(48).is_err());
+
+    assert_eq!(GgmlMoeFormat::Q2_0.block_elems(), 64);
+    assert_eq!(GgmlMoeFormat::Q2_0.block_bytes(), 18);
+    assert_eq!(GgmlMoeFormat::Q2_0.row_stride_bytes(192).unwrap(), 54);
+    assert_eq!(GgmlMoeFormat::Q2_0.row_stride_bytes(640).unwrap(), 180);
+    assert!(GgmlMoeFormat::Q2_0.row_stride_bytes(96).is_err());
+
+    for fmt in NEW_FORMATS {
+        assert_eq!(fmt.min_alignment(), 2);
+    }
+
+    // 2. Per-format parity across GEMV (`M ∈ {1, 4, 8, 16}`), Metal 3.1 `bk32_constlut_m64` (`T ∈ {17, 64}`),
+    //    and Apple10 Metal 4 `matmul2d` (`T ∈ {17, 64}`) with `% 4 == 2` row strides & base offsets,
+    //    `0xA5` poison padding, and `0x7E00` NaN-tail isolation.
+    let shapes: [(GgmlMoeFormat, usize, usize, f32, bool); 5] = [
+        (GgmlMoeFormat::Iq3Xxs, 256, 256, 0.005, true), // 98 B/row (% 4 == 2)
+        (GgmlMoeFormat::Iq3S, 256, 256, 0.005, true),   // 110 B/row (% 4 == 2)
+        (GgmlMoeFormat::Iq4Xs, 256, 256, 0.0006, false), // 136 B/row
+        (GgmlMoeFormat::Iq4Nl, 160, 160, 0.005, true),  // 90 B/row (% 4 == 2)
+        (GgmlMoeFormat::Q2_0, 192, 192, 0.03, true),    // 54 B/row (% 4 == 2)
+    ];
+
+    let num_experts = 6usize;
+    let top_k = 2usize;
+    let max_tokens = 64usize;
+    let activation = MoeActivationKind::SwiGlu;
+
+    let mut topk_ids = vec![0u32; max_tokens * top_k];
+    let mut topk_w = vec![0.0f32; max_tokens * top_k];
+    for t in 0..max_tokens {
+        let e0 = (t * 5) % num_experts;
+        let e1 = (e0 + 1 + (t % 4)) % num_experts;
+        topk_ids[t * top_k] = e0 as u32;
+        topk_ids[t * top_k + 1] = e1 as u32;
+        topk_w[t * top_k] = 0.65;
+        topk_w[t * top_k + 1] = 0.35;
+    }
+
+    for (idx, &(fmt, hidden_size, intermediate_size, scale_mag, expect_mod4_eq_2)) in
+        shapes.iter().enumerate()
+    {
+        let gate_row_b = fmt.row_stride_bytes(hidden_size).unwrap();
+        let down_row_b = fmt.row_stride_bytes(intermediate_size).unwrap();
+        if expect_mod4_eq_2 {
+            assert_eq!(gate_row_b % 4, 2, "{fmt:?} gate_row_b={gate_row_b}");
+            assert_eq!(down_row_b % 4, 2, "{fmt:?} down_row_b={down_row_b}");
+        }
+
+        let mut rng = 0xfeed_0000_0000_0001u64 + (idx as u64) * 101;
+        let x_host: Vec<f32> = (0..max_tokens * hidden_size)
+            .map(|_| (((next_rng(&mut rng) >> 42) % 200) as i32 - 100) as f32 * 0.006)
+            .collect();
+        let x_buf = buf_from_f32(&device, &x_host);
+
+        let gate_raw = fill_random_ggml_weights(
+            fmt,
+            num_experts,
+            intermediate_size,
+            hidden_size,
+            0x3100 + idx as u64,
+            scale_mag,
+        );
+        let up_raw = fill_random_ggml_weights(
+            fmt,
+            num_experts,
+            intermediate_size,
+            hidden_size,
+            0x3200 + idx as u64,
+            scale_mag,
+        );
+        let down_raw = fill_random_ggml_weights(
+            fmt,
+            num_experts,
+            hidden_size,
+            intermediate_size,
+            0x3300 + idx as u64,
+            scale_mag,
+        );
+
+        let gate_exp_stride = intermediate_size * gate_row_b + 130; // % 4 == 2 padding
+        let down_exp_stride = hidden_size * down_row_b + 66;
+        let (gate_buf, g_off) = pack_poisoned_ggml_buffer(
+            &device,
+            &gate_raw,
+            num_experts,
+            intermediate_size,
+            gate_row_b,
+            130,
+            gate_exp_stride,
+        );
+        let (up_buf, u_off) = pack_poisoned_ggml_buffer(
+            &device,
+            &up_raw,
+            num_experts,
+            intermediate_size,
+            gate_row_b,
+            258,
+            gate_exp_stride,
+        );
+        let (down_buf, d_off) = pack_poisoned_ggml_buffer(
+            &device,
+            &down_raw,
+            num_experts,
+            hidden_size,
+            down_row_b,
+            66,
+            down_exp_stride,
+        );
+
+        let g_slice = GgmlMoeWeightSlice::new(&gate_buf, fmt, intermediate_size, hidden_size)
+            .unwrap()
+            .with_strides(g_off, gate_exp_stride as u64, gate_row_b);
+        let u_slice = GgmlMoeWeightSlice::new(&up_buf, fmt, intermediate_size, hidden_size)
+            .unwrap()
+            .with_strides(u_off, gate_exp_stride as u64, gate_row_b);
+        let d_slice = GgmlMoeWeightSlice::new(&down_buf, fmt, hidden_size, intermediate_size)
+            .unwrap()
+            .with_strides(d_off, down_exp_stride as u64, down_row_b);
+
+        let mut ws = MoeGroupedWorkspace::allocate(
+            &device,
+            max_tokens,
+            num_experts,
+            top_k,
+            hidden_size,
+            intermediate_size,
+        )
+        .unwrap();
+
+        // Negative control: odd byte offset rejected for each new format (`min_alignment() == 2`).
+        {
+            let enc = device.encode().unwrap();
+            assert!(encode_ggml_moe_indirect_gemv(
+                &enc,
+                None,
+                &x_buf,
+                g_slice.with_offset(3),
+                u_slice,
+                d_slice,
+                &ws,
+                1,
+                num_experts,
+                top_k,
+                hidden_size,
+                intermediate_size,
+                activation,
+                MoeCombineEpilogue::PlainOut(&x_buf),
+            )
+            .is_err());
+        }
+
+        let touched = vec![true; num_experts];
+        let experts_ref = PrecomputedGgmlExperts::new(
+            &gate_raw,
+            &up_raw,
+            &down_raw,
+            fmt,
+            fmt,
+            &touched,
+            num_experts,
+            hidden_size,
+            intermediate_size,
+        );
+        let ref_gemv = experts_ref.eval_batch(
+            &x_host[..16 * hidden_size],
+            &topk_ids[..16 * top_k],
+            &topk_w[..16 * top_k],
+            16,
+            top_k,
+            activation,
+            false,
+        );
+        let ref_f16 = experts_ref.eval_batch(
+            &x_host, &topk_ids, &topk_w, max_tokens, top_k, activation, true,
+        );
+
+        for &m in &[1usize, 4, 8, 16] {
+            ws.topk_ids.write_u32(&topk_ids[..m * top_k]).unwrap();
+            ws.topk_weights.write_f32(&topk_w[..m * top_k]).unwrap();
+            let out_buf = device.buffer(m * hidden_size * 4).unwrap();
+            let enc = device.encode().unwrap();
+            encode_ggml_moe_indirect_gemv(
+                &enc,
+                None,
+                &x_buf,
+                g_slice,
+                u_slice,
+                d_slice,
+                &ws,
+                m,
+                num_experts,
+                top_k,
+                hidden_size,
+                intermediate_size,
+                activation,
+                MoeCombineEpilogue::PlainOut(&out_buf),
+            )
+            .unwrap();
+            enc.finish().unwrap();
+            let got = read_f32_vec(&out_buf, m * hidden_size);
+            assert_close(
+                &format!("New5 GEMV {fmt:?} M={m}"),
+                &got,
+                &ref_gemv[..m * hidden_size],
+                hidden_size,
+                1.0e-4,
+                1.0e-3,
+            );
+        }
+
+        let nan_x = [0x00u8, 0x7Eu8].repeat(ws.x_half.len() / 2);
+        let nan_y = [0x00u8, 0x7Eu8].repeat(ws.expert_y.len() / 2);
+        let nan_inter = [0x00u8, 0x7Eu8].repeat(ws.inter_buf.len() / 2);
+
+        for &t in &[17usize, 64] {
+            ws.topk_ids.write_u32(&topk_ids[..t * top_k]).unwrap();
+            ws.topk_weights.write_f32(&topk_w[..t * top_k]).unwrap();
+            ws.x_half.write_bytes(&nan_x).unwrap();
+            ws.expert_y.write_bytes(&nan_y).unwrap();
+            ws.inter_buf.write_bytes(&nan_inter).unwrap();
+
+            let out_m3 = device.buffer(t * hidden_size * 4).unwrap();
+            let enc_m3 = device.encode().unwrap();
+            encode_ggml_moe_grouped_hmma_metal3(
+                &enc_m3,
+                None,
+                &x_buf,
+                g_slice,
+                u_slice,
+                d_slice,
+                &ws,
+                t,
+                num_experts,
+                top_k,
+                hidden_size,
+                intermediate_size,
+                activation,
+                MoeCombineEpilogue::PlainOut(&out_m3),
+            )
+            .unwrap();
+            enc_m3.finish().unwrap();
+            let got_m3 = read_f32_vec(&out_m3, t * hidden_size);
+            assert!(
+                got_m3.iter().all(|v| v.is_finite()),
+                "0x7E00 NaN tail leaked in Metal 3.1 {fmt:?} T={t}"
+            );
+            assert_close(
+                &format!("New5 M3 HMMA {fmt:?} T={t}"),
+                &got_m3,
+                &ref_f16[..t * hidden_size],
+                hidden_size,
+                5.0e-4,
+                3.0e-3,
+            );
+
+            if device.supports_ggml_moe_tensor() {
+                ws.x_half.write_bytes(&nan_x).unwrap();
+                ws.expert_y.write_bytes(&nan_y).unwrap();
+                ws.inter_buf.write_bytes(&nan_inter).unwrap();
+
+                let out_m4 = device.buffer(t * hidden_size * 4).unwrap();
+                let enc_m4 = device.encode().unwrap();
+                encode_ggml_moe_grouped_hmma(
+                    &enc_m4,
+                    None,
+                    &x_buf,
+                    g_slice,
+                    u_slice,
+                    d_slice,
+                    &ws,
+                    t,
+                    num_experts,
+                    top_k,
+                    hidden_size,
+                    intermediate_size,
+                    activation,
+                    MoeCombineEpilogue::PlainOut(&out_m4),
+                )
+                .unwrap();
+                enc_m4.finish().unwrap();
+                let got_m4 = read_f32_vec(&out_m4, t * hidden_size);
+                assert!(
+                    got_m4.iter().all(|v| v.is_finite()),
+                    "0x7E00 NaN tail leaked in Apple10 Metal 4 {fmt:?} T={t}"
+                );
+                assert_close(
+                    &format!("New5 M4 TensorOps {fmt:?} T={t}"),
+                    &got_m4,
+                    &ref_f16[..t * hidden_size],
+                    hidden_size,
+                    5.0e-4,
+                    3.0e-3,
+                );
+            }
+        }
+
+        // Verify NaN-preserving clamp on unclamped `act_kind == 0` (`MoeActivationKind::SwiGlu`)
+        // on the first format (`IQ3_XXS`): inject `d = 0x7E00` (FP16 NaN) into expert 0's `gate`
+        // row 0 block 0 (bypassing `moe_f32_to_f16_sat` on `x`), route token 0 to expert 0 and
+        // tokens `1..20` to experts `1..num_experts`, and verify token 0 propagates NaN while
+        // tokens `1..20` remain finite on BOTH Metal 3.1 and Metal 4!
+        if idx == 0 {
+            let t_nan = 20usize;
+            let mut gate_nan_raw = gate_raw.clone();
+            gate_nan_raw[0] = 0x00;
+            gate_nan_raw[1] = 0x7e;
+            let (gate_nan_buf, g_nan_off) = pack_poisoned_ggml_buffer(
+                &device,
+                &gate_nan_raw,
+                num_experts,
+                intermediate_size,
+                gate_row_b,
+                130,
+                gate_exp_stride,
+            );
+            let g_nan_slice =
+                GgmlMoeWeightSlice::new(&gate_nan_buf, fmt, intermediate_size, hidden_size)
+                    .unwrap()
+                    .with_strides(g_nan_off, gate_exp_stride as u64, gate_row_b);
+            let mut ids_nan = vec![0u32; t_nan * top_k];
+            ids_nan[0] = 0;
+            ids_nan[1] = 1;
+            for t in 1..t_nan {
+                ids_nan[t * top_k] = (1 + (t % (num_experts - 1))) as u32;
+                ids_nan[t * top_k + 1] = (1 + ((t + 1) % (num_experts - 1))) as u32;
+            }
+            ws.topk_ids.write_u32(&ids_nan).unwrap();
+            ws.topk_weights.write_f32(&topk_w[..t_nan * top_k]).unwrap();
+
+            let out_m3_nan = device.buffer(t_nan * hidden_size * 4).unwrap();
+            let enc = device.encode().unwrap();
+            encode_ggml_moe_grouped_hmma_metal3(
+                &enc,
+                None,
+                &x_buf,
+                g_nan_slice,
+                u_slice,
+                d_slice,
+                &ws,
+                t_nan,
+                num_experts,
+                top_k,
+                hidden_size,
+                intermediate_size,
+                MoeActivationKind::SwiGlu,
+                MoeCombineEpilogue::PlainOut(&out_m3_nan),
+            )
+            .unwrap();
+            enc.finish().unwrap();
+            let got_m3_nan = read_f32_vec(&out_m3_nan, t_nan * hidden_size);
+            assert!(
+                got_m3_nan[..hidden_size].iter().any(|v| v.is_nan()),
+                "Metal 3.1 unclamped SwiGLU must preserve NaN on token 0"
+            );
+            assert!(
+                got_m3_nan[hidden_size..].iter().all(|v| v.is_finite()),
+                "Metal 3.1 NaN on token 0 must not corrupt finite tokens 1..{t_nan}"
+            );
+
+            if device.supports_ggml_moe_tensor() {
+                let out_m4_nan = device.buffer(t_nan * hidden_size * 4).unwrap();
+                let enc = device.encode().unwrap();
+                encode_ggml_moe_grouped_hmma(
+                    &enc,
+                    None,
+                    &x_buf,
+                    g_nan_slice,
+                    u_slice,
+                    d_slice,
+                    &ws,
+                    t_nan,
+                    num_experts,
+                    top_k,
+                    hidden_size,
+                    intermediate_size,
+                    MoeActivationKind::SwiGlu,
+                    MoeCombineEpilogue::PlainOut(&out_m4_nan),
+                )
+                .unwrap();
+                enc.finish().unwrap();
+                let got_m4_nan = read_f32_vec(&out_m4_nan, t_nan * hidden_size);
+                assert!(
+                    got_m4_nan[..hidden_size].iter().any(|v| v.is_nan()),
+                    "Metal 4 unclamped SwiGLU must preserve NaN on token 0"
+                );
+                assert!(
+                    got_m4_nan[hidden_size..].iter().all(|v| v.is_finite()),
+                    "Metal 4 NaN on token 0 must not corrupt finite tokens 1..{t_nan}"
+                );
+            }
+        }
+    }
+
+    // Negative control: mismatched `gate.format != up.format` rejected.
+    {
+        let h = 256usize;
+        let i = 256usize;
+        let b_g = device
+            .buffer(2 * i * GgmlMoeFormat::Iq3Xxs.row_stride_bytes(h).unwrap())
+            .unwrap();
+        let b_u = device
+            .buffer(2 * i * GgmlMoeFormat::Iq3S.row_stride_bytes(h).unwrap())
+            .unwrap();
+        let b_d = device
+            .buffer(2 * h * GgmlMoeFormat::Iq4Nl.row_stride_bytes(i).unwrap())
+            .unwrap();
+        let x_b = device.buffer(h * 4).unwrap();
+        let ws = MoeGroupedWorkspace::allocate(&device, 1, 2, 1, h, i).unwrap();
+        let enc = device.encode().unwrap();
+        assert!(encode_ggml_moe_indirect_gemv(
+            &enc,
+            None,
+            &x_b,
+            GgmlMoeWeightSlice::new(&b_g, GgmlMoeFormat::Iq3Xxs, i, h).unwrap(),
+            GgmlMoeWeightSlice::new(&b_u, GgmlMoeFormat::Iq3S, i, h).unwrap(),
+            GgmlMoeWeightSlice::new(&b_d, GgmlMoeFormat::Iq4Nl, h, i).unwrap(),
+            &ws,
+            1,
+            2,
+            1,
+            h,
+            i,
+            MoeActivationKind::SwiGlu,
+            MoeCombineEpilogue::PlainOut(&x_b),
+        )
+        .is_err());
+    }
+}
+
+#[test]
+fn test_ggml_moe_k640_mixed_precision_resident_and_rawsplit_wave_and_over_4gib() {
+    use metal::nn::moe::encode_moe_combine_canonical;
+    use metal::nn::moe_pool::MoeStreamWorkspace;
+
+    let device = Device::open(&required_ggml_moe_kernels())
+        .expect("open Metal device with required_ggml_moe_kernels()");
+    assert!(device.supports_ggml_moe());
+
+    // Exact target geometry: `H = 2560, inter = 640, top_k = 10` (`K = 640` on `down`!).
+    let hidden_size = 2560usize;
+    let intermediate_size = 640usize;
+    let num_experts = 16usize;
+    let slot_count = 8usize; // 2-wave RawSplit (`0..8`, `8..16`)
+    let top_k = 10usize;
+    let max_tokens = 25usize;
+    let activation = MoeActivationKind::SwiGlu;
+
+    let mut rng = 0x6400_2560_1010_0001u64;
+    let x_host: Vec<f32> = (0..max_tokens * hidden_size)
+        .map(|_| (((next_rng(&mut rng) >> 42) % 200) as i32 - 100) as f32 * 0.004)
+        .collect();
+    let x_buf = buf_from_f32(&device, &x_host);
+
+    let mut topk_ids = vec![0u32; max_tokens * top_k];
+    let mut topk_w = vec![0.0f32; max_tokens * top_k];
+    for t in 0..max_tokens {
+        // Spread all 10 top-k selections across both RawSplit waves (`0..8` and `8..16`).
+        let mut chosen = [u32::MAX; 10];
+        for s in 0..top_k {
+            let mut eid = ((t * 3 + s * 5) % num_experts) as u32;
+            while chosen[..s].contains(&eid) {
+                eid = (eid + 1) % (num_experts as u32);
+            }
+            chosen[s] = eid;
+            topk_ids[t * top_k + s] = eid;
+            topk_w[t * top_k + s] = (s as f32 + 1.0) / 55.0;
+        }
+    }
+
+    let mut ws = MoeGroupedWorkspace::allocate(
+        &device,
+        max_tokens,
+        num_experts,
+        top_k,
+        hidden_size,
+        intermediate_size,
+    )
+    .unwrap();
+    let stream_ws = MoeStreamWorkspace::allocate(&device, max_tokens, top_k, hidden_size).unwrap();
+    let nan_y = [0x00u8, 0x7Eu8].repeat(ws.expert_y.len() / 2);
+    let nan_inter = [0x00u8, 0x7Eu8].repeat(ws.inter_buf.len() / 2);
+
+    // Mixed-precision pairings covering every `gate_up` format (`IQ1_M`, `IQ2_XS`, `IQ3_XXS`,
+    // `IQ3_S`, `IQ4_XS`) paired with `K = 640` `down` (`IQ4_NL` `360 B/row` & `Q2_0` `180 B/row`).
+    let pairings: [(GgmlMoeFormat, GgmlMoeFormat, f32, f32); 7] = [
+        (GgmlMoeFormat::Iq1M, GgmlMoeFormat::Iq4Nl, 0.02, 0.005),
+        (GgmlMoeFormat::Iq2Xs, GgmlMoeFormat::Iq4Nl, 0.01, 0.005),
+        (GgmlMoeFormat::Iq3Xxs, GgmlMoeFormat::Iq4Nl, 0.005, 0.005),
+        (GgmlMoeFormat::Iq3S, GgmlMoeFormat::Iq4Nl, 0.005, 0.005),
+        (GgmlMoeFormat::Iq4Xs, GgmlMoeFormat::Iq4Nl, 0.0005, 0.005),
+        (GgmlMoeFormat::Iq3Xxs, GgmlMoeFormat::Q2_0, 0.005, 0.03),
+        (GgmlMoeFormat::Iq4Xs, GgmlMoeFormat::Q2_0, 0.0005, 0.03),
+    ];
+
+    for (p_idx, &(gu_fmt, dn_fmt, gu_scale, dn_scale)) in pairings.iter().enumerate() {
+        assert!(gu_fmt.row_stride_bytes(hidden_size).unwrap() > 0);
+        let down_row_b = dn_fmt.row_stride_bytes(intermediate_size).unwrap();
+        match dn_fmt {
+            GgmlMoeFormat::Iq4Nl => assert_eq!(down_row_b, 360),
+            GgmlMoeFormat::Q2_0 => assert_eq!(down_row_b, 180),
+            _ => unreachable!(),
+        }
+
+        const ROW_PERIOD: usize = 64;
+        let gate_raw = fill_random_ggml_weights_periodic(
+            gu_fmt,
+            num_experts,
+            intermediate_size,
+            hidden_size,
+            ROW_PERIOD,
+            0x6401 + p_idx as u64,
+            gu_scale,
+        );
+        let up_raw = fill_random_ggml_weights_periodic(
+            gu_fmt,
+            num_experts,
+            intermediate_size,
+            hidden_size,
+            ROW_PERIOD,
+            0x6411 + p_idx as u64,
+            gu_scale,
+        );
+        let down_raw = fill_random_ggml_weights_periodic(
+            dn_fmt,
+            num_experts,
+            hidden_size,
+            intermediate_size,
+            ROW_PERIOD,
+            0x6421 + p_idx as u64,
+            dn_scale,
+        );
+
+        let touched = vec![true; num_experts];
+        let experts_ref = PrecomputedGgmlExperts::new_periodic(
+            &gate_raw,
+            &up_raw,
+            &down_raw,
+            gu_fmt,
+            dn_fmt,
+            &touched,
+            num_experts,
+            hidden_size,
+            intermediate_size,
+            ROW_PERIOD,
+            ROW_PERIOD,
+        );
+
+        let gate_buf = device.buffer_from_bytes(&gate_raw).unwrap();
+        let up_buf = device.buffer_from_bytes(&up_raw).unwrap();
+        let down_buf = device.buffer_from_bytes(&down_raw).unwrap();
+        let g_slice =
+            GgmlMoeWeightSlice::new(&gate_buf, gu_fmt, intermediate_size, hidden_size).unwrap();
+        let u_slice =
+            GgmlMoeWeightSlice::new(&up_buf, gu_fmt, intermediate_size, hidden_size).unwrap();
+        let d_slice =
+            GgmlMoeWeightSlice::new(&down_buf, dn_fmt, hidden_size, intermediate_size).unwrap();
+
+        let ref_gemv = experts_ref.eval_batch(
+            &x_host[..8 * hidden_size],
+            &topk_ids[..8 * top_k],
+            &topk_w[..8 * top_k],
+            8,
+            top_k,
+            activation,
+            false,
+        );
+        let ref_m25_f16 = experts_ref.eval_batch(
+            &x_host, &topk_ids, &topk_w, max_tokens, top_k, activation, true,
+        );
+
+        // 1. Full-resident `encode_ggml_moe` for `M = 1, 8` (GEMV) and `M = 25` (Metal 4 + Metal 3.1).
+        for &m in &[1usize, 8, 25] {
+            ws.topk_ids.write_u32(&topk_ids[..m * top_k]).unwrap();
+            ws.topk_weights.write_f32(&topk_w[..m * top_k]).unwrap();
+            ws.expert_y.write_bytes(&nan_y).unwrap();
+            ws.inter_buf.write_bytes(&nan_inter).unwrap();
+
+            let out_res = device.buffer(m * hidden_size * 4).unwrap();
+            let enc = device.encode().unwrap();
+            encode_ggml_moe(
+                &enc,
+                None,
+                &x_buf,
+                g_slice,
+                u_slice,
+                d_slice,
+                &ws,
+                m,
+                num_experts,
+                top_k,
+                hidden_size,
+                intermediate_size,
+                activation,
+                MoeCombineEpilogue::PlainOut(&out_res),
+            )
+            .unwrap();
+            enc.finish().unwrap();
+            let got_res = read_f32_vec(&out_res, m * hidden_size);
+            assert!(
+                got_res.iter().all(|v| v.is_finite()),
+                "K=640 resident non-finite for ({gu_fmt:?}, {dn_fmt:?}) M={m}"
+            );
+            if m <= 16 {
+                assert_close(
+                    &format!("K=640 resident GEMV ({gu_fmt:?}x{dn_fmt:?}) M={m}"),
+                    &got_res,
+                    &ref_gemv[..m * hidden_size],
+                    hidden_size,
+                    1.0e-4,
+                    1.0e-3,
+                );
+            } else {
+                assert_close(
+                    &format!("K=640 resident grouped ({gu_fmt:?}x{dn_fmt:?}) M={m}"),
+                    &got_res,
+                    &ref_m25_f16,
+                    hidden_size,
+                    5.0e-4,
+                    3.0e-3,
+                );
+
+                // Explicitly verify Metal 3.1 grouped path on Apple10 as well.
+                if device.supports_ggml_moe_tensor() {
+                    let out_m3 = device.buffer(m * hidden_size * 4).unwrap();
+                    let enc_m3 = device.encode().unwrap();
+                    encode_ggml_moe_grouped_hmma_metal3(
+                        &enc_m3,
+                        None,
+                        &x_buf,
+                        g_slice,
+                        u_slice,
+                        d_slice,
+                        &ws,
+                        m,
+                        num_experts,
+                        top_k,
+                        hidden_size,
+                        intermediate_size,
+                        activation,
+                        MoeCombineEpilogue::PlainOut(&out_m3),
+                    )
+                    .unwrap();
+                    enc_m3.finish().unwrap();
+                    let got_m3 = read_f32_vec(&out_m3, m * hidden_size);
+                    assert_close(
+                        &format!("K=640 resident M3 ({gu_fmt:?}x{dn_fmt:?}) M={m}"),
+                        &got_m3,
+                        &ref_m25_f16,
+                        hidden_size,
+                        5.0e-4,
+                        3.0e-3,
+                    );
+                }
+            }
+
+            // 2. `MoeSlotPool` `RawSplit` 2-wave parity via `encode_ggml_moe_wave` (`M = 8` GEMV wave
+            //    and `M = 25` grouped HMMA/Metal 4 wave) with `0x7E00` NaN poisoning between waves.
+            if m == 8 || m == 25 {
+                let total_assign = m * top_k;
+                let mut wave_ids_buf = device.buffer(total_assign * 4).unwrap();
+                let exp_b_g = g_slice.expert_stride_bytes;
+                let exp_b_u = u_slice.expert_stride_bytes;
+                let exp_b_d = d_slice.expert_stride_bytes;
+
+                for wave in 0..2usize {
+                    let e_lo = (wave * slot_count) as u32;
+                    let e_hi = ((wave + 1) * slot_count) as u32;
+                    let mut remapped = vec![u32::MAX; total_assign];
+                    let mut wave_assign = 0usize;
+                    for (i, &eid) in topk_ids[..total_assign].iter().enumerate() {
+                        if eid >= e_lo && eid < e_hi {
+                            remapped[i] = eid - e_lo;
+                            wave_assign += 1;
+                        }
+                    }
+                    wave_ids_buf.write_u32(&remapped).unwrap();
+                    ws.expert_y.write_bytes(&nan_y).unwrap();
+                    ws.inter_buf.write_bytes(&nan_inter).unwrap();
+
+                    let w_g = g_slice.with_offset((e_lo as u64) * exp_b_g);
+                    let w_u = u_slice.with_offset((e_lo as u64) * exp_b_u);
+                    let w_d = d_slice.with_offset((e_lo as u64) * exp_b_d);
+
+                    let enc = device.encode().unwrap();
+                    encode_ggml_moe_wave(
+                        &enc,
+                        &wave_ids_buf,
+                        &x_buf,
+                        w_g,
+                        w_u,
+                        w_d,
+                        &ws,
+                        m,
+                        slot_count,
+                        top_k,
+                        wave_assign,
+                        hidden_size,
+                        intermediate_size,
+                        activation,
+                    )
+                    .unwrap();
+                    stream_ws
+                        .encode_scatter_wave_y(
+                            &enc,
+                            &wave_ids_buf,
+                            &ws.assign_to_grouped,
+                            &ws.expert_y,
+                            total_assign,
+                            hidden_size,
+                            false,
+                        )
+                        .unwrap();
+                    enc.finish().unwrap();
+                }
+
+                let out_wave = device.buffer(m * hidden_size * 4).unwrap();
+                let enc = device.encode().unwrap();
+                encode_moe_combine_canonical(
+                    &enc,
+                    &stream_ws.wave_expert_y,
+                    &stream_ws.identity_assign_to_grouped,
+                    m,
+                    hidden_size,
+                    top_k,
+                    false,
+                    MoeCombineEpilogue::PlainOut(&out_wave),
+                )
+                .unwrap();
+                enc.finish().unwrap();
+
+                let got_wave = read_f32_vec(&out_wave, m * hidden_size);
+                let res_f64: Vec<f64> = got_res.iter().map(|&v| f64::from(v)).collect();
+                assert!(
+                    got_wave.iter().all(|v| v.is_finite()),
+                    "K=640 RawSplit wave non-finite for ({gu_fmt:?}x{dn_fmt:?}) M={m}"
+                );
+                assert_close(
+                    &format!("K=640 RawSplit 2-wave vs resident ({gu_fmt:?}x{dn_fmt:?}) M={m}"),
+                    &got_wave,
+                    &res_f64,
+                    hidden_size,
+                    1.0e-5,
+                    1.0e-5,
+                );
+            }
+        }
+    }
+
+    // 3. Live > 4 GiB u64 byte offset (`(1 << 32) + 1026`, `% 4 == 2`) for new formats with `K = 640` `down`.
+    let over_4gib: u64 = (1u64 << 32) + 1026;
+    let h_big = 256usize;
+    let i_big = 640usize;
+    let e_big = 2usize;
+    let m_big = 20usize;
+    for &(gu_fmt, dn_fmt, gu_scale, dn_scale) in &[
+        (
+            GgmlMoeFormat::Iq3Xxs,
+            GgmlMoeFormat::Iq4Nl,
+            0.005f32,
+            0.005f32,
+        ),
+        (
+            GgmlMoeFormat::Iq4Xs,
+            GgmlMoeFormat::Q2_0,
+            0.0006f32,
+            0.03f32,
+        ),
+    ] {
+        let gate_raw = fill_random_ggml_weights(gu_fmt, e_big, i_big, h_big, 0xF101, gu_scale);
+        let up_raw = fill_random_ggml_weights(gu_fmt, e_big, i_big, h_big, 0xF102, gu_scale);
+        let down_raw = fill_random_ggml_weights(dn_fmt, e_big, h_big, i_big, 0xF103, dn_scale);
+        let total_bytes =
+            (over_4gib as usize) + gate_raw.len() + up_raw.len() + down_raw.len() + 64;
+        if device.max_buffer_length() < total_bytes {
+            continue;
+        }
+
+        let gate_off = over_4gib;
+        let up_off = gate_off + gate_raw.len() as u64;
+        let down_off = up_off + up_raw.len() as u64;
+        let mut big_buf = device.buffer(total_bytes).unwrap();
+        big_buf.write_range(gate_off as usize, &gate_raw).unwrap();
+        big_buf.write_range(up_off as usize, &up_raw).unwrap();
+        big_buf.write_range(down_off as usize, &down_raw).unwrap();
+
+        let x_big: Vec<f32> = (0..m_big * h_big)
+            .map(|i| ((i % 19) as f32 - 9.0) * 0.015)
+            .collect();
+        let x_big_buf = buf_from_f32(&device, &x_big);
+        let mut ws_big =
+            MoeGroupedWorkspace::allocate(&device, m_big, e_big, 1, h_big, i_big).unwrap();
+        let ids_big: Vec<u32> = (0..m_big).map(|t| (t % e_big) as u32).collect();
+        let w_big = vec![1.0f32; m_big];
+        ws_big.topk_ids.write_u32(&ids_big).unwrap();
+        ws_big.topk_weights.write_f32(&w_big).unwrap();
+
+        let g_slice = GgmlMoeWeightSlice::new(&big_buf, gu_fmt, i_big, h_big)
+            .unwrap()
+            .with_offset(gate_off);
+        let u_slice = GgmlMoeWeightSlice::new(&big_buf, gu_fmt, i_big, h_big)
+            .unwrap()
+            .with_offset(up_off);
+        let d_slice = GgmlMoeWeightSlice::new(&big_buf, dn_fmt, h_big, i_big)
+            .unwrap()
+            .with_offset(down_off);
+
+        let ref_gemv = cpu_ggml_moe_f64(
+            &x_big[..4 * h_big],
+            &gate_raw,
+            &up_raw,
+            &down_raw,
+            gu_fmt,
+            dn_fmt,
+            e_big,
+            h_big,
+            i_big,
+            &ids_big[..4],
+            &w_big[..4],
+            4,
+            1,
+            activation,
+            false,
+        );
+        let ref_f16 = cpu_ggml_moe_f64(
+            &x_big, &gate_raw, &up_raw, &down_raw, gu_fmt, dn_fmt, e_big, h_big, i_big, &ids_big,
+            &w_big, m_big, 1, activation, true,
+        );
+
+        let out_gemv = device.buffer(4 * h_big * 4).unwrap();
+        let enc = device.encode().unwrap();
+        encode_ggml_moe_indirect_gemv(
+            &enc,
+            None,
+            &x_big_buf,
+            g_slice,
+            u_slice,
+            d_slice,
+            &ws_big,
+            4,
+            e_big,
+            1,
+            h_big,
+            i_big,
+            activation,
+            MoeCombineEpilogue::PlainOut(&out_gemv),
+        )
+        .unwrap();
+        enc.finish().unwrap();
+        let got_gemv = read_f32_vec(&out_gemv, 4 * h_big);
+        assert_close(
+            &format!(">4GiB GEMV ({gu_fmt:?}x{dn_fmt:?})"),
+            &got_gemv,
+            &ref_gemv,
+            h_big,
+            1.0e-4,
+            1.0e-3,
+        );
+
+        let out_m3 = device.buffer(m_big * h_big * 4).unwrap();
+        let enc_m3 = device.encode().unwrap();
+        encode_ggml_moe_grouped_hmma_metal3(
+            &enc_m3,
+            None,
+            &x_big_buf,
+            g_slice,
+            u_slice,
+            d_slice,
+            &ws_big,
+            m_big,
+            e_big,
+            1,
+            h_big,
+            i_big,
+            activation,
+            MoeCombineEpilogue::PlainOut(&out_m3),
+        )
+        .unwrap();
+        enc_m3.finish().unwrap();
+        let got_m3 = read_f32_vec(&out_m3, m_big * h_big);
+        assert_close(
+            &format!(">4GiB M3 HMMA ({gu_fmt:?}x{dn_fmt:?})"),
+            &got_m3,
+            &ref_f16,
+            h_big,
+            5.0e-4,
+            3.0e-3,
+        );
+
+        if device.supports_ggml_moe_tensor() {
+            let out_m4 = device.buffer(m_big * h_big * 4).unwrap();
+            let enc_m4 = device.encode().unwrap();
+            encode_ggml_moe_grouped_hmma(
+                &enc_m4,
+                None,
+                &x_big_buf,
+                g_slice,
+                u_slice,
+                d_slice,
+                &ws_big,
+                m_big,
+                e_big,
+                1,
+                h_big,
+                i_big,
+                activation,
+                MoeCombineEpilogue::PlainOut(&out_m4),
+            )
+            .unwrap();
+            enc_m4.finish().unwrap();
+            let got_m4 = read_f32_vec(&out_m4, m_big * h_big);
+            assert_close(
+                &format!(">4GiB M4 TensorOps ({gu_fmt:?}x{dn_fmt:?})"),
+                &got_m4,
+                &ref_f16,
+                h_big,
+                5.0e-4,
+                3.0e-3,
+            );
+        }
     }
 }
