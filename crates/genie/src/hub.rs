@@ -3027,17 +3027,27 @@ where
                 });
             }
             AttemptOutcome::Failed { detail, permanent } => {
-                if permanent || !file.is_xet {
+                if permanent {
                     return Err(HfDownloadError::DownloadFailed {
                         spec: spec_label.to_string(),
                         detail: format!("failed to download '{}': {detail}", file.path),
                     });
                 }
                 last_primary_failure = detail.clone();
-                let warn_msg = format!(
-                    "Xet download failed for {} (attempt {attempt}/{primary_attempts}): {detail}",
-                    file.path,
-                );
+                // Non-Xet files get one primary attempt; a non-permanent
+                // failure (e.g. a mirror HEAD without linked-metadata headers)
+                // still has the resumable HTTP range fallback to try.
+                let warn_msg = if file.is_xet {
+                    format!(
+                        "Xet download failed for {} (attempt {attempt}/{primary_attempts}): {detail}",
+                        file.path,
+                    )
+                } else {
+                    format!(
+                        "{} download failed: {detail}; switching to resumable HTTP download",
+                        file.path,
+                    )
+                };
                 reporter.emit_status(metal::log::LogLevel::Warn, &warn_msg);
             }
             AttemptOutcome::Stalled {
@@ -5483,6 +5493,7 @@ mod tests {
         cancel_after_get: Mutex<Option<(String, Arc<AtomicBool>)>>,
         requests: Mutex<Vec<(String, String)>>,
         range_requests: Mutex<Vec<(String, String)>>,
+        mirror_head_redirect_paths: Mutex<HashSet<String>>,
     }
 
     struct MockHfHubServer {
@@ -5509,6 +5520,7 @@ mod tests {
                 cancel_after_get: Mutex::new(None),
                 requests: Mutex::new(Vec::new()),
                 range_requests: Mutex::new(Vec::new()),
+                mirror_head_redirect_paths: Mutex::new(HashSet::new()),
             });
             let stop = Arc::new(AtomicBool::new(false));
             let thread_state = Arc::clone(&state);
@@ -5605,12 +5617,15 @@ mod tests {
 
         let mut content_length = 0usize;
         let mut range_header: Option<String> = None;
+        let mut host_header: Option<String> = None;
         for line in lines {
             if let Some((k, v)) = line.split_once(':') {
                 if k.trim().eq_ignore_ascii_case("content-length") {
                     content_length = v.trim().parse().unwrap_or(0);
                 } else if k.trim().eq_ignore_ascii_case("range") {
                     range_header = Some(v.trim().to_string());
+                } else if k.trim().eq_ignore_ascii_case("host") {
+                    host_header = Some(v.trim().to_string());
                 }
             }
         }
@@ -5718,6 +5733,23 @@ mod tests {
             if let Some((_rev, filename)) = rest.split_once('/') {
                 if let Some(file) = state.files.get(filename) {
                     if method == "HEAD" {
+                        // Mirror-mode HEAD: mirrors such as hf-mirror.com answer
+                        // resolve HEADs with an absolute redirect carrying no
+                        // linked-metadata headers. GETs are served directly so
+                        // the redirect-following download client still works.
+                        if state
+                            .mirror_head_redirect_paths
+                            .lock()
+                            .unwrap()
+                            .contains(filename)
+                        {
+                            let host = host_header.as_deref().unwrap_or("127.0.0.1");
+                            let resp = format!(
+                                "HTTP/1.1 308 Permanent Redirect\r\nLocation: http://{host}{target_path}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            return;
+                        }
                         let xet_hdr = file
                             .xet_hash
                             .as_deref()
@@ -6487,6 +6519,97 @@ mod tests {
         assert_eq!(
             std::fs::read(resolved.join("weights.safetensors")).unwrap(),
             payload
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo_ref_path(&cache_dir, &spec, "main"))
+                .unwrap()
+                .trim(),
+            sha
+        );
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn mock_hub_missing_etag_head_falls_back_to_resumable_http_download() {
+        let sha = "7777777777777777777777777777777777777777";
+        let mirror_body = b"{\"model_type\":\"mirror\"}".to_vec();
+        let plain_body = b"{}".to_vec();
+        let mut files = HashMap::new();
+        files.insert(
+            "preprocessor_config.json".to_string(),
+            MockHubFile::http("etag_mirror_head", mirror_body.clone()),
+        );
+        files.insert(
+            "config.json".to_string(),
+            MockHubFile::http("etag_plain", plain_body.clone()),
+        );
+
+        let server = MockHfHubServer::start("owner/mirror-head", sha, files);
+        server
+            .state
+            .mirror_head_redirect_paths
+            .lock()
+            .unwrap()
+            .insert("preprocessor_config.json".to_string());
+
+        let cache_dir = unique_temp_dir("mock-mirror-head");
+        let spec = parse_hf_repo_spec("owner/mirror-head").unwrap();
+        let client = HFClient::builder()
+            .endpoint(&server.endpoint)
+            .cache_dir(&cache_dir)
+            .retry_max_attempts(0)
+            .build()
+            .unwrap();
+
+        let policy = fast_test_policy(Duration::from_millis(200));
+        let resolved = download_hf_repo_inner_with_policy(
+            &client,
+            &spec,
+            &HfDownloadOptions::default(),
+            false,
+            None,
+            policy,
+        )
+        .await
+        .expect("missing-ETag HEAD must fall back to resumable HTTP download");
+
+        assert_eq!(
+            std::fs::read(resolved.join("preprocessor_config.json")).unwrap(),
+            mirror_body
+        );
+        assert_eq!(
+            std::fs::read(resolved.join("config.json")).unwrap(),
+            plain_body
+        );
+        // The fallback must commit under the listing-provided ETag (paths-info
+        // oid), not under a header ETag that the mirror never sent.
+        let link_target = std::fs::read_link(resolved.join("preprocessor_config.json")).unwrap();
+        assert_eq!(
+            link_target.file_name().unwrap().to_str().unwrap(),
+            "etag_mirror_head"
+        );
+        // Traffic guard against vacuous passes: the mirror branch must fire
+        // (primary and fallback both re-HEAD the bare 308), and only the
+        // fallback GETs this path because the primary failed at its HEAD.
+        let mirror_resolve_path =
+            format!("/owner/mirror-head/resolve/{sha}/preprocessor_config.json");
+        let requests = server.recorded_requests();
+        let head_count = requests
+            .iter()
+            .filter(|(method, path)| method.as_str() == "HEAD" && path == &mirror_resolve_path)
+            .count();
+        let get_count = requests
+            .iter()
+            .filter(|(method, path)| method.as_str() == "GET" && path == &mirror_resolve_path)
+            .count();
+        assert!(
+            head_count >= 2,
+            "expected primary + fallback HEADs on the mirror path, saw {head_count}"
+        );
+        assert!(
+            get_count >= 1,
+            "expected the fallback to GET the mirror path, saw {get_count}"
         );
         assert_eq!(
             std::fs::read_to_string(repo_ref_path(&cache_dir, &spec, "main"))
