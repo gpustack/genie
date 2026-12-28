@@ -28,7 +28,7 @@ Drive a deterministic Genie release from preflight verification, metallib digest
      3. Pushing any branch or tag to a remote (`git push`),
      4. Creating, editing, deleting, or promoting a GitHub Release (`gh release create` / `gh release edit` / `gh release delete`).
 4. **Honest hardware and verification boundaries**:
-   - Every release note must include a `## Verification & Known Boundaries` section naming the exact Apple Silicon hardware and macOS version verified, distinguishing CI device-free checks (`make test cpu`), local Metal kernel verification (`make verify` + `make verify negative-control`), and any unverified chip families or disabled release stages (such as `publish-npm` while Stage 2 npm publication remains gated off).
+   - Every release note must include a `## Verification & Known Boundaries` section naming the exact Apple Silicon hardware and macOS version verified, distinguishing CI device-free checks (`make test cpu`), local Metal kernel verification (`make verify` + `make verify negative-control`), any unverified chip families, and the actual status of every release stage. `publish-npm` is active: it publishes `@gpustack/genie` to npmjs.com on every `v*` tag push to `gpustack/genie` via npm Trusted Publishers — verify the current job gate in `.github/workflows/ci.yml` before claiming any stage is enabled or disabled.
 5. **Protected `.github/workflows/` invariant**:
    - `.github/workflows/` must maintain least-privilege `permissions` and consist only of regular non-symlink `.yml`/`.yaml` files.
 
@@ -144,7 +144,7 @@ Only after separate explicit operator confirmation in the active turn:
 git push origin "$VER"
 ```
 
-Pushing `v*` triggers `.github/workflows/ci.yml` (`lint` + `test` → `package` → `release`, with `publish-npm` disabled until explicitly enabled for `@gpustack/genie`). Wait for the tag CI run to finish and inspect the created GitHub Release and uploaded `dist/*` assets:
+Pushing `v*` triggers `.github/workflows/ci.yml` (`lint` + `test` + `test-python` → `package` → `release` → `publish-npm`). `publish-npm` publishes `@gpustack/genie` to npmjs.com via npm Trusted Publishers (OIDC): the `latest` dist-tag for GA tags, `next` for pre-release tags, and it skips publication when the exact version already exists. Wait for the tag CI run to finish and inspect the created GitHub Release and uploaded `dist/*` assets:
 
 ```bash
 gh run watch <run-id> --exit-status
