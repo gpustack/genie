@@ -62,16 +62,22 @@ use metal::nn::moe_pool::MoeStreamWorkspace;
 use metal::nn::relpos_prefill::MoeTensorPrefillScratch;
 use metal::nn::{
     encode_ggml_dequant_f16_panel, encode_ggml_embed_gather, encode_ggml_f32_to_f16,
-    encode_ggml_linear, encode_ggml_linear_f16_metal3, encode_ggml_linear_tensor_f16,
-    ggml_panel_cols, required_ggml_embed_kernels, required_ggml_linear_kernels, Buffer, Device,
-    GgmlLinearBackend, GgmlLinearScratch, GgmlLinearShape, GgmlTensorTileM, GgmlWeight,
-    GgmlWeightFormat, HardwareTier, GGML_DEQUANT_KERNELS, GGML_IQ3_S_BLOCK_BYTES,
-    GGML_IQ3_S_BLOCK_ELEMS, GGML_IQ4_NL_BLOCK_BYTES, GGML_IQ4_NL_BLOCK_ELEMS,
-    GGML_IQ4_XS_BLOCK_BYTES, GGML_IQ4_XS_BLOCK_ELEMS, GGML_LINEAR_KERNELS,
+    encode_ggml_gate_up_swiglu, encode_ggml_linear, encode_ggml_linear_f16_metal3,
+    encode_ggml_linear_tensor_f16, ggml_panel_cols, required_ggml_embed_kernels,
+    required_ggml_linear_kernels, Buffer, Device, GgmlLinearBackend, GgmlLinearScratch,
+    GgmlLinearShape, GgmlTensorTileM, GgmlWeight, GgmlWeightFormat, HardwareTier,
+    GGML_DEQUANT_KERNELS, GGML_GATE_UP_SWIGLU_ACT_CLAMPED, GGML_GATE_UP_SWIGLU_ACT_PRE_CLAMPED,
+    GGML_GATE_UP_SWIGLU_ACT_SWIGLU, GGML_GATE_UP_SWIGLU_IQ3_S_F16_SKINNY_R8_KERNEL,
+    GGML_GATE_UP_SWIGLU_IQ4_XS_F16_SKINNY_R8_KERNEL, GGML_GATE_UP_SWIGLU_Q4_K_F16_SKINNY_R8_KERNEL,
+    GGML_GATE_UP_SWIGLU_Q5_K_F16_SKINNY_R8_KERNEL, GGML_GATE_UP_SWIGLU_Q6_K_F16_SKINNY_R8_KERNEL,
+    GGML_IQ3_S_BLOCK_BYTES, GGML_IQ3_S_BLOCK_ELEMS, GGML_IQ3_S_F16_SKINNY_R8_KERNEL,
+    GGML_IQ4_NL_BLOCK_BYTES, GGML_IQ4_NL_BLOCK_ELEMS, GGML_IQ4_XS_BLOCK_BYTES,
+    GGML_IQ4_XS_BLOCK_ELEMS, GGML_IQ4_XS_F16_SKINNY_R8_KERNEL, GGML_LINEAR_KERNELS,
     GGML_LINEAR_TENSOR_KERNELS, GGML_Q2_0_BLOCK_BYTES, GGML_Q2_0_BLOCK_ELEMS,
-    GGML_Q4_K_BLOCK_BYTES, GGML_Q4_K_BLOCK_ELEMS, GGML_Q5_K_BLOCK_BYTES, GGML_Q5_K_BLOCK_ELEMS,
-    GGML_Q6_K_BLOCK_BYTES, GGML_Q6_K_BLOCK_ELEMS, GGML_Q8_0_BLOCK_BYTES, GGML_Q8_0_BLOCK_ELEMS,
-    GGML_TILE_COLS,
+    GGML_Q4_K_BLOCK_BYTES, GGML_Q4_K_BLOCK_ELEMS, GGML_Q4_K_F16_SKINNY_R8_KERNEL,
+    GGML_Q5_K_BLOCK_BYTES, GGML_Q5_K_BLOCK_ELEMS, GGML_Q5_K_F16_SKINNY_R8_KERNEL,
+    GGML_Q6_K_BLOCK_BYTES, GGML_Q6_K_BLOCK_ELEMS, GGML_Q6_K_F16_SKINNY_R8_KERNEL,
+    GGML_Q8_0_BLOCK_BYTES, GGML_Q8_0_BLOCK_ELEMS, GGML_TILE_COLS,
 };
 
 use super::{check_parity, f32_bytes, gpu_err, open_device, prng_f32, u16_bytes, SuiteOutcome};
@@ -1048,23 +1054,19 @@ fn expected_dense_metal3_backend(format: GgmlWeightFormat, rows: usize) -> GgmlL
         (F::Q8_0, 9..=319) => B::Q8_0MatmulM64,
         (F::Q8_0, _) => B::Q8_0TiledF16,
         (F::Q5K, 1) => B::Q5KGemvR1,
-        (F::Q5K, 2..=4) => B::Q5KGemvR4,
-        (F::Q5K, 5..=8) => B::Q5KSkinnyR8,
+        (F::Q5K, 2..=8) => B::Q5KSkinnyR8,
         (F::Q5K, 9..=319) => B::Q5KMatmulM64,
         (F::Q5K, _) => B::Q5KTiledF16,
         (F::Q6K, 1) => B::Q6KGemvR1,
-        (F::Q6K, 2..=4) => B::Q6KGemvR4,
-        (F::Q6K, 5..=8) => B::Q6KSkinnyR8,
+        (F::Q6K, 2..=8) => B::Q6KSkinnyR8,
         (F::Q6K, 9..=319) => B::Q6KMatmulM64,
         (F::Q6K, _) => B::Q6KTiledF16,
         (F::Q4K, 1) => B::Q4KGemvR1,
-        (F::Q4K, 2..=4) => B::Q4KGemvR4,
-        (F::Q4K, 5..=8) => B::Q4KSkinnyR8,
+        (F::Q4K, 2..=8) => B::Q4KSkinnyR8,
         (F::Q4K, 9..=319) => B::Q4KMatmulM64,
         (F::Q4K, _) => B::Q4KTiledF16,
         (F::Iq4Xs, 1) => B::Iq4XsGemvR1,
-        (F::Iq4Xs, 2..=4) => B::Iq4XsGemvR4,
-        (F::Iq4Xs, 5..=8) => B::Iq4XsSkinnyR8,
+        (F::Iq4Xs, 2..=8) => B::Iq4XsSkinnyR8,
         (F::Iq4Xs, 9..=319) => B::Iq4XsMatmulM64,
         (F::Iq4Xs, _) => B::Iq4XsTiledF16,
         (F::Iq4Nl, 1) => B::Iq4NlGemvR1,
@@ -1073,8 +1075,7 @@ fn expected_dense_metal3_backend(format: GgmlWeightFormat, rows: usize) -> GgmlL
         (F::Iq4Nl, 9..=319) => B::Iq4NlMatmulM64,
         (F::Iq4Nl, _) => B::Iq4NlTiledF16,
         (F::Iq3S, 1) => B::Iq3SGemvR1,
-        (F::Iq3S, 2..=4) => B::Iq3SGemvR4,
-        (F::Iq3S, 5..=8) => B::Iq3SSkinnyR8,
+        (F::Iq3S, 2..=8) => B::Iq3SSkinnyR8,
         (F::Iq3S, 9..=319) => B::Iq3SMatmulM64,
         (F::Iq3S, _) => B::Iq3STiledF16,
         (F::Q2_0, 1) => B::Q2_0GemvR1,
@@ -1161,6 +1162,27 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
         if sram > 9_728 {
             return Err(format!(
                 "{kernel} static_threadgroup_memory_length={sram} B > 9728 B"
+            ));
+        }
+    }
+    for &kernel in &[
+        GGML_Q5_K_F16_SKINNY_R8_KERNEL,
+        GGML_Q6_K_F16_SKINNY_R8_KERNEL,
+        GGML_Q4_K_F16_SKINNY_R8_KERNEL,
+        GGML_IQ4_XS_F16_SKINNY_R8_KERNEL,
+        GGML_IQ3_S_F16_SKINNY_R8_KERNEL,
+        GGML_GATE_UP_SWIGLU_Q5_K_F16_SKINNY_R8_KERNEL,
+        GGML_GATE_UP_SWIGLU_Q6_K_F16_SKINNY_R8_KERNEL,
+        GGML_GATE_UP_SWIGLU_Q4_K_F16_SKINNY_R8_KERNEL,
+        GGML_GATE_UP_SWIGLU_IQ4_XS_F16_SKINNY_R8_KERNEL,
+        GGML_GATE_UP_SWIGLU_IQ3_S_F16_SKINNY_R8_KERNEL,
+    ] {
+        let sram = device
+            .kernel_static_threadgroup_memory_length(kernel)
+            .ok_or_else(|| format!("missing static TG SRAM length for {kernel}"))?;
+        if sram > 9_472 {
+            return Err(format!(
+                "{kernel} static_threadgroup_memory_length={sram} B > 9472 B"
             ));
         }
     }
@@ -1505,7 +1527,8 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
                 let out_buf = device
                     .buffer(m * n * size_of::<f32>())
                     .map_err(|e| gpu_err("out_buf", e))?;
-                let x_half_buf = if m >= 5 {
+                let needs_x_half = m >= 5 || (m >= 2 && format.block_elems() == 256);
+                let x_half_buf = if needs_x_half {
                     Some(
                         device
                             .buffer(m * k * size_of::<u16>())
@@ -1598,7 +1621,7 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
                     .collect();
                 let mut want_f64 = vec![0.0f32; m * n];
                 let mut want_f16_ops = vec![0.0f32; m * n];
-                let f16_path = m >= 5;
+                let f16_path = needs_x_half;
                 for r in 0..m {
                     let x_row = &x_f32[r * k..(r + 1) * k];
                     for c in 0..n {
@@ -1994,6 +2017,389 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
             &mut got,
             1.0e-4,
             1.0e-4,
+        )?;
+    }
+
+    // 5b. Coalesced `M = 4` `skinny_r8` (`BM=8, BN=8, BK=256`) tail parity (`N in {7, 9, 324}`)
+    //     and fused `encode_ggml_gate_up_swiglu` (`_r1` at `M = 1` + `skinny_r8` at `M = 4`,
+    //     `act_kind in {0, 2, 3}`).
+    for (f_idx, &format) in [
+        GgmlWeightFormat::Q5K,
+        GgmlWeightFormat::Q6K,
+        GgmlWeightFormat::Q4K,
+        GgmlWeightFormat::Iq4Xs,
+        GgmlWeightFormat::Iq3S,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (m, n, k, byte_offset) = (4usize, 9usize, 256usize, 514usize);
+        let raw_w = build_ggml_dense_bytes(format, n, k, byte_offset, 0xA800 + f_idx as u64);
+        let x_f32 = prng_f32(m * k, 0xA900 + f_idx as u64, 0.5);
+        let x_buf = device
+            .buffer_from_bytes(&f32_bytes(&x_f32))
+            .map_err(|e| gpu_err("skinny m4 x", e))?;
+        let x_half = device
+            .buffer(m * k * size_of::<u16>())
+            .map_err(|e| gpu_err("skinny m4 xh", e))?;
+        let w_buf = device
+            .buffer_from_bytes(&raw_w)
+            .map_err(|e| gpu_err("skinny m4 w", e))?;
+        let out_buf = device
+            .buffer(m * n * size_of::<f32>())
+            .map_err(|e| gpu_err("skinny m4 out", e))?;
+        let shape =
+            GgmlLinearShape::new(format, m, n, k).map_err(|e| gpu_err("skinny m4 shape", e))?;
+
+        let enc = device.encode().map_err(|e| gpu_err("skinny m4 enc", e))?;
+        encode_ggml_linear(
+            &enc,
+            shape,
+            &x_buf,
+            GgmlWeight::new(format, &w_buf, byte_offset as u64),
+            &out_buf,
+            GgmlLinearScratch {
+                x_half: Some(&x_half),
+                w_tiled: None,
+            },
+        )
+        .map_err(|e| gpu_err("skinny m4 lin", e))?;
+        enc.finish().map_err(|e| gpu_err("skinny m4 fin", e))?;
+
+        let mut got = read_f32_vec(&out_buf, m * n)?;
+        let w_rows: Vec<Vec<f64>> = (0..n)
+            .map(|c| dequant_ggml_dense_row_f64(format, &raw_w, byte_offset, c, k))
+            .collect();
+        let mut want = vec![0.0f32; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                let mut acc = 0.0f64;
+                for (&xv, &wv) in x_f32[r * k..(r + 1) * k].iter().zip(w_rows[c].iter()) {
+                    acc += f16_to_f64(f32_to_f16_rne(xv)) * f16_to_f64(f32_to_f16_rne(wv as f32));
+                }
+                want[r * n + c] = acc as f32;
+            }
+        }
+        tracker.record(
+            &format!("ggml_coalesced_skinny_r8({format:?},M=4,N=9)"),
+            &want,
+            &mut got,
+            TOL_ABS,
+            TOL_REL,
+        )?;
+    }
+
+    for (idx, &(format, m, n, k, act_kind, limit)) in [
+        (
+            GgmlWeightFormat::Q8_0,
+            1usize,
+            17usize,
+            96usize,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0f32,
+        ),
+        (
+            GgmlWeightFormat::Q5K,
+            1,
+            17,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_PRE_CLAMPED,
+            3.0,
+        ),
+        (
+            GgmlWeightFormat::Q5K,
+            4,
+            17,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0,
+        ),
+        (
+            GgmlWeightFormat::Q6K,
+            4,
+            9,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_CLAMPED,
+            3.0,
+        ),
+        (
+            GgmlWeightFormat::Q4K,
+            4,
+            17,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_PRE_CLAMPED,
+            3.0,
+        ),
+        (
+            GgmlWeightFormat::Iq4Xs,
+            4,
+            9,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0,
+        ),
+        (
+            GgmlWeightFormat::Iq4Nl,
+            1,
+            17,
+            160,
+            GGML_GATE_UP_SWIGLU_ACT_PRE_CLAMPED,
+            3.0,
+        ),
+        (
+            GgmlWeightFormat::Iq3S,
+            4,
+            17,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_CLAMPED,
+            3.0,
+        ),
+        (
+            GgmlWeightFormat::Q2_0,
+            1,
+            9,
+            192,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0,
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let gate_off = 514usize;
+        let up_off = 770usize;
+        let raw_g = build_ggml_dense_bytes(format, n, k, gate_off, 0xB100 + idx as u64);
+        let raw_u = build_ggml_dense_bytes(format, n, k, up_off, 0xB200 + idx as u64);
+        let x_f32 = prng_f32(m * k, 0xB300 + idx as u64, 0.75);
+        let x_buf = device
+            .buffer_from_bytes(&f32_bytes(&x_f32))
+            .map_err(|e| gpu_err("gu x", e))?;
+        let x_half = device
+            .buffer(m * k * size_of::<u16>())
+            .map_err(|e| gpu_err("gu xh", e))?;
+        let g_buf = device
+            .buffer_from_bytes(&raw_g)
+            .map_err(|e| gpu_err("gu g", e))?;
+        let u_buf = device
+            .buffer_from_bytes(&raw_u)
+            .map_err(|e| gpu_err("gu u", e))?;
+        let out_buf = device
+            .buffer(m * n * size_of::<f32>())
+            .map_err(|e| gpu_err("gu out", e))?;
+        let shape = GgmlLinearShape::new(format, m, n, k).map_err(|e| gpu_err("gu shape", e))?;
+        let uses_f16 = m >= 2 && format.block_elems() == 256;
+
+        let enc = device.encode().map_err(|e| gpu_err("gu enc", e))?;
+        encode_ggml_gate_up_swiglu(
+            &enc,
+            shape,
+            &x_buf,
+            GgmlWeight::new(format, &g_buf, gate_off as u64),
+            GgmlWeight::new(format, &u_buf, up_off as u64),
+            &out_buf,
+            if uses_f16 { Some(&x_half) } else { None },
+            act_kind,
+            limit,
+        )
+        .map_err(|e| gpu_err("encode_ggml_gate_up_swiglu", e))?;
+        enc.finish().map_err(|e| gpu_err("gu fin", e))?;
+
+        let mut got = read_f32_vec(&out_buf, m * n)?;
+        let g_rows: Vec<Vec<f64>> = (0..n)
+            .map(|c| dequant_ggml_dense_row_f64(format, &raw_g, gate_off, c, k))
+            .collect();
+        let u_rows: Vec<Vec<f64>> = (0..n)
+            .map(|c| dequant_ggml_dense_row_f64(format, &raw_u, up_off, c, k))
+            .collect();
+        let mut want = vec![0.0f32; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                let mut g_acc = 0.0f64;
+                let mut u_acc = 0.0f64;
+                for j in 0..k {
+                    let xv = if uses_f16 {
+                        f16_to_f64(f32_to_f16_rne(x_f32[r * k + j]))
+                    } else {
+                        f64::from(x_f32[r * k + j])
+                    };
+                    let gv = if uses_f16 {
+                        f16_to_f64(f32_to_f16_rne(g_rows[c][j] as f32))
+                    } else {
+                        g_rows[c][j]
+                    };
+                    let uv = if uses_f16 {
+                        f16_to_f64(f32_to_f16_rne(u_rows[c][j] as f32))
+                    } else {
+                        u_rows[c][j]
+                    };
+                    g_acc += xv * gv;
+                    u_acc += xv * uv;
+                }
+                let act = match act_kind {
+                    0 => MoeActivationKind::SwiGlu,
+                    2 => MoeActivationKind::ClampedSwiGlu { limit },
+                    3 => MoeActivationKind::PreClampedSwiGlu { limit },
+                    _ => unreachable!(),
+                };
+                want[r * n + c] = eval_moe_activation_f64(g_acc, u_acc, act) as f32;
+            }
+        }
+        tracker.record(
+            &format!("ggml_gate_up_swiglu({format:?},M={m},act={act_kind})"),
+            &want,
+            &mut got,
+            TOL_ABS,
+            TOL_REL,
+        )?;
+    }
+
+    // 5c. Mixed-format 256-elem super-block `encode_ggml_gate_up_swiglu` (`_r1` at `M = 1`
+    //     and `skinny_r8` at `M = 4`, `act_kind in {0, 2, 3}`, `N = 640` & tail `N = 643`,
+    //     `% 4 == 2` offsets).
+    for (idx, &(g_fmt, u_fmt, m, n, k, act_kind, limit)) in [
+        (
+            GgmlWeightFormat::Iq4Xs,
+            GgmlWeightFormat::Q4K,
+            1usize,
+            640usize,
+            256usize,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0f32,
+        ),
+        (
+            GgmlWeightFormat::Iq4Xs,
+            GgmlWeightFormat::Q4K,
+            4,
+            643,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_PRE_CLAMPED,
+            3.0,
+        ),
+        (
+            GgmlWeightFormat::Q4K,
+            GgmlWeightFormat::Q6K,
+            1,
+            643,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_CLAMPED,
+            3.0,
+        ),
+        (
+            GgmlWeightFormat::Q4K,
+            GgmlWeightFormat::Q6K,
+            4,
+            640,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0,
+        ),
+        (
+            GgmlWeightFormat::Q6K,
+            GgmlWeightFormat::Q5K,
+            1,
+            640,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_PRE_CLAMPED,
+            3.0,
+        ),
+        (
+            GgmlWeightFormat::Q6K,
+            GgmlWeightFormat::Q5K,
+            4,
+            643,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_CLAMPED,
+            3.0,
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let gate_off = 514usize;
+        let up_off = 770usize;
+        let raw_g = build_ggml_dense_bytes(g_fmt, n, k, gate_off, 0xC100 + idx as u64);
+        let raw_u = build_ggml_dense_bytes(u_fmt, n, k, up_off, 0xC200 + idx as u64);
+        let x_f32 = prng_f32(m * k, 0xC300 + idx as u64, 0.75);
+        let x_buf = device
+            .buffer_from_bytes(&f32_bytes(&x_f32))
+            .map_err(|e| gpu_err("gu mixed x", e))?;
+        let x_half = device
+            .buffer(m * k * size_of::<u16>())
+            .map_err(|e| gpu_err("gu mixed xh", e))?;
+        let g_buf = device
+            .buffer_from_bytes(&raw_g)
+            .map_err(|e| gpu_err("gu mixed g", e))?;
+        let u_buf = device
+            .buffer_from_bytes(&raw_u)
+            .map_err(|e| gpu_err("gu mixed u", e))?;
+        let out_buf = device
+            .buffer(m * n * size_of::<f32>())
+            .map_err(|e| gpu_err("gu mixed out", e))?;
+        let shape =
+            GgmlLinearShape::new(g_fmt, m, n, k).map_err(|e| gpu_err("gu mixed shape", e))?;
+        let uses_f16 = m >= 2;
+
+        let enc = device.encode().map_err(|e| gpu_err("gu mixed enc", e))?;
+        encode_ggml_gate_up_swiglu(
+            &enc,
+            shape,
+            &x_buf,
+            GgmlWeight::new(g_fmt, &g_buf, gate_off as u64),
+            GgmlWeight::new(u_fmt, &u_buf, up_off as u64),
+            &out_buf,
+            uses_f16.then_some(&x_half),
+            act_kind,
+            limit,
+        )
+        .map_err(|e| gpu_err("encode_ggml_gate_up_swiglu mixed", e))?;
+        enc.finish().map_err(|e| gpu_err("gu mixed fin", e))?;
+
+        let mut got = read_f32_vec(&out_buf, m * n)?;
+        let g_rows: Vec<Vec<f64>> = (0..n)
+            .map(|c| dequant_ggml_dense_row_f64(g_fmt, &raw_g, gate_off, c, k))
+            .collect();
+        let u_rows: Vec<Vec<f64>> = (0..n)
+            .map(|c| dequant_ggml_dense_row_f64(u_fmt, &raw_u, up_off, c, k))
+            .collect();
+        let mut want = vec![0.0f32; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                let mut g_acc = 0.0f64;
+                let mut u_acc = 0.0f64;
+                for j in 0..k {
+                    let xv = if uses_f16 {
+                        f16_to_f64(f32_to_f16_rne(x_f32[r * k + j]))
+                    } else {
+                        f64::from(x_f32[r * k + j])
+                    };
+                    let gv = if uses_f16 {
+                        f16_to_f64(f32_to_f16_rne(g_rows[c][j] as f32))
+                    } else {
+                        g_rows[c][j]
+                    };
+                    let uv = if uses_f16 {
+                        f16_to_f64(f32_to_f16_rne(u_rows[c][j] as f32))
+                    } else {
+                        u_rows[c][j]
+                    };
+                    g_acc += xv * gv;
+                    u_acc += xv * uv;
+                }
+                let act = match act_kind {
+                    0 => MoeActivationKind::SwiGlu,
+                    2 => MoeActivationKind::ClampedSwiGlu { limit },
+                    3 => MoeActivationKind::PreClampedSwiGlu { limit },
+                    _ => unreachable!(),
+                };
+                want[r * n + c] = eval_moe_activation_f64(g_acc, u_acc, act) as f32;
+            }
+        }
+        tracker.record(
+            &format!("ggml_gate_up_swiglu_mixed({g_fmt:?},{u_fmt:?},M={m},N={n},act={act_kind})"),
+            &want,
+            &mut got,
+            TOL_ABS,
+            TOL_REL,
         )?;
     }
 
@@ -3370,9 +3776,15 @@ pub(super) fn verify_ggml_moe_iq_and_router(
             let sram_bytes = device
                 .kernel_static_threadgroup_memory_length(kernel)
                 .ok_or_else(|| format!("missing static TG SRAM for {kernel}"))?;
-            if sram_bytes > 5_760 {
+            let max_sram =
+                if kernel == fmt.gemv_gate_up_kernel() || kernel == fmt.gemv_down_kernel() {
+                    4_096
+                } else {
+                    5_760
+                };
+            if sram_bytes > max_sram {
                 return Err(format!(
-                    "{kernel} static_threadgroup_memory_length={sram_bytes} B exceeds 5760 B ceiling"
+                    "{kernel} static_threadgroup_memory_length={sram_bytes} B exceeds {max_sram} B ceiling"
                 ));
             }
         }
@@ -5780,6 +6192,127 @@ pub(super) fn verify_ggml_moe_iq_and_router(
                     5.0e-3,
                 )?;
             }
+        }
+    }
+
+    // 7. Hot-expert `_r16` MoE GEMV multi-token (`tok_cnt = 1` and `tok_cnt = 3`) parity across
+    //    `IQ1_M x IQ4_NL` (`K = 640` `down`) and `IQ3_S x Q2_0` (`K = 640` `down`) exercising the
+    //    TG-SRAM codebook `blk16`/`blk32` steppers and array-free 2-col x 2-tok scalar loop.
+    for (idx, &(gu_fmt, dn_fmt, gu_scale, dn_scale)) in [
+        (GgmlMoeFormat::Iq1M, GgmlMoeFormat::Iq4Nl, 0.02f32, 0.005f32),
+        (GgmlMoeFormat::Iq3S, GgmlMoeFormat::Q2_0, 0.005, 0.03),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (h, inter, num_experts) = (256usize, 640usize, 2usize);
+        let gate_raw = fill_iq_weights_periodic(
+            gu_fmt,
+            num_experts,
+            inter,
+            h,
+            inter,
+            0xC100 + idx as u64,
+            gu_scale,
+        );
+        let up_raw = fill_iq_weights_periodic(
+            gu_fmt,
+            num_experts,
+            inter,
+            h,
+            inter,
+            0xC200 + idx as u64,
+            gu_scale,
+        );
+        let down_raw = fill_iq_weights_periodic(
+            dn_fmt,
+            num_experts,
+            h,
+            inter,
+            h,
+            0xC300 + idx as u64,
+            dn_scale,
+        );
+        let gate_buf = device
+            .buffer_from_bytes(&gate_raw)
+            .map_err(|e| gpu_err("hot r16 g", e))?;
+        let up_buf = device
+            .buffer_from_bytes(&up_raw)
+            .map_err(|e| gpu_err("hot r16 u", e))?;
+        let down_buf = device
+            .buffer_from_bytes(&down_raw)
+            .map_err(|e| gpu_err("hot r16 d", e))?;
+        let g_slice = GgmlMoeWeightSlice::new(&gate_buf, gu_fmt, inter, h)
+            .map_err(|e| gpu_err("hot r16 gs", e))?;
+        let u_slice = GgmlMoeWeightSlice::new(&up_buf, gu_fmt, inter, h)
+            .map_err(|e| gpu_err("hot r16 us", e))?;
+        let d_slice = GgmlMoeWeightSlice::new(&down_buf, dn_fmt, h, inter)
+            .map_err(|e| gpu_err("hot r16 ds", e))?;
+        let x_host = prng_f32(3 * h, 0xC400 + idx as u64, 0.35);
+        let x_buf = device
+            .buffer_from_bytes(&f32_bytes(&x_host))
+            .map_err(|e| gpu_err("hot r16 x", e))?;
+        let mut ws = MoeGroupedWorkspace::allocate(&device, 3, num_experts, 1, h, inter)
+            .map_err(|e| gpu_err("hot r16 ws", e))?;
+
+        for &tok_cnt in &[1usize, 3] {
+            let ids = vec![0u32; tok_cnt];
+            let weights: Vec<f32> = (0..tok_cnt).map(|t| 0.3 + 0.2 * t as f32).collect();
+            ws.topk_ids
+                .write_u32(&ids)
+                .map_err(|e| gpu_err("hot r16 ids", e))?;
+            ws.topk_weights
+                .write_f32(&weights)
+                .map_err(|e| gpu_err("hot r16 wts", e))?;
+            let out_buf = device
+                .buffer(tok_cnt * h * 4)
+                .map_err(|e| gpu_err("hot r16 out", e))?;
+            let enc = device.encode().map_err(|e| gpu_err("hot r16 enc", e))?;
+            encode_ggml_moe_indirect_gemv(
+                &enc,
+                None,
+                &x_buf,
+                g_slice,
+                u_slice,
+                d_slice,
+                &ws,
+                tok_cnt,
+                num_experts,
+                1,
+                h,
+                inter,
+                MoeActivationKind::SwiGlu,
+                MoeCombineEpilogue::PlainOut(&out_buf),
+            )
+            .map_err(|e| gpu_err("hot r16 gemv", e))?;
+            enc.finish().map_err(|e| gpu_err("hot r16 fin", e))?;
+            let mut got = read_f32_vec(&out_buf, tok_cnt * h)?;
+            let want = eval_iq_moe_reference(
+                &gate_raw,
+                &up_raw,
+                &down_raw,
+                gu_fmt,
+                dn_fmt,
+                &x_host[..tok_cnt * h],
+                &ids,
+                &weights,
+                tok_cnt,
+                num_experts,
+                1,
+                h,
+                inter,
+                inter,
+                h,
+                MoeActivationKind::SwiGlu,
+                false,
+            );
+            tracker.record(
+                &format!("ggml_moe_r16_hot({gu_fmt:?}x{dn_fmt:?},tok_cnt={tok_cnt},K=640)"),
+                &want,
+                &mut got,
+                5.0e-4,
+                2.0e-3,
+            )?;
         }
     }
 

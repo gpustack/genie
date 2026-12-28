@@ -11,16 +11,26 @@ use std::mem::size_of;
 
 use metal::nn::{
     encode_ggml_dequant_f16_panel, encode_ggml_embed_gather, encode_ggml_f32_to_f16,
-    encode_ggml_linear, encode_ggml_linear_f16, encode_ggml_linear_f16_metal3,
-    encode_ggml_linear_tensor_f16, ggml_panel_cols, required_ggml_embed_kernels,
+    encode_ggml_gate_up_swiglu, encode_ggml_gate_up_swiglu_f16, encode_ggml_linear,
+    encode_ggml_linear_f16, encode_ggml_linear_f16_metal3, encode_ggml_linear_tensor_f16,
+    ggml_panel_cols, required_ggml_embed_kernels, required_ggml_gate_up_swiglu_kernels,
     required_ggml_linear_kernels, Device, GgmlLinearBackend, GgmlLinearScratch, GgmlLinearShape,
     GgmlTensorTileM, GgmlWeight, GgmlWeightFormat, GpuError, HardwareTier, GGML_DEQUANT_KERNELS,
-    GGML_IQ3_S_BLOCK_BYTES, GGML_IQ3_S_BLOCK_ELEMS, GGML_IQ4_NL_BLOCK_BYTES,
-    GGML_IQ4_NL_BLOCK_ELEMS, GGML_IQ4_XS_BLOCK_BYTES, GGML_IQ4_XS_BLOCK_ELEMS, GGML_LINEAR_KERNELS,
-    GGML_LINEAR_TENSOR_KERNELS, GGML_MAX_PANEL_COLS, GGML_Q2_0_BLOCK_BYTES, GGML_Q2_0_BLOCK_ELEMS,
-    GGML_Q4_K_BLOCK_BYTES, GGML_Q4_K_BLOCK_ELEMS, GGML_Q5_K_BLOCK_BYTES, GGML_Q5_K_BLOCK_ELEMS,
-    GGML_Q6_K_BLOCK_BYTES, GGML_Q6_K_BLOCK_ELEMS, GGML_Q8_0_BLOCK_BYTES, GGML_Q8_0_BLOCK_ELEMS,
-    GGML_TILE_COLS,
+    GGML_GATE_UP_SWIGLU_ACT_CLAMPED, GGML_GATE_UP_SWIGLU_ACT_PRE_CLAMPED,
+    GGML_GATE_UP_SWIGLU_ACT_SWIGLU, GGML_GATE_UP_SWIGLU_IQ3_S_F16_SKINNY_R8_KERNEL,
+    GGML_GATE_UP_SWIGLU_IQ4_XS_F16_SKINNY_R8_KERNEL, GGML_GATE_UP_SWIGLU_KERNELS,
+    GGML_GATE_UP_SWIGLU_Q4_K_F16_SKINNY_R8_KERNEL, GGML_GATE_UP_SWIGLU_Q5_K_F16_SKINNY_R8_KERNEL,
+    GGML_GATE_UP_SWIGLU_Q6_K_F16_SKINNY_R8_KERNEL,
+    GGML_GATE_UP_SWIGLU_SB256_MIXED_F16_SKINNY_R8_KERNEL,
+    GGML_GATE_UP_SWIGLU_SB256_MIXED_F32_GEMV_R1_KERNEL, GGML_IQ3_S_BLOCK_BYTES,
+    GGML_IQ3_S_BLOCK_ELEMS, GGML_IQ3_S_F16_SKINNY_R8_KERNEL, GGML_IQ4_NL_BLOCK_BYTES,
+    GGML_IQ4_NL_BLOCK_ELEMS, GGML_IQ4_XS_BLOCK_BYTES, GGML_IQ4_XS_BLOCK_ELEMS,
+    GGML_IQ4_XS_F16_SKINNY_R8_KERNEL, GGML_LINEAR_KERNELS, GGML_LINEAR_TENSOR_KERNELS,
+    GGML_MAX_PANEL_COLS, GGML_Q2_0_BLOCK_BYTES, GGML_Q2_0_BLOCK_ELEMS, GGML_Q4_K_BLOCK_BYTES,
+    GGML_Q4_K_BLOCK_ELEMS, GGML_Q4_K_F16_SKINNY_R8_KERNEL, GGML_Q5_K_BLOCK_BYTES,
+    GGML_Q5_K_BLOCK_ELEMS, GGML_Q5_K_F16_SKINNY_R8_KERNEL, GGML_Q6_K_BLOCK_BYTES,
+    GGML_Q6_K_BLOCK_ELEMS, GGML_Q6_K_F16_SKINNY_R8_KERNEL, GGML_Q8_0_BLOCK_BYTES,
+    GGML_Q8_0_BLOCK_ELEMS, GGML_TILE_COLS,
 };
 
 const TOLERANCE_F32_ABS: f64 = 1.0e-4;
@@ -873,23 +883,19 @@ fn expected_metal3_backend(format: GgmlWeightFormat, rows: usize) -> GgmlLinearB
         (F::Q8_0, 9..=319) => B::Q8_0MatmulM64,
         (F::Q8_0, _) => B::Q8_0TiledF16,
         (F::Q5K, 1) => B::Q5KGemvR1,
-        (F::Q5K, 2..=4) => B::Q5KGemvR4,
-        (F::Q5K, 5..=8) => B::Q5KSkinnyR8,
+        (F::Q5K, 2..=8) => B::Q5KSkinnyR8,
         (F::Q5K, 9..=319) => B::Q5KMatmulM64,
         (F::Q5K, _) => B::Q5KTiledF16,
         (F::Q6K, 1) => B::Q6KGemvR1,
-        (F::Q6K, 2..=4) => B::Q6KGemvR4,
-        (F::Q6K, 5..=8) => B::Q6KSkinnyR8,
+        (F::Q6K, 2..=8) => B::Q6KSkinnyR8,
         (F::Q6K, 9..=319) => B::Q6KMatmulM64,
         (F::Q6K, _) => B::Q6KTiledF16,
         (F::Q4K, 1) => B::Q4KGemvR1,
-        (F::Q4K, 2..=4) => B::Q4KGemvR4,
-        (F::Q4K, 5..=8) => B::Q4KSkinnyR8,
+        (F::Q4K, 2..=8) => B::Q4KSkinnyR8,
         (F::Q4K, 9..=319) => B::Q4KMatmulM64,
         (F::Q4K, _) => B::Q4KTiledF16,
         (F::Iq4Xs, 1) => B::Iq4XsGemvR1,
-        (F::Iq4Xs, 2..=4) => B::Iq4XsGemvR4,
-        (F::Iq4Xs, 5..=8) => B::Iq4XsSkinnyR8,
+        (F::Iq4Xs, 2..=8) => B::Iq4XsSkinnyR8,
         (F::Iq4Xs, 9..=319) => B::Iq4XsMatmulM64,
         (F::Iq4Xs, _) => B::Iq4XsTiledF16,
         (F::Iq4Nl, 1) => B::Iq4NlGemvR1,
@@ -898,8 +904,7 @@ fn expected_metal3_backend(format: GgmlWeightFormat, rows: usize) -> GgmlLinearB
         (F::Iq4Nl, 9..=319) => B::Iq4NlMatmulM64,
         (F::Iq4Nl, _) => B::Iq4NlTiledF16,
         (F::Iq3S, 1) => B::Iq3SGemvR1,
-        (F::Iq3S, 2..=4) => B::Iq3SGemvR4,
-        (F::Iq3S, 5..=8) => B::Iq3SSkinnyR8,
+        (F::Iq3S, 2..=8) => B::Iq3SSkinnyR8,
         (F::Iq3S, 9..=319) => B::Iq3SMatmulM64,
         (F::Iq3S, _) => B::Iq3STiledF16,
         (F::Q2_0, 1) => B::Q2_0GemvR1,
@@ -1226,7 +1231,7 @@ fn golden_llama_cpp_fd36a77cf_dequant_and_gpu_parity_all_six_new_formats() {
                         got[r * 64 + c] as f64,
                         &x_f32[r * k..(r + 1) * k],
                         &golden_f64,
-                        m >= 5,
+                        m >= 5 || (m >= 2 && format.block_elems() == 256),
                     );
                 }
             }
@@ -1286,6 +1291,54 @@ fn ggml_all_pso_occupancy_and_static_sram_bounds() {
             "{kernel} TG SRAM regression: static_threadgroup_memory_length={sram} > 9728"
         );
     }
+
+    // 1b. Strict `<= 9,472 B` static TG SRAM bound across all 5 coalesced `BM=8, BN=8, BK=256`
+    //     `skinny_r8` kernels and all 6 fused `gate_up_swiglu_*_skinny_r8` kernels, plus
+    //     exact `64 B` / `8,512 B` static TG SRAM on the 2 mixed sb256 kernels and
+    //     `>= 256` occupancy across all 15 `GGML_GATE_UP_SWIGLU_KERNELS`.
+    assert_eq!(GGML_GATE_UP_SWIGLU_KERNELS.len(), 15);
+    for kernel in [
+        GGML_Q5_K_F16_SKINNY_R8_KERNEL,
+        GGML_Q6_K_F16_SKINNY_R8_KERNEL,
+        GGML_Q4_K_F16_SKINNY_R8_KERNEL,
+        GGML_IQ4_XS_F16_SKINNY_R8_KERNEL,
+        GGML_IQ3_S_F16_SKINNY_R8_KERNEL,
+        GGML_GATE_UP_SWIGLU_Q5_K_F16_SKINNY_R8_KERNEL,
+        GGML_GATE_UP_SWIGLU_Q6_K_F16_SKINNY_R8_KERNEL,
+        GGML_GATE_UP_SWIGLU_Q4_K_F16_SKINNY_R8_KERNEL,
+        GGML_GATE_UP_SWIGLU_IQ4_XS_F16_SKINNY_R8_KERNEL,
+        GGML_GATE_UP_SWIGLU_IQ3_S_F16_SKINNY_R8_KERNEL,
+        GGML_GATE_UP_SWIGLU_SB256_MIXED_F16_SKINNY_R8_KERNEL,
+    ] {
+        let max_tg = dev
+            .max_threads_per_threadgroup(kernel)
+            .unwrap_or_else(|| panic!("coalesced skinny_r8 PSO {kernel} missing"));
+        let sram = dev
+            .kernel_static_threadgroup_memory_length(kernel)
+            .unwrap_or_else(|| panic!("coalesced skinny_r8 SRAM {kernel} missing"));
+        assert!(
+            max_tg >= 256,
+            "{kernel} occupancy regression: maxTotalThreadsPerThreadgroup={max_tg} < 256"
+        );
+        assert!(
+            sram <= 9_472,
+            "{kernel} TG SRAM regression: static_threadgroup_memory_length={sram} > 9472"
+        );
+    }
+    assert_eq!(
+        dev.kernel_static_threadgroup_memory_length(
+            GGML_GATE_UP_SWIGLU_SB256_MIXED_F32_GEMV_R1_KERNEL
+        ),
+        Some(64),
+        "mixed sb256 _r1 expected exact 64 B TG SRAM (lut[16])"
+    );
+    assert_eq!(
+        dev.kernel_static_threadgroup_memory_length(
+            GGML_GATE_UP_SWIGLU_SB256_MIXED_F16_SKINNY_R8_KERNEL
+        ),
+        Some(8_512),
+        "mixed sb256 skinny_r8 expected exact 8,512 B TG SRAM (x_storage + w_storage + s_lut16)"
+    );
 
     // 2. Apple10+ Metal 4 kernels (`nn_ggml_linear_tensor.metal`, all 24 PSOs):
     //    - `maxTotalThreadsPerThreadgroup >= 256`
@@ -1414,7 +1467,8 @@ fn ggml_all_eight_formats_metal3_and_auto_regimes_unaligned_and_mod4_eq_2_parity
                 let x_buf = buffer_from_f32_slice(&dev, &x_f32);
                 let w_buf = dev.buffer_from_bytes(&raw_w).unwrap();
                 let out_buf = dev.buffer(m * n * size_of::<f32>()).unwrap();
-                let x_half_buf = if m >= 5 {
+                let needs_x_half = m >= 5 || (m >= 2 && format.block_elems() == 256);
+                let x_half_buf = if needs_x_half {
                     Some(dev.buffer(m * k * size_of::<u16>()).unwrap())
                 } else {
                     None
@@ -1485,7 +1539,7 @@ fn ggml_all_eight_formats_metal3_and_auto_regimes_unaligned_and_mod4_eq_2_parity
 
                 let check_rows = sample_indices(m, &[0, 1, 7, 8, 63, 64, 319]);
                 let check_cols = sample_indices(n, &[0, 1, 15, 16, 63, 64, 319, 320, 323]);
-                let f16_path = m >= 5;
+                let f16_path = needs_x_half;
 
                 for &c in &check_cols {
                     let w_row = dequant_row_f64(format, &raw_w, byte_offset, c, k);
@@ -1515,6 +1569,56 @@ fn ggml_all_eight_formats_metal3_and_auto_regimes_unaligned_and_mod4_eq_2_parity
             }
         }
     }
+
+    // Explicit `x_half: None` fallback check for 256-elem super-blocks at `2 <= M <= 4`
+    // (`M = 3`), also exercising multi-row (`grid.y = 3`) execution across the
+    // TG-SRAM LUT kernels (`IQ4_XS` and `IQ3_S`).
+    for (format, expected_backend) in [
+        (GgmlWeightFormat::Q6K, GgmlLinearBackend::Q6KGemvR4),
+        (GgmlWeightFormat::Q4K, GgmlLinearBackend::Q4KGemvR4),
+        (GgmlWeightFormat::Iq4Xs, GgmlLinearBackend::Iq4XsGemvR4),
+        (GgmlWeightFormat::Iq3S, GgmlLinearBackend::Iq3SGemvR4),
+    ] {
+        let (m, n, k, byte_offset) = (3usize, 73usize, 512usize, 514usize);
+        let raw_w = build_format_bytes(format, n, k, byte_offset, 0x6F11_BAD5);
+        let x_f32 = build_x_f32(m, k, 0x6F11_CAFE);
+        let x_buf = buffer_from_f32_slice(&dev, &x_f32);
+        let w_buf = dev.buffer_from_bytes(&raw_w).unwrap();
+        let out_buf = dev.buffer(m * n * size_of::<f32>()).unwrap();
+        let shape = GgmlLinearShape::new(format, m, n, k).unwrap();
+
+        let enc = dev.encode().unwrap();
+        let backend = encode_ggml_linear(
+            &enc,
+            shape,
+            &x_buf,
+            GgmlWeight::new(format, &w_buf, byte_offset as u64),
+            &out_buf,
+            GgmlLinearScratch::default(),
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        assert_eq!(
+            backend, expected_backend,
+            "{format:?} with x_half: None at M=3 must gracefully fall back to {expected_backend:?}"
+        );
+        let got = out_buf.read_f32().unwrap();
+        for c in [0usize, 1, 7, 8, 15, 72] {
+            let w_row = dequant_row_f64(format, &raw_w, byte_offset, c, k);
+            for r in 0..m {
+                assert_close_dot(
+                    &format!("{format:?} x_half=None fallback M=3"),
+                    r,
+                    c,
+                    got[r * n + c] as f64,
+                    &x_f32[r * k..(r + 1) * k],
+                    &w_row,
+                    false,
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -1540,7 +1644,8 @@ fn ggml_canonical_shapes_and_multipanel_lm_head_parity() {
                 let x_f32 = build_x_f32(m, k, (m * 997 + k) as u64);
                 let x_buf = buffer_from_f32_slice(&dev, &x_f32);
                 let out_buf = dev.buffer(m * n * size_of::<f32>()).unwrap();
-                let x_half = if m >= 5 {
+                let needs_x_half = m >= 5 || (m >= 2 && format.block_elems() == 256);
+                let x_half = if needs_x_half {
                     Some(dev.buffer(m * k * size_of::<u16>()).unwrap())
                 } else {
                     None
@@ -1575,7 +1680,7 @@ fn ggml_canonical_shapes_and_multipanel_lm_head_parity() {
                             got[r * n + c] as f64,
                             &x_f32[r * k..(r + 1) * k],
                             &w_row,
-                            m >= 5,
+                            needs_x_half,
                         );
                     }
                 }
@@ -2312,6 +2417,786 @@ fn ggml_linear_tensor_no_w_tiled_scratch_and_over_4gib_u64_offset_all_eight_form
                             &x_f32[r * k..(r + 1) * k],
                             &w_row,
                             true,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ggml_coalesced_skinny_r8_tail_shapes_mod4_eq_2_and_over_4gib_parity() {
+    let dev = open_ggml_device();
+    let sb_formats = [
+        GgmlWeightFormat::Q5K,
+        GgmlWeightFormat::Q6K,
+        GgmlWeightFormat::Q4K,
+        GgmlWeightFormat::Iq4Xs,
+        GgmlWeightFormat::Iq3S,
+    ];
+    let tail_ns = [1usize, 7, 8, 9, 15, 16, 17, 324, 640];
+    let rows_list = [2usize, 3, 4, 7, 8];
+
+    // 1. Aligned + unaligned tail `N` and `rows in {2, 3, 4, 7, 8}` with `% 4 == 2` offsets and
+    //    `% 4 == 2` row strides (`Q6_K` `K = 256 -> 210 B`, `IQ3_S` `K = 256 -> 110 B`).
+    for (f_idx, &format) in sb_formats.iter().enumerate() {
+        let k = if f_idx % 2 == 0 { 256usize } else { 512usize };
+        let byte_offset = 514usize; // % 4 == 2
+        for (n_idx, &n) in tail_ns.iter().enumerate() {
+            let raw_w = build_format_bytes(
+                format,
+                n,
+                k,
+                byte_offset,
+                0xA100 + (f_idx as u64) * 100 + n_idx as u64,
+            );
+            let w_buf = dev.buffer_from_bytes(&raw_w).unwrap();
+            let weight = GgmlWeight::new(format, &w_buf, byte_offset as u64);
+
+            for &m in &rows_list {
+                // Keep total runtime brisk while hitting every (format, m, n) boundary.
+                if n >= 324 && m != 4 && m != 8 {
+                    continue;
+                }
+                let x_f32 = build_x_f32(m, k, 0xB200 + (m as u64) * 17 + n as u64);
+                let x_buf = buffer_from_f32_slice(&dev, &x_f32);
+                let x_half = dev.buffer(m * k * size_of::<u16>()).unwrap();
+                let out_buf = dev.buffer(m * n * size_of::<f32>()).unwrap();
+                let shape = GgmlLinearShape::new(format, m, n, k).unwrap();
+
+                let enc = dev.encode().unwrap();
+                let backend = encode_ggml_linear(
+                    &enc,
+                    shape,
+                    &x_buf,
+                    weight,
+                    &out_buf,
+                    GgmlLinearScratch {
+                        x_half: Some(&x_half),
+                        w_tiled: None,
+                    },
+                )
+                .unwrap();
+                enc.finish().unwrap();
+
+                assert_eq!(
+                    backend,
+                    expected_metal3_backend(format, m),
+                    "expected coalesced skinny_r8 backend for {format:?} M={m} N={n}"
+                );
+                let got = out_buf.read_f32().unwrap();
+                assert!(
+                    got.iter().all(|v| v.is_finite()),
+                    "non-finite skinny_r8 output for {format:?} M={m} N={n} K={k}"
+                );
+
+                let check_cols = sample_indices(n, &[0, 1, 7, 8, 9, 15, 16, 323, 639]);
+                for &c in &check_cols {
+                    let w_row = dequant_row_f64(format, &raw_w, byte_offset, c, k);
+                    for r in 0..m {
+                        assert_close_dot(
+                            &format!("coalesced skinny_r8 {format:?} M={m} N={n} K={k}"),
+                            r,
+                            c,
+                            got[r * n + c] as f64,
+                            &x_f32[r * k..(r + 1) * k],
+                            &w_row,
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Small-block formats (`Q8_0`, `IQ4_NL`, `Q2_0`) remain intact on non-256 `K` (`BN=16, BK=32`).
+    for &(format, k) in &[
+        (GgmlWeightFormat::Q8_0, 96usize),
+        (GgmlWeightFormat::Iq4Nl, 160),
+        (GgmlWeightFormat::Q2_0, 640),
+    ] {
+        let (m, n, byte_offset) = (7usize, 17usize, 514usize);
+        let raw_w = build_format_bytes(format, n, k, byte_offset, 0xC300 + k as u64);
+        let x_f32 = build_x_f32(m, k, 0xC400 + k as u64);
+        let x_buf = buffer_from_f32_slice(&dev, &x_f32);
+        let x_half = dev.buffer(m * k * size_of::<u16>()).unwrap();
+        let w_buf = dev.buffer_from_bytes(&raw_w).unwrap();
+        let out_buf = dev.buffer(m * n * size_of::<f32>()).unwrap();
+        let shape = GgmlLinearShape::new(format, m, n, k).unwrap();
+
+        let enc = dev.encode().unwrap();
+        let backend = encode_ggml_linear(
+            &enc,
+            shape,
+            &x_buf,
+            GgmlWeight::new(format, &w_buf, byte_offset as u64),
+            &out_buf,
+            GgmlLinearScratch {
+                x_half: Some(&x_half),
+                w_tiled: None,
+            },
+        )
+        .unwrap();
+        enc.finish().unwrap();
+        assert_eq!(backend, expected_metal3_backend(format, m));
+        let got = out_buf.read_f32().unwrap();
+        for c in 0..n {
+            let w_row = dequant_row_f64(format, &raw_w, byte_offset, c, k);
+            for r in 0..m {
+                assert_close_dot(
+                    &format!("small-block skinny_r8 {format:?} M={m} N={n} K={k}"),
+                    r,
+                    c,
+                    got[r * n + c] as f64,
+                    &x_f32[r * k..(r + 1) * k],
+                    &w_row,
+                    true,
+                );
+            }
+        }
+    }
+
+    // 3. Live `> 4 GiB` `u64` byte offset on coalesced `skinny_r8` (`M = 4`, `N = 17`, `% 4 == 2`).
+    let over_4gib_off: u64 = (1u64 << 32) + 1026;
+    let total_alloc = over_4gib_off as usize + 1024 * 1024;
+    if dev.max_buffer_length() >= total_alloc {
+        if let Ok(mut big_w) = dev.buffer(total_alloc) {
+            let (m, n, k) = (4usize, 17usize, 256usize);
+            for (idx, &format) in sb_formats.iter().enumerate() {
+                let raw_w = build_format_bytes(format, n, k, 0, 0xD500 + idx as u64);
+                big_w.write_range(over_4gib_off as usize, &raw_w).unwrap();
+                let x_f32 = build_x_f32(m, k, 0xD600 + idx as u64);
+                let x_buf = buffer_from_f32_slice(&dev, &x_f32);
+                let x_half = dev.buffer(m * k * size_of::<u16>()).unwrap();
+                let out_buf = dev.buffer(m * n * size_of::<f32>()).unwrap();
+                let shape = GgmlLinearShape::new(format, m, n, k).unwrap();
+
+                let enc = dev.encode().unwrap();
+                encode_ggml_linear(
+                    &enc,
+                    shape,
+                    &x_buf,
+                    GgmlWeight::new(format, &big_w, over_4gib_off),
+                    &out_buf,
+                    GgmlLinearScratch {
+                        x_half: Some(&x_half),
+                        w_tiled: None,
+                    },
+                )
+                .unwrap();
+                enc.finish().unwrap();
+
+                let got = out_buf.read_f32().unwrap();
+                for c in [0usize, 7, 8, 15, 16] {
+                    let w_row = dequant_row_f64(format, &raw_w, 0, c, k);
+                    for r in 0..m {
+                        assert_close_dot(
+                            &format!(">4GiB skinny_r8 {format:?}"),
+                            r,
+                            c,
+                            got[r * n + c] as f64,
+                            &x_f32[r * k..(r + 1) * k],
+                            &w_row,
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn eval_swiglu_act_f64(gate: f64, up: f64, act_kind: u32, limit: f64) -> f64 {
+    let sigmoid = |v: f64| -> f64 {
+        if v >= 0.0 {
+            1.0 / (1.0 + (-v).exp())
+        } else {
+            let e = v.exp();
+            e / (1.0 + e)
+        }
+    };
+    match act_kind {
+        0 => (gate * sigmoid(gate)) * up,
+        2 => {
+            let sg = gate * sigmoid(gate);
+            sg.min(limit) * up.clamp(-limit, limit)
+        }
+        3 => {
+            let g = gate.min(limit);
+            let u = up.clamp(-limit, limit);
+            (g * sigmoid(g)) * u
+        }
+        other => panic!("unexpected act_kind {other}"),
+    }
+}
+
+#[test]
+fn ggml_gate_up_swiglu_r1_and_skinny_r8_all_formats_and_act_kinds_parity() {
+    let dev = open_ggml_device();
+
+    // 1. All 8 formats at `M = 1` (`_r1`), plus `M = 4` (`skinny_r8` for 256-elem super-blocks,
+    //    `_r1` multi-row for small-block formats and `x_half_scratch: None` fallback), across
+    //    all 3 `act_kind in {0, 2, 3}`, tail `N in {1, 7, 8, 9, 17, 640}`, and `% 4 == 2` offsets.
+    let cases: &[(GgmlWeightFormat, usize, usize, usize)] = &[
+        (GgmlWeightFormat::Q8_0, 1, 17, 96),
+        (GgmlWeightFormat::Q8_0, 4, 9, 160),
+        (GgmlWeightFormat::Q5K, 1, 17, 256),
+        (GgmlWeightFormat::Q5K, 4, 640, 256),
+        (GgmlWeightFormat::Q6K, 1, 9, 256),
+        (GgmlWeightFormat::Q6K, 7, 17, 256),
+        (GgmlWeightFormat::Q4K, 1, 7, 512),
+        (GgmlWeightFormat::Q4K, 8, 9, 512),
+        (GgmlWeightFormat::Iq4Xs, 1, 1, 256),
+        (GgmlWeightFormat::Iq4Xs, 4, 17, 512),
+        (GgmlWeightFormat::Iq4Nl, 1, 17, 160),
+        (GgmlWeightFormat::Iq4Nl, 3, 9, 640),
+        (GgmlWeightFormat::Iq3S, 1, 17, 256),
+        (GgmlWeightFormat::Iq3S, 4, 640, 256),
+        (GgmlWeightFormat::Q2_0, 1, 9, 192),
+        (GgmlWeightFormat::Q2_0, 4, 17, 640),
+    ];
+
+    let act_configs: &[(u32, f32)] = &[
+        (GGML_GATE_UP_SWIGLU_ACT_SWIGLU, 0.0),
+        (GGML_GATE_UP_SWIGLU_ACT_CLAMPED, 2.5),
+        (GGML_GATE_UP_SWIGLU_ACT_PRE_CLAMPED, 2.5),
+    ];
+
+    for (c_idx, &(format, m, n, k)) in cases.iter().enumerate() {
+        let gate_off = 514usize; // % 4 == 2
+        let up_off = 770usize; // % 4 == 2
+        let raw_gate = build_format_bytes(format, n, k, gate_off, 0xE100 + c_idx as u64);
+        let raw_up = build_format_bytes(format, n, k, up_off, 0xE200 + c_idx as u64);
+        let x_f32: Vec<f32> = build_x_f32(m, k, 0xE300 + c_idx as u64)
+            .into_iter()
+            .map(|v| v * 4.0) // push pre-activations past +/-2.5 to exercise clamping
+            .collect();
+
+        let x_buf = buffer_from_f32_slice(&dev, &x_f32);
+        let x_half = dev.buffer(m * k * size_of::<u16>()).unwrap();
+        let g_buf = dev.buffer_from_bytes(&raw_gate).unwrap();
+        let u_buf = dev.buffer_from_bytes(&raw_up).unwrap();
+        let out_buf = dev.buffer(m * n * size_of::<f32>()).unwrap();
+        let shape = GgmlLinearShape::new(format, m, n, k).unwrap();
+        let g_w = GgmlWeight::new(format, &g_buf, gate_off as u64);
+        let u_w = GgmlWeight::new(format, &u_buf, up_off as u64);
+        let uses_f16 = m >= 2 && format.block_elems() == 256;
+
+        for &(act_kind, limit) in act_configs {
+            let enc = dev.encode().unwrap();
+            encode_ggml_gate_up_swiglu(
+                &enc,
+                shape,
+                &x_buf,
+                g_w,
+                u_w,
+                &out_buf,
+                if uses_f16 { Some(&x_half) } else { None },
+                act_kind,
+                limit,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            let got = out_buf.read_f32().unwrap();
+            assert!(
+                got.iter().all(|v| v.is_finite()),
+                "non-finite gate_up_swiglu for {format:?} M={m} N={n} act={act_kind}"
+            );
+
+            let check_cols = sample_indices(n, &[0, 1, 7, 8, 9, 16, 639]);
+            for &c in &check_cols {
+                let g_row = dequant_row_f64(format, &raw_gate, gate_off, c, k);
+                let u_row = dequant_row_f64(format, &raw_up, up_off, c, k);
+                for r in 0..m {
+                    let mut g_dot = 0.0f64;
+                    let mut u_dot = 0.0f64;
+                    for j in 0..k {
+                        let xv = if uses_f16 {
+                            f16_bits_to_f32(f32_to_f16_bits(x_f32[r * k + j])) as f64
+                        } else {
+                            x_f32[r * k + j] as f64
+                        };
+                        let gv = if uses_f16 {
+                            f16_bits_to_f32(f32_to_f16_bits(g_row[j] as f32)) as f64
+                        } else {
+                            g_row[j]
+                        };
+                        let uv = if uses_f16 {
+                            f16_bits_to_f32(f32_to_f16_bits(u_row[j] as f32)) as f64
+                        } else {
+                            u_row[j]
+                        };
+                        g_dot += xv * gv;
+                        u_dot += xv * uv;
+                    }
+                    let want = eval_swiglu_act_f64(g_dot, u_dot, act_kind, limit as f64);
+                    let actual = got[r * n + c] as f64;
+                    let tol = if uses_f16 {
+                        2.5e-2 + 2.0e-2 * want.abs()
+                    } else {
+                        5.0e-4 + 5.0e-4 * want.abs()
+                    };
+                    let err = (actual - want).abs();
+                    assert!(
+                        err <= tol,
+                        "gate_up_swiglu {format:?} M={m} N={n} K={k} act={act_kind} ({r},{c}): got={actual} want={want} err={err} tol={tol}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Direct `encode_ggml_gate_up_swiglu_f16` at `M = 1` + `x_half_scratch: None` fallback at
+    //    `M = 3`, plus explicit divergence proof between `act_kind == 2` and `act_kind == 3`.
+    {
+        let format = GgmlWeightFormat::Q5K;
+        let (m, n, k) = (3usize, 9usize, 256usize);
+        let raw_gate = build_format_bytes(format, n, k, 0, 0xF001);
+        let raw_up = build_format_bytes(format, n, k, 0, 0xF002);
+        // Scale activations large enough that at least one gate pre-activation exceeds `limit = 1.0`,
+        // where `silu(min(g, 1.0))` strictly differs from `min(silu(g), 1.0)`!
+        let x_f32: Vec<f32> = build_x_f32(m, k, 0xF003)
+            .into_iter()
+            .map(|v| v * 8.0)
+            .collect();
+        let x_buf = buffer_from_f32_slice(&dev, &x_f32);
+        let x_half = dev.buffer(m * k * size_of::<u16>()).unwrap();
+        let g_buf = dev.buffer_from_bytes(&raw_gate).unwrap();
+        let u_buf = dev.buffer_from_bytes(&raw_up).unwrap();
+        let out_c = dev.buffer(m * n * size_of::<f32>()).unwrap();
+        let out_p = dev.buffer(m * n * size_of::<f32>()).unwrap();
+        let shape = GgmlLinearShape::new(format, m, n, k).unwrap();
+        let g_w = GgmlWeight::new(format, &g_buf, 0);
+        let u_w = GgmlWeight::new(format, &u_buf, 0);
+
+        // `x_half_scratch: None` fallback at M=3 uses `_r1` multi-row.
+        let enc = dev.encode().unwrap();
+        encode_ggml_gate_up_swiglu(
+            &enc,
+            shape,
+            &x_buf,
+            g_w,
+            u_w,
+            &out_c,
+            None,
+            GGML_GATE_UP_SWIGLU_ACT_CLAMPED,
+            1.0,
+        )
+        .unwrap();
+        encode_ggml_gate_up_swiglu(
+            &enc,
+            shape,
+            &x_buf,
+            g_w,
+            u_w,
+            &out_p,
+            None,
+            GGML_GATE_UP_SWIGLU_ACT_PRE_CLAMPED,
+            1.0,
+        )
+        .unwrap();
+        enc.finish().unwrap();
+        let got_c = out_c.read_f32().unwrap();
+        let got_p = out_p.read_f32().unwrap();
+        let max_div = got_c
+            .iter()
+            .zip(got_p.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_div > 1.0e-3,
+            "ClampedSwiGlu vs PreClampedSwiGlu must diverge at limit=1.0, got max_div={max_div}"
+        );
+
+        // Direct `encode_ggml_gate_up_swiglu_f16` at `M = 1`.
+        let out_f16 = dev.buffer(n * size_of::<f32>()).unwrap();
+        let shape1 = GgmlLinearShape::new(format, 1, n, k).unwrap();
+        let enc = dev.encode().unwrap();
+        encode_ggml_f32_to_f16(&enc, 1, k, &x_buf, &x_half).unwrap();
+        enc.memory_barrier_buffers();
+        encode_ggml_gate_up_swiglu_f16(
+            &enc,
+            shape1,
+            &x_half,
+            g_w,
+            u_w,
+            &out_f16,
+            GGML_GATE_UP_SWIGLU_ACT_PRE_CLAMPED,
+            1.0,
+        )
+        .unwrap();
+        enc.finish().unwrap();
+        let got_f16 = out_f16.read_f32().unwrap();
+        for c in 0..n {
+            assert!(
+                (got_f16[c] - got_p[c]).abs() <= 3.0e-2 + 2.0e-2 * got_p[c].abs(),
+                "encode_ggml_gate_up_swiglu_f16 M=1 mismatch col {c}: {} vs {}",
+                got_f16[c],
+                got_p[c]
+            );
+        }
+    }
+
+    // 3. Validation failure guards (mismatched format, rows=9, invalid act_kind, small-block f16).
+    {
+        let dummy_w = dev.buffer(65536).unwrap();
+        let dummy_x = dev.buffer(16384).unwrap();
+        let dummy_xh = dev.buffer(16384).unwrap();
+        let dummy_o = dev.buffer(16384).unwrap();
+        let enc = dev.encode().unwrap();
+
+        let s1 = GgmlLinearShape::new(GgmlWeightFormat::Q5K, 1, 8, 256).unwrap();
+        assert!(encode_ggml_gate_up_swiglu(
+            &enc,
+            s1,
+            &dummy_x,
+            GgmlWeight::new(GgmlWeightFormat::Q5K, &dummy_w, 0),
+            GgmlWeight::new(GgmlWeightFormat::Q8_0, &dummy_w, 0),
+            &dummy_o,
+            None,
+            0,
+            0.0,
+        )
+        .is_err());
+        assert!(encode_ggml_gate_up_swiglu(
+            &enc,
+            s1,
+            &dummy_x,
+            GgmlWeight::new(GgmlWeightFormat::Q5K, &dummy_w, 0),
+            GgmlWeight::new(GgmlWeightFormat::Iq3S, &dummy_w, 0),
+            &dummy_o,
+            None,
+            0,
+            0.0,
+        )
+        .is_err());
+
+        let s9 = GgmlLinearShape::new(GgmlWeightFormat::Q5K, 9, 8, 256).unwrap();
+        assert!(encode_ggml_gate_up_swiglu(
+            &enc,
+            s9,
+            &dummy_x,
+            GgmlWeight::new(GgmlWeightFormat::Q5K, &dummy_w, 0),
+            GgmlWeight::new(GgmlWeightFormat::Q5K, &dummy_w, 0),
+            &dummy_o,
+            Some(&dummy_xh),
+            0,
+            0.0,
+        )
+        .is_err());
+
+        assert!(encode_ggml_gate_up_swiglu(
+            &enc,
+            s1,
+            &dummy_x,
+            GgmlWeight::new(GgmlWeightFormat::Q5K, &dummy_w, 0),
+            GgmlWeight::new(GgmlWeightFormat::Q5K, &dummy_w, 0),
+            &dummy_o,
+            None,
+            1,
+            0.0,
+        )
+        .is_err());
+
+        assert!(encode_ggml_gate_up_swiglu(
+            &enc,
+            s1,
+            &dummy_x,
+            GgmlWeight::new(GgmlWeightFormat::Q5K, &dummy_w, 0),
+            GgmlWeight::new(GgmlWeightFormat::Q5K, &dummy_w, 0),
+            &dummy_o,
+            None,
+            GGML_GATE_UP_SWIGLU_ACT_PRE_CLAMPED,
+            -1.0,
+        )
+        .is_err());
+
+        let s_q8 = GgmlLinearShape::new(GgmlWeightFormat::Q8_0, 4, 8, 64).unwrap();
+        assert!(encode_ggml_gate_up_swiglu_f16(
+            &enc,
+            s_q8,
+            &dummy_xh,
+            GgmlWeight::new(GgmlWeightFormat::Q8_0, &dummy_w, 0),
+            GgmlWeight::new(GgmlWeightFormat::Q8_0, &dummy_w, 0),
+            &dummy_o,
+            0,
+            0.0,
+        )
+        .is_err());
+        enc.finish().unwrap();
+    }
+}
+
+#[test]
+fn ggml_gate_up_swiglu_sb256_mixed_parity_and_over_4gib() {
+    // 0. `required_ggml_gate_up_swiglu_kernels` emits mixed kernels iff >= 2 distinct
+    //    formats in `{Q5K, Q6K, Q4K, Iq4Xs}` are requested.
+    let single = required_ggml_gate_up_swiglu_kernels(&[GgmlWeightFormat::Q6K]);
+    assert!(!single.contains(&GGML_GATE_UP_SWIGLU_SB256_MIXED_F32_GEMV_R1_KERNEL));
+    assert!(!single.contains(&GGML_GATE_UP_SWIGLU_SB256_MIXED_F16_SKINNY_R8_KERNEL));
+    let pair =
+        required_ggml_gate_up_swiglu_kernels(&[GgmlWeightFormat::Iq4Xs, GgmlWeightFormat::Q4K]);
+    assert!(pair.contains(&GGML_GATE_UP_SWIGLU_SB256_MIXED_F32_GEMV_R1_KERNEL));
+    assert!(pair.contains(&GGML_GATE_UP_SWIGLU_SB256_MIXED_F16_SKINNY_R8_KERNEL));
+
+    let dev = open_ggml_device();
+
+    // 1. Mixed pairs `(IQ4_XS, Q4_K)`, `(Q4_K, Q6_K)`, `(Q6_K, Q5_K)`, `(Q5_K, IQ4_XS)`
+    //    at `M = 1` (`_r1`) and `M = 4` (`skinny_r8` + `x_half: None` `_r1` fallback),
+    //    across `act_kind in {0, 2, 3}`, `N = 640` & tail `N = 643`, `% 4 == 2` offsets.
+    let mixed_cases: &[(
+        GgmlWeightFormat,
+        GgmlWeightFormat,
+        usize,
+        usize,
+        usize,
+        bool,
+    )] = &[
+        (
+            GgmlWeightFormat::Iq4Xs,
+            GgmlWeightFormat::Q4K,
+            1,
+            640,
+            256,
+            false,
+        ),
+        (
+            GgmlWeightFormat::Iq4Xs,
+            GgmlWeightFormat::Q4K,
+            4,
+            640,
+            256,
+            true,
+        ),
+        (
+            GgmlWeightFormat::Iq4Xs,
+            GgmlWeightFormat::Q4K,
+            4,
+            643,
+            512,
+            false,
+        ),
+        (
+            GgmlWeightFormat::Q4K,
+            GgmlWeightFormat::Q6K,
+            1,
+            643,
+            256,
+            false,
+        ),
+        (
+            GgmlWeightFormat::Q4K,
+            GgmlWeightFormat::Q6K,
+            4,
+            640,
+            512,
+            true,
+        ),
+        (
+            GgmlWeightFormat::Q6K,
+            GgmlWeightFormat::Q5K,
+            1,
+            640,
+            512,
+            false,
+        ),
+        (
+            GgmlWeightFormat::Q6K,
+            GgmlWeightFormat::Q5K,
+            4,
+            643,
+            256,
+            true,
+        ),
+        (
+            GgmlWeightFormat::Q5K,
+            GgmlWeightFormat::Iq4Xs,
+            1,
+            643,
+            256,
+            false,
+        ),
+        (
+            GgmlWeightFormat::Q5K,
+            GgmlWeightFormat::Iq4Xs,
+            4,
+            643,
+            512,
+            true,
+        ),
+    ];
+    let act_configs: &[(u32, f32)] = &[
+        (GGML_GATE_UP_SWIGLU_ACT_SWIGLU, 0.0),
+        (GGML_GATE_UP_SWIGLU_ACT_CLAMPED, 2.5),
+        (GGML_GATE_UP_SWIGLU_ACT_PRE_CLAMPED, 2.5),
+    ];
+
+    for (idx, &(g_fmt, u_fmt, m, n, k, use_f16)) in mixed_cases.iter().enumerate() {
+        let gate_off = 514usize; // % 4 == 2
+        let up_off = 770usize; // % 4 == 2
+        let raw_gate = build_format_bytes(g_fmt, n, k, gate_off, 0xA100 + idx as u64);
+        let raw_up = build_format_bytes(u_fmt, n, k, up_off, 0xA200 + idx as u64);
+        let x_f32: Vec<f32> = build_x_f32(m, k, 0xA300 + idx as u64)
+            .into_iter()
+            .map(|v| v * 4.0)
+            .collect();
+
+        let x_buf = buffer_from_f32_slice(&dev, &x_f32);
+        let x_half = dev.buffer(m * k * size_of::<u16>()).unwrap();
+        let g_buf = dev.buffer_from_bytes(&raw_gate).unwrap();
+        let u_buf = dev.buffer_from_bytes(&raw_up).unwrap();
+        let out_buf = dev.buffer(m * n * size_of::<f32>()).unwrap();
+        let shape = GgmlLinearShape::new(g_fmt, m, n, k).unwrap();
+        let g_w = GgmlWeight::new(g_fmt, &g_buf, gate_off as u64);
+        let u_w = GgmlWeight::new(u_fmt, &u_buf, up_off as u64);
+
+        for &(act_kind, limit) in act_configs {
+            let enc = dev.encode().unwrap();
+            encode_ggml_gate_up_swiglu(
+                &enc,
+                shape,
+                &x_buf,
+                g_w,
+                u_w,
+                &out_buf,
+                use_f16.then_some(&x_half),
+                act_kind,
+                limit,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            let got = out_buf.read_f32().unwrap();
+            assert!(
+                got.iter().all(|v| v.is_finite()),
+                "non-finite mixed gate_up_swiglu ({g_fmt:?},{u_fmt:?}) M={m} N={n} act={act_kind}"
+            );
+
+            let check_cols = sample_indices(n, &[0, 1, 7, 8, 9, 639, 640, 641, 642]);
+            for &c in &check_cols {
+                let g_row = dequant_row_f64(g_fmt, &raw_gate, gate_off, c, k);
+                let u_row = dequant_row_f64(u_fmt, &raw_up, up_off, c, k);
+                for r in 0..m {
+                    let mut g_dot = 0.0f64;
+                    let mut u_dot = 0.0f64;
+                    for j in 0..k {
+                        let xv = if use_f16 {
+                            f16_bits_to_f32(f32_to_f16_bits(x_f32[r * k + j])) as f64
+                        } else {
+                            x_f32[r * k + j] as f64
+                        };
+                        let gv = if use_f16 {
+                            f16_bits_to_f32(f32_to_f16_bits(g_row[j] as f32)) as f64
+                        } else {
+                            g_row[j]
+                        };
+                        let uv = if use_f16 {
+                            f16_bits_to_f32(f32_to_f16_bits(u_row[j] as f32)) as f64
+                        } else {
+                            u_row[j]
+                        };
+                        g_dot += xv * gv;
+                        u_dot += xv * uv;
+                    }
+                    let want = eval_swiglu_act_f64(g_dot, u_dot, act_kind, limit as f64);
+                    let actual = got[r * n + c] as f64;
+                    let tol = if use_f16 {
+                        2.5e-2 + 2.0e-2 * want.abs()
+                    } else {
+                        5.0e-4 + 5.0e-4 * want.abs()
+                    };
+                    let err = (actual - want).abs();
+                    assert!(
+                        err <= tol,
+                        "mixed gate_up_swiglu ({g_fmt:?},{u_fmt:?}) M={m} N={n} K={k} f16={use_f16} act={act_kind} ({r},{c}): got={actual} want={want} err={err} tol={tol}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Live `> 4 GiB` `u64` byte offsets (`% 4 == 2`) for both mixed `_r1` (`M = 1`) and
+    //    mixed `skinny_r8` (`M = 4`) on `(IQ4_XS, Q4_K)` and `(Q6_K, Q5_K)`.
+    let over_4gib_gate: u64 = (1u64 << 32) + 1026;
+    let over_4gib_up: u64 = (1u64 << 32) + 1026 + 262_144;
+    let total_alloc = over_4gib_up as usize + 512 * 1024;
+    if dev.max_buffer_length() >= total_alloc {
+        if let Ok(mut big_w) = dev.buffer(total_alloc) {
+            for (idx, &(g_fmt, u_fmt, m)) in [
+                (GgmlWeightFormat::Iq4Xs, GgmlWeightFormat::Q4K, 1usize),
+                (GgmlWeightFormat::Q6K, GgmlWeightFormat::Q5K, 4usize),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let (n, k) = (17usize, 256usize);
+                let raw_gate = build_format_bytes(g_fmt, n, k, 0, 0xA800 + idx as u64);
+                let raw_up = build_format_bytes(u_fmt, n, k, 0, 0xA900 + idx as u64);
+                big_w
+                    .write_range(over_4gib_gate as usize, &raw_gate)
+                    .unwrap();
+                big_w.write_range(over_4gib_up as usize, &raw_up).unwrap();
+
+                let x_f32 = build_x_f32(m, k, 0xAA00 + idx as u64);
+                let x_buf = buffer_from_f32_slice(&dev, &x_f32);
+                let x_half = dev.buffer(m * k * size_of::<u16>()).unwrap();
+                let out_buf = dev.buffer(m * n * size_of::<f32>()).unwrap();
+                let shape = GgmlLinearShape::new(g_fmt, m, n, k).unwrap();
+                let use_f16 = m >= 2;
+
+                let enc = dev.encode().unwrap();
+                encode_ggml_gate_up_swiglu(
+                    &enc,
+                    shape,
+                    &x_buf,
+                    GgmlWeight::new(g_fmt, &big_w, over_4gib_gate),
+                    GgmlWeight::new(u_fmt, &big_w, over_4gib_up),
+                    &out_buf,
+                    use_f16.then_some(&x_half),
+                    GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+                    0.0,
+                )
+                .unwrap();
+                enc.finish().unwrap();
+
+                let got = out_buf.read_f32().unwrap();
+                for c in [0usize, 7, 8, 15, 16] {
+                    let g_row = dequant_row_f64(g_fmt, &raw_gate, 0, c, k);
+                    let u_row = dequant_row_f64(u_fmt, &raw_up, 0, c, k);
+                    for r in 0..m {
+                        let mut g_dot = 0.0f64;
+                        let mut u_dot = 0.0f64;
+                        for j in 0..k {
+                            let xv = if use_f16 {
+                                f16_bits_to_f32(f32_to_f16_bits(x_f32[r * k + j])) as f64
+                            } else {
+                                x_f32[r * k + j] as f64
+                            };
+                            let gv = if use_f16 {
+                                f16_bits_to_f32(f32_to_f16_bits(g_row[j] as f32)) as f64
+                            } else {
+                                g_row[j]
+                            };
+                            let uv = if use_f16 {
+                                f16_bits_to_f32(f32_to_f16_bits(u_row[j] as f32)) as f64
+                            } else {
+                                u_row[j]
+                            };
+                            g_dot += xv * gv;
+                            u_dot += xv * uv;
+                        }
+                        let want = eval_swiglu_act_f64(g_dot, u_dot, 0, 0.0);
+                        let actual = got[r * n + c] as f64;
+                        let tol = if use_f16 {
+                            2.5e-2 + 2.0e-2 * want.abs()
+                        } else {
+                            5.0e-4 + 5.0e-4 * want.abs()
+                        };
+                        assert!(
+                            (actual - want).abs() <= tol,
+                            ">4GiB mixed ({g_fmt:?},{u_fmt:?}) M={m} ({r},{c}): got={actual} want={want}"
                         );
                     }
                 }

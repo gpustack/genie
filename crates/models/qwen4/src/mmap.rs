@@ -23,7 +23,7 @@ const F_NOCACHE: std::ffi::c_int = 48;
 
 /// Query the OS virtual memory page size in bytes.
 #[allow(unsafe_code)]
-fn os_page_size() -> usize {
+pub(crate) fn os_page_size() -> usize {
     #[cfg(unix)]
     {
         extern "C" {

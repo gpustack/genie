@@ -1529,7 +1529,7 @@ impl Qwen4ChatTemplate {
         options: &RenderOptions,
     ) -> Result<String, ChatError> {
         // Validate thinking / reasoning_effort combination upfront for clear errors.
-        let _ = resolve_reasoning_effort(options.enable_thinking, options.reasoning_effort)?;
+        let resolved = resolve_reasoning_effort(options.enable_thinking, options.reasoning_effort)?;
 
         let env = build_jinja_env(&self.source)?;
         let tmpl = env
@@ -1544,25 +1544,30 @@ impl Qwen4ChatTemplate {
             "add_generation_prompt".to_owned(),
             JsonValue::Bool(options.add_generation_prompt),
         );
-        ctx.insert(
-            "enable_thinking".to_owned(),
-            options
-                .enable_thinking
-                .map_or(JsonValue::Null, JsonValue::Bool),
-        );
-        let effective_effort = options.reasoning_effort.map(|effort| {
-            if effort == ReasoningEffort::Medium && !self.supports_medium_effort {
-                ReasoningEffort::High
-            } else {
-                effort
+        if resolved == ReasoningEffort::Off {
+            // Templates using `enable_thinking` (such as Qwen3.8-Flash-Next GGUF)
+            // reject `reasoning_effort="off"` and disable thinking via
+            // `enable_thinking=false` with `reasoning_effort` omitted, while
+            // 4-tier Qwen4-35B-A3B templates resolve `enable_thinking=false`
+            // with omitted `reasoning_effort` identically to `effort='off'`.
+            ctx.insert("enable_thinking".to_owned(), JsonValue::Bool(false));
+        } else {
+            if let Some(enable) = options.enable_thinking {
+                ctx.insert("enable_thinking".to_owned(), JsonValue::Bool(enable));
             }
-        });
-        ctx.insert(
-            "reasoning_effort".to_owned(),
-            effective_effort.map_or(JsonValue::Null, |e| {
-                JsonValue::String(e.as_str().to_owned())
-            }),
-        );
+            if let Some(effort) = options.reasoning_effort {
+                let effective_effort =
+                    if effort == ReasoningEffort::Medium && !self.supports_medium_effort {
+                        ReasoningEffort::High
+                    } else {
+                        effort
+                    };
+                ctx.insert(
+                    "reasoning_effort".to_owned(),
+                    JsonValue::String(effective_effort.as_str().to_owned()),
+                );
+            }
+        }
         ctx.insert(
             "preserve_thinking".to_owned(),
             JsonValue::Bool(options.preserve_thinking),
@@ -2745,5 +2750,65 @@ mod tests {
             .render(&msgs, &opts_medium)
             .expect("5-tier template renders medium directly");
         assert!(rendered_5tier.contains("Reasoning effort is set to medium."));
+    }
+
+    #[test]
+    fn undefined_and_off_thinking_match_qwen38_gguf_jinja_template() {
+        // Real Qwen3.8-Flash-Next GGUF Jinja contract:
+        // - Uses `enable_thinking is undefined or enable_thinking is true` (so passing
+        //   JSON `null` skips default thinking!)
+        // - Maps `'high' -> 'xhigh'`, accepts only `('xhigh', 'medium', 'low')`, and
+        //   disables thinking via `enable_thinking = false` with `reasoning_effort`
+        //   omitted (passing `reasoning_effort = 'off'` raises an exception).
+        let gguf_template = r#"{%- if enable_thinking is undefined or enable_thinking is true -%}
+  {%- set effort = reasoning_effort|default('xhigh') -%}
+  {%- if effort == 'high' -%}{%- set effort = 'xhigh' -%}{%- endif -%}
+  {%- if effort not in ('xhigh', 'medium', 'low') -%}
+    {{- raise_exception('Invalid reasoning_effort: ' ~ effort) -}}
+  {%- endif -%}
+  {%- set thinking = true -%}
+{%- else -%}
+  {%- set thinking = false -%}
+{%- endif -%}
+{%- if thinking and effort == 'xhigh' -%}SYS_XHIGH|{%- endif -%}
+{%- for m in messages -%}{{ m.content }}{%- endfor -%}
+{%- if add_generation_prompt -%}{%- if thinking -%}<think>{%- else -%}<think></think>{%- endif -%}{%- endif -%}"#;
+
+        let tpl = Qwen4ChatTemplate::from_source(gguf_template).expect("compile GGUF template");
+        assert!(tpl.supports_medium_effort());
+
+        let msgs = vec![ChatMessage::text(ChatRole::User, "Hello")];
+
+        // 1. Default (`enable_thinking: None, reasoning_effort: None`) omits both keys
+        //    so Jinja `is undefined` activates default `'xhigh'` system header.
+        let rendered_default = tpl
+            .render(&msgs, &RenderOptions::default())
+            .expect("default render succeeds");
+        assert_eq!(rendered_default, "SYS_XHIGH|Hello<think>");
+
+        // 2. Explicit `ReasoningEffort::Off` sets `enable_thinking=false` and omits
+        //    `reasoning_effort` instead of raising on `'off'`.
+        let opts_off = RenderOptions {
+            add_generation_prompt: true,
+            enable_thinking: None,
+            reasoning_effort: Some(ReasoningEffort::Off),
+            preserve_thinking: true,
+            tools: Vec::new(),
+        };
+        let rendered_off = tpl.render(&msgs, &opts_off).expect("off render succeeds");
+        assert_eq!(rendered_off, "Hello<think></think>");
+
+        // 3. Explicit `ReasoningEffort::Medium` renders medium without SYS_XHIGH.
+        let opts_medium = RenderOptions {
+            add_generation_prompt: true,
+            enable_thinking: Some(true),
+            reasoning_effort: Some(ReasoningEffort::Medium),
+            preserve_thinking: true,
+            tools: Vec::new(),
+        };
+        let rendered_medium = tpl
+            .render(&msgs, &opts_medium)
+            .expect("medium render succeeds");
+        assert_eq!(rendered_medium, "Hello<think>");
     }
 }

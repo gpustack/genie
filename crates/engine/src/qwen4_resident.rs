@@ -8788,6 +8788,10 @@ impl ActiveQwen4Lane {
             .map_or(0, |slot| slot.load(Ordering::Acquire));
         self.cache_creation_tokens.max(pending)
     }
+
+    fn needs_host_logits(&self, vocab_size: usize) -> bool {
+        self.gpu_sampler.vocab_size() != vocab_size
+    }
 }
 
 enum PrefillStepOutcome {
@@ -16139,7 +16143,51 @@ impl Qwen4Resident {
         let snap_positions: Vec<usize> = active_lanes.iter().map(|l| l.session.seq_len()).collect();
         let decode_start = Instant::now();
         let vocab_size = self.info.vocab_size;
-        let logits_result: Result<Vec<f32>, Qwen4ModelError> = if active_lanes.len() == 1 {
+        let use_gpu_sampling = active_lanes
+            .iter()
+            .all(|l| !l.needs_host_logits(vocab_size));
+
+        enum DecodeStepSamples {
+            Gpu(Vec<Result<u32, GenerationError>>),
+            HostLogits(Vec<f32>),
+        }
+
+        let decode_result: Result<DecodeStepSamples, Qwen4ModelError> = if use_gpu_sampling {
+            let token_ids: Vec<u32> = active_lanes.iter().map(|l| l.pending_token).collect();
+            let positions: Vec<[i32; 3]> = active_lanes.iter().map(|l| l.next_position()).collect();
+            let any_custom_pos = active_lanes.iter().any(|l| l.rope_delta != 0);
+            let steps: Vec<u64> = active_lanes.iter().map(|l| l.sampler.step).collect();
+            let (mut sessions, mut samplers): (
+                Vec<&mut Qwen4Session>,
+                Vec<&mut sampling::Sampler>,
+            ) = active_lanes
+                .iter_mut()
+                .map(|l| (&mut l.session, &mut l.gpu_sampler))
+                .unzip();
+            self.model
+                .forward_decode_batch_with(
+                    &mut sessions,
+                    &token_ids,
+                    if any_custom_pos {
+                        Some(positions.as_slice())
+                    } else {
+                        None
+                    },
+                    |enc, logits_buf| {
+                        for (lane_idx, sampler) in samplers.iter_mut().enumerate() {
+                            sampler.encode_row(enc, logits_buf, lane_idx, steps[lane_idx])?;
+                        }
+                        Ok(())
+                    },
+                )
+                .map(|()| {
+                    let chosen = active_lanes
+                        .iter()
+                        .map(|l| l.gpu_sampler.chosen().map_err(map_gpu_sampler_error))
+                        .collect();
+                    DecodeStepSamples::Gpu(chosen)
+                })
+        } else if active_lanes.len() == 1 {
             let lane = &mut active_lanes[0];
             let pos = if lane.rope_delta != 0 {
                 Some(lane.next_position())
@@ -16148,21 +16196,24 @@ impl Qwen4Resident {
             };
             self.model
                 .forward_decode(&mut lane.session, lane.pending_token, pos)
+                .map(DecodeStepSamples::HostLogits)
         } else {
             let token_ids: Vec<u32> = active_lanes.iter().map(|l| l.pending_token).collect();
             let positions: Vec<[i32; 3]> = active_lanes.iter().map(|l| l.next_position()).collect();
             let any_custom_pos = active_lanes.iter().any(|l| l.rope_delta != 0);
             let mut sessions: Vec<&mut Qwen4Session> =
                 active_lanes.iter_mut().map(|l| &mut l.session).collect();
-            self.model.forward_decode_batch(
-                &mut sessions,
-                &token_ids,
-                if any_custom_pos {
-                    Some(positions.as_slice())
-                } else {
-                    None
-                },
-            )
+            self.model
+                .forward_decode_batch(
+                    &mut sessions,
+                    &token_ids,
+                    if any_custom_pos {
+                        Some(positions.as_slice())
+                    } else {
+                        None
+                    },
+                )
+                .map(DecodeStepSamples::HostLogits)
         };
 
         #[cfg(test)]
@@ -16176,8 +16227,8 @@ impl Qwen4Resident {
         self.time_debt.record_decode_round(decode_ms);
         self.prefill_tracker.observe_decode_round_ms(decode_ms);
 
-        let all_logits = match logits_result {
-            Ok(l) => l,
+        let samples = match decode_result {
+            Ok(s) => s,
             Err(err) => {
                 let err_text = err.to_string();
                 for lane in active_lanes.drain(..) {
@@ -16190,16 +16241,39 @@ impl Qwen4Resident {
             }
         };
 
-        let lanes = std::mem::take(active_lanes);
+        let mut lanes = std::mem::take(active_lanes);
+        let sampled_per_lane: Vec<Result<u32, GenerationError>> = match samples {
+            DecodeStepSamples::Gpu(chosen) => {
+                for (lane, res) in lanes.iter_mut().zip(chosen.iter()) {
+                    if let Ok(tok) = *res {
+                        lane.sampler.step = lane.sampler.step.saturating_add(1);
+                        lane.sampler.push_history(tok);
+                        lane.gpu_sampler.push_history(tok);
+                    }
+                }
+                chosen
+            }
+            DecodeStepSamples::HostLogits(all_logits) => lanes
+                .iter_mut()
+                .enumerate()
+                .map(|(lane_idx, lane)| {
+                    let row = &all_logits[lane_idx * vocab_size..(lane_idx + 1) * vocab_size];
+                    let tok = lane.sampler.sample(row)?;
+                    lane.gpu_sampler.push_history(tok);
+                    Ok(tok)
+                })
+                .collect(),
+        };
+
         let mut surviving: Vec<(ActiveQwen4Lane, Option<PendingThinkingClose>)> =
             Vec::with_capacity(lanes.len());
 
-        for (lane_idx, mut lane) in lanes.into_iter().enumerate() {
+        for (lane_idx, (mut lane, sample_res)) in
+            lanes.into_iter().zip(sampled_per_lane).enumerate()
+        {
             let snap_pos = snap_positions[lane_idx];
-            let row = &all_logits[lane_idx * vocab_size..(lane_idx + 1) * vocab_size];
-            match lane.sampler.sample(row) {
+            match sample_res {
                 Ok(tok) => {
-                    lane.gpu_sampler.push_history(tok);
                     lane.spec_stats.record_round(false, false, 1, 1, decode_us);
                     let cur_seq = lane.session.seq_len();
                     match self.process_emitted_token(&mut lane, tok, cur_seq, intake) {

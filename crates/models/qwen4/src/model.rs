@@ -19,8 +19,8 @@ use std::time::Instant;
 use blocks::gguf::{discover_compatible_mmproj, MmprojDiscovery};
 use blocks::moe_cache::{
     plan_moe_residency_context_first, ContextFirstResidencyInputs, ExpertHotsetProfile,
-    ExpertResidencyPolicy, LayerExpertSpec, MoeCacheError, MoeLayerCache, StepPhase,
-    UmaResidencyPlan, EXPERT_HOTSET_VERSION,
+    ExpertResidencyMode, ExpertResidencyPolicy, LayerExpertSpec, MoeCacheError, MoeLayerCache,
+    StepPhase, UmaResidencyPlan, EXPERT_HOTSET_VERSION,
 };
 use metal::io::{
     AnyIoTransport, ExpertIoTransport, IoBatchOp, IoError, IoSubmission, IoWaitFence,
@@ -65,21 +65,23 @@ use metal::nn::gated_hc::{
     BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_INT8_R8_BATCHED8_KERNEL,
     CAPTURE_COMPACT_TREE_ROWS_BATCHED8_KERNEL, GDN_COMPACT_TREE_PENDING_BATCHED30_KERNEL,
     GDN_DECODE_DEFERRED_F32_BATCHED8_SG16_KERNEL, GDN_DECODE_DEFERRED_F32_BATCHED8_SG8_KERNEL,
-    GDN_DECODE_TREE_WY_DEFERRED_F32_BATCHED8_SG16_KERNEL,
+    GDN_DECODE_PREP_KERNEL, GDN_DECODE_TREE_WY_DEFERRED_F32_BATCHED8_SG16_KERNEL,
     GDN_DECODE_TREE_WY_DEFERRED_F32_BATCHED8_SG8_KERNEL, GDN_DEFERRED_PREP_BF16_BATCHED8_KERNEL,
     GDN_DEFERRED_PREP_F32_BATCHED8_KERNEL, GDN_DEFERRED_PREP_TREE_BF16_KERNEL,
     GDN_DEFERRED_PREP_TREE_F32_BATCHED8_KERNEL, GDN_NORM_SIGMOID_TO_F16_KERNEL,
-    GDN_STEP_DEFERRED_BATCHED8_KERNEL, GDN_STEP_TREE_WY_DEFERRED_BATCHED8_KERNEL,
-    MAX_GDN_BATCHED_DECODE_LANES, MAX_GDN_COMPACT_BATCHED_SLABS, MAX_QSA_BATCHED_DECODE_LANES,
-    MAX_QSA_BATCHED_VERIFY_LANES, MAX_QSA_COMPACT_BATCHED_LAYERS, NGRAM_HASH_SPLITMIX64_U32_KERNEL,
+    GDN_STEP_BATCHED8_R1_KERNEL, GDN_STEP_DEFERRED_BATCHED8_KERNEL,
+    GDN_STEP_TREE_WY_DEFERRED_BATCHED8_KERNEL, MAX_GDN_BATCHED_DECODE_LANES,
+    MAX_GDN_COMPACT_BATCHED_SLABS, MAX_QSA_BATCHED_DECODE_LANES, MAX_QSA_BATCHED_VERIFY_LANES,
+    MAX_QSA_COMPACT_BATCHED_LAYERS, NGRAM_HASH_SPLITMIX64_U32_KERNEL,
     QSA_COMPACT_TREE_KV_BATCHED10_KERNEL, QSA_MULTIROW_PREP_BF16_BATCHED4_KERNEL,
     QSA_MULTIROW_PREP_INT8_BATCHED4_KERNEL, ROW_CACHE_GATHER_AFFINE_G64_F32_KERNEL,
     ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
 };
 use metal::nn::ggml_linear::{
-    encode_ggml_embed_gather, encode_ggml_f32_to_f16, encode_ggml_linear_f16,
-    encode_ggml_linear_f16_metal3, GgmlLinearShape, GgmlWeight, GGML_MAX_PANEL_BYTES,
-    GGML_TILED_DEQUANT_MIN_ROWS,
+    encode_ggml_embed_gather, encode_ggml_f32_to_f16, encode_ggml_gate_up_swiglu,
+    encode_ggml_linear_f16, encode_ggml_linear_f16_metal3, required_ggml_gate_up_swiglu_kernels,
+    supports_ggml_gate_up_swiglu_pair, GgmlLinearShape, GgmlWeight, GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+    GGML_MAX_PANEL_BYTES, GGML_TILED_DEQUANT_MIN_ROWS,
 };
 use metal::nn::host_step::{HostStepGpuMode, HostStepTicket, DEFAULT_HOST_STEP_AWAKE_SPIN_ITERS};
 use metal::nn::ihc_engram::Iq4NlOutDtype;
@@ -88,10 +90,11 @@ use metal::nn::linear_dispatch::{
     MoeWeightFormat,
 };
 use metal::nn::loop_ops::{
-    encode_bf16_matmul_f32_mma, encode_bf16_matmul_row_f32, encode_copy_f32, encode_moe_route_topk,
-    required_loop_ops_kernels, MoeActivationKind, MoeExpertWeights, MoeGroupedWorkspace,
-    MoeRouterConfig, MoeRoutingFunc, MoeScoringKind, BF16_MATMUL_F32_MMA_KERNEL, COPY_F32_KERNEL,
-    COPY_VEC4_F32_KERNEL, MAX_MOE_INDIRECT_GEMV_TOKENS, MOE_ROUTE_TOPK_E512_F32_KERNEL,
+    encode_bf16_matmul_f32_mma, encode_bf16_matmul_f32_mma_r8, encode_bf16_matmul_row_f32,
+    encode_copy_f32, encode_moe_route_topk, required_loop_ops_kernels, MoeActivationKind,
+    MoeExpertWeights, MoeGroupedWorkspace, MoeRouterConfig, MoeRoutingFunc, MoeScoringKind,
+    BF16_MATMUL_F32_MMA_KERNEL, COPY_F32_KERNEL, COPY_VEC4_F32_KERNEL,
+    MAX_MOE_INDIRECT_GEMV_TOKENS, MOE_ROUTE_TOPK_E512_F32_KERNEL,
 };
 use metal::nn::moe::{
     can_piggyback_moe_shared_q4_r1, encode_copy_bf16_unpadded, encode_ggml_moe,
@@ -203,7 +206,8 @@ use crate::hc::{
     encode_hc_inject_bf16_rows, encode_hc_mix_prefill_with_options_and_w_tiled,
     encode_hc_mix_with_options, encode_repack_q4_slices_to_mxu, f32_to_le_bytes,
     one_centered_norm_weights, read_buffer_f32, repack_linear_to_mxu_in_place, required_hc_kernels,
-    HcError, HcGpuScratch, HcGpuWeights, HcNormF16Target, StagedAct,
+    should_use_non_tensor_skinny_bf16, HcError, HcGpuScratch, HcGpuWeights, HcNormF16Target,
+    StagedAct, APPLE8_SKINNY_BF16_SIBLING_MAX_WEIGHT_BYTES,
 };
 use crate::ple::{
     encode_ple_iq4_nl_unpack_gpu, encode_ple_residual_gpu, encode_ple_residual_gpu_segmented,
@@ -883,6 +887,9 @@ pub fn required_qwen4_gguf_kernels(
 
     if !formats.linear_formats.is_empty() {
         for k in required_ggml_linear_kernels(&formats.linear_formats, tier) {
+            push_unique(k);
+        }
+        for k in required_ggml_gate_up_swiglu_kernels(&formats.linear_formats) {
             push_unique(k);
         }
         if force_metal3_tiled && tier == HardwareTier::TensorOps {
@@ -6145,7 +6152,21 @@ impl Qwen4Model {
         )
         .with_auto_expert_pool_cap_bytes(options.auto_expert_pool_cap_bytes)
         .with_hotset_profile(hotset_profile);
-        let residency_plan = plan_moe_residency_context_first(&residency_inputs)?;
+        let mut residency_plan = plan_moe_residency_context_first(&residency_inputs)?;
+        let all_experts_fit = !disk_index.is_empty()
+            && residency_plan.layer_slots.len() == disk_index.len()
+            && residency_plan
+                .layer_slots
+                .iter()
+                .zip(disk_index.iter())
+                .all(|(&slots, layer)| slots >= layer.num_experts);
+        if matches!(options.expert_residency, ExpertResidencyPolicy::Auto)
+            && all_experts_fit
+            && weights.can_map_backbone_zero_copy(&device)
+        {
+            residency_plan.mode = ExpertResidencyMode::FullResident;
+            residency_plan.shared_staging_bytes = 0;
+        }
         let is_streamed = residency_plan.is_streamed();
 
         // Bind whole-shard zero-copy `MAP_PRIVATE` buffers (resident) or open `F_NOCACHE`
@@ -14334,6 +14355,22 @@ impl Qwen4Model {
                 .max_threads_per_threadgroup(GDN_STEP_TREE_WY_DEFERRED_BATCHED8_KERNEL)
                 .is_some();
 
+        let batched_f32_decode = !speculative_deferred
+            && !has_in_loop
+            && lane_specs.len() >= 2
+            && lane_specs.iter().all(|s| s.rows == 1)
+            && dk == 128
+            && dv.is_multiple_of(16)
+            && conv_dim.is_multiple_of(4)
+            && self
+                .device
+                .max_threads_per_threadgroup(GDN_DECODE_PREP_KERNEL)
+                .is_some()
+            && self
+                .device
+                .max_threads_per_threadgroup(GDN_STEP_BATCHED8_R1_KERNEL)
+                .is_some();
+
         let mut fused_raw_f16_out: Option<RawF16Act> = None;
 
         if fused_s7b_linear {
@@ -14588,6 +14625,90 @@ impl Qwen4Model {
                     &tree_lanes,
                     GdnBatchedStepShape::new(total_rows, hv, dv, dk, hk)?
                         .with_tiled_kv_heads(tiled_kv_heads),
+                    &self.scratch.gdn_delta_out,
+                )?;
+            }
+        } else if batched_f32_decode {
+            let prep_shape = GdnDecodePrepShape::new(conv_dim, hv, hk, dk, 1e-6)?;
+            let step_shape =
+                GdnStepShape::new(1, hv, dv, dk, hk, key_dim)?.with_tiled_kv_heads(tiled_kv_heads);
+
+            // Fuse `conv1d_silu + normalize_qk + g/beta` per lane concurrently across
+            // disjoint row slices, then execute up to 8 lanes in ONE `gdn_step_batched8_r1_f32`.
+            let mut lane_conv_states: Vec<&Buffer> = Vec::with_capacity(lane_specs.len());
+            let mut lane_rec_states: Vec<&Buffer> = Vec::with_capacity(lane_specs.len());
+            for spec in lane_specs {
+                let gdn_state = match &sessions[spec.lane_idx].layers[layer_idx] {
+                    LayerSessionState::Gdn(s) => s,
+                    LayerSessionState::Qsa(_) => {
+                        return Err(Qwen4ModelError::InvalidSession(format!(
+                            "layer {layer_idx} session state mismatch (expected GDN)"
+                        )));
+                    }
+                };
+                lane_conv_states.push(gdn_state.active_conv_state());
+                lane_rec_states.push(&gdn_state.recurrent_state);
+            }
+
+            enc.with_concurrent(|| {
+                for (spec, &conv_state) in lane_specs.iter().zip(lane_conv_states.iter()) {
+                    let qkv_off = spec.row_offset * conv_row_bytes;
+                    let gate_off = spec.row_offset * gate_row_bytes;
+                    let qkv_view =
+                        self.device
+                            .buffer_view(&self.scratch.gdn_qkv, qkv_off, conv_row_bytes)?;
+                    let a_view =
+                        self.device
+                            .buffer_view(&self.scratch.gdn_a, gate_off, gate_row_bytes)?;
+                    let b_view =
+                        self.device
+                            .buffer_view(&self.scratch.gdn_b, gate_off, gate_row_bytes)?;
+                    let conv_out_view = self.device.buffer_view(
+                        &self.scratch.gdn_conv_out,
+                        qkv_off,
+                        conv_row_bytes,
+                    )?;
+                    let g_view =
+                        self.device
+                            .buffer_view(&self.scratch.gdn_g, gate_off, gate_row_bytes)?;
+                    let beta_view = self.device.buffer_view(
+                        &self.scratch.gdn_beta,
+                        gate_off,
+                        gate_row_bytes,
+                    )?;
+                    encode_gdn_decode_prep_f32(
+                        enc,
+                        prep_shape,
+                        &qkv_view,
+                        &a_view,
+                        &b_view,
+                        &gdn.conv1d_weight_bf16,
+                        &gdn.a_log,
+                        &gdn.dt_bias,
+                        &conv_out_view,
+                        conv_state,
+                        &g_view,
+                        &beta_view,
+                    )?;
+                }
+                Ok(())
+            })?;
+
+            for (chunk_idx, batch) in lane_specs.chunks(MAX_GDN_BATCHED_DECODE_LANES).enumerate() {
+                let base = chunk_idx * MAX_GDN_BATCHED_DECODE_LANES;
+                let mut row_indices = [0usize; MAX_GDN_BATCHED_DECODE_LANES];
+                for (idx, spec) in batch.iter().enumerate() {
+                    row_indices[idx] = spec.row_offset;
+                }
+                encode_gdn_step_batched8_r1_f32(
+                    enc,
+                    step_shape,
+                    &row_indices[..batch.len()],
+                    total_rows,
+                    &self.scratch.gdn_conv_out,
+                    &self.scratch.gdn_g,
+                    &self.scratch.gdn_beta,
+                    &lane_rec_states[base..base + batch.len()],
                     &self.scratch.gdn_delta_out,
                 )?;
             }
@@ -17479,20 +17600,74 @@ impl Qwen4Model {
         h: usize,
         prefer_w4a8: bool,
     ) -> Result<(), Qwen4ModelError> {
-        self.encode_model_linear_siblings(
-            enc,
-            total_rows,
-            &self.scratch.mixed,
-            &[
-                (&moe.shared_gate_proj, &self.scratch.shared_gate),
-                (&moe.shared_up_proj, &self.scratch.shared_up),
-            ],
-            prefer_w4a8,
-        )?;
-        enc.bind(0, &self.scratch.shared_gate);
-        enc.bind(1, &self.scratch.shared_up);
-        enc.bind(2, &self.scratch.shared_act);
-        enc.dispatch(SWIGLU_MUL_KERNEL, total_rows * shared_inter, 1, 1)?;
+        let fused_shared = if total_rows <= 8 {
+            match (&moe.shared_gate_proj, &moe.shared_up_proj) {
+                (
+                    GpuLinearWeight::Ggml {
+                        format: g_fmt,
+                        byte_offset: g_off,
+                        weight: g_buf,
+                        out_features: g_out,
+                        in_features: g_in,
+                        ..
+                    },
+                    GpuLinearWeight::Ggml {
+                        format: u_fmt,
+                        byte_offset: u_off,
+                        weight: u_buf,
+                        out_features: u_out,
+                        in_features: u_in,
+                        ..
+                    },
+                ) if supports_ggml_gate_up_swiglu_pair(*g_fmt, *u_fmt)
+                    && *g_out == shared_inter
+                    && *u_out == shared_inter
+                    && *g_in == h
+                    && *u_in == h =>
+                {
+                    let shape = GgmlLinearShape::new(*g_fmt, total_rows, shared_inter, h)?;
+                    let gate_w = GgmlWeight::new(*g_fmt, g_buf, *g_off);
+                    let up_w = GgmlWeight::new(*u_fmt, u_buf, *u_off);
+                    let x_half = (total_rows >= 2
+                        && g_fmt.block_elems() == 256
+                        && u_fmt.block_elems() == 256
+                        && self.scratch.linear_activation.len()
+                            >= total_rows * h * size_of::<u16>())
+                    .then_some(&self.scratch.linear_activation);
+                    encode_ggml_gate_up_swiglu(
+                        enc,
+                        shape,
+                        &self.scratch.mixed,
+                        gate_w,
+                        up_w,
+                        &self.scratch.shared_act,
+                        x_half,
+                        GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+                        0.0,
+                    )?;
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if !fused_shared {
+            self.encode_model_linear_siblings(
+                enc,
+                total_rows,
+                &self.scratch.mixed,
+                &[
+                    (&moe.shared_gate_proj, &self.scratch.shared_gate),
+                    (&moe.shared_up_proj, &self.scratch.shared_up),
+                ],
+                prefer_w4a8,
+            )?;
+            enc.bind(0, &self.scratch.shared_gate);
+            enc.bind(1, &self.scratch.shared_up);
+            enc.bind(2, &self.scratch.shared_act);
+            enc.dispatch(SWIGLU_MUL_KERNEL, total_rows * shared_inter, 1, 1)?;
+        }
         self.encode_model_linear(
             enc,
             total_rows,
@@ -21798,7 +21973,12 @@ impl Qwen4Model {
         mxu_act: Option<MxuF16G64Act>,
     ) -> Result<Option<MxuF16G64Act>, Qwen4ModelError> {
         debug_assert!(legs.len() <= 4);
-        if rows >= 5 && legs.len() >= 2 && legs.iter().all(|&(w, _)| w.is_ggml()) {
+        let ggml_needs_f16 = rows >= 5
+            || (rows >= 2
+                && legs.iter().any(|&(w, _)| {
+                    matches!(w, GpuLinearWeight::Ggml { format, .. } if format.block_elems() == 256)
+                }));
+        if ggml_needs_f16 && legs.len() >= 2 && legs.iter().all(|&(w, _)| w.is_ggml()) {
             let first_in = legs[0].0.shape().1;
             if first_in > 0
                 && legs.iter().all(|&(w, _)| w.shape().1 == first_in)
@@ -21963,7 +22143,9 @@ impl Qwen4Model {
             }
         }
 
-        if rows == 1 && enc.supports_bf16_multi_proj() {
+        if (rows == 1 || should_use_non_tensor_skinny_bf16(enc, rows))
+            && enc.supports_bf16_multi_proj()
+        {
             let mut bf16_in: Option<usize> = None;
             let mut bf16_legs = Vec::with_capacity(legs.len());
             let mut other_legs = Vec::with_capacity(legs.len());
@@ -21985,29 +22167,52 @@ impl Qwen4Model {
             }
 
             if let Some(in_f) = bf16_in {
-                match bf16_legs.as_slice() {
-                    [a, b, c, d] => {
-                        encode_bf16_matmul_row_quad(enc, rows, in_f, input, [a.2, b.2, c.2, d.2])?;
-                        for (w, o) in other_legs {
-                            self.encode_model_linear(enc, rows, w, input, o, prefer_w4a8)?;
+                let total_out: usize = bf16_legs.iter().map(|l| l.2.out_features).sum();
+                let total_weight_bytes = total_out
+                    .saturating_mul(in_f)
+                    .saturating_mul(size_of::<u16>());
+                if rows == 1 || total_weight_bytes <= APPLE8_SKINNY_BF16_SIBLING_MAX_WEIGHT_BYTES {
+                    match bf16_legs.as_slice() {
+                        [a, b, c, d] => {
+                            encode_bf16_matmul_row_quad(
+                                enc,
+                                rows,
+                                in_f,
+                                input,
+                                [a.2, b.2, c.2, d.2],
+                            )?;
+                            for (w, o) in other_legs {
+                                self.encode_model_linear(enc, rows, w, input, o, prefer_w4a8)?;
+                            }
+                            return Ok(None);
                         }
-                        return Ok(None);
-                    }
-                    [a, b, c] => {
-                        encode_bf16_matmul_row_triple(enc, rows, in_f, input, [a.2, b.2, c.2])?;
-                        for (w, o) in other_legs {
-                            self.encode_model_linear(enc, rows, w, input, o, prefer_w4a8)?;
+                        [a, b, c] => {
+                            encode_bf16_matmul_row_triple(enc, rows, in_f, input, [a.2, b.2, c.2])?;
+                            for (w, o) in other_legs {
+                                self.encode_model_linear(enc, rows, w, input, o, prefer_w4a8)?;
+                            }
+                            return Ok(None);
                         }
-                        return Ok(None);
-                    }
-                    [a, b] => {
-                        encode_bf16_matmul_row_pair(enc, rows, in_f, input, [a.2, b.2])?;
-                        for (w, o) in other_legs {
-                            self.encode_model_linear(enc, rows, w, input, o, prefer_w4a8)?;
+                        [a, b] => {
+                            encode_bf16_matmul_row_pair(enc, rows, in_f, input, [a.2, b.2])?;
+                            if other_legs.len() >= 2 {
+                                let _ = self.encode_model_linear_siblings_ext(
+                                    enc,
+                                    rows,
+                                    input,
+                                    &other_legs,
+                                    prefer_w4a8,
+                                    mxu_act,
+                                )?;
+                            } else {
+                                for (w, o) in other_legs {
+                                    self.encode_model_linear(enc, rows, w, input, o, prefer_w4a8)?;
+                                }
+                            }
+                            return Ok(None);
                         }
-                        return Ok(None);
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
         }
@@ -22644,6 +22849,38 @@ impl Qwen4Model {
                 in_features,
                 weight,
             } => {
+                if should_use_non_tensor_skinny_bf16(enc, rows) {
+                    if *out_features >= 1024
+                        && in_features.is_multiple_of(32)
+                        && enc
+                            .device()
+                            .max_threads_per_threadgroup(
+                                metal::nn::loop_ops::BF16_MATMUL_F32_MMA_R8_KERNEL,
+                            )
+                            .is_some()
+                    {
+                        encode_bf16_matmul_f32_mma_r8(
+                            enc,
+                            rows,
+                            *out_features,
+                            *in_features,
+                            input,
+                            weight,
+                            out,
+                        )?;
+                    } else {
+                        encode_bf16_matmul_row_f32(
+                            enc,
+                            rows,
+                            *out_features,
+                            *in_features,
+                            input,
+                            weight,
+                            out,
+                        )?;
+                    }
+                    return Ok(mxu_act);
+                }
                 encode_linear_typed(
                     enc,
                     LinearParams::f32_out(rows, *out_features, *in_features),

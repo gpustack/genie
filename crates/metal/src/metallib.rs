@@ -864,6 +864,7 @@ pub const LOOP_OPS_KERNELS: &[&str] = &[
     "bf16_matmul_row_f32",
     "f32_matmul_row",
     "bf16_matmul_tile_f32",
+    "bf16_matmul_f32_mma_r8",
     "shortconv_tree_batched_f32",
     "shortconv_compact_tree_f32",
     "loop_rms_concat_batched_f32",
@@ -1433,6 +1434,40 @@ pub const GGML_LINEAR_KERNELS: &[&str] = &[
     "ggml_iq4_nl_embed_gather_f32",
     "ggml_iq3_s_embed_gather_f32",
     "ggml_q2_0_embed_gather_f32",
+    "ggml_gate_up_swiglu_q8_0_f32_gemv_r1",
+    "ggml_gate_up_swiglu_q5_k_f32_gemv_r1",
+    "ggml_gate_up_swiglu_q6_k_f32_gemv_r1",
+    "ggml_gate_up_swiglu_q4_k_f32_gemv_r1",
+    "ggml_gate_up_swiglu_iq4_xs_f32_gemv_r1",
+    "ggml_gate_up_swiglu_iq4_nl_f32_gemv_r1",
+    "ggml_gate_up_swiglu_iq3_s_f32_gemv_r1",
+    "ggml_gate_up_swiglu_q2_0_f32_gemv_r1",
+    "ggml_gate_up_swiglu_q5_k_f16_skinny_r8",
+    "ggml_gate_up_swiglu_q6_k_f16_skinny_r8",
+    "ggml_gate_up_swiglu_q4_k_f16_skinny_r8",
+    "ggml_gate_up_swiglu_iq4_xs_f16_skinny_r8",
+    "ggml_gate_up_swiglu_iq3_s_f16_skinny_r8",
+    "ggml_gate_up_swiglu_sb256_mixed_f32_gemv_r1",
+    "ggml_gate_up_swiglu_sb256_mixed_f16_skinny_r8",
+];
+
+/// Fused dense `gate + up + SwiGLU` GGML linear kernels in `nn_ggml_linear.metal`.
+pub const GGML_GATE_UP_SWIGLU_KERNELS: &[&str] = &[
+    "ggml_gate_up_swiglu_q8_0_f32_gemv_r1",
+    "ggml_gate_up_swiglu_q5_k_f32_gemv_r1",
+    "ggml_gate_up_swiglu_q6_k_f32_gemv_r1",
+    "ggml_gate_up_swiglu_q4_k_f32_gemv_r1",
+    "ggml_gate_up_swiglu_iq4_xs_f32_gemv_r1",
+    "ggml_gate_up_swiglu_iq4_nl_f32_gemv_r1",
+    "ggml_gate_up_swiglu_iq3_s_f32_gemv_r1",
+    "ggml_gate_up_swiglu_q2_0_f32_gemv_r1",
+    "ggml_gate_up_swiglu_q5_k_f16_skinny_r8",
+    "ggml_gate_up_swiglu_q6_k_f16_skinny_r8",
+    "ggml_gate_up_swiglu_q4_k_f16_skinny_r8",
+    "ggml_gate_up_swiglu_iq4_xs_f16_skinny_r8",
+    "ggml_gate_up_swiglu_iq3_s_f16_skinny_r8",
+    "ggml_gate_up_swiglu_sb256_mixed_f32_gemv_r1",
+    "ggml_gate_up_swiglu_sb256_mixed_f16_skinny_r8",
 ];
 
 /// The file stem whose sidecar declares Apple10+ Metal 4 dense GGML

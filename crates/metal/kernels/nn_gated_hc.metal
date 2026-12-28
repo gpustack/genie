@@ -2641,9 +2641,9 @@ kernel void hc_inject_scale_add_rmsnorm_f32(
     threadgroup float simd_totals[GATED_HC_MAX_SIMDGROUPS];
     const uint num_sg = threads >> 5u;
 
-    // Fast register-cached `float4` path (`threads == 256`, `width <= 2048`, `width % 4 == 0`):
-    // holds updated `hyper_out` values in registers so `hyper_out` is never re-read from DRAM.
-    if (threads == 256u && ((width & 3u) == 0u) && width <= 2048u) {
+    // Fast register-cached `float4` path (`threads == 256`, `width <= 4096`, `width % 4 == 0`):
+    // holds updated `hyper_out` values in registers (`u0..u3`) so `hyper_out` is never re-read from DRAM.
+    if (threads == 256u && ((width & 3u) == 0u) && width <= 4096u) {
         const uint quads = width >> 2u;
         device const float4* hs4 = reinterpret_cast<device const float4*>(h_src);
         device const float4* nw4 = reinterpret_cast<device const float4*>(nw);
@@ -2653,72 +2653,65 @@ kernel void hc_inject_scale_add_rmsnorm_f32(
         float partial = 0.0f;
         float4 u0 = float4(0.0f);
         float4 u1 = float4(0.0f);
+        float4 u2 = float4(0.0f);
+        float4 u3 = float4(0.0f);
         const uint q1 = 256u + lane;
+        const uint q2 = 512u + lane;
+        const uint q3 = 768u + lane;
         if (p.branch_bf16_rows == 9u) {
             device const ushort4* b16 = static_cast<device const ushort4*>(branch_raw);
-            if (lane < quads) {
-                const ulong c0 = ulong(lane);
-                const ulong st = ulong(quads);
-                const ushort4 r0 = b16[0ul * st + c0], r1 = b16[1ul * st + c0], r2 = b16[2ul * st + c0];
-                const ushort4 r3 = b16[3ul * st + c0], r4 = b16[4ul * st + c0], r5 = b16[5ul * st + c0];
-                const ushort4 r6 = b16[6ul * st + c0], r7 = b16[7ul * st + c0], r8 = b16[8ul * st + c0];
-                const float4 bsum0 = ((as_type<float4>(uint4(r0) << 16u) + as_type<float4>(uint4(r1) << 16u))
-                                    + (as_type<float4>(uint4(r2) << 16u) + as_type<float4>(uint4(r3) << 16u)))
-                                   + ((as_type<float4>(uint4(r4) << 16u) + as_type<float4>(uint4(r5) << 16u))
-                                    + (as_type<float4>(uint4(r6) << 16u) + as_type<float4>(uint4(r7) << 16u))
-                                    + as_type<float4>(uint4(r8) << 16u));
-                u0 = fma(bsum0, w_s, hs4[lane]);
-                hd4[lane] = u0;
-                partial = fma(u0.x, u0.x, fma(u0.y, u0.y, fma(u0.z, u0.z, u0.w * u0.w)));
-            }
-            if (q1 < quads) {
-                const ulong c1 = ulong(q1);
-                const ulong st = ulong(quads);
-                const ushort4 r0 = b16[0ul * st + c1], r1 = b16[1ul * st + c1], r2 = b16[2ul * st + c1];
-                const ushort4 r3 = b16[3ul * st + c1], r4 = b16[4ul * st + c1], r5 = b16[5ul * st + c1];
-                const ushort4 r6 = b16[6ul * st + c1], r7 = b16[7ul * st + c1], r8 = b16[8ul * st + c1];
-                const float4 bsum1 = ((as_type<float4>(uint4(r0) << 16u) + as_type<float4>(uint4(r1) << 16u))
-                                    + (as_type<float4>(uint4(r2) << 16u) + as_type<float4>(uint4(r3) << 16u)))
-                                   + ((as_type<float4>(uint4(r4) << 16u) + as_type<float4>(uint4(r5) << 16u))
-                                    + (as_type<float4>(uint4(r6) << 16u) + as_type<float4>(uint4(r7) << 16u))
-                                    + as_type<float4>(uint4(r8) << 16u));
-                u1 = fma(bsum1, w_s, hs4[q1]);
-                hd4[q1] = u1;
-                partial = fma(u1.x, u1.x, fma(u1.y, u1.y, fma(u1.z, u1.z, fma(u1.w, u1.w, partial))));
-            }
+            const ulong st = ulong(quads);
+            #define HC_INJECT_BF16_9(QIDX, UREG) \
+                if ((QIDX) < quads) { \
+                    const ulong c = ulong(QIDX); \
+                    const ushort4 r0 = b16[0ul * st + c], r1 = b16[1ul * st + c], r2 = b16[2ul * st + c]; \
+                    const ushort4 r3 = b16[3ul * st + c], r4 = b16[4ul * st + c], r5 = b16[5ul * st + c]; \
+                    const ushort4 r6 = b16[6ul * st + c], r7 = b16[7ul * st + c], r8 = b16[8ul * st + c]; \
+                    const float4 bsum = ((as_type<float4>(uint4(r0) << 16u) + as_type<float4>(uint4(r1) << 16u)) \
+                                       + (as_type<float4>(uint4(r2) << 16u) + as_type<float4>(uint4(r3) << 16u))) \
+                                      + ((as_type<float4>(uint4(r4) << 16u) + as_type<float4>(uint4(r5) << 16u)) \
+                                       + (as_type<float4>(uint4(r6) << 16u) + as_type<float4>(uint4(r7) << 16u)) \
+                                       + as_type<float4>(uint4(r8) << 16u)); \
+                    (UREG) = fma(bsum, w_s, hs4[(QIDX)]); \
+                    hd4[(QIDX)] = (UREG); \
+                    partial = fma((UREG).x, (UREG).x, fma((UREG).y, (UREG).y, fma((UREG).z, (UREG).z, fma((UREG).w, (UREG).w, partial)))); \
+                }
+            HC_INJECT_BF16_9(lane, u0)
+            HC_INJECT_BF16_9(q1, u1)
+            HC_INJECT_BF16_9(q2, u2)
+            HC_INJECT_BF16_9(q3, u3)
+            #undef HC_INJECT_BF16_9
         } else if (p.branch_bf16_rows > 0u) {
             device const ushort4* b16 = static_cast<device const ushort4*>(branch_raw);
-            if (lane < quads) {
-                float4 bsum0 = float4(0.0f);
-                for (uint r = 0u; r < p.branch_bf16_rows; ++r) {
-                    bsum0 += as_type<float4>(uint4(b16[ulong(r) * ulong(quads) + ulong(lane)]) << 16u);
+            #define HC_INJECT_BF16_N(QIDX, UREG) \
+                if ((QIDX) < quads) { \
+                    float4 bsum = float4(0.0f); \
+                    for (uint r = 0u; r < p.branch_bf16_rows; ++r) { \
+                        bsum += as_type<float4>(uint4(b16[ulong(r) * ulong(quads) + ulong(QIDX)]) << 16u); \
+                    } \
+                    (UREG) = fma(bsum, w_s, hs4[(QIDX)]); \
+                    hd4[(QIDX)] = (UREG); \
+                    partial = fma((UREG).x, (UREG).x, fma((UREG).y, (UREG).y, fma((UREG).z, (UREG).z, fma((UREG).w, (UREG).w, partial)))); \
                 }
-                u0 = fma(bsum0, w_s, hs4[lane]);
-                hd4[lane] = u0;
-                partial = fma(u0.x, u0.x, fma(u0.y, u0.y, fma(u0.z, u0.z, u0.w * u0.w)));
-            }
-            if (q1 < quads) {
-                float4 bsum1 = float4(0.0f);
-                for (uint r = 0u; r < p.branch_bf16_rows; ++r) {
-                    bsum1 += as_type<float4>(uint4(b16[ulong(r) * ulong(quads) + ulong(q1)]) << 16u);
-                }
-                u1 = fma(bsum1, w_s, hs4[q1]);
-                hd4[q1] = u1;
-                partial = fma(u1.x, u1.x, fma(u1.y, u1.y, fma(u1.z, u1.z, fma(u1.w, u1.w, partial))));
-            }
+            HC_INJECT_BF16_N(lane, u0)
+            HC_INJECT_BF16_N(q1, u1)
+            HC_INJECT_BF16_N(q2, u2)
+            HC_INJECT_BF16_N(q3, u3)
+            #undef HC_INJECT_BF16_N
         } else {
             device const float4* bs4 = reinterpret_cast<device const float4*>(
                 static_cast<device const float*>(branch_raw) + ulong(t) * ulong(width));
-            if (lane < quads) {
-                u0 = fma(bs4[lane], w_s, hs4[lane]);
-                hd4[lane] = u0;
-                partial = fma(u0.x, u0.x, fma(u0.y, u0.y, fma(u0.z, u0.z, u0.w * u0.w)));
-            }
-            if (q1 < quads) {
-                u1 = fma(bs4[q1], w_s, hs4[q1]);
-                hd4[q1] = u1;
-                partial = fma(u1.x, u1.x, fma(u1.y, u1.y, fma(u1.z, u1.z, fma(u1.w, u1.w, partial))));
-            }
+            #define HC_INJECT_F32(QIDX, UREG) \
+                if ((QIDX) < quads) { \
+                    (UREG) = fma(bs4[(QIDX)], w_s, hs4[(QIDX)]); \
+                    hd4[(QIDX)] = (UREG); \
+                    partial = fma((UREG).x, (UREG).x, fma((UREG).y, (UREG).y, fma((UREG).z, (UREG).z, fma((UREG).w, (UREG).w, partial)))); \
+                }
+            HC_INJECT_F32(lane, u0)
+            HC_INJECT_F32(q1, u1)
+            HC_INJECT_F32(q2, u2)
+            HC_INJECT_F32(q3, u3)
+            #undef HC_INJECT_F32
         }
         partial = simd_sum(partial);
         if ((lane & 31u) == 0u) {
@@ -2733,6 +2726,12 @@ kernel void hc_inject_scale_add_rmsnorm_f32(
         }
         if (q1 < quads) {
             nd4[q1] = (u1 * inv_rms) * nw4[q1];
+        }
+        if (q2 < quads) {
+            nd4[q2] = (u2 * inv_rms) * nw4[q2];
+        }
+        if (q3 < quads) {
+            nd4[q3] = (u3 * inv_rms) * nw4[q3];
         }
         return;
     }

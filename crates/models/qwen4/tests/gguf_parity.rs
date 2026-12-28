@@ -1894,6 +1894,51 @@ fn gguf_raw_split_moe_streaming_parity() {
     assert!(!resident.residency_plan().is_streamed());
     assert_eq!(resident.gguf_shard_buffer_count(), 1);
 
+    // P0-C regression: 100%-fitting GGUF under `Auto` (no auto cap) promotes directly to
+    // zero-copy `FullResident` (`shared_staging_bytes == 0`, whole-shard mmap), while
+    // `Auto` with an explicit `auto_expert_pool_cap_bytes` remains `Streamed`.
+    let auto_resident = Qwen4Model::open_gguf(
+        fx.dir(),
+        Qwen4RuntimeOptions::default()
+            .with_kv_format(KvFormat::Fp32)
+            .with_load_vision(false)
+            .with_expert_residency(ExpertResidencyPolicy::Auto),
+    )
+    .expect("open Auto fitting GGUF model");
+    assert!(
+        !auto_resident.is_expert_streamed() && !auto_resident.residency_plan().is_streamed(),
+        "100%-fit Auto GGUF without cap must promote to FullResident"
+    );
+    assert_eq!(
+        auto_resident.residency_plan().shared_staging_bytes,
+        0,
+        "promoted FullResident GGUF must not allocate streaming staging"
+    );
+    assert_eq!(
+        auto_resident.gguf_shard_buffer_count(),
+        1,
+        "promoted FullResident GGUF must bind zero-copy whole-shard mmap"
+    );
+
+    let auto_capped = Qwen4Model::open_gguf(
+        fx.dir(),
+        Qwen4RuntimeOptions::default()
+            .with_kv_format(KvFormat::Fp32)
+            .with_load_vision(false)
+            .with_expert_residency(ExpertResidencyPolicy::Auto)
+            .with_auto_expert_pool_cap_bytes(Some(cap_10_slots)),
+    )
+    .expect("open Auto capped GGUF model");
+    assert!(
+        auto_capped.is_expert_streamed() && auto_capped.residency_plan().is_streamed(),
+        "Auto GGUF with auto_expert_pool_cap_bytes = Some(..) must stay Streamed"
+    );
+    assert_eq!(
+        auto_capped.gguf_shard_buffer_count(),
+        0,
+        "Auto capped streamed mode must use F_NOCACHE pread without whole-shard mmap"
+    );
+
     let mut streamed = Qwen4Model::open_gguf(
         fx.dir(),
         Qwen4RuntimeOptions::default()
@@ -2752,5 +2797,109 @@ fn gguf_production_regime_gdn_d128_tiled_v_heads_bf16_kv_tied_embed_cpu_parity()
             cos >= 0.9999 && argmax(&cpu_d) == argmax(&gpu_d),
             "post-WY-prefill Bf16-KV decode step {step} failed CPU oracle parity: cos={cos}, diff={diff}"
         );
+    }
+
+    // 6. Multi-lane (`M = 4`) non-MxuQ4 GDN batched8 decode parity (`gdn_decode_prep_f32`
+    //    + `gdn_step_batched8_r1_f32` with `hk != hv` `tiled_kv_heads`) vs 4 independent
+    //    `M = 1` single-lane decodes across 5 steps (`max_abs < 1e-4`, 100% greedy match).
+    {
+        let lane_prompts: [&[u32]; 4] = [
+            &[3, 17, 42],
+            &[9, 25, 61, 88],
+            &[14, 53],
+            &[7, 31, 64, 95, 111],
+        ];
+        let lane_decode_steps: [[u32; 5]; 4] = [
+            [12, 47, 83, 19, 104],
+            [29, 66, 4, 91, 55],
+            [73, 18, 120, 39, 62],
+            [5, 84, 37, 108, 22],
+        ];
+
+        let mut single_sessions: Vec<_> = (0..4)
+            .map(|_| gpu_model.create_session(64).unwrap())
+            .collect();
+        let mut batch_sessions: Vec<_> = (0..4)
+            .map(|_| gpu_model.create_session(64).unwrap())
+            .collect();
+        for lane in 0..4 {
+            let _ = gpu_model
+                .forward_prefill(&mut single_sessions[lane], lane_prompts[lane], None, None)
+                .unwrap();
+            let _ = gpu_model
+                .forward_prefill(&mut batch_sessions[lane], lane_prompts[lane], None, None)
+                .unwrap();
+        }
+
+        for step in 0..5 {
+            let mut single_logits: Vec<Vec<f32>> = Vec::with_capacity(4);
+            for lane in 0..4 {
+                single_logits.push(
+                    gpu_model
+                        .forward_decode(
+                            &mut single_sessions[lane],
+                            lane_decode_steps[lane][step],
+                            None,
+                        )
+                        .unwrap(),
+                );
+            }
+
+            let step_tokens: [u32; 4] = [
+                lane_decode_steps[0][step],
+                lane_decode_steps[1][step],
+                lane_decode_steps[2][step],
+                lane_decode_steps[3][step],
+            ];
+            let instrument = std::sync::Arc::new(metal::attribution::Instrument::new());
+            let setting = metal::attribution::Setting {
+                instrument: instrument.clone(),
+                split: metal::attribution::Split::Off,
+                wait_each: false,
+            };
+            let batch_logits = metal::attribution::with_setting(setting, || {
+                let mut refs: Vec<_> = batch_sessions.iter_mut().collect();
+                gpu_model
+                    .forward_decode_batch(&mut refs, &step_tokens, None)
+                    .unwrap()
+            });
+
+            let dispatches = &instrument.take_forwards()[0].kernel_dispatches;
+            assert_eq!(
+                dispatches.get("gdn_step_batched8_r1_f32").copied().unwrap_or(0),
+                1,
+                "M=4 non-MxuQ4 GDN decode must dispatch 1 gdn_step_batched8_r1_f32 per GDN layer (step {step}): {dispatches:?}"
+            );
+            assert_eq!(
+                dispatches.get("gdn_decode_prep_f32").copied().unwrap_or(0),
+                4,
+                "M=4 non-MxuQ4 GDN decode must fuse conv1d+norm_qk+gates into 4 gdn_decode_prep_f32 dispatches (step {step}): {dispatches:?}"
+            );
+            assert_eq!(
+                dispatches.get("gdn_step").copied().unwrap_or(0),
+                0,
+                "M=4 non-MxuQ4 GDN decode must not fall back to unbatched gdn_step (step {step}): {dispatches:?}"
+            );
+            assert_eq!(
+                dispatches.get("conv1d_silu").copied().unwrap_or(0),
+                0,
+                "M=4 non-MxuQ4 GDN decode must not fall back to unbatched conv1d_silu (step {step}): {dispatches:?}"
+            );
+
+            for lane in 0..4 {
+                let got = &batch_logits[lane * vocab..(lane + 1) * vocab];
+                let expected = &single_logits[lane];
+                let diff = max_abs_diff(expected, got);
+                assert!(
+                    diff < 1e-4,
+                    "M=4 batched GDN decode lane {lane} step {step} diverged from M=1: max_abs={diff}"
+                );
+                assert_eq!(
+                    argmax(expected),
+                    argmax(got),
+                    "M=4 batched GDN decode greedy argmax mismatch at lane {lane} step {step}"
+                );
+            }
+        }
     }
 }

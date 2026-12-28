@@ -876,6 +876,21 @@ impl KernelFamily {
             | "ggml_iq4_nl_embed_gather_f32"
             | "ggml_iq3_s_embed_gather_f32"
             | "ggml_q2_0_embed_gather_f32"
+            | "ggml_gate_up_swiglu_q8_0_f32_gemv_r1"
+            | "ggml_gate_up_swiglu_q5_k_f32_gemv_r1"
+            | "ggml_gate_up_swiglu_q6_k_f32_gemv_r1"
+            | "ggml_gate_up_swiglu_q4_k_f32_gemv_r1"
+            | "ggml_gate_up_swiglu_iq4_xs_f32_gemv_r1"
+            | "ggml_gate_up_swiglu_iq4_nl_f32_gemv_r1"
+            | "ggml_gate_up_swiglu_iq3_s_f32_gemv_r1"
+            | "ggml_gate_up_swiglu_q2_0_f32_gemv_r1"
+            | "ggml_gate_up_swiglu_q5_k_f16_skinny_r8"
+            | "ggml_gate_up_swiglu_q6_k_f16_skinny_r8"
+            | "ggml_gate_up_swiglu_q4_k_f16_skinny_r8"
+            | "ggml_gate_up_swiglu_iq4_xs_f16_skinny_r8"
+            | "ggml_gate_up_swiglu_iq3_s_f16_skinny_r8"
+            | "ggml_gate_up_swiglu_sb256_mixed_f32_gemv_r1"
+            | "ggml_gate_up_swiglu_sb256_mixed_f16_skinny_r8"
             | "pre_clamped_swiglu_f32"
             | "ggml_moe_scan_m64"
             | "ggml_moe_scan_m64_e512"
@@ -2930,13 +2945,14 @@ mod tests {
             }
         }
         assert_eq!(
-            total_count, 117,
-            "expected all 117 GGML/hybrid-KV/DSA/mHC kernels across the 6 kernel slices"
+            total_count, 132,
+            "expected all 132 GGML/hybrid-KV/DSA/mHC kernels across the 6 kernel slices"
         );
 
         for &kernel in crate::metallib::GGML_DEQUANT_KERNELS
             .iter()
             .chain(crate::metallib::GGML_LINEAR_KERNELS.iter())
+            .chain(crate::metallib::GGML_GATE_UP_SWIGLU_KERNELS.iter())
             .chain(crate::metallib::GGML_LINEAR_TENSOR_KERNELS.iter())
             .chain(crate::metallib::GGML_MOE_KERNELS.iter())
             .chain(crate::metallib::GGML_MOE_TENSOR_KERNELS.iter())

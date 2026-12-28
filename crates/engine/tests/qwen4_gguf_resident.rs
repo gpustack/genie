@@ -1258,3 +1258,123 @@ fn qwen4exp_gguf_memory_pressure_critical_rejects_and_recovers() {
     assert_eq!(out_rec.generated_tokens, 3);
     engine.shutdown();
 }
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn qwen4exp_gguf_concurrent_c4_gpu_sampling_matches_single_lane_greedy() {
+    let fx = build_synthetic_qwen4exp("c4_gpu_sample", true, false);
+    let prompts = [
+        "Summarize the solar system planets briefly.",
+        "Explain how hash tables resolve collisions.",
+        "List three properties of prime numbers.",
+        "Describe why ocean tides follow the moon.",
+    ];
+    let decode_tokens = 8usize;
+
+    let make_greedy_req = |prompt: &str| {
+        let mut req = GenerationRequest::from_prompt(prompt);
+        req.max_tokens = Some(decode_tokens as u32);
+        req.ignore_eos = true;
+        req.sampling = SamplingOverrides {
+            temperature: Some(0.0),
+            repetition_penalty: Some(1.0),
+            presence_penalty: Some(0.0),
+            frequency_penalty: Some(0.0),
+            ..SamplingOverrides::default()
+        };
+        req
+    };
+
+    // 1. Reference: 4 independent `c = 1` single-lane greedy decodes.
+    let single_engine = Engine::open_with_options(
+        fx.dir(),
+        base_engine_config(512, 1, None),
+        engine::DecodeMlp::default(),
+        EngineOpenOptions::default().with_expert_residency(ExpertResidencyPolicy::ForceResident),
+    )
+    .expect("open c=1 qwen4exp engine");
+    let mut expected_texts = Vec::with_capacity(prompts.len());
+    for &prompt in &prompts {
+        let (txt, out) = drain_stream(single_engine.submit(make_greedy_req(prompt)).unwrap())
+            .expect("c=1 greedy request succeeds");
+        assert_eq!(out.generated_tokens, decode_tokens);
+        assert_eq!(out.finish_reason, FinishReason::MaxTokens);
+        expected_texts.push(txt);
+    }
+    single_engine.shutdown();
+
+    // 2. Concurrent `c = 4` decode through `step_decode_lanes` in-CB GPU sampling.
+    let batch_engine = Engine::open_with_options(
+        fx.dir(),
+        base_engine_config(512, 4, None),
+        engine::DecodeMlp::default(),
+        EngineOpenOptions::default().with_expert_residency(ExpertResidencyPolicy::ForceResident),
+    )
+    .expect("open c=4 qwen4exp engine");
+    let streams: Vec<_> = prompts
+        .iter()
+        .map(|&p| {
+            batch_engine
+                .submit(make_greedy_req(p))
+                .expect("submit c=4 req")
+        })
+        .collect();
+    for (idx, stream) in streams.into_iter().enumerate() {
+        let (txt, out) = drain_stream(stream).expect("c=4 greedy request succeeds");
+        assert_eq!(out.generated_tokens, decode_tokens);
+        assert_eq!(out.finish_reason, FinishReason::MaxTokens);
+        assert_eq!(
+            txt, expected_texts[idx],
+            "c=4 concurrent in-CB GPU sampling diverged from c=1 single-lane greedy at lane {idx}"
+        );
+    }
+
+    // 3. Also verify stochastic + repetition penalty runs deterministically across c=4 vs c=1.
+    let make_stoch_req = |prompt: &str, seed: u64| {
+        let mut req = GenerationRequest::from_prompt(prompt);
+        req.max_tokens = Some(6);
+        req.ignore_eos = true;
+        req.seed = Some(seed);
+        req.sampling = SamplingOverrides {
+            temperature: Some(0.8),
+            top_k: Some(16),
+            top_p: Some(0.9),
+            min_p: Some(0.05),
+            repetition_penalty: Some(1.15),
+            presence_penalty: Some(0.1),
+            frequency_penalty: Some(0.1),
+            ..SamplingOverrides::default()
+        };
+        req
+    };
+    let stoch_streams: Vec<_> = prompts
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| {
+            batch_engine
+                .submit(make_stoch_req(p, 1000 + i as u64))
+                .expect("submit c=4 stochastic req")
+        })
+        .collect();
+    let mut stoch_batch_texts = Vec::with_capacity(prompts.len());
+    for stream in stoch_streams {
+        let (txt, out) = drain_stream(stream).expect("c=4 stochastic request succeeds");
+        assert_eq!(out.generated_tokens, 6);
+        stoch_batch_texts.push(txt);
+    }
+    // Re-submit one lane at a time on the same engine to verify seeded + penalty determinism.
+    for (i, &p) in prompts.iter().enumerate() {
+        let (txt, out) = drain_stream(
+            batch_engine
+                .submit(make_stoch_req(p, 1000 + i as u64))
+                .unwrap(),
+        )
+        .expect("single stochastic rerun succeeds");
+        assert_eq!(out.generated_tokens, 6);
+        assert_eq!(
+            txt, stoch_batch_texts[i],
+            "c=4 seeded stochastic + penalty decode diverged from single-lane rerun at lane {i}"
+        );
+    }
+    batch_engine.shutdown();
+}

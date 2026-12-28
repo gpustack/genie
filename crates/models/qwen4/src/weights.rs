@@ -6970,6 +6970,23 @@ impl Qwen4GgufWeights {
         gpu_weight_usize.saturating_sub(raw_routed_bytes)
     }
 
+    /// Return `true` when every backbone GGUF shard is non-empty and its
+    /// page-rounded length fits within `device.max_buffer_length()`, so
+    /// zero-copy `MAP_PRIVATE` shard binding will not fail on hardware
+    /// buffer-length limits.
+    pub fn can_map_backbone_zero_copy(&self, device: &Device) -> bool {
+        let max_buf_len = device.max_buffer_length();
+        let page = crate::mmap::os_page_size().max(1);
+        self.backbone_shard_paths.iter().all(|p| {
+            std::fs::metadata(p).is_ok_and(|m| {
+                let len = usize::try_from(m.len()).unwrap_or(usize::MAX);
+                len > 0
+                    && len <= usize::MAX - (page - 1)
+                    && len.div_ceil(page) * page <= max_buf_len
+            })
+        })
+    }
+
     /// Create an upload context bound to `device`.
     ///
     /// - When `streamed_moe == false`: maps every backbone shard once via

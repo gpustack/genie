@@ -3260,7 +3260,7 @@ pub fn encode_hc_inject_scale_add_rmsnorm_bf16_rows(
         branch.span.start().is_multiple_of(16)
     };
     let vec4_ok = shape.hidden_size.is_multiple_of(4)
-        && shape.hidden_size <= 2048
+        && shape.hidden_size <= 4096
         && hyper_in.span.start().is_multiple_of(16)
         && branch_aligned
         && norm_weight.span.start().is_multiple_of(16)

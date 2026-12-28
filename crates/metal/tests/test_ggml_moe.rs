@@ -1393,9 +1393,13 @@ fn test_ggml_moe_pso_static_tg_sram_and_supports_flag() {
             println!(
                 "{kernel}: max_threads_per_threadgroup={max_tg}, static_tg_mem={sram_bytes} B"
             );
-            assert!(
-                max_tg >= 256,
-                "{kernel} GEMV occupancy regression: maxTotalThreadsPerThreadgroup={max_tg} < 256"
+            assert_eq!(
+                max_tg, 1024,
+                "{kernel} GEMV occupancy regression: maxTotalThreadsPerThreadgroup={max_tg} != 1024"
+            );
+            assert_eq!(
+                sram_bytes, 0,
+                "{kernel} GEMV TG SRAM regression: static_threadgroup_memory_length={sram_bytes} != 0 B"
             );
         }
     }
@@ -5557,5 +5561,350 @@ fn test_ggml_moe_k640_mixed_precision_resident_and_rawsplit_wave_and_over_4gib()
                 3.0e-3,
             );
         }
+    }
+}
+
+#[test]
+fn test_ggml_moe_r16_gemv_all_11_formats_tok_cnt_1_to_9_k640_tail_i_and_mod4_eq_2() {
+    let device = Device::open(&required_ggml_moe_kernels())
+        .expect("open Metal device with required_ggml_moe_kernels()");
+    assert!(device.supports_ggml_moe());
+
+    // Exercise ALL 11 `_r16` MoE GEMV formats across:
+    // - hot-expert `tok_cnt in {1, 2, 3, 4, 5, 8, 9}` (all tokens routed to expert 0 to
+    //   stress the array-free 2-col x 2-tok loop on both odd and even token counts),
+    // - `K in {256, 640, 2304, 2560}`,
+    // - tail `I in {1, 7, 8, 9, 640}` (exercising `has_col1 == false` and SG tails),
+    // - `% 4 == 2` base offsets (`514`) and `act_kind in {0, 2, 3}`.
+    let format_specs: &[(GgmlMoeFormat, usize, f32)] = &[
+        (GgmlMoeFormat::Iq1S, 2560, 0.02),
+        (GgmlMoeFormat::Iq1M, 2560, 0.02),
+        (GgmlMoeFormat::Iq2Xxs, 2304, 0.01),
+        (GgmlMoeFormat::Iq2Xs, 2560, 0.01),
+        (GgmlMoeFormat::Iq2S, 2304, 0.01),
+        (GgmlMoeFormat::Iq3Xxs, 2560, 0.005),
+        (GgmlMoeFormat::Iq3S, 2560, 0.005),
+        (GgmlMoeFormat::Iq4Xs, 2560, 0.0005),
+        (GgmlMoeFormat::Iq4Nl, 640, 0.005),
+        (GgmlMoeFormat::Q2_0, 640, 0.03),
+        (GgmlMoeFormat::Mxfp4, 640, 0.05),
+    ];
+
+    let tok_counts = [1usize, 2, 3, 4, 5, 8, 9];
+    let tail_is = [1usize, 7, 8, 9];
+    let acts = [
+        MoeActivationKind::SwiGlu,
+        MoeActivationKind::ClampedSwiGlu { limit: 7.0 },
+        MoeActivationKind::PreClampedSwiGlu { limit: 7.0 },
+    ];
+
+    let pad_buf = |prefix: usize, raw: &[u8]| -> Buffer {
+        let mut padded = vec![0xA5u8; prefix + raw.len() + 64];
+        padded[prefix..prefix + raw.len()].copy_from_slice(raw);
+        device.buffer_from_bytes(&padded).unwrap()
+    };
+
+    // 1. All 11 formats: single-format gate/up/down with `tok_cnt in {1, 2, 3, 4, 5, 8, 9}`
+    //    and `K in {256, 640, 2304, 2560}` + `% 4 == 2` offset `514`.
+    for (f_idx, &(fmt, h, scale)) in format_specs.iter().enumerate() {
+        let inter = if fmt.block_elems() == 256 {
+            256usize
+        } else {
+            640usize
+        };
+        let num_experts = 2usize;
+        let max_tokens = 9usize;
+        let byte_off = if fmt == GgmlMoeFormat::Mxfp4 {
+            513usize
+        } else {
+            514usize
+        };
+
+        let gate_raw =
+            fill_random_ggml_weights(fmt, num_experts, inter, h, 0x7100 + f_idx as u64, scale);
+        let up_raw =
+            fill_random_ggml_weights(fmt, num_experts, inter, h, 0x7200 + f_idx as u64, scale);
+        let down_raw =
+            fill_random_ggml_weights(fmt, num_experts, h, inter, 0x7300 + f_idx as u64, scale);
+
+        let gate_buf = pad_buf(byte_off, &gate_raw);
+        let up_buf = pad_buf(byte_off, &up_raw);
+        let down_buf = pad_buf(byte_off, &down_raw);
+        let g_slice = GgmlMoeWeightSlice::new(&gate_buf, fmt, inter, h)
+            .unwrap()
+            .with_offset(byte_off as u64);
+        let u_slice = GgmlMoeWeightSlice::new(&up_buf, fmt, inter, h)
+            .unwrap()
+            .with_offset(byte_off as u64);
+        let d_slice = GgmlMoeWeightSlice::new(&down_buf, fmt, h, inter)
+            .unwrap()
+            .with_offset(byte_off as u64);
+
+        let mut rng = 0x7400_0000 + f_idx as u64;
+        let x_host: Vec<f32> = (0..max_tokens * h)
+            .map(|_| (((next_rng(&mut rng) >> 42) % 200) as i32 - 100) as f32 * 0.005)
+            .collect();
+        let x_buf = buf_from_f32(&device, &x_host);
+        let mut ws =
+            MoeGroupedWorkspace::allocate(&device, max_tokens, num_experts, 1, h, inter).unwrap();
+        let activation = acts[f_idx % acts.len()];
+
+        for &tok_cnt in &tok_counts {
+            // Route ALL `tok_cnt` tokens to expert 0 (hot expert) so `tok_cnt` hits 1, 2, 3, 4, 5, 8, 9.
+            let ids = vec![0u32; tok_cnt];
+            let weights: Vec<f32> = (0..tok_cnt).map(|t| 0.25 + 0.1 * t as f32).collect();
+            ws.topk_ids.write_u32(&ids).unwrap();
+            ws.topk_weights.write_f32(&weights).unwrap();
+
+            let out_buf = device.buffer(tok_cnt * h * 4).unwrap();
+            let enc = device.encode().unwrap();
+            encode_ggml_moe_indirect_gemv(
+                &enc,
+                None,
+                &x_buf,
+                g_slice,
+                u_slice,
+                d_slice,
+                &ws,
+                tok_cnt,
+                num_experts,
+                1,
+                h,
+                inter,
+                activation,
+                MoeCombineEpilogue::PlainOut(&out_buf),
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            let got = read_f32_vec(&out_buf, tok_cnt * h);
+            let want = cpu_ggml_moe_f64(
+                &x_host[..tok_cnt * h],
+                &gate_raw,
+                &up_raw,
+                &down_raw,
+                fmt,
+                fmt,
+                num_experts,
+                h,
+                inter,
+                &ids,
+                &weights,
+                tok_cnt,
+                1,
+                activation,
+                false,
+            );
+            assert_close(
+                &format!("_r16 GEMV {fmt:?} H={h} I={inter} tok_cnt={tok_cnt} act={activation:?}"),
+                &got,
+                &want,
+                h,
+                1.0e-4,
+                1.0e-3,
+            );
+        }
+    }
+
+    // 2. Tail `I in {1, 7, 8, 9}` across `SuperBlock256` (`IQ1_M`, `IQ3_S`, `IQ4_XS`)
+    //    `gate_up` `_r16` direct GPU dispatch (verifying `has_col1 == false` and SG bounds
+    //    for both `tok_cnt == 1` and `tok_cnt == 5`).
+    for (f_idx, &(gu_fmt, scale)) in [
+        (GgmlMoeFormat::Iq1M, 0.02f32),
+        (GgmlMoeFormat::Iq3S, 0.005),
+        (GgmlMoeFormat::Iq4Xs, 0.0005),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let h = 256usize;
+        let num_experts = 2usize;
+        let row_stride_b = gu_fmt.row_stride_bytes(h).unwrap();
+        let mut rng = 0x8100_0000 + f_idx as u64;
+        let x_host: Vec<f32> = (0..5 * h)
+            .map(|_| (((next_rng(&mut rng) >> 42) % 200) as i32 - 100) as f32 * 0.005)
+            .collect();
+        let x_buf = buf_from_f32(&device, &x_host);
+
+        for &inter in &tail_is {
+            let gate_raw = fill_random_ggml_weights(
+                gu_fmt,
+                num_experts,
+                inter,
+                h,
+                0x8100 + (f_idx as u64) * 32 + inter as u64,
+                scale,
+            );
+            let up_raw = fill_random_ggml_weights(
+                gu_fmt,
+                num_experts,
+                inter,
+                h,
+                0x8200 + (f_idx as u64) * 32 + inter as u64,
+                scale,
+            );
+            let gate_buf = pad_buf(514, &gate_raw);
+            let up_buf = pad_buf(514, &up_raw);
+            let exp_stride_b = (inter * row_stride_b) as u64;
+
+            for &tok_cnt in &[1usize, 5] {
+                let active_experts = device.buffer_from_bytes(&1u32.to_le_bytes()).unwrap();
+                let mut off_bytes = Vec::with_capacity(8);
+                off_bytes.extend_from_slice(&0u32.to_le_bytes());
+                off_bytes.extend_from_slice(&(tok_cnt as u32).to_le_bytes());
+                let expert_offsets = device.buffer_from_bytes(&off_bytes).unwrap();
+                let mut tok_bytes = Vec::with_capacity(tok_cnt * 4);
+                for t in 0..tok_cnt {
+                    tok_bytes.extend_from_slice(&(t as u32).to_le_bytes());
+                }
+                let grouped_tokens = device.buffer_from_bytes(&tok_bytes).unwrap();
+                let inter_out = device.buffer(tok_cnt * inter * 4).unwrap();
+
+                let mut p_bytes = Vec::with_capacity(48);
+                p_bytes.extend_from_slice(&514u64.to_le_bytes()); // gate_base_byte_offset
+                p_bytes.extend_from_slice(&514u64.to_le_bytes()); // up_base_byte_offset
+                p_bytes.extend_from_slice(&exp_stride_b.to_le_bytes()); // expert_stride_bytes
+                p_bytes.extend_from_slice(&(row_stride_b as u32).to_le_bytes()); // row_stride_bytes
+                p_bytes.extend_from_slice(&(h as u32).to_le_bytes()); // hidden_size
+                p_bytes.extend_from_slice(&(inter as u32).to_le_bytes()); // intermediate_size
+                p_bytes.extend_from_slice(&0u32.to_le_bytes()); // act_kind = SwiGlu
+                p_bytes.extend_from_slice(&0.0f32.to_le_bytes()); // gate_softcap
+                p_bytes.extend_from_slice(&0.0f32.to_le_bytes()); // up_softcap
+                assert_eq!(p_bytes.len(), 48);
+
+                let enc = device.encode().unwrap();
+                enc.bind(0, &x_buf);
+                enc.bind(1, &gate_buf);
+                enc.bind(2, &up_buf);
+                enc.bind(3, &active_experts);
+                enc.bind(4, &expert_offsets);
+                enc.bind(5, &grouped_tokens);
+                enc.bind(6, &inter_out);
+                enc.set_bytes(7, &p_bytes);
+                enc.dispatch_threadgroups(gu_fmt.gemv_gate_up_kernel(), inter.div_ceil(8), 1, 128)
+                    .unwrap();
+                enc.finish().unwrap();
+
+                let got = read_f32_vec(&inter_out, tok_cnt * inter);
+                let mut want = vec![0.0f64; tok_cnt * inter];
+                let e_base = exp_stride_b as usize;
+                for c in 0..inter {
+                    let g_row = dequant_ggml_row_f64(
+                        gu_fmt,
+                        &gate_raw[e_base + c * row_stride_b..e_base + (c + 1) * row_stride_b],
+                        h,
+                    );
+                    let u_row = dequant_ggml_row_f64(
+                        gu_fmt,
+                        &up_raw[e_base + c * row_stride_b..e_base + (c + 1) * row_stride_b],
+                        h,
+                    );
+                    for t in 0..tok_cnt {
+                        let x_f64: Vec<f64> = x_host[t * h..(t + 1) * h]
+                            .iter()
+                            .map(|&v| f64::from(v))
+                            .collect();
+                        let g_dot = dot_slice_f64(&x_f64, &g_row);
+                        let u_dot = dot_slice_f64(&x_f64, &u_row);
+                        want[t * inter + c] =
+                            eval_activation_f64(g_dot, u_dot, MoeActivationKind::SwiGlu);
+                    }
+                }
+                assert_close(
+                    &format!("_r16 gate_up tail {gu_fmt:?} I={inter} tok_cnt={tok_cnt}"),
+                    &got,
+                    &want,
+                    inter,
+                    1.0e-4,
+                    1.0e-3,
+                );
+            }
+        }
+    }
+
+    // 3. `K = 640` `down` (`IQ4_NL` & `Q2_0`) mixed with `IQ1_M` `gate_up` at `tok_cnt = 5`.
+    for &(dn_fmt, dn_scale) in &[
+        (GgmlMoeFormat::Iq4Nl, 0.005f32),
+        (GgmlMoeFormat::Q2_0, 0.03),
+    ] {
+        let h_in = 256usize;
+        let inter = 640usize;
+        let num_experts = 2usize;
+        let tok_cnt = 5usize;
+        let gate_raw =
+            fill_random_ggml_weights(GgmlMoeFormat::Iq1M, num_experts, inter, h_in, 0x8300, 0.02);
+        let up_raw =
+            fill_random_ggml_weights(GgmlMoeFormat::Iq1M, num_experts, inter, h_in, 0x8400, 0.02);
+        let down_raw = fill_random_ggml_weights(dn_fmt, num_experts, h_in, inter, 0x8500, dn_scale);
+        let gate_buf = pad_buf(514, &gate_raw);
+        let up_buf = pad_buf(514, &up_raw);
+        let down_buf = pad_buf(514, &down_raw);
+        let g_slice = GgmlMoeWeightSlice::new(&gate_buf, GgmlMoeFormat::Iq1M, inter, h_in)
+            .unwrap()
+            .with_offset(514);
+        let u_slice = GgmlMoeWeightSlice::new(&up_buf, GgmlMoeFormat::Iq1M, inter, h_in)
+            .unwrap()
+            .with_offset(514);
+        let d_slice = GgmlMoeWeightSlice::new(&down_buf, dn_fmt, h_in, inter)
+            .unwrap()
+            .with_offset(514);
+        let mut rng = 0x8600u64;
+        let x_host: Vec<f32> = (0..tok_cnt * h_in)
+            .map(|_| (((next_rng(&mut rng) >> 42) % 200) as i32 - 100) as f32 * 0.005)
+            .collect();
+        let x_buf = buf_from_f32(&device, &x_host);
+        let mut ws =
+            MoeGroupedWorkspace::allocate(&device, tok_cnt, num_experts, 1, h_in, inter).unwrap();
+        let ids = vec![1u32; tok_cnt];
+        let weights = vec![0.4f32, 0.2, 0.8, 0.6, 0.5];
+        ws.topk_ids.write_u32(&ids).unwrap();
+        ws.topk_weights.write_f32(&weights).unwrap();
+
+        let out_buf = device.buffer(tok_cnt * h_in * 4).unwrap();
+        let enc = device.encode().unwrap();
+        encode_ggml_moe_indirect_gemv(
+            &enc,
+            None,
+            &x_buf,
+            g_slice,
+            u_slice,
+            d_slice,
+            &ws,
+            tok_cnt,
+            num_experts,
+            1,
+            h_in,
+            inter,
+            MoeActivationKind::SwiGlu,
+            MoeCombineEpilogue::PlainOut(&out_buf),
+        )
+        .unwrap();
+        enc.finish().unwrap();
+        let got = read_f32_vec(&out_buf, tok_cnt * h_in);
+        let want = cpu_ggml_moe_f64(
+            &x_host,
+            &gate_raw,
+            &up_raw,
+            &down_raw,
+            GgmlMoeFormat::Iq1M,
+            dn_fmt,
+            num_experts,
+            h_in,
+            inter,
+            &ids,
+            &weights,
+            tok_cnt,
+            1,
+            MoeActivationKind::SwiGlu,
+            false,
+        );
+        assert_close(
+            &format!("_r16 K=640 mixed IQ1_M x {dn_fmt:?} tok_cnt={tok_cnt}"),
+            &got,
+            &want,
+            h_in,
+            1.0e-4,
+            1.0e-3,
+        );
     }
 }

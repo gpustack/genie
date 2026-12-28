@@ -313,11 +313,13 @@ def _link_hf_mmproj_files(dest: Path, snap: Path, *, dry_run: bool = False) -> l
 def _dry_run_gguf_target(dest: Path, model: ModelSpec) -> Path:
     if model.gguf_file:
         return dest / model.gguf_file
+    shard_total = 2 if model.has_split_ple_shard else 5
+    shard_name = f"{model.key}-00001-of-{shard_total:05d}.gguf"
     include = model.gguf_include or "*.gguf"
     if "/" in include:
         subdir = include.split("/", 1)[0]
-        return dest / subdir / f"{model.key}-00001-of-00005.gguf"
-    return dest / f"{model.key}-00001-of-00005.gguf"
+        return dest / subdir / shard_name
+    return dest / shard_name
 
 
 def is_mlx_ready(directory: Path) -> bool:
@@ -999,7 +1001,15 @@ def prepare_models(
 
     for engine in config.engines:
         if engine in config.model_overrides:
-            override = config.model_overrides[engine].expanduser().resolve()
+            raw_override = config.model_overrides[engine].expanduser()
+            # Preserve symlinked GGUF filenames (e.g. Hugging Face Hub
+            # `snapshots/<sha>/IQ1_M/*-00001-of-00002.gguf -> ../../../blobs/<sha>`)
+            # by resolving only the parent directory so `.gguf` extension and
+            # split-shard sibling discovery stay intact for both genie & llama.cpp.
+            if raw_override.is_symlink() and raw_override.is_file():
+                override = raw_override.parent.resolve() / raw_override.name
+            else:
+                override = raw_override.resolve()
             if not config.dry_run and not override.exists():
                 raise RuntimeError(f"--model-dir override for {engine} does not exist: {override}")
             print(f"[models] using explicit {engine} model path: {override}")
