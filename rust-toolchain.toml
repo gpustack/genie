@@ -5,8 +5,8 @@
 # attributable to a compiler change, which is the whole point of recording
 # the version.
 #
-# The version is 1.99.0. The reference machine runs that version, and the
-# rustup distribution for 1.99.0 is what CI installs, so the two agree on the
+# The version is 1.100.1. The reference machine runs that version, and the
+# rustup distribution for 1.100.1 is what CI installs, so the two agree on the
 # version.
 #
 # The components are named because both are needed and a minimal toolchain
@@ -14,5 +14,5 @@
 # `cargo clippy`.
 
 [toolchain]
-channel = "1.99.0"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]
