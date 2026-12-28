@@ -227,7 +227,7 @@ Wave parallelism summary: `T0`/`T1`/`T2` run in parallel (Wave 0); `T3` and `T4`
       Acceptance: Validate `split.no`, `split.count`, and `split.tensors.count` over the full split set first, then partition PLE-only split shards (`tensors.len() == 1 && name == per_layer_token_embd.weight`) out of `backbone_shards()` with contiguous `0..backbone_shard_count` `shard_index` reindexing so `backbone_tensor_bytes()` excludes Shard 2 (`28.8 GB`), explicit `--ple` overrides Shard 2 cleanly without `DuplicateTensor`, and Shard 1 + explicit `--ple` loads cleanly when Shard 2 is absent and `split.tensors.count == shard1.tensor_count() + 1`. Extend `inspect_mmproj_gguf` / `discover_compatible_mmproj` for `clip.projector_type == "qwen3vl_merger"` (`spatial_merge_size` fallback and `F32`/`F16` 2D non-matrix tensors like `v.position_embd.weight`). Verify `gguf_tokenizer` `"qwen35"`/`"qwen4"` BPE matches `llama.cpp` `fd36a77cf` with `0` mismatches across CJK, code, JSON, tool calls, and special tokens.
       Verify: `cargo test -p blocks --test gguf_loader && cargo test -p deepseek_v4_flash --lib && cargo clippy -p blocks --all-targets -- -D warnings`
 
-- [ ] **T1 · Native `--model-hf <owner>/<repo>[:<variant>]` GGUF selector & Range-header planner seam**
+- [x] **T1 · Native `--model-hf <owner>/<repo>[:<variant>]` GGUF selector & Range-header planner seam**
       Blocked by: None
       Owns: `crates/genie/src/hub.rs`
       Gate: review

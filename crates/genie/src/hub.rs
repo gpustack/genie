@@ -122,12 +122,13 @@ const MAX_LARGE_HTTP_WORKERS: usize = 2;
 static NEXT_REF_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Parsed Hugging Face Hub repository specification:
-/// `<owner>/<repo>[/<subdir>][@<revision>]`.
+/// `<owner>/<repo>[:<variant>][/<subdir>][@<revision>]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HfRepoSpec {
     owner: String,
     repo_name: String,
     repo_id: String,
+    variant: Option<String>,
     subdir: Option<String>,
     revision: Option<String>,
 }
@@ -148,6 +149,12 @@ impl HfRepoSpec {
         &self.repo_id
     }
 
+    /// Optional GGUF quantization/variant selector after `:` (e.g. `IQ3_XXS`).
+    #[allow(dead_code)]
+    pub fn variant(&self) -> Option<&str> {
+        self.variant.as_deref()
+    }
+
     /// Optional subdirectory inside the repository (e.g. `q5-dynamic` or `a/b`).
     pub fn subdir(&self) -> Option<&str> {
         self.subdir.as_deref()
@@ -160,14 +167,16 @@ impl HfRepoSpec {
 
     /// Human-readable single-segment model identifier for HTTP endpoints.
     ///
-    /// Uses `<repo_name>` when no subdirectory is selected, or
+    /// Uses `<repo_name>` when neither variant nor subdirectory is selected,
+    /// `<repo_name>-<variant>` when `:variant` is selected, or
     /// `<repo_name>-<subdir>` with `/` replaced by `-` so `/v1/models/{model_id}`
     /// stays a single URL path segment and never falls back to a snapshot SHA.
     #[cfg(test)]
     pub fn default_model_id(&self) -> String {
-        match &self.subdir {
-            Some(subdir) => format!("{}-{}", self.repo_name, subdir.replace('/', "-")),
-            None => self.repo_name.clone(),
+        match (&self.variant, &self.subdir) {
+            (Some(variant), _) => format!("{}-{}", self.repo_name, variant),
+            (None, Some(subdir)) => format!("{}-{}", self.repo_name, subdir.replace('/', "-")),
+            (None, None) => self.repo_name.clone(),
         }
     }
 }
@@ -175,6 +184,9 @@ impl HfRepoSpec {
 impl fmt::Display for HfRepoSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.repo_id())?;
+        if let Some(variant) = self.variant() {
+            write!(f, ":{variant}")?;
+        }
         if let Some(subdir) = self.subdir() {
             write!(f, "/{subdir}")?;
         }
@@ -183,6 +195,14 @@ impl fmt::Display for HfRepoSpec {
         }
         Ok(())
     }
+}
+
+/// Selectable GGUF variant option reported in [`HfDownloadError::GgufVariantSelection`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GgufVariantOption {
+    pub variant: String,
+    pub shard_count: usize,
+    pub total_bytes: u64,
 }
 
 /// Errors returned while parsing or downloading a Hugging Face repository spec.
@@ -202,6 +222,15 @@ pub enum HfDownloadError {
     MissingResolvedDir { spec: String, path: PathBuf },
     /// The download was canceled before it completed.
     Canceled { spec: String },
+    /// The Hugging Face repository contains `.gguf` files whose variant could not
+    /// be uniquely selected (`:variant` omitted on multi-variant repo, unknown
+    /// `:variant`, ambiguous match, or zero selectable backbone targets).
+    GgufVariantSelection {
+        spec: String,
+        requested_variant: Option<String>,
+        available_variants: Vec<GgufVariantOption>,
+        detail: String,
+    },
     /// The Hugging Face repository contains `.gguf` shards without `config.json`.
     GgufOnlyRepo {
         spec: String,
@@ -219,7 +248,7 @@ impl fmt::Display for HfDownloadError {
                 write!(
                     f,
                     "invalid Hugging Face repo spec '{spec}': {reason} \
-                     (expected <owner>/<repo>[/<subdir>][@<revision>])"
+                     (expected <owner>/<repo>[:<variant>][/<subdir>][@<revision>])"
                 )
             }
             Self::ClientInit(detail) => {
@@ -249,6 +278,45 @@ impl fmt::Display for HfDownloadError {
             }
             Self::Canceled { spec } => {
                 write!(f, "download of Hugging Face repo '{spec}' was canceled")
+            }
+            Self::GgufVariantSelection {
+                spec,
+                requested_variant,
+                available_variants,
+                detail,
+            } => {
+                const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+                let header = match requested_variant {
+                    Some(v) => format!(
+                        "cannot select GGUF variant ':{v}' in Hugging Face repo '{spec}': {detail}"
+                    ),
+                    None => format!(
+                        "GGUF variant selection required for Hugging Face repo '{spec}': {detail}"
+                    ),
+                };
+                if available_variants.is_empty() {
+                    write!(f, "{header} (selectable GGUF variants: none)")
+                } else {
+                    let listing: Vec<String> = available_variants
+                        .iter()
+                        .map(|opt| {
+                            let gib = opt.total_bytes as f64 / GIB;
+                            if opt.shard_count > 1 {
+                                format!(
+                                    ":{} ({} shards, {gib:.2} GiB)",
+                                    opt.variant, opt.shard_count
+                                )
+                            } else {
+                                format!(":{} ({gib:.2} GiB)", opt.variant)
+                            }
+                        })
+                        .collect();
+                    write!(
+                        f,
+                        "{header}\nSelectable GGUF variants: {}",
+                        listing.join(", ")
+                    )
+                }
             }
             Self::GgufOnlyRepo {
                 spec,
@@ -314,13 +382,19 @@ impl fmt::Display for HfDownloadError {
 
 impl std::error::Error for HfDownloadError {}
 
-/// Parse and strictly validate `<owner>/<repo>[/<subdir>][@<revision>]`.
+/// Parse and strictly validate `<owner>/<repo>[:<variant>][/<subdir>][@<revision>]`.
 pub fn parse_hf_repo_spec(raw: &str) -> Result<HfRepoSpec, HfDownloadError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(HfDownloadError::InvalidSpec {
             spec: raw.to_string(),
             reason: "repository spec must not be empty".to_string(),
+        });
+    }
+    if trimmed.contains("://") {
+        return Err(HfDownloadError::InvalidSpec {
+            spec: raw.to_string(),
+            reason: "repository spec must not be a URI".to_string(),
         });
     }
 
@@ -336,6 +410,12 @@ pub fn parse_hf_repo_spec(raw: &str) -> Result<HfRepoSpec, HfDownloadError> {
                 return Err(HfDownloadError::InvalidSpec {
                     spec: raw.to_string(),
                     reason: "revision must not contain '@'".to_string(),
+                });
+            }
+            if rev.contains(':') {
+                return Err(HfDownloadError::InvalidSpec {
+                    spec: raw.to_string(),
+                    reason: "':variant' must precede '@<revision>'".to_string(),
                 });
             }
             if rev.chars().any(char::is_whitespace) || rev.contains('\0') || rev.contains('\\') {
@@ -412,8 +492,72 @@ pub fn parse_hf_repo_spec(raw: &str) -> Result<HfRepoSpec, HfDownloadError> {
         }
     }
 
+    if segments[0].contains(':') {
+        return Err(HfDownloadError::InvalidSpec {
+            spec: raw.to_string(),
+            reason: "repository owner must not contain ':'".to_string(),
+        });
+    }
+
     let owner = segments[0].to_string();
-    let repo_name = segments[1].to_string();
+    let (repo_name, variant) = match segments[1].split_once(':') {
+        Some((repo_part, variant_part)) => {
+            if repo_part.is_empty() {
+                return Err(HfDownloadError::InvalidSpec {
+                    spec: raw.to_string(),
+                    reason: "repository name before ':' must not be empty".to_string(),
+                });
+            }
+            if repo_part == "." || repo_part == ".." {
+                return Err(HfDownloadError::InvalidSpec {
+                    spec: raw.to_string(),
+                    reason: "repository name must not be '.' or '..'".to_string(),
+                });
+            }
+            if variant_part.is_empty() {
+                return Err(HfDownloadError::InvalidSpec {
+                    spec: raw.to_string(),
+                    reason: "variant after ':' must not be empty".to_string(),
+                });
+            }
+            if variant_part.contains(':') {
+                return Err(HfDownloadError::InvalidSpec {
+                    spec: raw.to_string(),
+                    reason: "variant must not contain ':'".to_string(),
+                });
+            }
+            if variant_part.chars().any(char::is_whitespace)
+                || variant_part.contains('\0')
+                || variant_part.contains('\\')
+                || variant_part == "."
+                || variant_part.contains("..")
+            {
+                return Err(HfDownloadError::InvalidSpec {
+                    spec: raw.to_string(),
+                    reason: "variant contains invalid characters or path-traversal segments"
+                        .to_string(),
+                });
+            }
+            if segments.len() > 2 {
+                return Err(HfDownloadError::InvalidSpec {
+                    spec: raw.to_string(),
+                    reason: "':variant' cannot be combined with a '/<subdir>' path".to_string(),
+                });
+            }
+            (repo_part.to_string(), Some(variant_part.to_string()))
+        }
+        None => (segments[1].to_string(), None),
+    };
+
+    for seg in &segments[2..] {
+        if seg.contains(':') {
+            return Err(HfDownloadError::InvalidSpec {
+                spec: raw.to_string(),
+                reason: "':variant' must follow '<owner>/<repo>', not a subdirectory".to_string(),
+            });
+        }
+    }
+
     let repo_id = format!("{owner}/{repo_name}");
     let subdir = if segments.len() > 2 {
         Some(segments[2..].join("/"))
@@ -425,6 +569,7 @@ pub fn parse_hf_repo_spec(raw: &str) -> Result<HfRepoSpec, HfDownloadError> {
         owner,
         repo_name,
         repo_id,
+        variant,
         subdir,
         revision,
     })
@@ -731,10 +876,947 @@ fn write_repo_ref(
     Ok(())
 }
 
-fn resolve_offline_snapshot_dir(
+/// Sidecar filename under `models--<owner>--<repo>/` (outside `snapshots/<sha>/`)
+/// recording how many selectable GGUF variants exist remotely for each downloaded
+/// commit so omitted-`:variant` cache lookups do not falsely auto-select one of
+/// multiple remote variants.
+const GGUF_VARIANTS_SIDECAR_FILE: &str = ".genie-gguf-variants.json";
+
+fn gguf_variant_sidecar_key(commit_hash: &str, subdir: Option<&str>) -> String {
+    match subdir {
+        Some(sub) => format!("{commit_hash}/{}", sub.trim_matches('/')),
+        None => commit_hash.to_string(),
+    }
+}
+
+fn read_gguf_variant_count_sidecar(
     cache_dir: &Path,
     spec: &HfRepoSpec,
-) -> Result<PathBuf, HfDownloadError> {
+    commit_hash: &str,
+) -> Option<usize> {
+    let sidecar_path = repo_cache_dir(cache_dir, spec).join(GGUF_VARIANTS_SIDECAR_FILE);
+    let raw = std::fs::read_to_string(sidecar_path).ok()?;
+    let map: HashMap<String, usize> = serde_json::from_str(&raw).ok()?;
+    let key = gguf_variant_sidecar_key(commit_hash, spec.subdir());
+    map.get(&key).copied()
+}
+
+fn write_gguf_variant_count_sidecar(
+    cache_dir: &Path,
+    spec: &HfRepoSpec,
+    commit_hash: &str,
+    variant_count: usize,
+) -> std::io::Result<()> {
+    let repo_dir = repo_cache_dir(cache_dir, spec);
+    std::fs::create_dir_all(&repo_dir)?;
+    let sidecar_path = repo_dir.join(GGUF_VARIANTS_SIDECAR_FILE);
+    let mut map: HashMap<String, usize> = std::fs::read_to_string(&sidecar_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let key = gguf_variant_sidecar_key(commit_hash, spec.subdir());
+    map.insert(key, variant_count);
+    let payload = serde_json::to_vec(&map)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let seq = NEXT_REF_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    let temp_path = repo_dir.join(format!(
+        ".{GGUF_VARIANTS_SIDECAR_FILE}.tmp.{}.{seq}",
+        std::process::id()
+    ));
+    std::fs::write(&temp_path, payload)?;
+    if let Err(err) = std::fs::rename(&temp_path, &sidecar_path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Structured resolution result for a Hugging Face repository download or cache lookup.
+///
+/// For SafeTensors repositories, `primary_path` is the snapshot (or subdirectory)
+/// path and `ple_path` / `mmproj_path` are `None`.
+/// For GGUF repositories, `primary_path` is Shard 1 `.gguf` inside the snapshot
+/// so multiple variants from the same flat repository coexist cleanly without
+/// directory-level `AmbiguousBackbone` collisions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedHfModel {
+    pub primary_path: PathBuf,
+    #[allow(dead_code)]
+    pub ple_path: Option<PathBuf>,
+    #[allow(dead_code)]
+    pub mmproj_path: Option<PathBuf>,
+}
+
+/// Resolved relative paths inside a Hugging Face repository for a GGUF variant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SelectedGgufFiles {
+    shards: Vec<String>,
+    ple_file: Option<String>,
+    mmproj_file: Option<String>,
+    selectable_variant_count: usize,
+}
+
+/// Return whether a relative repository path (`rfilename`) is strictly confined
+/// beneath the repository root (no leading/trailing `/`, no `\` or NUL, no empty
+/// segments, and no `.` or `..` path-traversal segments).
+fn is_safe_repo_rel_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains('\\')
+        || path.contains('\0')
+    {
+        return false;
+    }
+    path.split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+fn is_gguf_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+}
+
+fn strip_gguf_suffix(name: &str) -> Option<&str> {
+    let bytes = name.as_bytes();
+    if bytes.len() >= 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b".gguf") {
+        // The 5 trailing bytes are verified ASCII (`.gguf`), so `name.len() - 5`
+        // is guaranteed to be a UTF-8 character boundary.
+        Some(&name[..name.len() - 5])
+    } else {
+        None
+    }
+}
+
+/// Parse `-NNNNN-of-MMMMM.gguf` (case-insensitive `.gguf`), returning
+/// `(model_prefix, part_no_1based, split_count)`.
+fn parse_gguf_split_suffix(name: &str) -> Option<(&str, u16, u16)> {
+    let stem = strip_gguf_suffix(name)?;
+    // `-00001-of-00002` is 15 ASCII bytes.
+    let stem_bytes = stem.as_bytes();
+    if stem_bytes.len() <= 15 {
+        return None;
+    }
+    let suffix_start = stem_bytes.len() - 15;
+    let bytes = &stem_bytes[suffix_start..];
+    if bytes[0] != b'-' || &bytes[6..10] != b"-of-" {
+        return None;
+    }
+    if !bytes[1..6].iter().all(u8::is_ascii_digit) || !bytes[10..15].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    // All 15 trailing bytes are verified ASCII, so `suffix_start` and every
+    // sub-offset within `&stem[suffix_start..]` are UTF-8 char boundaries.
+    let suffix = &stem[suffix_start..];
+    let part_no = suffix[1..6].parse::<u16>().ok()?;
+    let split_count = suffix[10..15].parse::<u16>().ok()?;
+    Some((&stem[..suffix_start], part_no, split_count))
+}
+
+fn is_drafter_or_aux_gguf_filename(file_name: &str) -> bool {
+    if blocks::gguf::is_dspark_filename_hint(file_name) {
+        return true;
+    }
+    let stem = strip_gguf_suffix(file_name).unwrap_or(file_name);
+    stem.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| matches!(tok, "dflash" | "draft" | "mtp" | "imatrix"))
+}
+
+fn mmproj_precision_rank(file_name: &str) -> usize {
+    let stem = strip_gguf_suffix(file_name).unwrap_or(file_name);
+    let lower = stem.to_ascii_lowercase();
+    let mut rank = 4usize;
+    for tok in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        let tok_rank = match tok {
+            "bf16" => 0,
+            "f16" => 1,
+            "f32" => 2,
+            "q8_0" => 3,
+            _ => continue,
+        };
+        rank = rank.min(tok_rank);
+    }
+    rank
+}
+
+fn ple_precision_rank(file_name: &str) -> usize {
+    let stem = strip_gguf_suffix(file_name).unwrap_or(file_name);
+    let lower = stem.to_ascii_lowercase();
+    let mut rank = 5usize;
+    for tok in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        let tok_rank = match tok {
+            "bf16" => 0,
+            "q8_0" => 1,
+            "iq4_nl" => 2,
+            "f16" => 3,
+            "f32" => 4,
+            _ => continue,
+        };
+        rank = rank.min(tok_rank);
+    }
+    rank
+}
+
+fn pick_preferred_mmproj(candidates: &[&str]) -> Option<String> {
+    candidates
+        .iter()
+        .min_by(|a, b| {
+            let file_a = Path::new(a)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(a);
+            let file_b = Path::new(b)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(b);
+            mmproj_precision_rank(file_a)
+                .cmp(&mmproj_precision_rank(file_b))
+                .then_with(|| a.cmp(b))
+        })
+        .map(|s| (*s).to_string())
+}
+
+fn pick_preferred_ple(candidates: &[&str]) -> Option<String> {
+    if candidates.is_empty() {
+        return None;
+    }
+    if candidates.len() == 1 {
+        return Some(candidates[0].to_string());
+    }
+    let mut ranked: Vec<(usize, &str)> = candidates
+        .iter()
+        .map(|p| {
+            let file_name = Path::new(p)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(p);
+            (ple_precision_rank(file_name), *p)
+        })
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    let best_rank = ranked[0].0;
+    let at_best = ranked.iter().filter(|(r, _)| *r == best_rank).count();
+    if at_best == 1 {
+        Some(ranked[0].1.to_string())
+    } else {
+        None
+    }
+}
+
+fn validate_split_shard_list(
+    files: &[&str],
+    target_label: &str,
+    shared_ple: Option<&str>,
+    allow_lacking_last_part: bool,
+) -> Result<(Vec<String>, Option<String>), String> {
+    let mut parts: HashMap<u16, (u16, &str)> = HashMap::with_capacity(files.len());
+    let mut model_prefixes: HashSet<&str> = HashSet::new();
+    for &path in files {
+        let file_name = Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(path);
+        let Some((prefix, part_no, split_count)) = parse_gguf_split_suffix(file_name) else {
+            return Err(format!(
+                "'{path}' is not a valid split GGUF part of {target_label} (expected NAME-NNNNN-of-MMMMM.gguf)"
+            ));
+        };
+        if split_count == 0 || part_no == 0 || part_no > split_count {
+            return Err(format!(
+                "split GGUF {target_label} has out-of-range shard index {part_no}/{split_count} in '{path}'"
+            ));
+        }
+        model_prefixes.insert(prefix);
+        if let Some((_, existing)) = parts.insert(part_no, (split_count, path)) {
+            return Err(format!(
+                "'{existing}' and '{path}' are both shard {part_no} of {target_label}"
+            ));
+        }
+    }
+    if model_prefixes.len() > 1 {
+        let mut sorted: Vec<&str> = model_prefixes.into_iter().collect();
+        sorted.sort();
+        return Err(format!(
+            "{target_label} mixes shards from multiple builds ({})",
+            sorted.join(", ")
+        ));
+    }
+    let counts: HashSet<u16> = parts.values().map(|(c, _)| *c).collect();
+    if counts.len() != 1 {
+        return Err(format!(
+            "split GGUF {target_label} has inconsistent split counts across shards"
+        ));
+    }
+    let split_count = *counts.iter().next().unwrap();
+    let missing: Vec<u16> = (1..=split_count)
+        .filter(|n| !parts.contains_key(n))
+        .collect();
+    if missing.is_empty() {
+        let ordered = (1..=split_count).map(|n| parts[&n].1.to_string()).collect();
+        return Ok((ordered, None));
+    }
+    if allow_lacking_last_part
+        && split_count >= 2
+        && missing.as_slice() == [split_count]
+        && shared_ple.is_some()
+    {
+        let ordered = (1..split_count).map(|n| parts[&n].1.to_string()).collect();
+        return Ok((ordered, shared_ple.map(str::to_string)));
+    }
+    let missing_list: Vec<String> = missing.iter().map(ToString::to_string).collect();
+    Err(format!(
+        "split GGUF {target_label} is incomplete: missing shard(s) {} of {split_count}",
+        missing_list.join(", ")
+    ))
+}
+
+#[derive(Debug, Clone)]
+struct RootTargetCandidate {
+    name: String,
+    is_split: bool,
+    shards: Vec<String>,
+    paired_ple: Option<String>,
+    total_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+struct FolderTargetCandidate {
+    folder_name: String,
+    shards: Vec<String>,
+    paired_ple: Option<String>,
+    folder_ple: Option<String>,
+    folder_mmprojs: Vec<String>,
+    total_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+struct IncompleteTargetFailure {
+    match_name: String,
+    detail: String,
+}
+
+fn common_dash_prefix_len(names: &[&str]) -> usize {
+    if names.len() < 2 {
+        return 0;
+    }
+    let split_words: Vec<Vec<&str>> = names.iter().map(|n| n.split('-').collect()).collect();
+    let min_len = split_words.iter().map(Vec::len).min().unwrap_or(0);
+    let mut shared = 0usize;
+    while shared < min_len {
+        let token = split_words[0][shared];
+        if split_words[1..].iter().all(|w| w[shared] == token) {
+            shared += 1;
+        } else {
+            break;
+        }
+    }
+    shared
+}
+
+fn select_gguf_variant(
+    files: &[RemoteRepoFile],
+    requested_variant: Option<&str>,
+    spec_label: &str,
+) -> Result<SelectedGgufFiles, HfDownloadError> {
+    let size_map: HashMap<&str, u64> = files
+        .iter()
+        .map(|f| (f.path.as_str(), f.size_bytes))
+        .collect();
+    let sum_sizes = |paths: &[String], extra: Option<&str>| -> u64 {
+        let mut total = 0u64;
+        for p in paths {
+            total = total.saturating_add(size_map.get(p.as_str()).copied().unwrap_or(0));
+        }
+        if let Some(e) = extra {
+            total = total.saturating_add(size_map.get(e).copied().unwrap_or(0));
+        }
+        total
+    };
+
+    let mut root_mmprojs: Vec<&str> = Vec::new();
+    let mut root_ples: Vec<&str> = Vec::new();
+    let mut ngram_ples: Vec<&str> = Vec::new();
+
+    // Group root backbone files by (target_name, is_split).
+    let mut raw_root_groups: HashMap<(String, bool), Vec<&str>> = HashMap::new();
+    // Group 1-level folder backbone files by lowercased folder name.
+    struct RawFolderGroup<'a> {
+        folder_name: &'a str,
+        backbone_files: Vec<&'a str>,
+        ple_files: Vec<&'a str>,
+        mmproj_files: Vec<&'a str>,
+    }
+    let mut raw_folder_groups: HashMap<String, RawFolderGroup<'_>> = HashMap::new();
+
+    for file in files {
+        let path = file.path.as_str();
+        if !is_safe_repo_rel_path(path) {
+            return Err(HfDownloadError::DownloadFailed {
+                spec: spec_label.to_string(),
+                detail: format!("unsafe remote repository path '{path}'"),
+            });
+        }
+        if !is_gguf_path(path) {
+            continue;
+        }
+        match path.split_once('/') {
+            None => {
+                let lower = path.to_ascii_lowercase();
+                if blocks::gguf::is_mmproj_filename_hint(path) {
+                    root_mmprojs.push(path);
+                } else if is_ple_filename_hint(&lower) {
+                    root_ples.push(path);
+                } else if !is_drafter_or_aux_gguf_filename(path) {
+                    let (name, is_split) = match parse_gguf_split_suffix(path) {
+                        Some((prefix, _, _)) => (prefix.to_string(), true),
+                        None => (strip_gguf_suffix(path).unwrap_or(path).to_string(), false),
+                    };
+                    raw_root_groups
+                        .entry((name, is_split))
+                        .or_default()
+                        .push(path);
+                }
+            }
+            Some((folder, rest)) => {
+                // Only 1-level subfolders are considered; deeper nested paths are ignored.
+                if rest.is_empty() || rest.contains('/') {
+                    continue;
+                }
+                let lower_file = rest.to_ascii_lowercase();
+                if folder.eq_ignore_ascii_case("ngram") {
+                    ngram_ples.push(path);
+                    continue;
+                }
+                let folder_key = folder.to_ascii_lowercase();
+                let entry = raw_folder_groups
+                    .entry(folder_key)
+                    .or_insert_with(|| RawFolderGroup {
+                        folder_name: folder,
+                        backbone_files: Vec::new(),
+                        ple_files: Vec::new(),
+                        mmproj_files: Vec::new(),
+                    });
+                if blocks::gguf::is_mmproj_filename_hint(rest) {
+                    entry.mmproj_files.push(path);
+                } else if is_ple_filename_hint(&lower_file) {
+                    entry.ple_files.push(path);
+                } else if !is_drafter_or_aux_gguf_filename(rest) {
+                    entry.backbone_files.push(path);
+                }
+            }
+        }
+    }
+
+    root_mmprojs.sort();
+    root_ples.sort();
+    ngram_ples.sort();
+
+    let preferred_root_ple = pick_preferred_ple(&root_ples);
+    let preferred_ngram_ple = pick_preferred_ple(&ngram_ples);
+    let preferred_shared_ple = preferred_root_ple.or(preferred_ngram_ple);
+
+    let mut root_candidates: Vec<RootTargetCandidate> = Vec::new();
+    let mut incomplete_failures: Vec<IncompleteTargetFailure> = Vec::new();
+
+    let mut sorted_root_keys: Vec<(String, bool)> = raw_root_groups.keys().cloned().collect();
+    sorted_root_keys.sort();
+    for key in sorted_root_keys {
+        let mut group_files = raw_root_groups.remove(&key).unwrap_or_default();
+        group_files.sort();
+        let (name, is_split) = key;
+        if !is_split {
+            let shards: Vec<String> = group_files.into_iter().map(str::to_string).collect();
+            let total_bytes = sum_sizes(&shards, None);
+            root_candidates.push(RootTargetCandidate {
+                name,
+                is_split: false,
+                shards,
+                paired_ple: None,
+                total_bytes,
+            });
+        } else {
+            match validate_split_shard_list(
+                &group_files,
+                &format!("'{name}'"),
+                preferred_shared_ple.as_deref(),
+                true,
+            ) {
+                Ok((shards, paired_ple)) => {
+                    let total_bytes = sum_sizes(&shards, paired_ple.as_deref());
+                    root_candidates.push(RootTargetCandidate {
+                        name,
+                        is_split: true,
+                        shards,
+                        paired_ple,
+                        total_bytes,
+                    });
+                }
+                Err(detail) => {
+                    incomplete_failures.push(IncompleteTargetFailure {
+                        match_name: name,
+                        detail,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut folder_candidates: Vec<FolderTargetCandidate> = Vec::new();
+    let mut sorted_folder_keys: Vec<String> = raw_folder_groups.keys().cloned().collect();
+    sorted_folder_keys.sort();
+    for fkey in sorted_folder_keys {
+        let mut group = raw_folder_groups.remove(&fkey).unwrap();
+        if group.backbone_files.is_empty() {
+            continue;
+        }
+        group.backbone_files.sort();
+        group.ple_files.sort();
+        group.mmproj_files.sort();
+        let folder_ple = pick_preferred_ple(&group.ple_files);
+        let effective_folder_ple = folder_ple.as_deref().or(preferred_shared_ple.as_deref());
+        let is_single_whole = group.backbone_files.len() == 1
+            && parse_gguf_split_suffix(
+                Path::new(group.backbone_files[0])
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(group.backbone_files[0]),
+            )
+            .is_none();
+        let (shards, paired_ple) = if is_single_whole {
+            (vec![group.backbone_files[0].to_string()], None)
+        } else {
+            match validate_split_shard_list(
+                &group.backbone_files,
+                &format!("folder '{}/'", group.folder_name),
+                effective_folder_ple,
+                true,
+            ) {
+                Ok((ordered, paired)) => (ordered, paired),
+                Err(detail) => {
+                    incomplete_failures.push(IncompleteTargetFailure {
+                        match_name: group.folder_name.to_string(),
+                        detail,
+                    });
+                    continue;
+                }
+            }
+        };
+        let total_bytes = sum_sizes(&shards, paired_ple.as_deref());
+        folder_candidates.push(FolderTargetCandidate {
+            folder_name: group.folder_name.to_string(),
+            shards,
+            paired_ple,
+            folder_ple,
+            folder_mmprojs: group.mmproj_files.into_iter().map(str::to_string).collect(),
+            total_bytes,
+        });
+    }
+
+    // Build human-readable selectable :VARIANT options for error reporting.
+    let distinct_root_names: Vec<&str> = {
+        let mut seen = HashSet::new();
+        let mut list = Vec::new();
+        for c in &root_candidates {
+            if seen.insert(c.name.as_str()) {
+                list.push(c.name.as_str());
+            }
+        }
+        list
+    };
+    let shared_prefix = common_dash_prefix_len(&distinct_root_names);
+    let total_targets = distinct_root_names.len() + folder_candidates.len();
+
+    let build_available_options = || -> Vec<GgufVariantOption> {
+        let mut opts = Vec::with_capacity(root_candidates.len() + folder_candidates.len());
+        for c in &root_candidates {
+            let label = if distinct_root_names.len() >= 2 && shared_prefix > 0 {
+                let words: Vec<&str> = c.name.split('-').collect();
+                let stripped = words[shared_prefix.min(words.len())..].join("-");
+                if stripped.is_empty() {
+                    c.name.clone()
+                } else {
+                    stripped
+                }
+            } else {
+                c.name.clone()
+            };
+            let shard_count = c.shards.len() + usize::from(c.paired_ple.is_some());
+            opts.push(GgufVariantOption {
+                variant: label,
+                shard_count,
+                total_bytes: c.total_bytes,
+            });
+        }
+        for f in &folder_candidates {
+            let shard_count = f.shards.len() + usize::from(f.paired_ple.is_some());
+            opts.push(GgufVariantOption {
+                variant: f.folder_name.clone(),
+                shard_count,
+                total_bytes: f.total_bytes,
+            });
+        }
+        opts
+    };
+
+    let finish_root = |cand: &RootTargetCandidate| -> SelectedGgufFiles {
+        let ple_file = cand
+            .paired_ple
+            .clone()
+            .or_else(|| preferred_shared_ple.clone());
+        let mmproj_file = pick_preferred_mmproj(&root_mmprojs);
+        SelectedGgufFiles {
+            shards: cand.shards.clone(),
+            ple_file,
+            mmproj_file,
+            selectable_variant_count: total_targets,
+        }
+    };
+
+    let finish_folder = |cand: &FolderTargetCandidate| -> SelectedGgufFiles {
+        let ple_file = cand
+            .paired_ple
+            .clone()
+            .or_else(|| cand.folder_ple.clone())
+            .or_else(|| preferred_shared_ple.clone());
+        let mut mmproj_pool: Vec<&str> = root_mmprojs.clone();
+        for m in &cand.folder_mmprojs {
+            mmproj_pool.push(m.as_str());
+        }
+        let mmproj_file = pick_preferred_mmproj(&mmproj_pool);
+        SelectedGgufFiles {
+            shards: cand.shards.clone(),
+            ple_file,
+            mmproj_file,
+            selectable_variant_count: total_targets,
+        }
+    };
+
+    let pick_unique_root_by_names = |matched_names: &[&str]| -> Option<&RootTargetCandidate> {
+        let unique: HashSet<&str> = matched_names.iter().copied().collect();
+        if unique.len() != 1 {
+            return None;
+        }
+        let target_name = *unique.iter().next().unwrap();
+        // Prefer whole file (is_split = false) over split set of the same name.
+        root_candidates
+            .iter()
+            .filter(|c| c.name == target_name)
+            .min_by_key(|c| c.is_split)
+    };
+
+    // Resolution order:
+    // (1) Omitted variant auto-selects when `targets.len() == 1`.
+    // (2) Case-insensitive folder match.
+    // (3) Case-insensitive exact suffix after stripping shared `-`-token common prefix of root targets.
+    // (4) Unique `-<variant>` or `.<variant>` case-insensitive ending match.
+    match requested_variant {
+        None => {
+            if total_targets == 1 {
+                if let Some(root) = pick_unique_root_by_names(&distinct_root_names) {
+                    return Ok(finish_root(root));
+                }
+                if let Some(folder) = folder_candidates.first() {
+                    return Ok(finish_folder(folder));
+                }
+            }
+            if total_targets == 0 && !incomplete_failures.is_empty() {
+                return Err(HfDownloadError::DownloadFailed {
+                    spec: spec_label.to_string(),
+                    detail: incomplete_failures[0].detail.clone(),
+                });
+            }
+            let available_variants = build_available_options();
+            let detail = if available_variants.is_empty() {
+                "no selectable GGUF backbone variants found".to_string()
+            } else {
+                "multiple GGUF variants exist; specify one as <owner>/<repo>:<variant>".to_string()
+            };
+            Err(HfDownloadError::GgufVariantSelection {
+                spec: spec_label.to_string(),
+                requested_variant: None,
+                available_variants,
+                detail,
+            })
+        }
+        Some(variant) => {
+            let variant_lower = variant.to_ascii_lowercase();
+
+            // Step (2): Case-insensitive folder match.
+            if let Some(folder) = folder_candidates
+                .iter()
+                .find(|f| f.folder_name.eq_ignore_ascii_case(variant))
+            {
+                return Ok(finish_folder(folder));
+            }
+            if let Some(inc) = incomplete_failures
+                .iter()
+                .find(|f| f.match_name.eq_ignore_ascii_case(variant))
+            {
+                return Err(HfDownloadError::DownloadFailed {
+                    spec: spec_label.to_string(),
+                    detail: inc.detail.clone(),
+                });
+            }
+
+            // Step (3): Case-insensitive exact suffix after stripping shared `-`-token common prefix of root targets.
+            let exact_names: Vec<&str> = if distinct_root_names.len() >= 2 {
+                distinct_root_names
+                    .iter()
+                    .copied()
+                    .filter(|name| {
+                        let words: Vec<&str> = name.split('-').collect();
+                        let suffix = words[shared_prefix.min(words.len())..].join("-");
+                        suffix.eq_ignore_ascii_case(variant)
+                    })
+                    .collect()
+            } else {
+                distinct_root_names
+                    .iter()
+                    .copied()
+                    .filter(|name| name.eq_ignore_ascii_case(variant))
+                    .collect()
+            };
+            if let Some(root) = pick_unique_root_by_names(&exact_names) {
+                return Ok(finish_root(root));
+            }
+
+            // Step (4): Unique `-<variant>` or `.<variant>` case-insensitive ending match.
+            let dash_suffix = format!("-{variant_lower}");
+            let dash_matches: Vec<&str> = distinct_root_names
+                .iter()
+                .copied()
+                .filter(|name| name.to_ascii_lowercase().ends_with(&dash_suffix))
+                .collect();
+            if let Some(root) = pick_unique_root_by_names(&dash_matches) {
+                return Ok(finish_root(root));
+            }
+            if dash_matches.is_empty() {
+                let dot_suffix = format!(".{variant_lower}");
+                let dot_matches: Vec<&str> = distinct_root_names
+                    .iter()
+                    .copied()
+                    .filter(|name| name.to_ascii_lowercase().ends_with(&dot_suffix))
+                    .collect();
+                if let Some(root) = pick_unique_root_by_names(&dot_matches) {
+                    return Ok(finish_root(root));
+                }
+            }
+
+            // Also surface an incomplete root split target if its suffix matched `:variant`.
+            for inc in &incomplete_failures {
+                let lower_name = inc.match_name.to_ascii_lowercase();
+                if lower_name == variant_lower
+                    || lower_name.ends_with(&format!("-{variant_lower}"))
+                    || lower_name.ends_with(&format!(".{variant_lower}"))
+                {
+                    return Err(HfDownloadError::DownloadFailed {
+                        spec: spec_label.to_string(),
+                        detail: inc.detail.clone(),
+                    });
+                }
+            }
+
+            let available_variants = build_available_options();
+            let detail = if available_variants.is_empty() {
+                "no selectable GGUF backbone variants found".to_string()
+            } else {
+                "no single GGUF variant matches the requested selector".to_string()
+            };
+            Err(HfDownloadError::GgufVariantSelection {
+                spec: spec_label.to_string(),
+                requested_variant: Some(variant.to_string()),
+                available_variants,
+                detail,
+            })
+        }
+    }
+}
+
+fn collect_local_gguf_repo_files(dir: &Path) -> Vec<RemoteRepoFile> {
+    let mut files = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return files;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_file() && is_gguf_path(&name) {
+            let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            files.push(RemoteRepoFile {
+                path: name,
+                size_bytes,
+            });
+        } else if path.is_dir() {
+            if let Ok(sub_entries) = std::fs::read_dir(&path) {
+                for sub in sub_entries.flatten() {
+                    let sub_path = sub.path();
+                    let sub_name = sub.file_name().to_string_lossy().into_owned();
+                    if !sub_name.starts_with('.') && sub_path.is_file() && is_gguf_path(&sub_name) {
+                        let size_bytes = std::fs::metadata(&sub_path).map(|m| m.len()).unwrap_or(0);
+                        files.push(RemoteRepoFile {
+                            path: format!("{name}/{sub_name}"),
+                            size_bytes,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files
+}
+
+fn verify_local_gguf_selection(
+    cache_dir: &Path,
+    base_dir: &Path,
+    selected: &SelectedGgufFiles,
+    spec_label: &str,
+) -> Result<ResolvedHfModel, HfDownloadError> {
+    if selected.shards.is_empty() {
+        return Err(HfDownloadError::DownloadFailed {
+            spec: spec_label.to_string(),
+            detail: "GGUF variant selection yielded zero backbone shards".to_string(),
+        });
+    }
+    let canonical_cache_dir =
+        std::fs::canonicalize(cache_dir).map_err(|err| HfDownloadError::DownloadFailed {
+            spec: spec_label.to_string(),
+            detail: format!(
+                "failed to canonicalize HF cache root '{}': {err}",
+                cache_dir.display()
+            ),
+        })?;
+    let verify_contained_file = |rel: &str, role: &str| -> Result<PathBuf, HfDownloadError> {
+        if !is_safe_repo_rel_path(rel) {
+            return Err(HfDownloadError::DownloadFailed {
+                spec: spec_label.to_string(),
+                detail: format!("unsafe cached GGUF {role} path '{rel}'"),
+            });
+        }
+        let path = base_dir.join(rel);
+        if !path.is_file() {
+            return Err(HfDownloadError::DownloadFailed {
+                spec: spec_label.to_string(),
+                detail: format!("missing cached GGUF {role} '{}'", path.display()),
+            });
+        }
+        let canonical =
+            std::fs::canonicalize(&path).map_err(|err| HfDownloadError::DownloadFailed {
+                spec: spec_label.to_string(),
+                detail: format!(
+                    "failed to canonicalize cached GGUF {role} '{}': {err}",
+                    path.display()
+                ),
+            })?;
+        if !canonical.starts_with(&canonical_cache_dir) {
+            return Err(HfDownloadError::DownloadFailed {
+                spec: spec_label.to_string(),
+                detail: format!(
+                    "cached GGUF {role} '{}' escapes HF cache root '{}'",
+                    path.display(),
+                    canonical_cache_dir.display()
+                ),
+            });
+        }
+        Ok(path)
+    };
+
+    let mut primary_path = None;
+    for rel in &selected.shards {
+        let verified = verify_contained_file(rel, "shard")?;
+        if primary_path.is_none() {
+            primary_path = Some(verified);
+        }
+    }
+    let primary_path = primary_path.unwrap();
+    let ple_path = match selected.ple_file.as_deref() {
+        Some(rel) => Some(verify_contained_file(rel, "PLE shard")?),
+        None => None,
+    };
+    let mmproj_path = match selected.mmproj_file.as_deref() {
+        Some(rel) => Some(verify_contained_file(rel, "mmproj file")?),
+        None => None,
+    };
+
+    let first_gguf = blocks::gguf::GgufFile::open(&primary_path).map_err(|err| {
+        HfDownloadError::DownloadFailed {
+            spec: spec_label.to_string(),
+            detail: format!(
+                "invalid cached GGUF primary shard '{}': {err}",
+                primary_path.display()
+            ),
+        }
+    })?;
+    let declared_split_count = first_gguf
+        .split_count()
+        .map_err(|err| HfDownloadError::DownloadFailed {
+            spec: spec_label.to_string(),
+            detail: format!(
+                "invalid split.count in GGUF primary shard '{}': {err}",
+                primary_path.display()
+            ),
+        })?
+        .unwrap_or(1);
+
+    let aux_slice = ple_path.as_slice();
+    let shard_set =
+        blocks::gguf::GgufShardSet::open_with_auxiliary(&primary_path, aux_slice).map_err(
+            |err| HfDownloadError::DownloadFailed {
+                spec: spec_label.to_string(),
+                detail: format!(
+                    "incomplete or mismatched GGUF shards for '{spec_label}' (declared split.count = {declared_split_count}): {err}"
+                ),
+            },
+        )?;
+
+    // Explicitly verify every shard in `shard_set` matches Shard 1's `split_count()`
+    // when `split_count > 1`, guarding against partial caches or mismatched versions.
+    if declared_split_count > 1 {
+        let total_split_shards = shard_set
+            .shards()
+            .iter()
+            .filter(|s| s.split_count().ok().flatten().is_some())
+            .count();
+        let has_ple_tail = ple_path.is_some()
+            && shard_set.backbone_shards().len() + 1 == usize::from(declared_split_count);
+        if !has_ple_tail && total_split_shards < usize::from(declared_split_count) {
+            return Err(HfDownloadError::DownloadFailed {
+                spec: spec_label.to_string(),
+                detail: format!(
+                    "incomplete GGUF split set for '{spec_label}': found {total_split_shards} of {declared_split_count} shards"
+                ),
+            });
+        }
+    }
+
+    if let Some(ref mmproj) = mmproj_path {
+        blocks::gguf::GgufFile::open(mmproj).map_err(|err| HfDownloadError::DownloadFailed {
+            spec: spec_label.to_string(),
+            detail: format!(
+                "invalid cached GGUF mmproj file '{}': {err}",
+                mmproj.display()
+            ),
+        })?;
+    }
+
+    Ok(ResolvedHfModel {
+        primary_path,
+        ple_path,
+        mmproj_path,
+    })
+}
+
+fn resolve_offline_snapshot_dir_with_commit(
+    cache_dir: &Path,
+    spec: &HfRepoSpec,
+) -> Result<(String, PathBuf), HfDownloadError> {
     let label = spec.to_string();
     let rev = spec.revision().unwrap_or(DEFAULT_REVISION);
     let commit_hash = if is_commit_hash(rev) {
@@ -750,10 +1832,13 @@ fn resolve_offline_snapshot_dir(
                 ),
             })?;
         let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        if !is_commit_hash(trimmed) {
             return Err(HfDownloadError::DownloadFailed {
                 spec: label,
-                detail: format!("offline cache ref '{}' is empty", ref_file.display()),
+                detail: format!(
+                    "offline cache ref '{}' does not contain a valid 40-hex commit hash",
+                    ref_file.display()
+                ),
             });
         }
         trimmed.to_string()
@@ -786,7 +1871,62 @@ fn resolve_offline_snapshot_dir(
             }),
         };
     }
-    Ok(resolved_dir)
+    Ok((commit_hash, resolved_dir))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn resolve_offline_snapshot_dir(
+    cache_dir: &Path,
+    spec: &HfRepoSpec,
+) -> Result<PathBuf, HfDownloadError> {
+    resolve_offline_snapshot_dir_with_commit(cache_dir, spec).map(|(_, dir)| dir)
+}
+
+/// Resolve and validate an offline cached Hugging Face snapshot (supporting both
+/// SafeTensors checkpoints and `:variant` GGUF repositories).
+///
+/// For GGUF repositories, verifies all `1..=split.count` shards exist on disk
+/// and match Shard 1's `split_count()`, failing with an actionable error if any
+/// shard is missing or mismatched.
+pub fn resolve_offline_snapshot_model(
+    cache_dir: &Path,
+    spec: &HfRepoSpec,
+) -> Result<ResolvedHfModel, HfDownloadError> {
+    let (commit_hash, resolved_dir) = resolve_offline_snapshot_dir_with_commit(cache_dir, spec)?;
+    if spec.variant().is_none() && resolved_dir.join("config.json").is_file() {
+        return Ok(ResolvedHfModel {
+            primary_path: resolved_dir,
+            ple_path: None,
+            mmproj_path: None,
+        });
+    }
+    let gguf_files = collect_local_gguf_repo_files(&resolved_dir);
+    if spec.variant().is_none() && gguf_files.is_empty() {
+        return Ok(ResolvedHfModel {
+            primary_path: resolved_dir,
+            ple_path: None,
+            mmproj_path: None,
+        });
+    }
+    let label = spec.to_string();
+    if spec.variant().is_none() {
+        if let Some(remote_variants) =
+            read_gguf_variant_count_sidecar(cache_dir, spec, &commit_hash)
+        {
+            if remote_variants > 1 {
+                return Err(HfDownloadError::GgufVariantSelection {
+                    spec: label,
+                    requested_variant: None,
+                    available_variants: Vec::new(),
+                    detail: format!(
+                        "remote repository has {remote_variants} GGUF variants; specify one as <owner>/<repo>:<variant>"
+                    ),
+                });
+            }
+        }
+    }
+    let selected = select_gguf_variant(&gguf_files, spec.variant(), &label)?;
+    verify_local_gguf_selection(cache_dir, &resolved_dir, &selected, &label)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -817,10 +1957,20 @@ impl SnapshotDownloadPlan {
     }
 }
 
-fn filter_repo_siblings(siblings: &[RepoSibling], subdir: Option<&str>) -> Vec<(String, u64)> {
+fn filter_repo_siblings(
+    siblings: &[RepoSibling],
+    subdir: Option<&str>,
+    spec_label: &str,
+) -> Result<Vec<(String, u64)>, HfDownloadError> {
     let mut seen: HashSet<&str> = HashSet::new();
     let mut matched: Vec<(String, u64)> = Vec::new();
     for sibling in siblings {
+        if !is_safe_repo_rel_path(&sibling.rfilename) {
+            return Err(HfDownloadError::DownloadFailed {
+                spec: spec_label.to_string(),
+                detail: format!("unsafe remote repository path '{}'", sibling.rfilename),
+            });
+        }
         if strip_repo_subdir(&sibling.rfilename, subdir).is_none() {
             continue;
         }
@@ -835,7 +1985,7 @@ fn filter_repo_siblings(siblings: &[RepoSibling], subdir: Option<&str>) -> Vec<(
             .max(sibling.size.unwrap_or(0));
         matched.push((sibling.rfilename.clone(), fallback_size));
     }
-    matched
+    Ok(matched)
 }
 
 fn plan_snapshot_download(snapshot_root: &Path, files: &[PlannedRepoFile]) -> SnapshotDownloadPlan {
@@ -846,10 +1996,40 @@ fn plan_snapshot_download(snapshot_root: &Path, files: &[PlannedRepoFile]) -> Sn
     let mut pending_large_http = Vec::new();
     let mut pending_bytes = 0u64;
 
+    let canonical_blobs_dir = snapshot_root
+        .parent()
+        .and_then(Path::parent)
+        .map(|repo_dir| repo_dir.join("blobs"))
+        .and_then(|d| std::fs::canonicalize(d).ok());
+
     for file in files {
         let pointer = snapshot_root.join(&file.path);
-        if pointer.exists() {
+        let cached_disk_len = if pointer.exists() {
             let disk_len = std::fs::metadata(&pointer).map(|m| m.len()).unwrap_or(0);
+            if file.size_bytes == 0 || disk_len == file.size_bytes {
+                Some(disk_len)
+            } else {
+                // Remove mismatched/truncated cached snapshot pointer (and any
+                // truncated backing blob inside `blobs/`) so the file is re-downloaded.
+                let blob_target = std::fs::symlink_metadata(&pointer)
+                    .ok()
+                    .filter(|m| m.file_type().is_symlink())
+                    .and_then(|_| std::fs::canonicalize(&pointer).ok())
+                    .filter(|target| {
+                        canonical_blobs_dir
+                            .as_ref()
+                            .is_some_and(|blobs| target.starts_with(blobs))
+                    });
+                let _ = std::fs::remove_file(&pointer);
+                if let Some(blob_path) = blob_target {
+                    let _ = std::fs::remove_file(blob_path);
+                }
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(disk_len) = cached_disk_len {
             let effective_size = file.size_bytes.max(disk_len);
             cached_bytes = cached_bytes.saturating_add(effective_size);
             cached_files.push(PlannedRepoFile {
@@ -3178,7 +4358,19 @@ async fn download_hf_repo_inner(
     offline: bool,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<PathBuf, HfDownloadError> {
-    download_hf_repo_inner_with_policy(
+    download_hf_repo_model_inner(client, spec, options, offline, cancel)
+        .await
+        .map(|resolved| resolved.primary_path)
+}
+
+async fn download_hf_repo_model_inner(
+    client: &HFClient,
+    spec: &HfRepoSpec,
+    options: &HfDownloadOptions,
+    offline: bool,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<ResolvedHfModel, HfDownloadError> {
+    download_hf_repo_model_inner_with_policy(
         client,
         spec,
         options,
@@ -3189,6 +4381,7 @@ async fn download_hf_repo_inner(
     .await
 }
 
+#[cfg(test)]
 async fn download_hf_repo_inner_with_policy(
     client: &HFClient,
     spec: &HfRepoSpec,
@@ -3197,105 +4390,35 @@ async fn download_hf_repo_inner_with_policy(
     cancel: Option<Arc<AtomicBool>>,
     policy: FileDownloadPolicy,
 ) -> Result<PathBuf, HfDownloadError> {
-    let label = spec.to_string();
-    if is_canceled(cancel.as_deref()) {
-        return Err(HfDownloadError::Canceled { spec: label });
-    }
-    let resolving_msg = format!("resolving {label}...");
-    metal::log::emit(
-        metal::log::LogLevel::Info,
-        metal::log::LogDomain::Hub,
-        options.log_model.as_deref(),
-        format_args!("{resolving_msg}"),
-    );
-    if let Some(cb) = &options.on_progress {
-        cb(&resolving_msg, false);
-    }
-
-    if !client.cache_enabled() {
-        return Err(HfDownloadError::DownloadFailed {
-            spec: label,
-            detail: "Hugging Face local cache is disabled".to_string(),
-        });
-    }
-
-    if offline {
-        let resolved_dir = resolve_offline_snapshot_dir(client.cache_dir(), spec)?;
-        metal::log::emit(
-            metal::log::LogLevel::Debug,
-            metal::log::LogDomain::Hub,
-            options.log_model.as_deref(),
-            format_args!("resolved {label} (offline) -> {}", resolved_dir.display()),
-        );
-        return Ok(resolved_dir);
-    }
-
-    let repo = client.model(spec.owner(), spec.repo_name());
-    let requested_revision = spec.revision().unwrap_or(DEFAULT_REVISION);
-    let info = repo
-        .info()
-        .maybe_revision(spec.revision().map(str::to_string))
-        .send()
+    download_hf_repo_model_inner_with_policy(client, spec, options, offline, cancel, policy)
         .await
-        .map_err(|err| HfDownloadError::DownloadFailed {
-            spec: label.clone(),
-            detail: err.to_string(),
-        })?;
-    if is_canceled(cancel.as_deref()) {
-        return Err(HfDownloadError::Canceled { spec: label });
-    }
+        .map(|resolved| resolved.primary_path)
+}
 
-    let commit_hash = info
-        .sha
-        .filter(|sha| !sha.trim().is_empty())
-        .or_else(|| is_commit_hash(requested_revision).then(|| requested_revision.to_string()))
-        .ok_or_else(|| HfDownloadError::DownloadFailed {
-            spec: label.clone(),
-            detail: format!("HF repository metadata for '{label}' returned no commit sha"),
-        })?;
+type PathMetaMap = HashMap<String, (u64, bool, Option<String>)>;
 
-    let siblings = info.siblings.unwrap_or_default();
-    let matched_siblings = filter_repo_siblings(&siblings, spec.subdir());
-    if matched_siblings.is_empty() {
-        return match spec.subdir() {
-            Some(subdir) => Err(HfDownloadError::EmptySubdir {
-                spec: label,
-                subdir: subdir.to_string(),
-            }),
-            None => Err(HfDownloadError::DownloadFailed {
-                spec: label,
-                detail: "repository snapshot matched zero files".to_string(),
-            }),
-        };
-    }
-    let scoped_rel_refs: Vec<&str> = matched_siblings
-        .iter()
-        .filter_map(|(path, _)| strip_repo_subdir(path, spec.subdir()))
-        .collect();
-    if let Some(err) = detect_gguf_only_hf_repo_error(spec, &scoped_rel_refs) {
-        return Err(err);
-    }
-
-    // Fetch exact file sizes and Xet backing metadata in batches so resumed
-    // progress totals and per-wave concurrency are accurate before downloading.
-    let matched_paths: Vec<String> = matched_siblings
-        .iter()
-        .map(|(path, _)| path.clone())
-        .collect();
-    let mut path_meta: HashMap<String, (u64, bool, Option<String>)> =
-        HashMap::with_capacity(matched_paths.len());
-    for chunk in matched_paths.chunks(PATHS_INFO_BATCH_SIZE) {
-        if is_canceled(cancel.as_deref()) {
-            return Err(HfDownloadError::Canceled { spec: label });
+async fn fetch_paths_info_metadata(
+    repo: &hf_hub::repository::HFRepository<hf_hub::repository::RepoTypeModel>,
+    paths: &[String],
+    commit_hash: &str,
+    spec_label: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<PathMetaMap, HfDownloadError> {
+    let mut path_meta: PathMetaMap = HashMap::with_capacity(paths.len());
+    for chunk in paths.chunks(PATHS_INFO_BATCH_SIZE) {
+        if is_canceled(cancel) {
+            return Err(HfDownloadError::Canceled {
+                spec: spec_label.to_string(),
+            });
         }
         let entries = repo
             .get_paths_info()
             .paths(chunk.to_vec())
-            .revision(commit_hash.clone())
+            .revision(commit_hash.to_string())
             .send()
             .await
             .map_err(|err| HfDownloadError::DownloadFailed {
-                spec: label.clone(),
+                spec: spec_label.to_string(),
                 detail: format!("failed to fetch file sizes: {err}"),
             })?;
         for entry in entries {
@@ -3322,8 +4445,245 @@ async fn download_hf_repo_inner_with_policy(
             }
         }
     }
+    Ok(path_meta)
+}
 
-    let planned_files: Vec<PlannedRepoFile> = matched_siblings
+struct RemoteSnapshotSiblings {
+    commit_hash: String,
+    matched_siblings: Vec<(String, u64)>,
+}
+
+struct RemoteGgufSelection {
+    selected: SelectedGgufFiles,
+    gguf_meta: PathMetaMap,
+    size_by_rel: HashMap<String, u64>,
+    fallback_by_repo_path: HashMap<String, u64>,
+}
+
+async fn fetch_repo_snapshot_siblings(
+    repo: &hf_hub::repository::HFRepository<hf_hub::repository::RepoTypeModel>,
+    spec: &HfRepoSpec,
+    label: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<RemoteSnapshotSiblings, HfDownloadError> {
+    let requested_revision = spec.revision().unwrap_or(DEFAULT_REVISION);
+    let info = repo
+        .info()
+        .maybe_revision(spec.revision().map(str::to_string))
+        .send()
+        .await
+        .map_err(|err| HfDownloadError::DownloadFailed {
+            spec: label.to_string(),
+            detail: format!("failed to query HF repository metadata: {err}"),
+        })?;
+    if is_canceled(cancel) {
+        return Err(HfDownloadError::Canceled {
+            spec: label.to_string(),
+        });
+    }
+
+    let commit_hash = info
+        .sha
+        .filter(|sha| !sha.trim().is_empty())
+        .or_else(|| is_commit_hash(requested_revision).then(|| requested_revision.to_string()))
+        .ok_or_else(|| HfDownloadError::DownloadFailed {
+            spec: label.to_string(),
+            detail: format!("HF repository metadata for '{label}' returned no commit sha"),
+        })?;
+
+    let siblings = info.siblings.unwrap_or_default();
+    let matched_siblings = filter_repo_siblings(&siblings, spec.subdir(), label)?;
+    if matched_siblings.is_empty() {
+        return match spec.subdir() {
+            Some(subdir) => Err(HfDownloadError::EmptySubdir {
+                spec: label.to_string(),
+                subdir: subdir.to_string(),
+            }),
+            None => Err(HfDownloadError::DownloadFailed {
+                spec: label.to_string(),
+                detail: "repository snapshot matched zero files".to_string(),
+            }),
+        };
+    }
+
+    Ok(RemoteSnapshotSiblings {
+        commit_hash,
+        matched_siblings,
+    })
+}
+
+async fn resolve_remote_gguf_selection(
+    repo: &hf_hub::repository::HFRepository<hf_hub::repository::RepoTypeModel>,
+    spec: &HfRepoSpec,
+    commit_hash: &str,
+    matched_siblings: &[(String, u64)],
+    label: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<RemoteGgufSelection, HfDownloadError> {
+    let gguf_siblings: Vec<(String, u64)> = matched_siblings
+        .iter()
+        .filter(|(path, _)| is_gguf_path(path))
+        .cloned()
+        .collect();
+    let gguf_paths: Vec<String> = gguf_siblings.iter().map(|(p, _)| p.clone()).collect();
+    let gguf_meta = if gguf_paths.is_empty() {
+        HashMap::new()
+    } else {
+        fetch_paths_info_metadata(repo, &gguf_paths, commit_hash, label, cancel).await?
+    };
+
+    let mut size_by_rel: HashMap<String, u64> = HashMap::new();
+    let mut scoped_gguf_files: Vec<RemoteRepoFile> = Vec::new();
+    for (repo_path, fallback_size) in &gguf_siblings {
+        let Some(rel) = strip_repo_subdir(repo_path, spec.subdir()) else {
+            continue;
+        };
+        let size_bytes = gguf_meta
+            .get(repo_path)
+            .map(|(sz, _, _)| (*sz).max(*fallback_size))
+            .unwrap_or(*fallback_size);
+        size_by_rel.insert(rel.to_string(), size_bytes);
+        scoped_gguf_files.push(RemoteRepoFile {
+            path: rel.to_string(),
+            size_bytes,
+        });
+    }
+
+    let selected = select_gguf_variant(&scoped_gguf_files, spec.variant(), label)?;
+    let fallback_by_repo_path: HashMap<String, u64> = gguf_siblings.into_iter().collect();
+
+    Ok(RemoteGgufSelection {
+        selected,
+        gguf_meta,
+        size_by_rel,
+        fallback_by_repo_path,
+    })
+}
+
+async fn download_hf_repo_model_inner_with_policy(
+    client: &HFClient,
+    spec: &HfRepoSpec,
+    options: &HfDownloadOptions,
+    offline: bool,
+    cancel: Option<Arc<AtomicBool>>,
+    policy: FileDownloadPolicy,
+) -> Result<ResolvedHfModel, HfDownloadError> {
+    let label = spec.to_string();
+    if is_canceled(cancel.as_deref()) {
+        return Err(HfDownloadError::Canceled { spec: label });
+    }
+    let resolving_msg = format!("resolving {label}...");
+    metal::log::emit(
+        metal::log::LogLevel::Info,
+        metal::log::LogDomain::Hub,
+        options.log_model.as_deref(),
+        format_args!("{resolving_msg}"),
+    );
+    if let Some(cb) = &options.on_progress {
+        cb(&resolving_msg, false);
+    }
+
+    if !client.cache_enabled() {
+        return Err(HfDownloadError::DownloadFailed {
+            spec: label,
+            detail: "Hugging Face local cache is disabled".to_string(),
+        });
+    }
+
+    if offline {
+        let resolved = resolve_offline_snapshot_model(client.cache_dir(), spec)?;
+        metal::log::emit(
+            metal::log::LogLevel::Debug,
+            metal::log::LogDomain::Hub,
+            options.log_model.as_deref(),
+            format_args!(
+                "resolved {label} (offline) -> {}",
+                resolved.primary_path.display()
+            ),
+        );
+        return Ok(resolved);
+    }
+
+    let repo = client.model(spec.owner(), spec.repo_name());
+    let requested_revision = spec.revision().unwrap_or(DEFAULT_REVISION);
+    let RemoteSnapshotSiblings {
+        commit_hash,
+        matched_siblings,
+    } = fetch_repo_snapshot_siblings(&repo, spec, &label, cancel.as_deref()).await?;
+    let scoped_rel_refs: Vec<&str> = matched_siblings
+        .iter()
+        .filter_map(|(path, _)| strip_repo_subdir(path, spec.subdir()))
+        .collect();
+    let has_config_json = scoped_rel_refs.contains(&"config.json");
+    let has_gguf = scoped_rel_refs.iter().any(|p| is_gguf_path(p));
+    let is_gguf_mode = spec.variant().is_some() || (!has_config_json && has_gguf);
+
+    let (target_siblings, mut path_meta, gguf_selection): (
+        Vec<(String, u64)>,
+        PathMetaMap,
+        Option<SelectedGgufFiles>,
+    ) = if is_gguf_mode {
+        let RemoteGgufSelection {
+            selected,
+            gguf_meta,
+            fallback_by_repo_path,
+            ..
+        } = resolve_remote_gguf_selection(
+            &repo,
+            spec,
+            &commit_hash,
+            &matched_siblings,
+            &label,
+            cancel.as_deref(),
+        )
+        .await?;
+        let mut selected_rel_paths: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for rel in &selected.shards {
+            let repo_path = join_repo_path(spec.subdir(), rel);
+            if seen.insert(repo_path.clone()) {
+                selected_rel_paths.push(repo_path);
+            }
+        }
+        if let Some(ref ple) = selected.ple_file {
+            let repo_path = join_repo_path(spec.subdir(), ple);
+            if seen.insert(repo_path.clone()) {
+                selected_rel_paths.push(repo_path);
+            }
+        }
+        if let Some(ref mmproj) = selected.mmproj_file {
+            let repo_path = join_repo_path(spec.subdir(), mmproj);
+            if seen.insert(repo_path.clone()) {
+                selected_rel_paths.push(repo_path);
+            }
+        }
+        let target_siblings = selected_rel_paths
+            .into_iter()
+            .map(|p| {
+                let fb = fallback_by_repo_path.get(&p).copied().unwrap_or(0);
+                (p, fb)
+            })
+            .collect();
+        (target_siblings, gguf_meta, Some(selected))
+    } else {
+        // Fetch exact file sizes and Xet backing metadata in batches so resumed
+        // progress totals and per-wave concurrency are accurate before downloading.
+        let matched_paths: Vec<String> = matched_siblings
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect();
+        let meta = fetch_paths_info_metadata(
+            &repo,
+            &matched_paths,
+            &commit_hash,
+            &label,
+            cancel.as_deref(),
+        )
+        .await?;
+        (matched_siblings, meta, None)
+    };
+
+    let planned_files: Vec<PlannedRepoFile> = target_siblings
         .into_iter()
         .map(|(path, fallback_size)| {
             let (size_bytes, is_xet, expected_etag) = path_meta
@@ -3473,18 +4833,6 @@ async fn download_hf_repo_inner_with_policy(
 
     reporter.finish();
 
-    // Update `refs/<revision>` only after every file in the snapshot has been
-    // durably committed, matching `hf-hub`'s snapshot semantics so interrupted
-    // pulls never publish a half-downloaded ref.
-    if !is_commit_hash(requested_revision) {
-        write_repo_ref(client.cache_dir(), spec, requested_revision, &commit_hash).map_err(
-            |err| HfDownloadError::DownloadFailed {
-                spec: label.clone(),
-                detail: format!("failed to update HF cache ref '{requested_revision}': {err}"),
-            },
-        )?;
-    }
-
     let resolved_dir = match spec.subdir() {
         Some(subdir) => snapshot_root.join(subdir),
         None => snapshot_root,
@@ -3503,6 +4851,50 @@ async fn download_hf_repo_inner_with_policy(
         };
     }
 
+    if let Some(selected) = gguf_selection {
+        let resolved =
+            verify_local_gguf_selection(client.cache_dir(), &resolved_dir, &selected, &label)?;
+        write_gguf_variant_count_sidecar(
+            client.cache_dir(),
+            spec,
+            &commit_hash,
+            selected.selectable_variant_count,
+        )
+        .map_err(|err| HfDownloadError::DownloadFailed {
+            spec: label.clone(),
+            detail: format!("failed to persist HF GGUF variant metadata sidecar: {err}"),
+        })?;
+        // Update `refs/<revision>` only after every GGUF shard and auxiliary
+        // file has been verified on disk.
+        if !is_commit_hash(requested_revision) {
+            write_repo_ref(client.cache_dir(), spec, requested_revision, &commit_hash).map_err(
+                |err| HfDownloadError::DownloadFailed {
+                    spec: label.clone(),
+                    detail: format!("failed to update HF cache ref '{requested_revision}': {err}"),
+                },
+            )?;
+        }
+        metal::log::emit(
+            metal::log::LogLevel::Debug,
+            metal::log::LogDomain::Hub,
+            options.log_model.as_deref(),
+            format_args!("resolved {label} -> {}", resolved.primary_path.display()),
+        );
+        return Ok(resolved);
+    }
+
+    // Update `refs/<revision>` only after every file in the snapshot has been
+    // durably committed, matching `hf-hub`'s snapshot semantics so interrupted
+    // pulls never publish a half-downloaded ref.
+    if !is_commit_hash(requested_revision) {
+        write_repo_ref(client.cache_dir(), spec, requested_revision, &commit_hash).map_err(
+            |err| HfDownloadError::DownloadFailed {
+                spec: label.clone(),
+                detail: format!("failed to update HF cache ref '{requested_revision}': {err}"),
+            },
+        )?;
+    }
+
     check_gguf_only_hf_dir(spec, &resolved_dir)?;
 
     metal::log::emit(
@@ -3511,65 +4903,75 @@ async fn download_hf_repo_inner_with_policy(
         options.log_model.as_deref(),
         format_args!("resolved {label} -> {}", resolved_dir.display()),
     );
-    Ok(resolved_dir)
+    Ok(ResolvedHfModel {
+        primary_path: resolved_dir,
+        ple_path: None,
+        mmproj_path: None,
+    })
 }
 
 /// Resolve an optional model spec and optional drafter spec asynchronously using
-/// one shared [`HFClient`].
-pub async fn download_hf_specs_async(
+/// one shared [`HFClient`], returning structured [`ResolvedHfModel`] paths.
+#[allow(dead_code)]
+pub async fn download_hf_model_specs_async(
     model_spec: Option<&HfRepoSpec>,
     drafter_spec: Option<&HfRepoSpec>,
-) -> Result<(Option<PathBuf>, Option<PathBuf>), HfDownloadError> {
-    download_hf_specs_async_with_options(model_spec, drafter_spec, &HfDownloadOptions::default())
-        .await
+) -> Result<(Option<ResolvedHfModel>, Option<ResolvedHfModel>), HfDownloadError> {
+    download_hf_model_specs_async_with_options(
+        model_spec,
+        drafter_spec,
+        &HfDownloadOptions::default(),
+    )
+    .await
 }
 
 /// Resolve an optional model spec and optional drafter spec asynchronously using
-/// one shared [`HFClient`] with explicit logging and progress options.
-pub async fn download_hf_specs_async_with_options(
+/// one shared [`HFClient`] with explicit logging and progress options, returning
+/// structured [`ResolvedHfModel`] paths.
+pub async fn download_hf_model_specs_async_with_options(
     model_spec: Option<&HfRepoSpec>,
     drafter_spec: Option<&HfRepoSpec>,
     options: &HfDownloadOptions,
-) -> Result<(Option<PathBuf>, Option<PathBuf>), HfDownloadError> {
-    download_hf_specs_async_inner(model_spec, drafter_spec, options, None).await
+) -> Result<(Option<ResolvedHfModel>, Option<ResolvedHfModel>), HfDownloadError> {
+    download_hf_model_specs_async_inner(model_spec, drafter_spec, options, None).await
 }
 
-async fn download_hf_specs_async_inner(
+async fn download_hf_model_specs_async_inner(
     model_spec: Option<&HfRepoSpec>,
     drafter_spec: Option<&HfRepoSpec>,
     options: &HfDownloadOptions,
     cancel: Option<Arc<AtomicBool>>,
-) -> Result<(Option<PathBuf>, Option<PathBuf>), HfDownloadError> {
+) -> Result<(Option<ResolvedHfModel>, Option<ResolvedHfModel>), HfDownloadError> {
     if model_spec.is_none() && drafter_spec.is_none() {
         return Ok((None, None));
     }
     let client = HFClient::new().map_err(|err| HfDownloadError::ClientInit(err.to_string()))?;
     let offline = is_hf_offline();
-    let model_dir = match model_spec {
+    let model = match model_spec {
+        Some(spec) => Some(
+            download_hf_repo_model_inner(&client, spec, options, offline, cancel.clone()).await?,
+        ),
+        None => None,
+    };
+    let drafter = match drafter_spec {
         Some(spec) => {
-            Some(download_hf_repo_inner(&client, spec, options, offline, cancel.clone()).await?)
+            Some(download_hf_repo_model_inner(&client, spec, options, offline, cancel).await?)
         }
         None => None,
     };
-    let drafter_dir = match drafter_spec {
-        Some(spec) => Some(download_hf_repo_inner(&client, spec, options, offline, cancel).await?),
-        None => None,
-    };
-    Ok((model_dir, drafter_dir))
+    Ok((model, drafter))
 }
 
 /// Resolve an optional model spec and optional drafter spec on a dedicated tokio
-/// runtime that is shut down when `cancel` is set.
-///
-/// Dropping an `hf-hub` download future leaves its Xet transfer running in the
-/// background, so cancellation must tear down the runtime that owns it. The
-/// partial `*.incomplete` blobs stay in the cache.
-pub fn download_hf_specs_cancelable(
+/// runtime that is shut down when `cancel` is set, returning structured
+/// [`ResolvedHfModel`] paths.
+#[allow(dead_code)]
+pub fn download_hf_model_specs_cancelable(
     model_spec: Option<&HfRepoSpec>,
     drafter_spec: Option<&HfRepoSpec>,
     cancel: &AtomicBool,
-) -> Result<(Option<PathBuf>, Option<PathBuf>), HfDownloadError> {
-    download_hf_specs_cancelable_with_options(
+) -> Result<(Option<ResolvedHfModel>, Option<ResolvedHfModel>), HfDownloadError> {
+    download_hf_model_specs_cancelable_with_options(
         model_spec,
         drafter_spec,
         cancel,
@@ -3578,13 +4980,14 @@ pub fn download_hf_specs_cancelable(
 }
 
 /// Resolve an optional model spec and optional drafter spec on a dedicated tokio
-/// runtime with explicit logging and live-progress options.
-pub fn download_hf_specs_cancelable_with_options(
+/// runtime with explicit logging and live-progress options, returning structured
+/// [`ResolvedHfModel`] paths.
+pub fn download_hf_model_specs_cancelable_with_options(
     model_spec: Option<&HfRepoSpec>,
     drafter_spec: Option<&HfRepoSpec>,
     cancel: &AtomicBool,
     options: &HfDownloadOptions,
-) -> Result<(Option<PathBuf>, Option<PathBuf>), HfDownloadError> {
+) -> Result<(Option<ResolvedHfModel>, Option<ResolvedHfModel>), HfDownloadError> {
     let Some(label) = model_spec.or(drafter_spec).map(ToString::to_string) else {
         return Ok((None, None));
     };
@@ -3627,7 +5030,7 @@ pub fn download_hf_specs_cancelable_with_options(
     let cancel_bridge = Arc::new(AtomicBool::new(false));
     let task_cancel = Arc::clone(&cancel_bridge);
     runtime.spawn(async move {
-        let result = download_hf_specs_async_inner(
+        let result = download_hf_model_specs_async_inner(
             model_spec.as_ref(),
             drafter_spec.as_ref(),
             &task_options,
@@ -3656,6 +5059,84 @@ pub fn download_hf_specs_cancelable_with_options(
     };
     runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
     outcome
+}
+
+/// Resolve an optional model spec and optional drafter spec synchronously via a
+/// single lightweight `current_thread` tokio runtime, returning structured
+/// [`ResolvedHfModel`] paths.
+#[allow(dead_code)]
+pub fn download_hf_model_specs_blocking(
+    model_spec: Option<&HfRepoSpec>,
+    drafter_spec: Option<&HfRepoSpec>,
+) -> Result<(Option<ResolvedHfModel>, Option<ResolvedHfModel>), HfDownloadError> {
+    if model_spec.is_none() && drafter_spec.is_none() {
+        return Ok((None, None));
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| HfDownloadError::RuntimeInit(err.to_string()))?;
+    runtime.block_on(download_hf_model_specs_async(model_spec, drafter_spec))
+}
+
+/// Resolve an optional model spec and optional drafter spec asynchronously using
+/// one shared [`HFClient`].
+pub async fn download_hf_specs_async(
+    model_spec: Option<&HfRepoSpec>,
+    drafter_spec: Option<&HfRepoSpec>,
+) -> Result<(Option<PathBuf>, Option<PathBuf>), HfDownloadError> {
+    download_hf_specs_async_with_options(model_spec, drafter_spec, &HfDownloadOptions::default())
+        .await
+}
+
+/// Resolve an optional model spec and optional drafter spec asynchronously using
+/// one shared [`HFClient`] with explicit logging and progress options.
+pub async fn download_hf_specs_async_with_options(
+    model_spec: Option<&HfRepoSpec>,
+    drafter_spec: Option<&HfRepoSpec>,
+    options: &HfDownloadOptions,
+) -> Result<(Option<PathBuf>, Option<PathBuf>), HfDownloadError> {
+    let (model, drafter) =
+        download_hf_model_specs_async_with_options(model_spec, drafter_spec, options).await?;
+    Ok((
+        model.map(|m| m.primary_path),
+        drafter.map(|m| m.primary_path),
+    ))
+}
+
+/// Resolve an optional model spec and optional drafter spec on a dedicated tokio
+/// runtime that is shut down when `cancel` is set.
+///
+/// Dropping an `hf-hub` download future leaves its Xet transfer running in the
+/// background, so cancellation must tear down the runtime that owns it. The
+/// partial `*.incomplete` blobs stay in the cache.
+pub fn download_hf_specs_cancelable(
+    model_spec: Option<&HfRepoSpec>,
+    drafter_spec: Option<&HfRepoSpec>,
+    cancel: &AtomicBool,
+) -> Result<(Option<PathBuf>, Option<PathBuf>), HfDownloadError> {
+    download_hf_specs_cancelable_with_options(
+        model_spec,
+        drafter_spec,
+        cancel,
+        &HfDownloadOptions::default(),
+    )
+}
+
+/// Resolve an optional model spec and optional drafter spec on a dedicated tokio
+/// runtime with explicit logging and live-progress options.
+pub fn download_hf_specs_cancelable_with_options(
+    model_spec: Option<&HfRepoSpec>,
+    drafter_spec: Option<&HfRepoSpec>,
+    cancel: &AtomicBool,
+    options: &HfDownloadOptions,
+) -> Result<(Option<PathBuf>, Option<PathBuf>), HfDownloadError> {
+    let (model, drafter) =
+        download_hf_model_specs_cancelable_with_options(model_spec, drafter_spec, cancel, options)?;
+    Ok((
+        model.map(|m| m.primary_path),
+        drafter.map(|m| m.primary_path),
+    ))
 }
 
 /// Resolve an optional model spec and optional drafter spec synchronously via a
@@ -3697,15 +5178,15 @@ pub struct RemoteModelMetadata {
     pub safetensors_headers: HashMap<String, serde_json::Value>,
 }
 
-/// Check if a Hugging Face repo spec already has a complete snapshot directory
-/// on local disk (`config.json`, at least one `.safetensors` file, and every
-/// shard referenced by any `*.safetensors.index.json` present).
-pub fn resolve_cached_hf_snapshot(spec: &HfRepoSpec) -> Option<PathBuf> {
+/// Check if a Hugging Face repo spec already has a complete local snapshot
+/// (returning [`ResolvedHfModel`] for both SafeTensors and GGUF repositories).
+#[allow(dead_code)]
+pub fn resolve_cached_hf_model(spec: &HfRepoSpec) -> Option<ResolvedHfModel> {
     let hub_dir = resolve_hf_hub_cache_dir()?;
-    resolve_cached_hf_snapshot_in(&hub_dir, spec)
+    resolve_cached_hf_model_in(&hub_dir, spec)
 }
 
-fn resolve_cached_hf_snapshot_in(hub_dir: &Path, spec: &HfRepoSpec) -> Option<PathBuf> {
+fn resolve_cached_hf_model_in(hub_dir: &Path, spec: &HfRepoSpec) -> Option<ResolvedHfModel> {
     let repo_dir = repo_cache_dir(hub_dir, spec);
     let snapshots_dir = repo_dir.join("snapshots");
     if !snapshots_dir.is_dir() {
@@ -3713,30 +5194,70 @@ fn resolve_cached_hf_snapshot_in(hub_dir: &Path, spec: &HfRepoSpec) -> Option<Pa
     }
 
     let rev = spec.revision().unwrap_or(DEFAULT_REVISION);
-    let mut candidate_roots: Vec<PathBuf> = Vec::new();
+    let mut candidate_roots: Vec<(String, PathBuf)> = Vec::new();
     let ref_file = repo_dir.join("refs").join(rev);
     if let Ok(commit) = std::fs::read_to_string(&ref_file) {
         let trimmed = commit.trim();
-        if !trimmed.is_empty() {
-            candidate_roots.push(snapshots_dir.join(trimmed));
+        if is_commit_hash(trimmed) {
+            candidate_roots.push((trimmed.to_string(), snapshots_dir.join(trimmed)));
         }
     }
     // Direct commit SHA revision (not under refs/).
-    candidate_roots.push(snapshots_dir.join(rev));
+    if is_commit_hash(rev) {
+        candidate_roots.push((rev.to_string(), snapshots_dir.join(rev)));
+    }
 
-    for root in candidate_roots {
+    let label = spec.to_string();
+    for (commit_hash, root) in candidate_roots {
         let resolved = match spec.subdir() {
             Some(subdir) => root.join(subdir),
             None => root,
         };
-        if resolved.join("config.json").is_file()
+        let has_config_json = resolved.join("config.json").is_file();
+        if spec.variant().is_none()
+            && has_config_json
             && dir_has_safetensors(&resolved)
             && indexed_shards_complete(&resolved)
         {
-            return Some(resolved);
+            return Some(ResolvedHfModel {
+                primary_path: resolved,
+                ple_path: None,
+                mmproj_path: None,
+            });
+        }
+        if spec.variant().is_some() || !has_config_json {
+            if spec.variant().is_none()
+                && read_gguf_variant_count_sidecar(hub_dir, spec, &commit_hash)
+                    .is_some_and(|count| count > 1)
+            {
+                continue;
+            }
+            let gguf_files = collect_local_gguf_repo_files(&resolved);
+            if !gguf_files.is_empty() {
+                if let Ok(selected) = select_gguf_variant(&gguf_files, spec.variant(), &label) {
+                    if let Ok(model) =
+                        verify_local_gguf_selection(hub_dir, &resolved, &selected, &label)
+                    {
+                        return Some(model);
+                    }
+                }
+            }
         }
     }
     None
+}
+
+/// Check if a Hugging Face repo spec already has a complete snapshot directory
+/// on local disk (`config.json`, at least one `.safetensors` file, and every
+/// shard referenced by any `*.safetensors.index.json` present) or complete cached
+/// GGUF primary shard.
+pub fn resolve_cached_hf_snapshot(spec: &HfRepoSpec) -> Option<PathBuf> {
+    let hub_dir = resolve_hf_hub_cache_dir()?;
+    resolve_cached_hf_snapshot_in(&hub_dir, spec)
+}
+
+fn resolve_cached_hf_snapshot_in(hub_dir: &Path, spec: &HfRepoSpec) -> Option<PathBuf> {
+    resolve_cached_hf_model_in(hub_dir, spec).map(|m| m.primary_path)
 }
 
 /// Return whether a lowercased GGUF filename contains a delimiter-bounded
@@ -4189,12 +5710,804 @@ pub fn fetch_remote_repo_metadata_blocking(
     runtime.block_on(fetch_remote_repo_metadata_async(spec))
 }
 
-/// Fetch only the total `.safetensors` byte size of a remote HF repository
-/// (e.g., an external DFlash2 speculator) without downloading any weights.
-pub fn fetch_remote_repo_weight_bytes_blocking(spec: &HfRepoSpec) -> Result<u64, HfDownloadError> {
-    if let Some(cached_dir) = resolve_cached_hf_snapshot(spec) {
+/// Default initial HTTP `Range` prefix size for remote GGUF header inspection (`1 MiB`).
+const DEFAULT_REMOTE_GGUF_HEADER_BYTES: u64 = 1024 * 1024;
+
+/// Maximum bounded HTTP `Range` header inspection cap (`64 MiB`).
+const MAX_REMOTE_GGUF_HEADER_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Safety limits mirroring `blocks::gguf` during zero-allocation GGUF v3 header pre-scan.
+const MAX_GGUF_HEADER_STRING_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_GGUF_HEADER_ARRAY_ELEMENTS: u64 = 1024 * 1024 * 1024;
+const MAX_GGUF_HEADER_ARRAY_DEPTH: usize = 8;
+
+/// Lightweight metadata fetched for an uncached GGUF repository via bounded
+/// HTTP `Range` requests without downloading any tensor payload bytes.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct RemoteGgufMetadata {
+    pub spec: HfRepoSpec,
+    pub revision: String,
+    pub primary_path: String,
+    pub primary_size_bytes: u64,
+    pub backbone_shards: Vec<(String, u64)>,
+    pub shard_set: blocks::gguf::GgufShardSet,
+    pub ple_path: Option<String>,
+    pub ple_size_bytes: Option<u64>,
+    pub mmproj_path: Option<String>,
+    pub mmproj_size_bytes: Option<u64>,
+    pub mmproj_file: Option<blocks::gguf::GgufFile>,
+}
+
+/// Parse an RFC 9110 §14.4 `Content-Range: bytes <first>-<last>/<total-or-*>` header.
+fn parse_content_range(
+    headers: &reqwest::header::HeaderMap,
+) -> Result<(u64, u64, Option<u64>), String> {
+    let raw = headers
+        .get(reqwest::header::CONTENT_RANGE)
+        .ok_or_else(|| "missing Content-Range header on HTTP 206 response".to_string())?
+        .to_str()
+        .map_err(|_| "non-ASCII Content-Range header on HTTP 206 response".to_string())?
+        .trim();
+    let rest = if raw.len() >= 6 && raw.as_bytes()[..6].eq_ignore_ascii_case(b"bytes ") {
+        raw[6..].trim()
+    } else {
+        return Err(format!("unsupported Content-Range unit in '{raw}'"));
+    };
+    let (range_part, total_part) = rest
+        .split_once('/')
+        .ok_or_else(|| format!("malformed Content-Range header '{raw}'"))?;
+    let (first_str, last_str) = range_part
+        .trim()
+        .split_once('-')
+        .ok_or_else(|| format!("malformed Content-Range byte range in '{raw}'"))?;
+    let first = first_str
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("invalid Content-Range start in '{raw}'"))?;
+    let last = last_str
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("invalid Content-Range end in '{raw}'"))?;
+    if first > last {
+        return Err(format!("inverted Content-Range bounds in '{raw}'"));
+    }
+    let total = match total_part.trim() {
+        "*" => None,
+        digits => {
+            let parsed = digits
+                .parse::<u64>()
+                .map_err(|_| format!("invalid Content-Range total length in '{raw}'"))?;
+            if parsed <= last {
+                return Err(format!(
+                    "Content-Range end {last} out of bounds for total length {parsed}"
+                ));
+            }
+            Some(parsed)
+        }
+    };
+    Ok((first, last, total))
+}
+
+#[derive(Debug)]
+enum GgufHeaderPrescanError {
+    Truncated,
+    ExceedsCap(String),
+    Invalid(String),
+}
+
+struct GgufHeaderPrescanner<'a> {
+    buf: &'a [u8],
+    pos: usize,
+    max_bytes: u64,
+}
+
+impl<'a> GgufHeaderPrescanner<'a> {
+    fn new(buf: &'a [u8], max_bytes: u64) -> Self {
+        Self {
+            buf,
+            pos: 0,
+            max_bytes,
+        }
+    }
+
+    fn check_span(&self, needed: u64, context: &'static str) -> Result<(), GgufHeaderPrescanError> {
+        let pos_u64 = self.pos as u64;
+        let end = pos_u64.checked_add(needed).ok_or_else(|| {
+            GgufHeaderPrescanError::Invalid(format!("{context} byte length overflow"))
+        })?;
+        if end > self.max_bytes {
+            return Err(GgufHeaderPrescanError::ExceedsCap(format!(
+                "{context} requires {end} bytes (> {} cap)",
+                self.max_bytes
+            )));
+        }
+        let available = (self.buf.len() - self.pos) as u64;
+        if needed > available {
+            return Err(GgufHeaderPrescanError::Truncated);
+        }
+        Ok(())
+    }
+
+    fn skip(&mut self, count: u64, context: &'static str) -> Result<(), GgufHeaderPrescanError> {
+        self.check_span(count, context)?;
+        let count_usize = usize::try_from(count)
+            .map_err(|_| GgufHeaderPrescanError::Invalid(format!("{context} size overflow")))?;
+        self.pos += count_usize;
+        Ok(())
+    }
+
+    fn read_array<const N: usize>(
+        &mut self,
+        context: &'static str,
+    ) -> Result<[u8; N], GgufHeaderPrescanError> {
+        self.check_span(N as u64, context)?;
+        let mut out = [0u8; N];
+        out.copy_from_slice(&self.buf[self.pos..self.pos + N]);
+        self.pos += N;
+        Ok(out)
+    }
+
+    fn read_u8(&mut self, context: &'static str) -> Result<u8, GgufHeaderPrescanError> {
+        Ok(self.read_array::<1>(context)?[0])
+    }
+
+    fn read_u32(&mut self, context: &'static str) -> Result<u32, GgufHeaderPrescanError> {
+        Ok(u32::from_le_bytes(self.read_array::<4>(context)?))
+    }
+
+    fn read_u64(&mut self, context: &'static str) -> Result<u64, GgufHeaderPrescanError> {
+        Ok(u64::from_le_bytes(self.read_array::<8>(context)?))
+    }
+
+    fn scan_string(&mut self, context: &'static str) -> Result<(), GgufHeaderPrescanError> {
+        let len = self.read_u64(context)?;
+        if len > MAX_GGUF_HEADER_STRING_BYTES {
+            return Err(GgufHeaderPrescanError::Invalid(format!(
+                "{context} length {len} exceeds maximum ({MAX_GGUF_HEADER_STRING_BYTES})"
+            )));
+        }
+        self.skip(len, context)
+    }
+
+    fn scan_value(&mut self, raw_type: u32, depth: usize) -> Result<(), GgufHeaderPrescanError> {
+        match raw_type {
+            0 | 1 => self.skip(1, "metadata int8"),
+            2 | 3 => self.skip(2, "metadata int16"),
+            4..=6 => self.skip(4, "metadata scalar32"),
+            7 => {
+                let b = self.read_u8("metadata bool")?;
+                if b > 1 {
+                    return Err(GgufHeaderPrescanError::Invalid(format!(
+                        "invalid GGUF bool byte {b}"
+                    )));
+                }
+                Ok(())
+            }
+            8 => self.scan_string("metadata string"),
+            9 => self.scan_array(depth),
+            10..=12 => self.skip(8, "metadata scalar64"),
+            other => Err(GgufHeaderPrescanError::Invalid(format!(
+                "unknown GGUF metadata value type {other}"
+            ))),
+        }
+    }
+
+    fn scan_array(&mut self, depth: usize) -> Result<(), GgufHeaderPrescanError> {
+        if depth >= MAX_GGUF_HEADER_ARRAY_DEPTH {
+            return Err(GgufHeaderPrescanError::Invalid(format!(
+                "metadata array nesting depth exceeds limit ({MAX_GGUF_HEADER_ARRAY_DEPTH})"
+            )));
+        }
+        let elem_type = self.read_u32("metadata array element type")?;
+        let min_elem_bytes: u64 = match elem_type {
+            0 | 1 | 7 => 1,
+            2 | 3 => 2,
+            4..=6 => 4,
+            8 | 10..=12 => 8,
+            9 => 12,
+            other => {
+                return Err(GgufHeaderPrescanError::Invalid(format!(
+                    "unknown GGUF metadata array element type {other}"
+                )));
+            }
+        };
+        let count = self.read_u64("metadata array length")?;
+        if count > MAX_GGUF_HEADER_ARRAY_ELEMENTS {
+            return Err(GgufHeaderPrescanError::Invalid(format!(
+                "metadata array length {count} exceeds limit ({MAX_GGUF_HEADER_ARRAY_ELEMENTS})"
+            )));
+        }
+        let min_bytes = count.checked_mul(min_elem_bytes).ok_or_else(|| {
+            GgufHeaderPrescanError::Invalid("metadata array byte size overflow".to_string())
+        })?;
+        self.check_span(min_bytes, "metadata array payload")?;
+        match elem_type {
+            0..=6 | 10..=12 => self.skip(min_bytes, "metadata array"),
+            7 => {
+                let len = usize::try_from(min_bytes).map_err(|_| {
+                    GgufHeaderPrescanError::Invalid("metadata bool array size overflow".to_string())
+                })?;
+                if let Some(&bad) = self.buf[self.pos..self.pos + len].iter().find(|&&b| b > 1) {
+                    return Err(GgufHeaderPrescanError::Invalid(format!(
+                        "invalid GGUF bool byte {bad} in array"
+                    )));
+                }
+                self.pos += len;
+                Ok(())
+            }
+            8 => {
+                for _ in 0..count {
+                    self.scan_string("metadata string array element")?;
+                }
+                Ok(())
+            }
+            9 => {
+                for _ in 0..count {
+                    self.scan_array(depth + 1)?;
+                }
+                Ok(())
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Zero-allocation pre-scan verifying that an entire GGUF v3 header (preamble,
+/// KV metadata table including nested arrays/strings, and tensor descriptors)
+/// fits within `buf` before passing `buf` to [`blocks::gguf::GgufFile::from_reader`].
+///
+/// Prevents OOM / `Vec::with_capacity` amplification when `from_reader` is given
+/// a large `total_len` (multi-GB remote shard) over a small prefix buffer.
+fn prescan_gguf_header_frame(buf: &[u8], max_bytes: u64) -> Result<(), GgufHeaderPrescanError> {
+    let mut s = GgufHeaderPrescanner::new(buf, max_bytes);
+
+    let magic = s.read_array::<4>("header magic")?;
+    if magic != blocks::gguf::GGUF_MAGIC {
+        return Err(GgufHeaderPrescanError::Invalid(format!(
+            "invalid GGUF magic {magic:?}"
+        )));
+    }
+    let version = s.read_u32("header version")?;
+    if version != blocks::gguf::GGUF_VERSION_3 {
+        return Err(GgufHeaderPrescanError::Invalid(format!(
+            "unsupported GGUF version {version}"
+        )));
+    }
+    let tensor_count = s.read_u64("header tensor count")?;
+    if tensor_count > i64::MAX as u64 || tensor_count > MAX_GGUF_HEADER_ARRAY_ELEMENTS {
+        return Err(GgufHeaderPrescanError::Invalid(format!(
+            "tensor count {tensor_count} exceeds limit"
+        )));
+    }
+    let kv_count = s.read_u64("header metadata count")?;
+    if kv_count > i64::MAX as u64 || kv_count > MAX_GGUF_HEADER_ARRAY_ELEMENTS {
+        return Err(GgufHeaderPrescanError::Invalid(format!(
+            "metadata count {kv_count} exceeds limit"
+        )));
+    }
+
+    // Minimum wire sizes: each KV entry needs >= 13 bytes (8 key len + 4 type + >=1 val),
+    // and each tensor descriptor needs >= 24 bytes (8 name len + 4 rank + 4 type + 8 offset).
+    let min_kv_bytes = kv_count.checked_mul(13).ok_or_else(|| {
+        GgufHeaderPrescanError::Invalid("metadata KV table size overflow".to_string())
+    })?;
+    let min_tensor_bytes = tensor_count.checked_mul(24).ok_or_else(|| {
+        GgufHeaderPrescanError::Invalid("tensor descriptor table size overflow".to_string())
+    })?;
+    let min_total_header_tail = min_kv_bytes.checked_add(min_tensor_bytes).ok_or_else(|| {
+        GgufHeaderPrescanError::Invalid("header descriptor size overflow".to_string())
+    })?;
+    s.check_span(min_total_header_tail, "header tables")?;
+
+    for _ in 0..kv_count {
+        s.scan_string("metadata key")?;
+        let raw_type = s.read_u32("metadata value type")?;
+        s.scan_value(raw_type, 0)?;
+    }
+
+    for _ in 0..tensor_count {
+        s.scan_string("tensor name")?;
+        let rank = s.read_u32("tensor rank")?;
+        if rank as usize > blocks::gguf::GGUF_MAX_DIMS {
+            return Err(GgufHeaderPrescanError::Invalid(format!(
+                "tensor rank {rank} exceeds maximum ({})",
+                blocks::gguf::GGUF_MAX_DIMS
+            )));
+        }
+        let dims_and_tail = u64::from(rank) * (std::mem::size_of::<i64>() as u64)
+            + (std::mem::size_of::<u32>() as u64)
+            + (std::mem::size_of::<u64>() as u64);
+        s.skip(dims_and_tail, "tensor descriptor")?;
+    }
+
+    Ok(())
+}
+
+fn build_gguf_header_http_client(label: &str) -> Result<reqwest::Client, HfDownloadError> {
+    reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .read_timeout(DEFAULT_STALL_TIMEOUT)
+        .user_agent(format!("genie/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|err| HfDownloadError::DownloadFailed {
+            spec: label.to_string(),
+            detail: format!("failed to build HTTP client for GGUF header inspection: {err}"),
+        })
+}
+
+/// Fetch and parse a remote GGUF v3 file's header via bounded HTTP `Range`
+/// requests, starting at `1 MiB` and doubling incrementally (fetching only the
+/// delta bytes on truncated headers, capped at `64 MiB`), without downloading
+/// any tensor payload beyond the header.
+#[allow(dead_code)]
+pub async fn fetch_remote_gguf_header_async(
+    client: &HFClient,
+    spec: &HfRepoSpec,
+    revision: &str,
+    repo_path: &str,
+    total_len: u64,
+) -> Result<blocks::gguf::GgufFile, HfDownloadError> {
+    fetch_remote_gguf_header_with_bounds_async(
+        client,
+        spec,
+        revision,
+        repo_path,
+        total_len,
+        DEFAULT_REMOTE_GGUF_HEADER_BYTES,
+        MAX_REMOTE_GGUF_HEADER_BYTES,
+    )
+    .await
+}
+
+#[allow(dead_code)]
+async fn fetch_remote_gguf_header_with_bounds_async(
+    client: &HFClient,
+    spec: &HfRepoSpec,
+    revision: &str,
+    repo_path: &str,
+    total_len: u64,
+    initial_bytes: u64,
+    max_bytes: u64,
+) -> Result<blocks::gguf::GgufFile, HfDownloadError> {
+    let label = spec.to_string();
+    let http_client = build_gguf_header_http_client(&label)?;
+    let auth_headers = build_auth_headers(resolve_hf_token().as_deref());
+    fetch_remote_gguf_header_with_http_client_async(
+        client,
+        &http_client,
+        &auth_headers,
+        spec,
+        revision,
+        repo_path,
+        total_len,
+        initial_bytes,
+        max_bytes,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_remote_gguf_header_with_http_client_async(
+    client: &HFClient,
+    http_client: &reqwest::Client,
+    auth_headers: &reqwest::header::HeaderMap,
+    spec: &HfRepoSpec,
+    revision: &str,
+    repo_path: &str,
+    total_len: u64,
+    initial_bytes: u64,
+    max_bytes: u64,
+) -> Result<blocks::gguf::GgufFile, HfDownloadError> {
+    let label = spec.to_string();
+    let resolve_url =
+        build_resolve_url(client.endpoint(), spec, revision, repo_path).map_err(|detail| {
+            HfDownloadError::DownloadFailed {
+                spec: label.clone(),
+                detail,
+            }
+        })?;
+
+    let mut known_total: Option<u64> = (total_len > 0).then_some(total_len);
+    let mut target_end = initial_bytes.max(1).min(max_bytes);
+    if let Some(total) = known_total {
+        target_end = target_end.min(total);
+    }
+    let mut buf: Vec<u8> = Vec::new();
+
+    loop {
+        let start = buf.len() as u64;
+        if target_end <= start {
+            return Err(HfDownloadError::DownloadFailed {
+                spec: label,
+                detail: format!(
+                    "GGUF header for '{repo_path}' exceeds bounded inspection limit ({max_bytes} bytes)"
+                ),
+            });
+        }
+        let range_hdr = format!("bytes={start}-{}", target_end - 1);
+        let mut response = http_client
+            .get(resolve_url.clone())
+            .headers(auth_headers.clone())
+            .header(reqwest::header::RANGE, range_hdr)
+            .send()
+            .await
+            .map_err(|err| HfDownloadError::DownloadFailed {
+                spec: label.clone(),
+                detail: format!("failed to fetch GGUF header range for '{repo_path}': {err}"),
+            })?;
+        let status = response.status();
+        let expected_range_len = match status {
+            reqwest::StatusCode::PARTIAL_CONTENT => {
+                let (first, last, cr_total) =
+                    parse_content_range(response.headers()).map_err(|detail| {
+                        HfDownloadError::DownloadFailed {
+                            spec: label.clone(),
+                            detail: format!(
+                                "invalid HTTP 206 response for '{repo_path}': {detail}"
+                            ),
+                        }
+                    })?;
+                if first != start {
+                    return Err(HfDownloadError::DownloadFailed {
+                        spec: label,
+                        detail: format!(
+                            "HTTP 206 Content-Range for '{repo_path}' started at {first}, expected {start}"
+                        ),
+                    });
+                }
+                if known_total.is_none() {
+                    if let Some(total) = cr_total {
+                        known_total = Some(total);
+                    }
+                }
+                let range_len = last - first + 1;
+                if start.saturating_add(range_len) > max_bytes {
+                    return Err(HfDownloadError::DownloadFailed {
+                        spec: label,
+                        detail: format!(
+                            "HTTP 206 range for '{repo_path}' exceeds {max_bytes}-byte header cap"
+                        ),
+                    });
+                }
+                if let Some(cl) = response.content_length() {
+                    if start.saturating_add(cl) > max_bytes {
+                        return Err(HfDownloadError::DownloadFailed {
+                            spec: label,
+                            detail: format!(
+                                "HTTP 206 Content-Length ({cl} bytes) for '{repo_path}' exceeds {max_bytes}-byte header cap"
+                            ),
+                        });
+                    }
+                }
+                Some(range_len)
+            }
+            reqwest::StatusCode::OK => {
+                if start > 0 {
+                    return Err(HfDownloadError::DownloadFailed {
+                        spec: label,
+                        detail: format!(
+                            "server ignored Range header during GGUF header inspection of '{repo_path}'"
+                        ),
+                    });
+                }
+                if let Some(cl) = response.content_length() {
+                    if cl > max_bytes {
+                        return Err(HfDownloadError::DownloadFailed {
+                            spec: label,
+                            detail: format!(
+                                "server ignored Range header and returned {cl} bytes (> {max_bytes} byte cap) for '{repo_path}'"
+                            ),
+                        });
+                    }
+                    if known_total.is_none() {
+                        known_total = Some(cl);
+                    }
+                }
+                None
+            }
+            _ => {
+                return Err(HfDownloadError::DownloadFailed {
+                    spec: label,
+                    detail: format!(
+                        "GGUF header range request for '{repo_path}' returned unexpected HTTP {status}"
+                    ),
+                });
+            }
+        };
+
+        let mut received_bytes = 0u64;
+        while let Some(piece) =
+            response
+                .chunk()
+                .await
+                .map_err(|err| HfDownloadError::DownloadFailed {
+                    spec: label.clone(),
+                    detail: format!("failed to read GGUF header bytes for '{repo_path}': {err}"),
+                })?
+        {
+            if piece.is_empty() {
+                continue;
+            }
+            let next_len = (buf.len() as u64).saturating_add(piece.len() as u64);
+            if next_len > max_bytes {
+                return Err(HfDownloadError::DownloadFailed {
+                    spec: label,
+                    detail: if status == reqwest::StatusCode::OK {
+                        format!(
+                            "server ignored Range header and exceeded {max_bytes}-byte cap while streaming '{repo_path}'"
+                        )
+                    } else {
+                        format!(
+                            "HTTP 206 stream exceeded {max_bytes}-byte header cap for '{repo_path}'"
+                        )
+                    },
+                });
+            }
+            buf.extend_from_slice(&piece);
+            received_bytes = received_bytes.saturating_add(piece.len() as u64);
+        }
+
+        if received_bytes == 0 {
+            return Err(HfDownloadError::DownloadFailed {
+                spec: label,
+                detail: format!(
+                    "empty HTTP Range response while reading GGUF header '{repo_path}'"
+                ),
+            });
+        }
+        if let Some(expected) = expected_range_len {
+            if received_bytes != expected {
+                return Err(HfDownloadError::DownloadFailed {
+                    spec: label,
+                    detail: format!(
+                        "HTTP 206 body for '{repo_path}' ended after {received_bytes} bytes (Content-Range declared {expected} bytes)"
+                    ),
+                });
+            }
+        }
+        if status == reqwest::StatusCode::OK && known_total.is_none() {
+            known_total = Some(buf.len() as u64);
+        }
+
+        match prescan_gguf_header_frame(&buf, max_bytes) {
+            Ok(()) => {
+                // Only pass `u64::MAX` for tensor end-bound checks when the remote
+                // file's total byte length is genuinely unknown (`206` with `/*`
+                // and `total_len == 0`). Because `prescan_gguf_header_frame` has
+                // already verified every header byte fits inside `&buf`, `from_reader`
+                // cannot over-allocate.
+                let parse_total_len = known_total.unwrap_or(u64::MAX);
+                return blocks::gguf::GgufFile::from_reader(
+                    std::io::Cursor::new(&buf),
+                    parse_total_len,
+                )
+                .map_err(|err| HfDownloadError::DownloadFailed {
+                    spec: label,
+                    detail: format!("invalid remote GGUF header in '{repo_path}': {err}"),
+                });
+            }
+            Err(GgufHeaderPrescanError::Truncated) => {
+                if status == reqwest::StatusCode::OK {
+                    return Err(HfDownloadError::DownloadFailed {
+                        spec: label,
+                        detail: format!("remote GGUF file '{repo_path}' has a truncated header"),
+                    });
+                }
+                let current_len = buf.len() as u64;
+                if known_total.is_some_and(|total| current_len >= total) {
+                    return Err(HfDownloadError::DownloadFailed {
+                        spec: label,
+                        detail: format!(
+                            "remote GGUF file '{repo_path}' header is truncated at EOF ({current_len} bytes)"
+                        ),
+                    });
+                }
+                if current_len >= max_bytes {
+                    return Err(HfDownloadError::DownloadFailed {
+                        spec: label,
+                        detail: format!(
+                            "GGUF header for '{repo_path}' exceeds maximum {max_bytes}-byte Range inspection cap"
+                        ),
+                    });
+                }
+                let next_end = target_end.max(current_len.saturating_mul(2)).min(max_bytes);
+                target_end = match known_total {
+                    Some(total) => next_end.min(total),
+                    None => next_end,
+                };
+            }
+            Err(GgufHeaderPrescanError::ExceedsCap(detail)) => {
+                return Err(HfDownloadError::DownloadFailed {
+                    spec: label,
+                    detail: format!(
+                        "GGUF header for '{repo_path}' exceeds maximum {max_bytes}-byte Range inspection cap: {detail}"
+                    ),
+                });
+            }
+            Err(GgufHeaderPrescanError::Invalid(detail)) => {
+                return Err(HfDownloadError::DownloadFailed {
+                    spec: label,
+                    detail: format!("invalid remote GGUF header in '{repo_path}': {detail}"),
+                });
+            }
+        }
+    }
+}
+
+/// Fetch lightweight GGUF metadata for an uncached Hugging Face repository via
+/// bounded HTTP `Range` header inspection without downloading tensor payloads.
+#[allow(dead_code)]
+pub async fn fetch_remote_gguf_metadata_async(
+    spec: &HfRepoSpec,
+) -> Result<RemoteGgufMetadata, HfDownloadError> {
+    if is_hf_offline() {
+        return Err(HfDownloadError::DownloadFailed {
+            spec: spec.to_string(),
+            detail: format!(
+                "cannot fetch remote GGUF metadata while {HF_HUB_OFFLINE_ENV} is enabled"
+            ),
+        });
+    }
+    let client = HFClient::new().map_err(|err| HfDownloadError::ClientInit(err.to_string()))?;
+    fetch_remote_gguf_metadata_with_client_async(&client, spec).await
+}
+
+pub async fn fetch_remote_gguf_metadata_with_client_async(
+    client: &HFClient,
+    spec: &HfRepoSpec,
+) -> Result<RemoteGgufMetadata, HfDownloadError> {
+    let label = spec.to_string();
+    let repo = client.model(spec.owner(), spec.repo_name());
+    let RemoteSnapshotSiblings {
+        commit_hash,
+        matched_siblings,
+    } = fetch_repo_snapshot_siblings(&repo, spec, &label, None).await?;
+    let RemoteGgufSelection {
+        selected,
+        size_by_rel,
+        ..
+    } = resolve_remote_gguf_selection(&repo, spec, &commit_hash, &matched_siblings, &label, None)
+        .await?;
+
+    let primary_rel = selected
+        .shards
+        .first()
+        .ok_or_else(|| HfDownloadError::DownloadFailed {
+            spec: label.clone(),
+            detail: "GGUF variant selection yielded zero backbone shards".to_string(),
+        })?
+        .clone();
+    let primary_size_bytes = size_by_rel.get(&primary_rel).copied().unwrap_or(0);
+
+    let http_client = build_gguf_header_http_client(&label)?;
+    let auth_headers = build_auth_headers(resolve_hf_token().as_deref());
+
+    let mut selected_shards_meta: Vec<(String, u64, bool)> =
+        Vec::with_capacity(selected.shards.len());
+    let mut backbone_ggufs: Vec<blocks::gguf::GgufFile> = Vec::with_capacity(selected.shards.len());
+    for rel in &selected.shards {
+        let repo_path = join_repo_path(spec.subdir(), rel);
+        let size_bytes = size_by_rel.get(rel).copied().unwrap_or(0);
+        let gguf = fetch_remote_gguf_header_with_http_client_async(
+            client,
+            &http_client,
+            &auth_headers,
+            spec,
+            &commit_hash,
+            &repo_path,
+            size_bytes,
+            DEFAULT_REMOTE_GGUF_HEADER_BYTES,
+            MAX_REMOTE_GGUF_HEADER_BYTES,
+        )
+        .await?;
+        let is_ple_only = gguf.is_ple_only();
+        selected_shards_meta.push((repo_path, size_bytes, is_ple_only));
+        backbone_ggufs.push(gguf);
+    }
+
+    let mut aux_ggufs: Vec<blocks::gguf::GgufFile> = Vec::new();
+    let mut ple_repo_path: Option<String> = None;
+    let mut ple_size_bytes: Option<u64> = None;
+    if let Some(ref ple_rel) = selected.ple_file {
+        let repo_path = join_repo_path(spec.subdir(), ple_rel);
+        let size_bytes = size_by_rel.get(ple_rel).copied().unwrap_or(0);
+        let gguf = fetch_remote_gguf_header_with_http_client_async(
+            client,
+            &http_client,
+            &auth_headers,
+            spec,
+            &commit_hash,
+            &repo_path,
+            size_bytes,
+            DEFAULT_REMOTE_GGUF_HEADER_BYTES,
+            MAX_REMOTE_GGUF_HEADER_BYTES,
+        )
+        .await?;
+        aux_ggufs.push(gguf);
+        ple_repo_path = Some(repo_path);
+        ple_size_bytes = Some(size_bytes);
+    }
+
+    let mut mmproj_repo_path: Option<String> = None;
+    let mut mmproj_size_bytes: Option<u64> = None;
+    let mut mmproj_file: Option<blocks::gguf::GgufFile> = None;
+    if let Some(ref mmproj_rel) = selected.mmproj_file {
+        let repo_path = join_repo_path(spec.subdir(), mmproj_rel);
+        let size_bytes = size_by_rel.get(mmproj_rel).copied().unwrap_or(0);
+        let gguf = fetch_remote_gguf_header_with_http_client_async(
+            client,
+            &http_client,
+            &auth_headers,
+            spec,
+            &commit_hash,
+            &repo_path,
+            size_bytes,
+            DEFAULT_REMOTE_GGUF_HEADER_BYTES,
+            MAX_REMOTE_GGUF_HEADER_BYTES,
+        )
+        .await?;
+        mmproj_repo_path = Some(repo_path);
+        mmproj_size_bytes = Some(size_bytes);
+        mmproj_file = Some(gguf);
+    }
+
+    let shard_set =
+        blocks::gguf::GgufShardSet::from_files(backbone_ggufs, aux_ggufs).map_err(|err| {
+            HfDownloadError::DownloadFailed {
+                spec: label.clone(),
+                detail: format!("invalid remote GGUF shard set for '{label}': {err}"),
+            }
+        })?;
+
+    // Partition split-PLE shards (e.g. Shard 2 containing solely
+    // `per_layer_token_embd.weight`) out of `backbone_shards` and into
+    // `ple_path` / `ple_size_bytes` to mirror `shard_set.backbone_shards()`
+    // and prevent double-counting in planner accounting.
+    let mut backbone_shards_meta: Vec<(String, u64)> =
+        Vec::with_capacity(selected_shards_meta.len());
+    for (repo_path, size_bytes, is_ple_only) in selected_shards_meta {
+        if is_ple_only {
+            if ple_repo_path.is_none() {
+                ple_repo_path = Some(repo_path);
+                ple_size_bytes = Some(size_bytes);
+            }
+        } else {
+            backbone_shards_meta.push((repo_path, size_bytes));
+        }
+    }
+
+    Ok(RemoteGgufMetadata {
+        spec: spec.clone(),
+        revision: commit_hash,
+        primary_path: join_repo_path(spec.subdir(), &primary_rel),
+        primary_size_bytes,
+        backbone_shards: backbone_shards_meta,
+        shard_set,
+        ple_path: ple_repo_path,
+        ple_size_bytes,
+        mmproj_path: mmproj_repo_path,
+        mmproj_size_bytes,
+        mmproj_file,
+    })
+}
+
+/// Synchronous wrapper around [`fetch_remote_gguf_metadata_async`].
+#[allow(dead_code)]
+pub fn fetch_remote_gguf_metadata_blocking(
+    spec: &HfRepoSpec,
+) -> Result<RemoteGgufMetadata, HfDownloadError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| HfDownloadError::RuntimeInit(err.to_string()))?;
+    runtime.block_on(fetch_remote_gguf_metadata_async(spec))
+}
+
+fn cached_model_weight_bytes(model: &ResolvedHfModel) -> u64 {
+    if model.primary_path.is_dir() {
         let mut total = 0u64;
-        if let Ok(entries) = std::fs::read_dir(&cached_dir) {
+        if let Ok(entries) = std::fs::read_dir(&model.primary_path) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path
@@ -4208,7 +6521,45 @@ pub fn fetch_remote_repo_weight_bytes_blocking(spec: &HfRepoSpec) -> Result<u64,
                 }
             }
         }
-        return Ok(total);
+        return total;
+    }
+
+    if model.primary_path.is_file() {
+        let mut unique_paths: HashSet<PathBuf> = HashSet::new();
+        let mut add_path = |p: &Path| {
+            let key = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            unique_paths.insert(key);
+        };
+        if let Ok(discovered) = blocks::gguf::discover_gguf_shards(&model.primary_path) {
+            for shard in &discovered.backbone_shards {
+                add_path(shard);
+            }
+            if let Some(ref ple) = discovered.ple_shard {
+                add_path(ple);
+            }
+        } else {
+            add_path(&model.primary_path);
+        }
+        if let Some(ref ple) = model.ple_path {
+            add_path(ple);
+        }
+        if let Some(ref mmproj) = model.mmproj_path {
+            add_path(mmproj);
+        }
+        return unique_paths
+            .into_iter()
+            .map(|p| std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0))
+            .fold(0u64, u64::saturating_add);
+    }
+
+    0
+}
+
+/// Fetch only the total weight byte size of a remote HF repository
+/// (e.g., an external DFlash2 or GGUF speculator) without downloading any weights.
+pub fn fetch_remote_repo_weight_bytes_blocking(spec: &HfRepoSpec) -> Result<u64, HfDownloadError> {
+    if let Some(cached) = resolve_cached_hf_model(spec) {
+        return Ok(cached_model_weight_bytes(&cached));
     }
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -5770,25 +8121,44 @@ mod tests {
                                 false
                             }
                         };
-                        let range_start = range_header
+                        let range_bounds = range_header
                             .as_deref()
                             .and_then(|r| r.strip_prefix("bytes="))
-                            .and_then(|r| r.strip_suffix('-'))
-                            .and_then(|n| n.parse::<usize>().ok());
-                        let (start_offset, status_line, range_resp_hdr) = match range_start {
-                            Some(start) if start < file.body.len() => (
-                                start,
-                                "HTTP/1.1 206 Partial Content",
-                                format!(
-                                    "Content-Range: bytes {}-{}/{}\r\n",
-                                    start,
-                                    file.body.len() - 1,
-                                    file.body.len()
-                                ),
-                            ),
-                            _ => (0, "HTTP/1.1 200 OK", String::new()),
-                        };
-                        let slice = &file.body[start_offset..];
+                            .and_then(|r| {
+                                let (start_s, end_s) = r.split_once('-')?;
+                                let start = start_s.parse::<usize>().ok()?;
+                                let end = if end_s.is_empty() {
+                                    None
+                                } else {
+                                    Some(end_s.parse::<usize>().ok()?)
+                                };
+                                Some((start, end))
+                            });
+                        let (start_offset, end_exclusive, status_line, range_resp_hdr) =
+                            match range_bounds {
+                                Some((start, end_opt)) if start < file.body.len() => {
+                                    let end_incl = end_opt
+                                        .map(|e| e.min(file.body.len() - 1))
+                                        .unwrap_or(file.body.len() - 1);
+                                    if end_incl < start {
+                                        (0, file.body.len(), "HTTP/1.1 200 OK", String::new())
+                                    } else {
+                                        (
+                                            start,
+                                            end_incl + 1,
+                                            "HTTP/1.1 206 Partial Content",
+                                            format!(
+                                                "Content-Range: bytes {}-{}/{}\r\n",
+                                                start,
+                                                end_incl,
+                                                file.body.len()
+                                            ),
+                                        )
+                                    }
+                                }
+                                _ => (0, file.body.len(), "HTTP/1.1 200 OK", String::new()),
+                            };
+                        let slice = &file.body[start_offset..end_exclusive];
                         if should_stall {
                             let header = format!(
                                 "{status_line}\r\nETag: \"{}\"\r\nX-Repo-Commit: {}\r\n{range_resp_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n",
@@ -6667,6 +9037,1554 @@ mod tests {
             backoff_started.elapsed() < Duration::from_secs(2),
             "cancellation during 30s retry backoff must return immediately"
         );
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    fn build_minimal_gguf_bytes(
+        kv_entries: &[(&str, &str)],
+        split_no: Option<u16>,
+        split_count: Option<u16>,
+        split_tensors_count: Option<u64>,
+        tensor_names: &[&str],
+        payload_bytes_per_tensor: usize,
+        is_mmproj: bool,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(tensor_names.len() as u64).to_le_bytes());
+
+        let mut kv_count = kv_entries.len();
+        if split_no.is_some() {
+            kv_count += 1;
+        }
+        if split_count.is_some() {
+            kv_count += 1;
+        }
+        if split_tensors_count.is_some() {
+            kv_count += 1;
+        }
+        if is_mmproj {
+            kv_count += 1;
+        }
+        out.extend_from_slice(&(kv_count as u64).to_le_bytes());
+
+        let write_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        let write_kv_str = |buf: &mut Vec<u8>, k: &str, v: &str| {
+            write_str(buf, k);
+            buf.extend_from_slice(&8u32.to_le_bytes()); // GGUF_TYPE_STRING
+            write_str(buf, v);
+        };
+        let write_kv_u16 = |buf: &mut Vec<u8>, k: &str, v: u16| {
+            write_str(buf, k);
+            buf.extend_from_slice(&2u32.to_le_bytes()); // GGUF_TYPE_UINT16
+            buf.extend_from_slice(&v.to_le_bytes());
+        };
+        let write_kv_u64 = |buf: &mut Vec<u8>, k: &str, v: u64| {
+            write_str(buf, k);
+            buf.extend_from_slice(&10u32.to_le_bytes()); // GGUF_TYPE_UINT64
+            buf.extend_from_slice(&v.to_le_bytes());
+        };
+
+        for (k, v) in kv_entries {
+            write_kv_str(&mut out, k, v);
+        }
+        if let Some(no) = split_no {
+            write_kv_u16(&mut out, "split.no", no);
+        }
+        if let Some(count) = split_count {
+            write_kv_u16(&mut out, "split.count", count);
+        }
+        if let Some(total) = split_tensors_count {
+            write_kv_u64(&mut out, "split.tensors.count", total);
+        }
+        if is_mmproj {
+            write_kv_str(&mut out, "general.type", "mmproj");
+        }
+
+        // Write tensor descriptors (1D F32 tensors aligned to 32 bytes).
+        assert_eq!(payload_bytes_per_tensor % 4, 0);
+        let elem_count = (payload_bytes_per_tensor / 4).max(1) as i64;
+        let actual_tensor_bytes = (elem_count as usize) * 4;
+        let stride = actual_tensor_bytes.div_ceil(32) * 32;
+        for (idx, name) in tensor_names.iter().enumerate() {
+            write_str(&mut out, name);
+            out.extend_from_slice(&1u32.to_le_bytes()); // rank = 1
+            out.extend_from_slice(&elem_count.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes()); // ggml_type = F32
+            out.extend_from_slice(&((idx * stride) as u64).to_le_bytes());
+        }
+
+        // Align data section to 32 bytes and append dummy tensor payload.
+        while !out.len().is_multiple_of(32) {
+            out.push(0);
+        }
+        let total_payload = tensor_names.len() * stride;
+        out.resize(out.len() + total_payload, 0x5A);
+        out
+    }
+
+    #[test]
+    fn parse_hf_repo_spec_accepts_and_validates_gguf_variant_syntax() {
+        let with_variant =
+            parse_hf_repo_spec("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:IQ3_XXS")
+                .expect("owner/repo:variant must parse");
+        assert_eq!(with_variant.owner(), "ISTA-DASLab");
+        assert_eq!(with_variant.repo_name(), "Qwen3.8-Flash-Next-GSQ-RCO-GGUF");
+        assert_eq!(
+            with_variant.repo_id(),
+            "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"
+        );
+        assert_eq!(with_variant.variant(), Some("IQ3_XXS"));
+        assert_eq!(with_variant.subdir(), None);
+        assert_eq!(with_variant.revision(), None);
+        assert_eq!(
+            with_variant.to_string(),
+            "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:IQ3_XXS"
+        );
+        assert_eq!(
+            with_variant.default_model_id(),
+            "Qwen3.8-Flash-Next-GSQ-RCO-GGUF-IQ3_XXS"
+        );
+
+        let with_rev = parse_hf_repo_spec("owner/repo:IQ1_S@main").expect("variant + rev parses");
+        assert_eq!(with_rev.variant(), Some("IQ1_S"));
+        assert_eq!(with_rev.revision(), Some("main"));
+        assert_eq!(with_rev.to_string(), "owner/repo:IQ1_S@main");
+
+        let with_dot_variant =
+            parse_hf_repo_spec("owner/repo:A3B.Q8_0@refs/pr/7").expect("dot variant parses");
+        assert_eq!(with_dot_variant.variant(), Some("A3B.Q8_0"));
+        assert_eq!(with_dot_variant.revision(), Some("refs/pr/7"));
+
+        let safetensors = parse_hf_repo_spec("owner/repo/q5-dynamic@main").unwrap();
+        assert_eq!(safetensors.variant(), None);
+        assert_eq!(safetensors.subdir(), Some("q5-dynamic"));
+
+        let invalid_variant_cases = [
+            "owner/repo:",
+            "owner/:IQ3_S",
+            "https://huggingface.co/owner/repo",
+            "hf://owner/repo",
+            "hf:owner/repo",
+            "owner:x/repo",
+            "owner/repo@main:IQ3_S",
+            "owner/repo:a:b",
+            "owner/repo:IQ3 XXS",
+            "owner/repo:IQ3\0S",
+            "owner/repo:IQ3\\S",
+            "owner/repo:.",
+            "owner/repo:..",
+            "owner/repo:../evil",
+            "owner/..:IQ3_S",
+            "owner/.:IQ3_S",
+            "owner/repo:IQ3_S/subdir",
+            "owner/repo/subdir:IQ3_S",
+        ];
+        for raw in invalid_variant_cases {
+            let err =
+                parse_hf_repo_spec(raw).expect_err(&format!("variant spec {raw:?} must fail"));
+            assert!(
+                matches!(err, HfDownloadError::InvalidSpec { .. }),
+                "expected InvalidSpec for {raw:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn select_gguf_variant_covers_auto_subdir_flat_mmproj_aux_and_errors() {
+        let gib = 1024 * 1024 * 1024u64;
+
+        // 1. Single-variant subdir repo auto-selects when :variant is omitted,
+        //    and prefers BF16 > F16 > F32 > Q8_0 for mmproj.
+        let single_subdir_files = vec![
+            RemoteRepoFile {
+                path: "IQ1_M/Model-IQ1_M-00001-of-00002.gguf".to_string(),
+                size_bytes: 30 * gib,
+            },
+            RemoteRepoFile {
+                path: "IQ1_M/Model-IQ1_M-00002-of-00002.gguf".to_string(),
+                size_bytes: 29 * gib,
+            },
+            RemoteRepoFile {
+                path: "mmproj-Model-Q8_0.gguf".to_string(),
+                size_bytes: 500_000_000,
+            },
+            RemoteRepoFile {
+                path: "mmproj-Model-F32.gguf".to_string(),
+                size_bytes: 1_800_000_000,
+            },
+            RemoteRepoFile {
+                path: "mmproj-Model-F16.gguf".to_string(),
+                size_bytes: 900_000_000,
+            },
+            RemoteRepoFile {
+                path: "mmproj-Model-BF16.gguf".to_string(),
+                size_bytes: 900_000_000,
+            },
+            RemoteRepoFile {
+                path: "README.md".to_string(),
+                size_bytes: 1024,
+            },
+        ];
+        let auto = select_gguf_variant(&single_subdir_files, None, "owner/coder").unwrap();
+        assert_eq!(
+            auto.shards,
+            vec![
+                "IQ1_M/Model-IQ1_M-00001-of-00002.gguf",
+                "IQ1_M/Model-IQ1_M-00002-of-00002.gguf",
+            ]
+        );
+        assert_eq!(auto.ple_file, None);
+        assert_eq!(auto.mmproj_file.as_deref(), Some("mmproj-Model-BF16.gguf"));
+
+        // Verify F16 > F32 > Q8_0 fallback order when BF16 is absent.
+        let no_bf16: Vec<RemoteRepoFile> = single_subdir_files
+            .iter()
+            .filter(|f| !f.path.contains("BF16"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            select_gguf_variant(&no_bf16, None, "owner/coder")
+                .unwrap()
+                .mmproj_file
+                .as_deref(),
+            Some("mmproj-Model-F16.gguf")
+        );
+        let only_f32_q8: Vec<RemoteRepoFile> = no_bf16
+            .iter()
+            .filter(|f| !f.path.contains("F16"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            select_gguf_variant(&only_f32_q8, None, "owner/coder")
+                .unwrap()
+                .mmproj_file
+                .as_deref(),
+            Some("mmproj-Model-F32.gguf")
+        );
+
+        // 2. Multi-variant subdir repo + drafter/aux exclusion.
+        let multi_subdir_files = vec![
+            RemoteRepoFile {
+                path: "IQ3_S/Model-IQ3_S-00001-of-00002.gguf".to_string(),
+                size_bytes: 55 * gib,
+            },
+            RemoteRepoFile {
+                path: "IQ3_S/Model-IQ3_S-00002-of-00002.gguf".to_string(),
+                size_bytes: 29 * gib,
+            },
+            RemoteRepoFile {
+                path: "IQ3_XXS/Model-IQ3_XXS-00001-of-00002.gguf".to_string(),
+                size_bytes: 47 * gib,
+            },
+            RemoteRepoFile {
+                path: "IQ3_XXS/Model-IQ3_XXS-00002-of-00002.gguf".to_string(),
+                size_bytes: 29 * gib,
+            },
+            RemoteRepoFile {
+                path: "dspark-Model-MXFP4.gguf".to_string(),
+                size_bytes: 2 * gib,
+            },
+            RemoteRepoFile {
+                path: "dflash-Model-Q8_0.gguf".to_string(),
+                size_bytes: 2 * gib,
+            },
+            RemoteRepoFile {
+                path: "Model-draft-Q4_0.gguf".to_string(),
+                size_bytes: 2 * gib,
+            },
+            RemoteRepoFile {
+                path: "mtp-Model-BF16.gguf".to_string(),
+                size_bytes: 2 * gib,
+            },
+            RemoteRepoFile {
+                path: "Model.imatrix.gguf".to_string(),
+                size_bytes: 64 * 1024 * 1024,
+            },
+            RemoteRepoFile {
+                path: "mmproj-Model-BF16.gguf".to_string(),
+                size_bytes: 900_000_000,
+            },
+        ];
+        let picked_ci =
+            select_gguf_variant(&multi_subdir_files, Some("iq3_xxs"), "owner/multi").unwrap();
+        assert_eq!(
+            picked_ci.shards,
+            vec![
+                "IQ3_XXS/Model-IQ3_XXS-00001-of-00002.gguf",
+                "IQ3_XXS/Model-IQ3_XXS-00002-of-00002.gguf",
+            ]
+        );
+        assert_eq!(
+            picked_ci.mmproj_file.as_deref(),
+            Some("mmproj-Model-BF16.gguf")
+        );
+
+        // Selecting a drafter/aux name or unknown variant or omitting variant fails fast with GiB table.
+        for bad in [None, Some("dspark"), Some("mtp"), Some("IQ4_K_M")] {
+            let err = select_gguf_variant(&multi_subdir_files, bad, "owner/multi")
+                .expect_err(&format!("variant {bad:?} must fail"));
+            match &err {
+                HfDownloadError::GgufVariantSelection {
+                    available_variants, ..
+                } => {
+                    assert_eq!(available_variants.len(), 2);
+                    assert_eq!(available_variants[0].variant, "IQ3_S");
+                    assert_eq!(available_variants[0].total_bytes, 84 * gib);
+                    assert_eq!(available_variants[1].variant, "IQ3_XXS");
+                    assert_eq!(available_variants[1].total_bytes, 76 * gib);
+                }
+                other => panic!("expected GgufVariantSelection, got {other:?}"),
+            }
+            let rendered = err.to_string();
+            assert!(rendered.contains(":IQ3_S"), "rendered:\n{rendered}");
+            assert!(rendered.contains("84.00 GiB"), "rendered:\n{rendered}");
+            assert!(rendered.contains(":IQ3_XXS"), "rendered:\n{rendered}");
+            assert!(rendered.contains("76.00 GiB"), "rendered:\n{rendered}");
+        }
+
+        // 3. Flat multi-variant repo with common `-`-prefix + shared root PLE + ending match.
+        let flat_files = vec![
+            RemoteRepoFile {
+                path: "DeepSeek-V4.1-Flash-1214-IQ1_S-00001-of-00002.gguf".to_string(),
+                size_bytes: 20 * gib,
+            },
+            RemoteRepoFile {
+                path: "DeepSeek-V4.1-Flash-1214-IQ1_S-00002-of-00002.gguf".to_string(),
+                size_bytes: 21 * gib,
+            },
+            RemoteRepoFile {
+                path: "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00002.gguf".to_string(),
+                size_bytes: 25 * gib,
+            },
+            RemoteRepoFile {
+                path: "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00002-of-00002.gguf".to_string(),
+                size_bytes: 26 * gib,
+            },
+            RemoteRepoFile {
+                path: "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf".to_string(),
+                size_bytes: 12 * gib,
+            },
+        ];
+        let flat_iq1 = select_gguf_variant(&flat_files, Some("iq1_s"), "owner/flat").unwrap();
+        assert_eq!(
+            flat_iq1.shards,
+            vec![
+                "DeepSeek-V4.1-Flash-1214-IQ1_S-00001-of-00002.gguf",
+                "DeepSeek-V4.1-Flash-1214-IQ1_S-00002-of-00002.gguf",
+            ]
+        );
+        assert_eq!(
+            flat_iq1.ple_file.as_deref(),
+            Some("DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf")
+        );
+        // Unique `-<variant>` ending match (`IQ2_XXS` matches `UD-IQ2_XXS`).
+        let flat_iq2 = select_gguf_variant(&flat_files, Some("IQ2_XXS"), "owner/flat").unwrap();
+        assert_eq!(
+            flat_iq2.shards,
+            vec![
+                "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00002.gguf",
+                "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00002-of-00002.gguf",
+            ]
+        );
+
+        // 4. Root split target lacking only trailing part N pairs with root/ngram shared PLE.
+        let split_shared_ple = vec![
+            RemoteRepoFile {
+                path: "Model-IQ3_XXS-00001-of-00002.gguf".to_string(),
+                size_bytes: 15 * gib,
+            },
+            RemoteRepoFile {
+                path: "Model-IQ2_S-00001-of-00002.gguf".to_string(),
+                size_bytes: 13 * gib,
+            },
+            RemoteRepoFile {
+                path: "ngram/Model-ngram-BF16.gguf".to_string(),
+                size_bytes: 28 * gib,
+            },
+        ];
+        let paired =
+            select_gguf_variant(&split_shared_ple, Some("IQ3_XXS"), "owner/shared-ple").unwrap();
+        assert_eq!(paired.shards, vec!["Model-IQ3_XXS-00001-of-00002.gguf"]);
+        assert_eq!(
+            paired.ple_file.as_deref(),
+            Some("ngram/Model-ngram-BF16.gguf")
+        );
+
+        // 5. Dot-ending unique match (`Model.Q4_K_M.gguf`).
+        let dot_files = vec![
+            RemoteRepoFile {
+                path: "Qwen4-35B.Q4_K_M.gguf".to_string(),
+                size_bytes: 10 * gib,
+            },
+            RemoteRepoFile {
+                path: "Qwen4-35B.Q8_0.gguf".to_string(),
+                size_bytes: 20 * gib,
+            },
+        ];
+        let dot_match = select_gguf_variant(&dot_files, Some("q4_k_m"), "owner/dot").unwrap();
+        assert_eq!(dot_match.shards, vec!["Qwen4-35B.Q4_K_M.gguf"]);
+
+        // 6. Ambiguous `-<variant>` ending fails fast rather than picking arbitrarily.
+        let ambiguous_ending = vec![
+            RemoteRepoFile {
+                path: "Model-UD-Q4_K_M.gguf".to_string(),
+                size_bytes: 10 * gib,
+            },
+            RemoteRepoFile {
+                path: "Model-XL-Q4_K_M.gguf".to_string(),
+                size_bytes: 12 * gib,
+            },
+        ];
+        let amb_err = select_gguf_variant(&ambiguous_ending, Some("Q4_K_M"), "owner/amb")
+            .expect_err("ambiguous -Q4_K_M ending must fail");
+        assert!(matches!(
+            amb_err,
+            HfDownloadError::GgufVariantSelection { .. }
+        ));
+        let amb_msg = amb_err.to_string();
+        assert!(amb_msg.contains(":UD-Q4_K_M"), "msg:\n{amb_msg}");
+        assert!(amb_msg.contains(":XL-Q4_K_M"), "msg:\n{amb_msg}");
+
+        // 7. Single-variant root GGUF auto-selects when variant is omitted.
+        let root_single = vec![
+            RemoteRepoFile {
+                path: "Solo-Model-Q6_K.gguf".to_string(),
+                size_bytes: 8 * gib,
+            },
+            RemoteRepoFile {
+                path: "dflash-Solo-Model-Q8_0.gguf".to_string(),
+                size_bytes: gib,
+            },
+        ];
+        let solo = select_gguf_variant(&root_single, None, "owner/solo").unwrap();
+        assert_eq!(solo.shards, vec!["Solo-Model-Q6_K.gguf"]);
+    }
+
+    #[tokio::test]
+    async fn mock_hub_ambiguous_or_unknown_gguf_variant_fails_with_zero_weight_gets() {
+        let sha = "8888888888888888888888888888888888888888";
+        let mut files = HashMap::new();
+        files.insert(
+            "IQ3_S/Model-IQ3_S-00001-of-00002.gguf".to_string(),
+            MockHubFile::http(
+                "etag_s1",
+                build_minimal_gguf_bytes(&[], Some(0), Some(2), Some(2), &["a"], 16, false),
+            ),
+        );
+        files.insert(
+            "IQ3_S/Model-IQ3_S-00002-of-00002.gguf".to_string(),
+            MockHubFile::http(
+                "etag_s2",
+                build_minimal_gguf_bytes(&[], Some(1), Some(2), Some(2), &["b"], 16, false),
+            ),
+        );
+        files.insert(
+            "IQ2_XS/Model-IQ2_XS-00001-of-00002.gguf".to_string(),
+            MockHubFile::http(
+                "etag_x1",
+                build_minimal_gguf_bytes(&[], Some(0), Some(2), Some(2), &["a"], 16, false),
+            ),
+        );
+        files.insert(
+            "IQ2_XS/Model-IQ2_XS-00002-of-00002.gguf".to_string(),
+            MockHubFile::http(
+                "etag_x2",
+                build_minimal_gguf_bytes(&[], Some(1), Some(2), Some(2), &["b"], 16, false),
+            ),
+        );
+
+        let server = MockHfHubServer::start("owner/multi-gguf", sha, files);
+        let cache_dir = unique_temp_dir("mock-gguf-ambiguous");
+        let client = HFClient::builder()
+            .endpoint(&server.endpoint)
+            .cache_dir(&cache_dir)
+            .retry_max_attempts(0)
+            .build()
+            .unwrap();
+
+        for raw_spec in ["owner/multi-gguf", "owner/multi-gguf:NOPE"] {
+            server.clear_requests();
+            let spec = parse_hf_repo_spec(raw_spec).unwrap();
+            let err = download_hf_repo_model_inner(
+                &client,
+                &spec,
+                &HfDownloadOptions::default(),
+                false,
+                None,
+            )
+            .await
+            .expect_err("ambiguous or unknown GGUF variant must fail fast");
+            assert!(
+                matches!(err, HfDownloadError::GgufVariantSelection { .. }),
+                "expected GgufVariantSelection for {raw_spec}, got {err:?}"
+            );
+            let get_resolve_calls = server
+                .recorded_requests()
+                .into_iter()
+                .filter(|(m, p)| m == "GET" && p.contains("/resolve/"))
+                .count();
+            assert_eq!(
+                get_resolve_calls, 0,
+                "failed variant selection for {raw_spec} must issue 0 /resolve/ GETs"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn mock_hub_flat_multi_variant_sequential_downloads_coexist_without_ambiguity() {
+        let sha = "9999999999999999999999999999999999999999";
+        let mut files = HashMap::new();
+        files.insert(
+            "DeepSeek-V4.1-IQ1_S-00001-of-00002.gguf".to_string(),
+            MockHubFile::http(
+                "etag_iq1_1",
+                build_minimal_gguf_bytes(
+                    &[("general.architecture", "deepseek41")],
+                    Some(0),
+                    Some(2),
+                    Some(2),
+                    &["blk.0.attn_q.weight"],
+                    16,
+                    false,
+                ),
+            ),
+        );
+        files.insert(
+            "DeepSeek-V4.1-IQ1_S-00002-of-00002.gguf".to_string(),
+            MockHubFile::http(
+                "etag_iq1_2",
+                build_minimal_gguf_bytes(
+                    &[("general.architecture", "deepseek41")],
+                    Some(1),
+                    Some(2),
+                    Some(2),
+                    &["blk.1.attn_q.weight"],
+                    16,
+                    false,
+                ),
+            ),
+        );
+        files.insert(
+            "DeepSeek-V4.1-IQ2_XXS-00001-of-00002.gguf".to_string(),
+            MockHubFile::http(
+                "etag_iq2_1",
+                build_minimal_gguf_bytes(
+                    &[("general.architecture", "deepseek41")],
+                    Some(0),
+                    Some(2),
+                    Some(2),
+                    &["blk.0.attn_q.weight"],
+                    32,
+                    false,
+                ),
+            ),
+        );
+        files.insert(
+            "DeepSeek-V4.1-IQ2_XXS-00002-of-00002.gguf".to_string(),
+            MockHubFile::http(
+                "etag_iq2_2",
+                build_minimal_gguf_bytes(
+                    &[("general.architecture", "deepseek41")],
+                    Some(1),
+                    Some(2),
+                    Some(2),
+                    &["blk.1.attn_q.weight"],
+                    32,
+                    false,
+                ),
+            ),
+        );
+        files.insert(
+            "DeepSeek-V4.1-Engram-IQ4_NL.gguf".to_string(),
+            MockHubFile::http(
+                "etag_engram",
+                build_minimal_gguf_bytes(
+                    &[],
+                    None,
+                    None,
+                    None,
+                    &["per_layer_token_embd.weight"],
+                    16,
+                    false,
+                ),
+            ),
+        );
+        files.insert(
+            "mmproj-DeepSeek-V4.1-BF16.gguf".to_string(),
+            MockHubFile::http(
+                "etag_mmproj",
+                build_minimal_gguf_bytes(&[], None, None, None, &["v.patch_embd.weight"], 16, true),
+            ),
+        );
+
+        let server = MockHfHubServer::start("owner/flat-ds", sha, files);
+        let cache_dir = unique_temp_dir("mock-flat-coexist");
+        let client = HFClient::builder()
+            .endpoint(&server.endpoint)
+            .cache_dir(&cache_dir)
+            .retry_max_attempts(0)
+            .build()
+            .unwrap();
+
+        let iq1_spec = parse_hf_repo_spec("owner/flat-ds:IQ1_S").unwrap();
+        let iq1 = download_hf_repo_model_inner(
+            &client,
+            &iq1_spec,
+            &HfDownloadOptions::default(),
+            false,
+            None,
+        )
+        .await
+        .expect("IQ1_S download succeeds");
+        let snap_dir = repo_snapshot_dir(&cache_dir, &iq1_spec, sha);
+        assert_eq!(
+            iq1.primary_path,
+            snap_dir.join("DeepSeek-V4.1-IQ1_S-00001-of-00002.gguf")
+        );
+        assert_eq!(
+            iq1.ple_path,
+            Some(snap_dir.join("DeepSeek-V4.1-Engram-IQ4_NL.gguf"))
+        );
+        assert_eq!(
+            iq1.mmproj_path,
+            Some(snap_dir.join("mmproj-DeepSeek-V4.1-BF16.gguf"))
+        );
+        // Must not download IQ2_XXS shards yet.
+        assert!(!snap_dir
+            .join("DeepSeek-V4.1-IQ2_XXS-00001-of-00002.gguf")
+            .exists());
+
+        // Download :IQ2_XXS sequentially into the exact same snapshot directory.
+        server.clear_requests();
+        let iq2_spec = parse_hf_repo_spec("owner/flat-ds:IQ2_XXS").unwrap();
+        let iq2 = download_hf_repo_model_inner(
+            &client,
+            &iq2_spec,
+            &HfDownloadOptions::default(),
+            false,
+            None,
+        )
+        .await
+        .expect("IQ2_XXS download succeeds alongside IQ1_S");
+        assert_eq!(
+            iq2.primary_path,
+            snap_dir.join("DeepSeek-V4.1-IQ2_XXS-00001-of-00002.gguf")
+        );
+        // Shared Engram and mmproj must be skipped (0 GETs) on the second download.
+        let reqs = server.recorded_requests();
+        assert!(
+            !reqs
+                .iter()
+                .any(|(m, p)| m == "GET" && p.contains("Engram-IQ4_NL")),
+            "already-cached shared PLE must not be re-downloaded: {reqs:?}"
+        );
+        assert!(
+            !reqs.iter().any(|(m, p)| m == "GET" && p.contains("mmproj")),
+            "already-cached shared mmproj must not be re-downloaded: {reqs:?}"
+        );
+
+        // Both resolved primary_paths discover cleanly without AmbiguousBackbone!
+        let iq1_discovered = blocks::gguf::discover_gguf_shards(&iq1.primary_path).unwrap();
+        assert_eq!(iq1_discovered.backbone_shards.len(), 2);
+        let iq2_discovered = blocks::gguf::discover_gguf_shards(&iq2.primary_path).unwrap();
+        assert_eq!(iq2_discovered.backbone_shards.len(), 2);
+
+        // Cached resolution distinguishes both variants cleanly.
+        assert_eq!(
+            resolve_cached_hf_model_in(&cache_dir, &iq1_spec),
+            Some(iq1.clone())
+        );
+        assert_eq!(
+            resolve_cached_hf_model_in(&cache_dir, &iq2_spec),
+            Some(iq2.clone())
+        );
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn cached_and_offline_gguf_resolution_rejects_incomplete_or_mismatched_shards() {
+        let hub_dir = unique_temp_dir("gguf-incomplete-cache");
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let spec = parse_hf_repo_spec("owner/split-gguf:IQ3_XXS").unwrap();
+        let snap_dir = repo_snapshot_dir(&hub_dir, &spec, sha);
+        let variant_dir = snap_dir.join("IQ3_XXS");
+        std::fs::create_dir_all(&variant_dir).unwrap();
+        write_repo_ref(&hub_dir, &spec, "main", sha).unwrap();
+
+        let shard1_path = variant_dir.join("Model-IQ3_XXS-00001-of-00002.gguf");
+        let shard2_path = variant_dir.join("Model-IQ3_XXS-00002-of-00002.gguf");
+        std::fs::write(
+            &shard1_path,
+            build_minimal_gguf_bytes(&[], Some(0), Some(2), Some(2), &["w1"], 16, false),
+        )
+        .unwrap();
+
+        // Missing shard 2 -> online cached reuse returns None, offline fails cleanly.
+        assert_eq!(resolve_cached_hf_model_in(&hub_dir, &spec), None);
+        let offline_err = resolve_offline_snapshot_model(&hub_dir, &spec)
+            .expect_err("offline resolution must reject missing shard 2");
+        assert!(
+            matches!(offline_err, HfDownloadError::DownloadFailed { .. }),
+            "expected DownloadFailed for missing shard, got {offline_err:?}"
+        );
+
+        // Mismatched split.count in shard 2 (declares 3 instead of 2) must also be rejected!
+        std::fs::write(
+            &shard2_path,
+            build_minimal_gguf_bytes(&[], Some(1), Some(3), Some(2), &["w2"], 16, false),
+        )
+        .unwrap();
+        assert_eq!(resolve_cached_hf_model_in(&hub_dir, &spec), None);
+        let mismatch_err = resolve_offline_snapshot_model(&hub_dir, &spec)
+            .expect_err("offline resolution must reject split_count mismatch");
+        assert!(matches!(
+            mismatch_err,
+            HfDownloadError::DownloadFailed { .. }
+        ));
+
+        // Complete, matching shards succeed in both cached and offline modes.
+        std::fs::write(
+            &shard2_path,
+            build_minimal_gguf_bytes(&[], Some(1), Some(2), Some(2), &["w2"], 16, false),
+        )
+        .unwrap();
+        let cached = resolve_cached_hf_model_in(&hub_dir, &spec).expect("complete cache resolves");
+        assert_eq!(cached.primary_path, shard1_path);
+        let offline = resolve_offline_snapshot_model(&hub_dir, &spec).unwrap();
+        assert_eq!(offline, cached);
+
+        let _ = std::fs::remove_dir_all(&hub_dir);
+    }
+
+    #[tokio::test]
+    async fn bounded_http_range_gguf_header_fetch_grows_incrementally_without_reading_payload() {
+        let sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        // Build a synthetic 2-shard GGUF with a >1.2 MiB metadata header in shard 1 so
+        // `fetch_remote_gguf_header_async` MUST start at 1 MiB, receive `Truncated`,
+        // then request ONLY the delta `[1 MiB .. 2 MiB)` without fetching tensor payload!
+        let large_pad = "x".repeat(1_250_000);
+        let shard1_bytes = build_minimal_gguf_bytes(
+            &[
+                ("general.architecture", "qwen4exp"),
+                ("test.pad", &large_pad),
+            ],
+            Some(0),
+            Some(2),
+            Some(2),
+            &["blk.0.attn_q.weight"],
+            2 * 1024 * 1024, // 2 MiB payload at end of file (never fetched!)
+            false,
+        );
+        let shard2_bytes = build_minimal_gguf_bytes(
+            &[("general.architecture", "qwen4exp")],
+            Some(1),
+            Some(2),
+            Some(2),
+            &["per_layer_token_embd.weight"],
+            512 * 1024, // 512 KiB payload
+            false,
+        );
+        let mmproj_bytes = build_minimal_gguf_bytes(
+            &[("clip.projector_type", "qwen3vl_merger")],
+            None,
+            None,
+            None,
+            &["v.patch_embd.weight"],
+            64 * 1024,
+            true,
+        );
+
+        let mut files = HashMap::new();
+        files.insert(
+            "IQ3_XXS/Qwen-IQ3_XXS-00001-of-00002.gguf".to_string(),
+            MockHubFile::xet("etag_q1", "xet_q1", shard1_bytes.clone()),
+        );
+        files.insert(
+            "IQ3_XXS/Qwen-IQ3_XXS-00002-of-00002.gguf".to_string(),
+            MockHubFile::xet("etag_q2", "xet_q2", shard2_bytes.clone()),
+        );
+        files.insert(
+            "mmproj-Qwen-BF16.gguf".to_string(),
+            MockHubFile::http("etag_mm", mmproj_bytes.clone()),
+        );
+
+        let server = MockHfHubServer::start("owner/qwen4-gguf", sha, files);
+        let cache_dir = unique_temp_dir("mock-range-gguf");
+        let client = HFClient::builder()
+            .endpoint(&server.endpoint)
+            .cache_dir(&cache_dir)
+            .retry_max_attempts(0)
+            .build()
+            .unwrap();
+
+        let spec = parse_hf_repo_spec("owner/qwen4-gguf:IQ3_XXS").unwrap();
+        let meta = fetch_remote_gguf_metadata_with_client_async(&client, &spec)
+            .await
+            .expect("remote GGUF metadata fetch via bounded Range succeeds");
+
+        assert_eq!(
+            meta.primary_path,
+            "IQ3_XXS/Qwen-IQ3_XXS-00001-of-00002.gguf"
+        );
+        assert_eq!(meta.primary_size_bytes, shard1_bytes.len() as u64);
+        assert_eq!(meta.shard_set.backbone_shards().len(), 1);
+        assert_eq!(meta.shard_set.auxiliary_shards().len(), 1);
+        assert_eq!(
+            meta.backbone_shards,
+            vec![(
+                "IQ3_XXS/Qwen-IQ3_XXS-00001-of-00002.gguf".to_string(),
+                shard1_bytes.len() as u64
+            )],
+            "split-PLE Shard 2 must be partitioned out of backbone_shards to avoid planner double-counting"
+        );
+        assert_eq!(
+            meta.ple_path.as_deref(),
+            Some("IQ3_XXS/Qwen-IQ3_XXS-00002-of-00002.gguf")
+        );
+        assert_eq!(meta.ple_size_bytes, Some(shard2_bytes.len() as u64));
+        assert_eq!(meta.mmproj_path.as_deref(), Some("mmproj-Qwen-BF16.gguf"));
+        assert!(meta.mmproj_file.as_ref().is_some_and(|f| f.is_mmproj()));
+
+        let ranges = server.recorded_range_requests();
+        let shard1_ranges: Vec<&str> = ranges
+            .iter()
+            .filter(|(p, _)| p == "IQ3_XXS/Qwen-IQ3_XXS-00001-of-00002.gguf")
+            .map(|(_, r)| r.as_str())
+            .collect();
+        assert_eq!(
+            shard1_ranges,
+            vec!["bytes=0-1048575", "bytes=1048576-2097151"],
+            "shard 1 must fetch 1 MiB then only delta bytes [1 MiB..2 MiB), zero tensor payload beyond 2 MiB"
+        );
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn gguf_filename_helpers_handle_multibyte_utf8_and_reject_traversal_paths() {
+        // Multi-byte UTF-8 names where byte offsets (`len - 5`, `len - 15`) fall
+        // inside a multi-byte codepoint must never panic.
+        assert_eq!(strip_gguf_suffix("模型.txt"), None);
+        assert_eq!(
+            strip_gguf_suffix("Model-français-1234567890.gguf"),
+            Some("Model-français-1234567890")
+        );
+        assert_eq!(
+            parse_gguf_split_suffix("Model-français-1234567890.gguf"),
+            None
+        );
+        assert_eq!(parse_gguf_split_suffix("模型.txt"), None);
+        assert_eq!(
+            parse_gguf_split_suffix("日本語-00001-of-00002.gguf"),
+            Some(("日本語", 1, 2))
+        );
+
+        let utf8_files = vec![
+            RemoteRepoFile {
+                path: "Model-français-1234567890.gguf".to_string(),
+                size_bytes: 1024,
+            },
+            RemoteRepoFile {
+                path: "模型.txt".to_string(),
+                size_bytes: 64,
+            },
+        ];
+        let selected = select_gguf_variant(&utf8_files, None, "owner/utf8")
+            .expect("multi-byte UTF-8 GGUF filename must select without panicking");
+        assert_eq!(selected.shards, vec!["Model-français-1234567890.gguf"]);
+
+        // Untrusted traversal rfilenames must be rejected in select_gguf_variant.
+        for bad_path in [
+            "../evil.gguf",
+            "/evil.gguf",
+            "IQ3_S/../evil.gguf",
+            "IQ3_S\\evil.gguf",
+            "IQ3_S\0/evil.gguf",
+            "IQ3_S//evil.gguf",
+            "./evil.gguf",
+        ] {
+            let files = vec![RemoteRepoFile {
+                path: bad_path.to_string(),
+                size_bytes: 128,
+            }];
+            let err = select_gguf_variant(&files, None, "owner/evil")
+                .expect_err(&format!("unsafe path {bad_path:?} must be rejected"));
+            assert!(
+                matches!(err, HfDownloadError::DownloadFailed { .. }),
+                "expected DownloadFailed for {bad_path:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mock_hub_rejects_traversal_rfilenames_and_ref_or_symlink_escapes() {
+        let sha = "cccccccccccccccccccccccccccccccccccccccc";
+        for evil_name in ["../evil.gguf", "/evil.gguf"] {
+            let mut files = HashMap::new();
+            files.insert(
+                evil_name.to_string(),
+                MockHubFile::http(
+                    "etag_evil",
+                    build_minimal_gguf_bytes(&[], None, None, None, &["w"], 16, false),
+                ),
+            );
+            let server = MockHfHubServer::start("owner/evil-repo", sha, files);
+            let cache_dir = unique_temp_dir("mock-traversal-rfilename");
+            let client = HFClient::builder()
+                .endpoint(&server.endpoint)
+                .cache_dir(&cache_dir)
+                .retry_max_attempts(0)
+                .build()
+                .unwrap();
+            let spec = parse_hf_repo_spec("owner/evil-repo").unwrap();
+            let err = download_hf_repo_model_inner(
+                &client,
+                &spec,
+                &HfDownloadOptions::default(),
+                false,
+                None,
+            )
+            .await
+            .expect_err(&format!("traversal rfilename {evil_name:?} must fail"));
+            assert!(matches!(err, HfDownloadError::DownloadFailed { .. }));
+            let _ = std::fs::remove_dir_all(&cache_dir);
+        }
+
+        // Local `refs/main` containing a path-traversal string must be rejected.
+        let hub_dir = unique_temp_dir("gguf-ref-escape");
+        let outside_dir = unique_temp_dir("gguf-outside");
+        let spec = parse_hf_repo_spec("owner/local-escape").unwrap();
+        let ref_path = repo_ref_path(&hub_dir, &spec, "main");
+        std::fs::create_dir_all(ref_path.parent().unwrap()).unwrap();
+        std::fs::write(&ref_path, "../../outside").unwrap();
+        assert!(resolve_offline_snapshot_dir(&hub_dir, &spec).is_err());
+        assert_eq!(resolve_cached_hf_model_in(&hub_dir, &spec), None);
+
+        // Symlink inside `snapshots/<sha>/` pointing outside `hub_dir` must be rejected.
+        let snap_dir = repo_snapshot_dir(&hub_dir, &spec, sha);
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        write_repo_ref(&hub_dir, &spec, "main", sha).unwrap();
+        let outside_gguf = outside_dir.join("outside.gguf");
+        std::fs::write(
+            &outside_gguf,
+            build_minimal_gguf_bytes(&[], None, None, None, &["w"], 16, false),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_gguf, snap_dir.join("Model-Q4_0.gguf")).unwrap();
+            assert_eq!(resolve_cached_hf_model_in(&hub_dir, &spec), None);
+            let err = resolve_offline_snapshot_model(&hub_dir, &spec)
+                .expect_err("symlink escaping HF cache root must be rejected");
+            assert!(
+                err.to_string().contains("escapes HF cache root"),
+                "unexpected error: {err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&hub_dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    #[tokio::test]
+    async fn truncated_cached_gguf_shard_and_mmproj_are_rejected_and_repaired_online() {
+        let sha = "dddddddddddddddddddddddddddddddddddddddd";
+        let shard1_bytes =
+            build_minimal_gguf_bytes(&[], Some(0), Some(2), Some(2), &["w1"], 64, false);
+        let shard2_bytes =
+            build_minimal_gguf_bytes(&[], Some(1), Some(2), Some(2), &["w2"], 64, false);
+        let mmproj_bytes =
+            build_minimal_gguf_bytes(&[], None, None, None, &["v.patch_embd.weight"], 64, true);
+
+        let mut files = HashMap::new();
+        files.insert(
+            "IQ3_XXS/Model-IQ3_XXS-00001-of-00002.gguf".to_string(),
+            MockHubFile::http("etag_s1", shard1_bytes.clone()),
+        );
+        files.insert(
+            "IQ3_XXS/Model-IQ3_XXS-00002-of-00002.gguf".to_string(),
+            MockHubFile::http("etag_s2", shard2_bytes.clone()),
+        );
+        files.insert(
+            "mmproj-Model-BF16.gguf".to_string(),
+            MockHubFile::http("etag_mm", mmproj_bytes.clone()),
+        );
+
+        let server = MockHfHubServer::start("owner/repair-gguf", sha, files);
+        let cache_dir = unique_temp_dir("mock-repair-gguf");
+        let spec = parse_hf_repo_spec("owner/repair-gguf:IQ3_XXS").unwrap();
+        let snap_dir = repo_snapshot_dir(&cache_dir, &spec, sha);
+        let variant_dir = snap_dir.join("IQ3_XXS");
+        std::fs::create_dir_all(&variant_dir).unwrap();
+        write_repo_ref(&cache_dir, &spec, "main", sha).unwrap();
+
+        let shard1_path = variant_dir.join("Model-IQ3_XXS-00001-of-00002.gguf");
+        let shard2_path = variant_dir.join("Model-IQ3_XXS-00002-of-00002.gguf");
+        let mmproj_path = snap_dir.join("mmproj-Model-BF16.gguf");
+
+        // 1. Complete backbone shards + truncated 0-byte mmproj -> rejected by cache & offline!
+        std::fs::write(&shard1_path, &shard1_bytes).unwrap();
+        std::fs::write(&shard2_path, &shard2_bytes).unwrap();
+        std::fs::write(&mmproj_path, b"").unwrap();
+        assert_eq!(resolve_cached_hf_model_in(&cache_dir, &spec), None);
+        let err = resolve_offline_snapshot_model(&cache_dir, &spec)
+            .expect_err("truncated mmproj must fail offline validation");
+        assert!(
+            err.to_string().contains("mmproj"),
+            "expected mmproj validation error, got: {err}"
+        );
+
+        // 2. Also truncate shard 2; online download must detect both size mismatches,
+        //    unlink stale pointers, re-download both files, verify, and succeed.
+        std::fs::write(&shard2_path, &shard2_bytes[..16]).unwrap();
+        let client = HFClient::builder()
+            .endpoint(&server.endpoint)
+            .cache_dir(&cache_dir)
+            .retry_max_attempts(0)
+            .build()
+            .unwrap();
+        let repaired = download_hf_repo_model_inner(
+            &client,
+            &spec,
+            &HfDownloadOptions::default(),
+            false,
+            None,
+        )
+        .await
+        .expect("online download must repair truncated shard2 and mmproj");
+        assert_eq!(repaired.primary_path, shard1_path);
+        assert_eq!(repaired.mmproj_path, Some(mmproj_path.clone()));
+        assert_eq!(
+            std::fs::metadata(&shard2_path).unwrap().len(),
+            shard2_bytes.len() as u64
+        );
+        assert_eq!(
+            std::fs::metadata(&mmproj_path).unwrap().len(),
+            mmproj_bytes.len() as u64
+        );
+        // Verify cached_model_weight_bytes sums all 3 GGUF files cleanly without returning 0.
+        let expected_total = (shard1_bytes.len() + shard2_bytes.len() + mmproj_bytes.len()) as u64;
+        assert_eq!(cached_model_weight_bytes(&repaired), expected_total);
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn omitted_variant_cache_lookup_refuses_single_cached_variant_of_multi_variant_repo() {
+        let sha = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let mut files = HashMap::new();
+        files.insert(
+            "IQ3_S/Model-IQ3_S-00001-of-00001.gguf".to_string(),
+            MockHubFile::http(
+                "etag_s",
+                build_minimal_gguf_bytes(&[], None, None, None, &["w1"], 16, false),
+            ),
+        );
+        files.insert(
+            "IQ3_XXS/Model-IQ3_XXS-00001-of-00001.gguf".to_string(),
+            MockHubFile::http(
+                "etag_xxs",
+                build_minimal_gguf_bytes(&[], None, None, None, &["w1"], 16, false),
+            ),
+        );
+        let server = MockHfHubServer::start("owner/multi-sidecar", sha, files);
+        let cache_dir = unique_temp_dir("mock-variant-sidecar");
+        let client = HFClient::builder()
+            .endpoint(&server.endpoint)
+            .cache_dir(&cache_dir)
+            .retry_max_attempts(0)
+            .build()
+            .unwrap();
+
+        let explicit = parse_hf_repo_spec("owner/multi-sidecar:IQ3_XXS").unwrap();
+        let downloaded = download_hf_repo_model_inner(
+            &client,
+            &explicit,
+            &HfDownloadOptions::default(),
+            false,
+            None,
+        )
+        .await
+        .expect("explicit :IQ3_XXS download succeeds");
+        assert_eq!(
+            resolve_cached_hf_model_in(&cache_dir, &explicit),
+            Some(downloaded)
+        );
+
+        // Omitted :variant must NOT falsely auto-select IQ3_XXS because the sidecar
+        // recorded 2 remote selectable variants.
+        let omitted = parse_hf_repo_spec("owner/multi-sidecar").unwrap();
+        assert_eq!(resolve_cached_hf_model_in(&cache_dir, &omitted), None);
+        let offline_err = resolve_offline_snapshot_model(&cache_dir, &omitted)
+            .expect_err("offline lookup without :variant must fail for multi-variant repo");
+        assert!(matches!(
+            offline_err,
+            HfDownloadError::GgufVariantSelection { .. }
+        ));
+
+        // Partial SafeTensors snapshot (config.json present + missing safetensors shard)
+        // with a stray sidecar .gguf must return None rather than falling through to GGUF.
+        let st_spec = parse_hf_repo_spec("owner/partial-st").unwrap();
+        let st_snap = repo_snapshot_dir(&cache_dir, &st_spec, sha);
+        std::fs::create_dir_all(&st_snap).unwrap();
+        write_repo_ref(&cache_dir, &st_spec, "main", sha).unwrap();
+        std::fs::write(st_snap.join("config.json"), b"{}").unwrap();
+        std::fs::write(
+            st_snap.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"a":"missing.safetensors"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            st_snap.join("sidecar.gguf"),
+            build_minimal_gguf_bytes(&[], None, None, None, &["w"], 16, false),
+        )
+        .unwrap();
+        assert_eq!(resolve_cached_hf_model_in(&cache_dir, &st_spec), None);
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn select_gguf_variant_applies_ngram_shared_ple_to_complete_root_and_folder_targets() {
+        let gib = 1024 * 1024 * 1024u64;
+
+        // Complete folder target + ngram/ shared PLE.
+        let folder_with_ngram = vec![
+            RemoteRepoFile {
+                path: "IQ3_XXS/Model-IQ3_XXS-00001-of-00002.gguf".to_string(),
+                size_bytes: 20 * gib,
+            },
+            RemoteRepoFile {
+                path: "IQ3_XXS/Model-IQ3_XXS-00002-of-00002.gguf".to_string(),
+                size_bytes: 20 * gib,
+            },
+            RemoteRepoFile {
+                path: "ngram/Model-ngram-BF16.gguf".to_string(),
+                size_bytes: 28 * gib,
+            },
+        ];
+        let folder_sel =
+            select_gguf_variant(&folder_with_ngram, Some("IQ3_XXS"), "owner/folder-ngram").unwrap();
+        assert_eq!(
+            folder_sel.ple_file.as_deref(),
+            Some("ngram/Model-ngram-BF16.gguf")
+        );
+
+        // Complete root target + ngram/ shared PLE.
+        let root_with_ngram = vec![
+            RemoteRepoFile {
+                path: "Model-IQ3_XXS-00001-of-00002.gguf".to_string(),
+                size_bytes: 20 * gib,
+            },
+            RemoteRepoFile {
+                path: "Model-IQ3_XXS-00002-of-00002.gguf".to_string(),
+                size_bytes: 20 * gib,
+            },
+            RemoteRepoFile {
+                path: "ngram/Model-ngram-BF16.gguf".to_string(),
+                size_bytes: 28 * gib,
+            },
+        ];
+        let root_sel =
+            select_gguf_variant(&root_with_ngram, Some("IQ3_XXS"), "owner/root-ngram").unwrap();
+        assert_eq!(
+            root_sel.ple_file.as_deref(),
+            Some("ngram/Model-ngram-BF16.gguf")
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_remote_gguf_metadata_async_respects_hf_hub_offline_env() {
+        struct EnvRestore {
+            prev: Option<String>,
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match &self.prev {
+                    Some(v) => std::env::set_var(HF_HUB_OFFLINE_ENV, v),
+                    None => std::env::remove_var(HF_HUB_OFFLINE_ENV),
+                }
+            }
+        }
+        let _restore = EnvRestore {
+            prev: std::env::var(HF_HUB_OFFLINE_ENV).ok(),
+        };
+        std::env::set_var(HF_HUB_OFFLINE_ENV, "1");
+
+        let spec = parse_hf_repo_spec("owner/offline-check:IQ3_XXS").unwrap();
+        let err = fetch_remote_gguf_metadata_async(&spec)
+            .await
+            .expect_err("HF_HUB_OFFLINE=1 must reject fetch_remote_gguf_metadata_async");
+        assert!(
+            matches!(err, HfDownloadError::DownloadFailed { .. }),
+            "expected DownloadFailed, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains(HF_HUB_OFFLINE_ENV),
+            "error should mention {HF_HUB_OFFLINE_ENV}: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_remote_gguf_header_negative_http_and_forged_count_cases() {
+        use std::io::Read;
+
+        fn start_custom_http_server<F>(handler: F) -> (String, std::thread::JoinHandle<()>)
+        where
+            F: Fn(Option<String>, &mut std::net::TcpStream) + Send + Sync + 'static,
+        {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handler = Arc::new(handler);
+            let handle = std::thread::spawn(move || {
+                // Accept up to 16 connections for the test; stop on QUIT.
+                for incoming in listener.incoming().take(16) {
+                    let Ok(mut stream) = incoming else {
+                        break;
+                    };
+                    let h = Arc::clone(&handler);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                    let mut req_buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut tmp) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                req_buf.extend_from_slice(&tmp[..n]);
+                                if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let req_text = String::from_utf8_lossy(&req_buf);
+                    if req_text.starts_with("QUIT") {
+                        break;
+                    }
+                    let range_hdr = req_text.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("range")
+                            .then(|| v.trim().to_string())
+                    });
+                    h(range_hdr, &mut stream);
+                }
+            });
+            (format!("http://{addr}"), handle)
+        }
+
+        async fn stop_server(endpoint: &str, handle: std::thread::JoinHandle<()>) {
+            // Yield so reqwest/hyper connection tasks close dropped sockets cleanly
+            // before joining the server thread.
+            tokio::task::yield_now().await;
+            let addr = endpoint.trim_start_matches("http://").to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(mut s) = std::net::TcpStream::connect(&addr) {
+                    let _ = s.write_all(b"QUIT\r\n\r\n");
+                }
+                let _ = handle.join();
+            })
+            .await;
+        }
+
+        let spec = parse_hf_repo_spec("owner/neg-range:IQ3_XXS").unwrap();
+        let sha = "1212121212121212121212121212121212121212";
+        let cache_dir = unique_temp_dir("neg-range-http");
+
+        // 1a. `200 OK` streaming response (no Content-Length) exceeding `max_bytes`
+        //     aborts without buffering the full multi-MB stream.
+        let bytes_written_counter = Arc::new(AtomicUsize::new(0));
+        let counter_clone = Arc::clone(&bytes_written_counter);
+        let (ep1, h1) = start_custom_http_server(move |_range, stream| {
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+            let chunk = vec![0x41u8; 4096];
+            for _ in 0..1024 {
+                if stream.write_all(&chunk).is_err() {
+                    break;
+                }
+                counter_clone.fetch_add(chunk.len(), Ordering::SeqCst);
+            }
+        });
+        let client1 = HFClient::builder()
+            .endpoint(&ep1)
+            .cache_dir(&cache_dir)
+            .retry_max_attempts(0)
+            .build()
+            .unwrap();
+        let err = fetch_remote_gguf_header_with_bounds_async(
+            &client1,
+            &spec,
+            sha,
+            "model.gguf",
+            0,
+            4096,
+            8192,
+        )
+        .await
+        .expect_err("200 OK exceeding max_bytes must abort");
+        assert!(
+            err.to_string().contains("exceeded 8192-byte cap"),
+            "unexpected 200 OK abort error: {err}"
+        );
+        stop_server(&ep1, h1).await;
+        assert!(
+            bytes_written_counter.load(Ordering::SeqCst) < 4 * 1024 * 1024,
+            "stream must abort early rather than draining full 4 MiB body"
+        );
+
+        // 1b. `200 OK` advertising Content-Length > max_bytes aborts upfront before reading body.
+        let (ep1b, h1b) = start_custom_http_server(move |_range, stream| {
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 50000000000\r\nConnection: close\r\n\r\n",
+            );
+        });
+        let client1b = HFClient::builder()
+            .endpoint(&ep1b)
+            .cache_dir(&cache_dir)
+            .retry_max_attempts(0)
+            .build()
+            .unwrap();
+        let err = fetch_remote_gguf_header_with_bounds_async(
+            &client1b,
+            &spec,
+            sha,
+            "model.gguf",
+            0,
+            4096,
+            8192,
+        )
+        .await
+        .expect_err("200 OK with huge Content-Length must abort upfront");
+        assert!(
+            err.to_string().contains("50000000000"),
+            "unexpected 200 OK upfront CL error: {err}"
+        );
+        stop_server(&ep1b, h1b).await;
+
+        // 2. `206 Partial Content` returning shorter ranges than requested AND
+        //    `Content-Range: bytes start-end/*` with `total_len == 0` succeeds!
+        let pad = "p".repeat(12_000);
+        let valid_gguf = Arc::new(build_minimal_gguf_bytes(
+            &[("general.architecture", "qwen4exp"), ("test.pad", &pad)],
+            None,
+            None,
+            None,
+            &["blk.0.attn_q.weight"],
+            4096,
+            false,
+        ));
+        let gguf_clone = Arc::clone(&valid_gguf);
+        let (ep2, h2) = start_custom_http_server(move |range_hdr, stream| {
+            let start = range_hdr
+                .as_deref()
+                .and_then(|r| r.strip_prefix("bytes="))
+                .and_then(|r| r.split_once('-'))
+                .and_then(|(s, _)| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            // Intentionally cap each 206 reply to 4096 bytes and report unknown total `/*`.
+            let end_incl = (start + 4095).min(gguf_clone.len() - 1);
+            let slice = &gguf_clone[start..=end_incl];
+            let resp = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end_incl}/*\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                slice.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(slice);
+        });
+        let client2 = HFClient::builder()
+            .endpoint(&ep2)
+            .cache_dir(&cache_dir)
+            .retry_max_attempts(0)
+            .build()
+            .unwrap();
+        let parsed = fetch_remote_gguf_header_with_bounds_async(
+            &client2,
+            &spec,
+            sha,
+            "model.gguf",
+            0, // unknown total_len
+            8192,
+            65536,
+        )
+        .await
+        .expect("206 with shorter chunks and Content-Range: bytes N-M/* must succeed");
+        assert_eq!(
+            parsed.metadata_str("general.architecture"),
+            Some("qwen4exp")
+        );
+        assert!(parsed.tensor("blk.0.attn_q.weight").is_some());
+        stop_server(&ep2, h2).await;
+
+        // 3. Header exceeding `max_bytes` cap fails cleanly.
+        let gguf_clone = Arc::clone(&valid_gguf);
+        let (ep3, h3) = start_custom_http_server(move |range_hdr, stream| {
+            let (start, req_end) = range_hdr
+                .as_deref()
+                .and_then(|r| r.strip_prefix("bytes="))
+                .and_then(|r| r.split_once('-'))
+                .and_then(|(s, e)| Some((s.parse::<usize>().ok()?, e.parse::<usize>().ok()?)))
+                .unwrap_or((0, gguf_clone.len() - 1));
+            let end_incl = req_end.min(gguf_clone.len() - 1);
+            let slice = &gguf_clone[start..=end_incl];
+            let resp = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end_incl}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                gguf_clone.len(),
+                slice.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(slice);
+        });
+        let client3 = HFClient::builder()
+            .endpoint(&ep3)
+            .cache_dir(&cache_dir)
+            .retry_max_attempts(0)
+            .build()
+            .unwrap();
+        let err = fetch_remote_gguf_header_with_bounds_async(
+            &client3,
+            &spec,
+            sha,
+            "model.gguf",
+            valid_gguf.len() as u64,
+            2048,
+            4096, // smaller than the ~12 KiB header
+        )
+        .await
+        .expect_err("header exceeding max_bytes cap must fail");
+        assert!(
+            err.to_string().contains("4096"),
+            "expected cap error, got: {err}"
+        );
+        stop_server(&ep3, h3).await;
+
+        // 4. Forged huge GGUF array/string counts on a 30 GiB advertised file must be
+        //    rejected immediately by zero-allocation prescan without OOM/panic.
+        let mut forged_array = Vec::new();
+        forged_array.extend_from_slice(b"GGUF");
+        forged_array.extend_from_slice(&3u32.to_le_bytes());
+        forged_array.extend_from_slice(&0u64.to_le_bytes()); // tensor_count = 0
+        forged_array.extend_from_slice(&1u64.to_le_bytes()); // kv_count = 1
+        forged_array.extend_from_slice(&1u64.to_le_bytes()); // key len = 1
+        forged_array.push(b'k');
+        forged_array.extend_from_slice(&9u32.to_le_bytes()); // value type = Array
+        forged_array.extend_from_slice(&8u32.to_le_bytes()); // elem type = String
+        forged_array.extend_from_slice(&1_000_000_000u64.to_le_bytes()); // 1B strings!
+        let forged_bytes = Arc::new(forged_array);
+        let forged_clone = Arc::clone(&forged_bytes);
+        let range_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&range_hits);
+        let (ep4, h4) = start_custom_http_server(move |_range, stream| {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let resp = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/32212254720\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                forged_clone.len() - 1,
+                forged_clone.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(&forged_clone);
+        });
+        let client4 = HFClient::builder()
+            .endpoint(&ep4)
+            .cache_dir(&cache_dir)
+            .retry_max_attempts(0)
+            .build()
+            .unwrap();
+        let err = fetch_remote_gguf_header_with_bounds_async(
+            &client4,
+            &spec,
+            sha,
+            "forged.gguf",
+            30 * 1024 * 1024 * 1024,
+            1024 * 1024,
+            64 * 1024 * 1024,
+        )
+        .await
+        .expect_err("forged 1B-element GGUF array must fail immediately without OOM");
+        assert!(
+            err.to_string().contains("exceeds maximum") || err.to_string().contains("invalid"),
+            "unexpected forged error: {err}"
+        );
+        assert_eq!(
+            range_hits.load(Ordering::SeqCst),
+            1,
+            "forged array count exceeding cap must abort on the very first Range request"
+        );
+        stop_server(&ep4, h4).await;
+
+        // Also test forged huge string length and unexpected HTTP 204 / mismatched Content-Range start.
+        let mut forged_str = Vec::new();
+        forged_str.extend_from_slice(b"GGUF");
+        forged_str.extend_from_slice(&3u32.to_le_bytes());
+        forged_str.extend_from_slice(&0u64.to_le_bytes());
+        forged_str.extend_from_slice(&1u64.to_le_bytes());
+        forged_str.extend_from_slice(&1u64.to_le_bytes());
+        forged_str.push(b's');
+        forged_str.extend_from_slice(&8u32.to_le_bytes()); // String
+        forged_str.extend_from_slice(&(1024 * 1024 * 1024u64).to_le_bytes()); // 1 GiB string
+        assert!(matches!(
+            prescan_gguf_header_frame(&forged_str, MAX_REMOTE_GGUF_HEADER_BYTES),
+            Err(GgufHeaderPrescanError::ExceedsCap(_))
+        ));
+
+        let (ep5, h5) = start_custom_http_server(move |_range, stream| {
+            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+        });
+        let client5 = HFClient::builder()
+            .endpoint(&ep5)
+            .cache_dir(&cache_dir)
+            .retry_max_attempts(0)
+            .build()
+            .unwrap();
+        let err = fetch_remote_gguf_header_with_bounds_async(
+            &client5,
+            &spec,
+            sha,
+            "model.gguf",
+            0,
+            4096,
+            8192,
+        )
+        .await
+        .expect_err("HTTP 204 must be rejected");
+        assert!(err.to_string().contains("204"), "unexpected error: {err}");
+        stop_server(&ep5, h5).await;
+
+        let (ep6, h6) = start_custom_http_server(move |_range, stream| {
+            let resp = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5-10/100\r\nContent-Length: 6\r\nConnection: close\r\n\r\n123456";
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        let client6 = HFClient::builder()
+            .endpoint(&ep6)
+            .cache_dir(&cache_dir)
+            .retry_max_attempts(0)
+            .build()
+            .unwrap();
+        let err = fetch_remote_gguf_header_with_bounds_async(
+            &client6,
+            &spec,
+            sha,
+            "model.gguf",
+            100,
+            4096,
+            8192,
+        )
+        .await
+        .expect_err("mismatched Content-Range start must be rejected");
+        assert!(
+            err.to_string().contains("started at 5, expected 0"),
+            "unexpected error: {err}"
+        );
+        stop_server(&ep6, h6).await;
 
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
