@@ -50,7 +50,7 @@ jobs:
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component rustfmt --component clippy
           echo "RUSTUP_TOOLCHAIN=${RUST_TOOLCHAIN}" >> "${GITHUB_ENV}"
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "lint"
       - name: Lint
@@ -72,7 +72,7 @@ jobs:
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
           echo "RUSTUP_TOOLCHAIN=${RUST_TOOLCHAIN}" >> "${GITHUB_ENV}"
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "test-cpu"
       - name: Run device-free workspace tests
@@ -115,7 +115,7 @@ jobs:
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
           echo "RUSTUP_TOOLCHAIN=${RUST_TOOLCHAIN}" >> "${GITHUB_ENV}"
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "package"
       - name: Setup Node.js
@@ -156,7 +156,7 @@ jobs:
           persist-credentials: false
       - name: Build Changelog
         id: changelog
-        uses: mikepenz/release-changelog-builder-action@v6
+        uses: mikepenz/release-changelog-builder-action@fd5e5bd95bc816fdb5da704f80acfdb18895aca6 # v6.6
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
@@ -184,7 +184,7 @@ jobs:
           name: genie-dist
           path: dist
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: "${{ github.ref_name }}"
           prerelease: ${{ contains(github.ref, '-rc') || contains(github.ref, '-alpha') || contains(github.ref, '-beta') }}
