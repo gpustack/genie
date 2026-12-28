@@ -1607,6 +1607,10 @@ pub fn encode_ggml_linear(
                 16,
                 shape.rows,
             ),
+            // 256-elem super-block formats (`Q5_K`, `Q6_K`, `Q4_K`, `IQ4_XS`, `IQ3_S`)
+            // use Option 1A coalesced `skinny_r8` when `x_half` is available; on the
+            // `x_half: None` fallback path (`2 <= rows <= 4`), keep the low-VGPR `_r1`
+            // schedule across `grid.y = shape.rows` (tagged `*GemvR4` in the matrix).
             (GgmlWeightFormat::Q6K, 1) => (
                 GGML_Q6_K_F32_GEMV_R1_KERNEL,
                 GgmlLinearBackend::Q6KGemvR1,

@@ -14258,6 +14258,9 @@ fn validate_ggml_moe_launch(
     activation: MoeActivationKind,
     is_wave: bool,
 ) -> Result<ValidatedGgmlMoeParams, GpuError> {
+    // On wave dispatches (`is_wave == true`), `num_experts` is `slot_count`
+    // (the remapped active-slot capacity, which may legitimately be `< top_k`;
+    // callers pre-remap `topk_ids` into `0..slot_count` with `SLOT_ABSENT = u32::MAX`).
     if num_tokens == 0
         || num_tokens > ws.max_tokens()
         || num_experts == 0

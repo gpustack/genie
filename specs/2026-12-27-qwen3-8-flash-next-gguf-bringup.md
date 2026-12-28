@@ -296,7 +296,7 @@ Wave parallelism summary: `T0`/`T1`/`T2` run in parallel (Wave 0); `T3` and `T4`
 
 ### Test Plan
 
-[ ] I/we understand the owners of the involved components may require updates to existing tests to make this code solid enough prior to committing the changes necessary to implement this enhancement.
+[x] I/we understand the owners of the involved components may require updates to existing tests to make this code solid enough prior to committing the changes necessary to implement this enhancement.
 
 #### Prerequisite testing updates
 - Export deterministic golden raw-block byte fixtures from `llama.cpp` (`fd36a77cf`) for all 7 new GGML formats (`Q6_K`, `Q4_K`, `IQ4_XS`, `IQ4_NL`, `IQ3_S`, `IQ3_XXS`, `Q2_0`) into `crates/metal/tests/` and `tools/verify/src/kernels/ggml_suites.rs`.

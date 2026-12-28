@@ -2003,7 +2003,9 @@ fn plan_snapshot_download(snapshot_root: &Path, files: &[PlannedRepoFile]) -> Sn
         let pointer = snapshot_root.join(&file.path);
         let cached_disk_len = if pointer.exists() {
             let disk_len = std::fs::metadata(&pointer).map(|m| m.len()).unwrap_or(0);
-            if file.size_bytes == 0 || disk_len == file.size_bytes {
+            if (file.size_bytes == 0 && disk_len > 0)
+                || (file.size_bytes > 0 && disk_len == file.size_bytes)
+            {
                 Some(disk_len)
             } else {
                 // Remove mismatched/truncated cached snapshot pointer (and any
@@ -4588,7 +4590,17 @@ async fn download_hf_repo_model_inner_with_policy(
     }
 
     if offline {
-        let resolved = resolve_offline_snapshot_model(client.cache_dir(), spec)?;
+        let cache_dir = client.cache_dir().to_path_buf();
+        let spec_owned = spec.clone();
+        let label_for_join = label.clone();
+        let resolved = tokio::task::spawn_blocking(move || {
+            resolve_offline_snapshot_model(&cache_dir, &spec_owned)
+        })
+        .await
+        .map_err(|err| HfDownloadError::DownloadFailed {
+            spec: label_for_join,
+            detail: format!("offline snapshot resolution task failed: {err}"),
+        })??;
         metal::log::emit(
             metal::log::LogLevel::Debug,
             metal::log::LogDomain::Hub,
@@ -4849,8 +4861,23 @@ async fn download_hf_repo_model_inner_with_policy(
     }
 
     if let Some(selected) = gguf_selection {
-        let resolved =
-            verify_local_gguf_selection(client.cache_dir(), &resolved_dir, &selected, &label)?;
+        let cache_dir = client.cache_dir().to_path_buf();
+        let resolved_dir_owned = resolved_dir.clone();
+        let selected_owned = selected.clone();
+        let label_owned = label.clone();
+        let resolved = tokio::task::spawn_blocking(move || {
+            verify_local_gguf_selection(
+                &cache_dir,
+                &resolved_dir_owned,
+                &selected_owned,
+                &label_owned,
+            )
+        })
+        .await
+        .map_err(|err| HfDownloadError::DownloadFailed {
+            spec: label.clone(),
+            detail: format!("local GGUF verification task failed: {err}"),
+        })??;
         write_gguf_variant_count_sidecar(
             client.cache_dir(),
             spec,
@@ -5504,6 +5531,13 @@ pub async fn fetch_remote_repo_metadata_async(
                 detail: "repository contains no files".to_string(),
             }),
         };
+    }
+
+    if spec.variant().is_some() {
+        return Err(HfDownloadError::DownloadFailed {
+            spec: label,
+            detail: "GGUF :variant specs require GGUF metadata inspection rather than SafeTensors config.json fetch".to_string(),
+        });
     }
 
     let scoped_rel_refs: Vec<&str> = scoped_repo_paths
@@ -6441,10 +6475,16 @@ pub async fn fetch_remote_gguf_metadata_with_client_async(
         Vec::with_capacity(selected_shards_meta.len());
     for (repo_path, size_bytes, is_ple_only) in selected_shards_meta {
         if is_ple_only {
-            if ple_repo_path.is_none() {
-                ple_repo_path = Some(repo_path);
-                ple_size_bytes = Some(size_bytes);
+            if let Some(existing_ple) = &ple_repo_path {
+                return Err(HfDownloadError::DownloadFailed {
+                    spec: label.clone(),
+                    detail: format!(
+                        "multiple PLE-only GGUF shards in '{label}' ('{existing_ple}' and '{repo_path}') are not supported"
+                    ),
+                });
             }
+            ple_repo_path = Some(repo_path);
+            ple_size_bytes = Some(size_bytes);
         } else {
             backbone_shards_meta.push((repo_path, size_bytes));
         }
@@ -6552,9 +6592,20 @@ pub fn fetch_remote_repo_weight_bytes_blocking(spec: &HfRepoSpec) -> Result<u64,
                 spec: label.clone(),
                 detail: format!("failed to query HF repository metadata: {err}"),
             })?;
-        let paths: Vec<String> = info
-            .siblings
-            .unwrap_or_default()
+        let siblings = info.siblings.unwrap_or_default();
+        let scoped_rels: Vec<&str> = siblings
+            .iter()
+            .filter_map(|s| strip_repo_subdir(&s.rfilename, spec.subdir()))
+            .collect();
+        if spec.variant().is_some() || detect_gguf_only_hf_repo_error(spec, &scoped_rels).is_some() {
+            return Err(HfDownloadError::DownloadFailed {
+                spec: label.clone(),
+                detail: format!(
+                    "'{label}' is a GGUF repository; remote SafeTensors weight-byte estimation does not support GGUF repos"
+                ),
+            });
+        }
+        let paths: Vec<String> = siblings
             .into_iter()
             .filter_map(|s| {
                 let rel = strip_repo_subdir(&s.rfilename, spec.subdir())?;

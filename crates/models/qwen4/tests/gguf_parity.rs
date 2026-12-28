@@ -2809,11 +2809,12 @@ fn gguf_production_regime_gdn_d128_tiled_v_heads_bf16_kv_tied_embed_cpu_parity()
             &[14, 53],
             &[7, 31, 64, 95, 111],
         ];
-        let lane_decode_steps: [[u32; 5]; 4] = [
-            [12, 47, 83, 19, 104],
-            [29, 66, 4, 91, 55],
-            [73, 18, 120, 39, 62],
-            [5, 84, 37, 108, 22],
+        let decode_steps: [[u32; 4]; 5] = [
+            [12, 29, 73, 5],
+            [47, 66, 18, 84],
+            [83, 4, 120, 37],
+            [19, 91, 39, 108],
+            [104, 55, 62, 22],
         ];
 
         let mut single_sessions: Vec<_> = (0..4)
@@ -2822,35 +2823,24 @@ fn gguf_production_regime_gdn_d128_tiled_v_heads_bf16_kv_tied_embed_cpu_parity()
         let mut batch_sessions: Vec<_> = (0..4)
             .map(|_| gpu_model.create_session(64).unwrap())
             .collect();
-        for lane in 0..4 {
+        for (lane, &prompt) in lane_prompts.iter().enumerate() {
             let _ = gpu_model
-                .forward_prefill(&mut single_sessions[lane], lane_prompts[lane], None, None)
+                .forward_prefill(&mut single_sessions[lane], prompt, None, None)
                 .unwrap();
             let _ = gpu_model
-                .forward_prefill(&mut batch_sessions[lane], lane_prompts[lane], None, None)
+                .forward_prefill(&mut batch_sessions[lane], prompt, None, None)
                 .unwrap();
         }
 
-        for step in 0..5 {
+        for (step, &step_tokens) in decode_steps.iter().enumerate() {
             let mut single_logits: Vec<Vec<f32>> = Vec::with_capacity(4);
-            for lane in 0..4 {
+            for (lane, &tok) in step_tokens.iter().enumerate() {
                 single_logits.push(
                     gpu_model
-                        .forward_decode(
-                            &mut single_sessions[lane],
-                            lane_decode_steps[lane][step],
-                            None,
-                        )
+                        .forward_decode(&mut single_sessions[lane], tok, None)
                         .unwrap(),
                 );
             }
-
-            let step_tokens: [u32; 4] = [
-                lane_decode_steps[0][step],
-                lane_decode_steps[1][step],
-                lane_decode_steps[2][step],
-                lane_decode_steps[3][step],
-            ];
             let instrument = std::sync::Arc::new(metal::attribution::Instrument::new());
             let setting = metal::attribution::Setting {
                 instrument: instrument.clone(),
@@ -2886,9 +2876,8 @@ fn gguf_production_regime_gdn_d128_tiled_v_heads_bf16_kv_tied_embed_cpu_parity()
                 "M=4 non-MxuQ4 GDN decode must not fall back to unbatched conv1d_silu (step {step}): {dispatches:?}"
             );
 
-            for lane in 0..4 {
+            for (lane, expected) in single_logits.iter().enumerate() {
                 let got = &batch_logits[lane * vocab..(lane + 1) * vocab];
-                let expected = &single_logits[lane];
                 let diff = max_abs_diff(expected, got);
                 assert!(
                     diff < 1e-4,

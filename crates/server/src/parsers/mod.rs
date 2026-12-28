@@ -296,10 +296,7 @@ impl OutputFormat {
             return false;
         }
         match self {
-            Self::DeepSeekV4 => !reasoning_effort.is_some_and(|raw| {
-                matches!(self.normalize_reasoning_effort(raw), Some((Some(false), _)))
-            }),
-            Self::Qwen4 => !reasoning_effort.is_some_and(|raw| {
+            Self::DeepSeekV4 | Self::Qwen4 => !reasoning_effort.is_some_and(|raw| {
                 matches!(self.normalize_reasoning_effort(raw), Some((Some(false), _)))
             }),
             Self::MistralLarge5 => !matches!(reasoning_effort, Some("no_think" | "none" | "low")),

@@ -13189,6 +13189,16 @@ mod tests {
 
             for is_tree in [false, true] {
                 for schedule in [GdnDecodeWarpSchedule::Sg8, GdnDecodeWarpSchedule::Sg16] {
+                    if schedule == GdnDecodeWarpSchedule::Sg16 {
+                        let sg16_kernel = if is_tree {
+                            GDN_DECODE_TREE_WY_DEFERRED_F32_BATCHED8_SG16_KERNEL
+                        } else {
+                            GDN_DECODE_DEFERRED_F32_BATCHED8_SG16_KERNEL
+                        };
+                        if dev.max_threads_per_threadgroup(sg16_kernel).unwrap_or(0) < 512 {
+                            continue;
+                        }
+                    }
                     let shape_g = GdnDecodeDeferredShape::new(
                         schedule,
                         tokens,

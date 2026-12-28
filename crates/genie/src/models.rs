@@ -681,8 +681,19 @@ fn inspect_pulled_gguf_file(
             let base_arch = primary
                 .metadata_str("general.architecture")
                 .unwrap_or("gguf");
+            // Bound mmproj parent fallback to the Hugging Face `snapshots/<rev>`
+            // directory when `primary_path` lives in an HF cache so flat-repo pulls
+            // cannot escape into sibling revisions while subdir-repo pulls still
+            // find root-level `mmproj*.gguf` files under `snapshots/<rev>/`.
+            let scope_dir = primary_path.ancestors().find(|ancestor| {
+                ancestor
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(|n| n.to_str())
+                    == Some("snapshots")
+            });
             let mmproj_path =
-                detect_gguf_vision_path(None, primary_path, base_arch, primary, extra_mmproj);
+                detect_gguf_vision_path(scope_dir, primary_path, base_arch, primary, extra_mmproj);
             if let Some(ref mmproj) = mmproj_path {
                 add_unique_file_bytes(&mut seen_files, &mut size_bytes, mmproj);
             }

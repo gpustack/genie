@@ -4620,7 +4620,10 @@ kernel void ggml_gate_up_swiglu_sb256_mixed_f32_gemv_r1(
 
     const uint row = grid.y;
     const uint col0 = grid.x * 8u + sgi * 2u;
-    if (row >= params.rows || col0 >= params.out_features) {
+    if (params.gate_fmt > GGML_SB_IQ4_XS
+        || params.up_fmt > GGML_SB_IQ4_XS
+        || row >= params.rows
+        || col0 >= params.out_features) {
         return;
     }
     const uint valid_cols = min(2u, params.out_features - col0);
@@ -4718,6 +4721,9 @@ kernel void ggml_gate_up_swiglu_sb256_mixed_f16_skinny_r8(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    if (params.gate_fmt > GGML_SB_IQ4_XS || params.up_fmt > GGML_SB_IQ4_XS) {
+        return;
+    }
     const uint lane = tid.x;
     const uint rows = params.rows;
     const uint out_features = params.out_features;

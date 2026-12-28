@@ -388,12 +388,13 @@ fn compute_qwen4_gguf_uma_budgets(
     let ple_host_cache_bytes = if ple_nvme_bytes == 0 || uma_remaining_bytes == 0 {
         0
     } else {
-        // Reserve enough host RAM for the NVMe PLE table (including per-slot
-        // Clock-LRU metadata overhead) up to `DEFAULT_GGUF_PLE_CACHE_BYTES`,
-        // strictly bounded by post-weight UMA headroom.
+        // Reserve enough host RAM for the NVMe PLE table (compressed ~90 B/row
+        // payload plus Clock-LRU slot metadata and hash-table slack) up to
+        // `DEFAULT_GGUF_PLE_CACHE_BYTES`, strictly bounded by post-weight UMA.
+        const PLE_HOST_CACHE_OVERHEAD_FACTOR: usize = 4;
         let nvme_with_overhead = usize::try_from(ple_nvme_bytes)
             .unwrap_or(usize::MAX)
-            .saturating_mul(4)
+            .saturating_mul(PLE_HOST_CACHE_OVERHEAD_FACTOR)
             .max(4096);
         let capped = DEFAULT_GGUF_PLE_CACHE_BYTES.min(nvme_with_overhead);
         let uma_share = uma_remaining_bytes / GGUF_PLE_UMA_DIVISOR;
@@ -482,20 +483,21 @@ pub(crate) fn is_qwen4_gguf_path(path: &Path, auxiliary_shards: &[PathBuf]) -> b
     if !is_gguf_file_path(path) && !(path.is_dir() && dir_contains_gguf(path)) {
         return false;
     }
-    if Qwen4GgufWeights::open_with_auxiliary(path, auxiliary_shards).is_ok() {
+    // Cheap header probe first so non-`qwen4exp` GGUF files/directories never
+    // pay a full multi-shard open on routing hot paths.
+    let header_matches = if is_gguf_file_path(path) {
+        is_qwen4_gguf_backbone_header(path)
+    } else {
+        fs::read_dir(path).ok().is_some_and(|entries| {
+            entries.flatten().any(|entry| {
+                is_gguf_file_path(&entry.path()) && is_qwen4_gguf_backbone_header(entry.path())
+            })
+        })
+    };
+    if header_matches {
         return true;
     }
-    // Fallback when trailing PLE Shard 2 is absent from `path` (for example
-    // `detect_model_family` before `--ple` is applied): inspect primary header.
-    if is_gguf_file_path(path) {
-        return is_qwen4_gguf_backbone_header(path);
-    }
-    let Ok(entries) = fs::read_dir(path) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        is_gguf_file_path(&entry.path()) && is_qwen4_gguf_backbone_header(entry.path())
-    })
+    Qwen4GgufWeights::open_with_auxiliary(path, auxiliary_shards).is_ok()
 }
 
 /// Detect whether `directory` declares a `qwen4_moe`/`qwen4_moe_text`
@@ -853,8 +855,21 @@ pub fn derive_qwen4_gguf_weights_key(weights: &Qwen4GgufWeights) -> String {
     }
     shard_paths.sort();
     for path in &shard_paths {
-        let _ =
-            hasher.feed_file_samples(path, GGUF_PAYLOAD_SAMPLE_BYTES, GGUF_PAYLOAD_SAMPLE_BYTES);
+        if let Err(err) =
+            hasher.feed_file_samples(path, GGUF_PAYLOAD_SAMPLE_BYTES, GGUF_PAYLOAD_SAMPLE_BYTES)
+        {
+            // Mix a tagged I/O error sentinel into the fingerprint so an unreadable
+            // or truncated shard never collides with a healthy ColdTier namespace.
+            hasher.feed(b"io-err:");
+            hasher.feed(path.to_string_lossy().as_bytes());
+            hasher.feed(err.to_string().as_bytes());
+            metal::log_warn!(
+                metal::log::LogDomain::Cache,
+                model = GGUF_ARCHITECTURE,
+                "GGUF payload fingerprint sample failed for '{}': {err}",
+                path.display()
+            );
+        }
     }
     format!("{}-{}", weights.weight_identity(), hasher.finish_hex("p"))
 }
@@ -9786,6 +9801,7 @@ pub(crate) fn load_qwen4_resident(
             drop(weights);
             (model, true, 0usize)
         };
+    #[cfg(not(all(test, feature = "device-tests")))]
     let _ = compiled_dflash_kernels;
 
     let initial_session = model

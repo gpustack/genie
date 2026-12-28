@@ -3461,6 +3461,21 @@ impl<S: PleTableSource> PleRowCache<S> {
         }
     }
 
+    /// Configured host-RAM byte capacity of this PLE row cache (`0` for GPU slabs).
+    pub fn host_cache_budget_bytes(&self) -> usize {
+        match &self.slab {
+            PleRowSlab::Fp32(_) => self
+                .max_rows
+                .saturating_mul(self.row_width)
+                .saturating_mul(size_of::<f32>()),
+            PleRowSlab::Bf16(_) => self
+                .max_rows
+                .saturating_mul(self.row_width)
+                .saturating_mul(size_of::<u16>()),
+            PleRowSlab::GpuAffineG64 { .. } => 0,
+        }
+    }
+
     /// Clear all cached entries while retaining backing storage.
     pub fn clear_host_cache(&mut self) {
         self.entries.clear();
@@ -6232,7 +6247,7 @@ impl PleTableBackend {
             Self::SafetensorsMmap { row_cache } => row_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .host_cache_resident_bytes(),
+                .host_cache_budget_bytes(),
             Self::GgufNvmeIq4Nl(store) => store.host_cache_budget_bytes(),
         }
     }

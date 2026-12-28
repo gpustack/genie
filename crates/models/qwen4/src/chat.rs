@@ -783,6 +783,20 @@ impl Qwen4Tokenizer {
         if text.is_empty() {
             return Ok(());
         }
+        if let TokenizerBackend::Gguf(tok) = &self.backend {
+            let ids = tok
+                .encode_with_options(
+                    text,
+                    GgufEncodeOptions {
+                        add_bos: false,
+                        add_eos: false,
+                        parse_special: false,
+                    },
+                )
+                .map_err(|err| ChatError::TokenizerFormat(err.to_string()))?;
+            out.extend_from_slice(&ids);
+            return Ok(());
+        }
         let Some(split) = self.split.as_ref() else {
             return Err(ChatError::TokenizerFormat(
                 "internal error: missing split regex for non-GGUF tokenizer".to_owned(),
@@ -840,19 +854,7 @@ impl Qwen4Tokenizer {
                     bpe_encode_tiktoken_bytes(raw, encoder, out)?;
                 }
             }
-            TokenizerBackend::Gguf(tok) => {
-                let ids = tok
-                    .encode_with_options(
-                        text,
-                        GgufEncodeOptions {
-                            add_bos: false,
-                            add_eos: false,
-                            parse_special: false,
-                        },
-                    )
-                    .map_err(|err| ChatError::TokenizerFormat(err.to_string()))?;
-                out.extend_from_slice(&ids);
-            }
+            TokenizerBackend::Gguf(_) => unreachable!("handled above"),
         }
         Ok(())
     }
@@ -1466,9 +1468,20 @@ impl Qwen4ChatTemplate {
             JsonValue::String(ReasoningEffort::Medium.as_str().to_owned()),
         );
         probe_ctx.insert("preserve_thinking".to_owned(), JsonValue::Bool(true));
-        let supports_medium_effort = tmpl
+        let mut high_ctx = probe_ctx.clone();
+        high_ctx.insert(
+            "reasoning_effort".to_owned(),
+            JsonValue::String(ReasoningEffort::High.as_str().to_owned()),
+        );
+        let medium_ok = tmpl
             .render(JinjaValue::from_serialize(JsonValue::Object(probe_ctx)))
             .is_ok();
+        let high_ok = tmpl
+            .render(JinjaValue::from_serialize(JsonValue::Object(high_ctx)))
+            .is_ok();
+        // Only classify as 4-tier (falling back `medium -> high`) when `'high'`
+        // renders cleanly in the same probe context while `'medium'` fails.
+        let supports_medium_effort = medium_ok || !high_ok;
 
         Ok(Self {
             source: cleaned,

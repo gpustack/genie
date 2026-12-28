@@ -2020,9 +2020,9 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
         )?;
     }
 
-    // 5b. Coalesced `M = 4` `skinny_r8` (`BM=8, BN=8, BK=256`) tail parity (`N in {7, 9, 324}`)
-    //     and fused `encode_ggml_gate_up_swiglu` (`_r1` at `M = 1` + `skinny_r8` at `M = 4`,
-    //     `act_kind in {0, 2, 3}`).
+    // 5b. Coalesced `M = 4` `skinny_r8` (`BM=8, BN=8, BK=256`, all 5 256-elem super-block
+    //     formats) `N = 9` tail parity and fused `encode_ggml_gate_up_swiglu` (`_r1` at `M = 1`
+    //     + `skinny_r8` at `M = 4`, `act_kind in {0, 2, 3}`).
     for (f_idx, &format) in [
         GgmlWeightFormat::Q5K,
         GgmlWeightFormat::Q6K,
@@ -6195,9 +6195,8 @@ pub(super) fn verify_ggml_moe_iq_and_router(
         }
     }
 
-    // 7. Hot-expert `_r16` MoE GEMV multi-token (`tok_cnt = 1` and `tok_cnt = 3`) parity across
-    //    `IQ1_M x IQ4_NL` (`K = 640` `down`) and `IQ3_S x Q2_0` (`K = 640` `down`) exercising the
-    //    TG-SRAM codebook `blk16`/`blk32` steppers and array-free 2-col x 2-tok scalar loop.
+    // 10. Hot-expert `_r16` MoE GEMV multi-token (`tok_cnt = 1` and `tok_cnt = 3`) parity across
+    //     `IQ1_M x IQ4_NL` (`K = 640` `down`) and `IQ3_S x Q2_0` (`K = 640` `down`).
     for (idx, &(gu_fmt, dn_fmt, gu_scale, dn_scale)) in [
         (GgmlMoeFormat::Iq1M, GgmlMoeFormat::Iq4Nl, 0.02f32, 0.005f32),
         (GgmlMoeFormat::Iq3S, GgmlMoeFormat::Q2_0, 0.005, 0.03),

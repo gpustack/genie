@@ -86,9 +86,10 @@ genie generate (--model <dir-or-gguf> | --model-hf <owner/repo[:variant][/subdir
                 GENIE_MMPROJ; mutually exclusive with --no-vision)
   --no-vision   disable multimodal vision projector loading and auto-discovery
                 (env: GENIE_NO_VISION=1; mutually exclusive with --mmproj)
-  --model-hf    Hugging Face Hub repo (and optional /subdir and @revision)
-                downloaded into the standard HF Hub cache via hf-hub/Xet;
-                mutually exclusive with --model (env: GENIE_MODEL_HF)
+  --model-hf    Hugging Face Hub repo (with optional :variant, /subdir, and
+                @revision) downloaded into the standard HF Hub cache via
+                hf-hub/Xet; mutually exclusive with --model (env:
+                GENIE_MODEL_HF)
   --prompt      the text to continue
   --max-tokens  how many tokens to generate; defaults to 32 and is required
                 to be at least 1
@@ -168,9 +169,10 @@ genie serve [--model <dir-or-gguf> | --model-hf <owner/repo[:variant][/subdir][@
   --no-vision        disable multimodal vision projector loading and
                      auto-discovery (env: GENIE_NO_VISION=1; mutually exclusive
                      with --mmproj)
-  --model-hf         Hugging Face Hub repo (and optional /subdir and @revision)
-                     downloaded into the standard HF Hub cache via hf-hub/Xet;
-                     mutually exclusive with --model (env: GENIE_MODEL_HF)
+  --model-hf         Hugging Face Hub repo (with optional :variant, /subdir,
+                     and @revision) downloaded into the standard HF Hub cache
+                     via hf-hub/Xet; mutually exclusive with --model (env:
+                     GENIE_MODEL_HF)
   --served-model-name
                      model identifier advertised by /v1/models and matched on
                      OpenAI / Anthropic requests; defaults to \"genie\"
@@ -905,6 +907,12 @@ fn validate_local_drafter_path(drafter: &Path) -> Result<(), String> {
     ))
 }
 
+fn speculative_hf_gguf_error(spec: &hub::HfRepoSpec) -> String {
+    format!(
+        "--speculative-hf '{spec}' is only supported for safetensors drafters; for GGUF models, download a compatible drafter .gguf file locally and pass --speculative <path/to/drafter.gguf>"
+    )
+}
+
 /// Reject `--speculative-hf` when targeting a local GGUF model
 /// (since `--speculative-hf` downloads safetensors repos only).
 fn reject_speculative_hf_for_gguf_model(
@@ -918,9 +926,7 @@ fn reject_speculative_hf_for_gguf_model(
             ));
         }
         if is_gguf_file_path(model_path) || is_qwen4_gguf_model(model_path) {
-            return Err(format!(
-                "--speculative-hf '{spec}' is only supported for safetensors drafters; for GGUF models, download a compatible drafter .gguf file locally and pass --speculative <path/to/drafter.gguf>"
-            ));
+            return Err(speculative_hf_gguf_error(spec));
         }
     }
     Ok(())
@@ -934,9 +940,7 @@ fn reject_speculative_hf_for_hf_gguf_spec(
 ) -> Result<(), String> {
     if model_hf.is_some_and(|spec| spec.variant().is_some()) {
         if let Some(spec) = drafter_hf {
-            return Err(format!(
-                "--speculative-hf '{spec}' is only supported for safetensors drafters; for GGUF models, download a compatible drafter .gguf file locally and pass --speculative <path/to/drafter.gguf>"
-            ));
+            return Err(speculative_hf_gguf_error(spec));
         }
     }
     Ok(())
@@ -5244,9 +5248,7 @@ fn plan_command(arguments: &[String]) -> Result<(), String> {
         }
     } else if resolved_is_gguf {
         if let Some(ModelSource::HfRepo(spec)) = &options.drafter {
-            return Err(format!(
-                "--speculative-hf '{spec}' is only supported for safetensors drafters; for GGUF models, download a compatible drafter .gguf file locally and pass --speculative <path/to/drafter.gguf>"
-            ));
+            return Err(speculative_hf_gguf_error(spec));
         }
     }
     let external_drafter_bytes = match &options.drafter {

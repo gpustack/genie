@@ -606,15 +606,30 @@ fn build_qwen4_gguf_moe_specs(
     for layer_idx in 0..cfg.text.num_hidden_layers {
         let down_name = format!("blk.{layer_idx}.ffn_down_exps.weight");
         let Some(down_entry) = shards.tensor(&down_name).filter(|t| !t.is_auxiliary) else {
+            metal::log_warn!(
+                metal::log::LogDomain::Engine,
+                model = qwen4::GGUF_ARCHITECTURE,
+                "incomplete MoE layout in GGUF planner: missing '{down_name}' (falling back to non-split resident accounting)"
+            );
             return (Vec::new(), 0);
         };
         let Ok(down_row_bytes) = down_entry.info.row_bytes() else {
+            metal::log_warn!(
+                metal::log::LogDomain::Engine,
+                model = qwen4::GGUF_ARCHITECTURE,
+                "incomplete MoE layout in GGUF planner: invalid row_bytes for '{down_name}' (falling back to non-split resident accounting)"
+            );
             return (Vec::new(), 0);
         };
         let Some(down_raw_exp) = down_row_bytes
             .checked_mul(h as u64)
             .and_then(|v| usize::try_from(v).ok())
         else {
+            metal::log_warn!(
+                metal::log::LogDomain::Engine,
+                model = qwen4::GGUF_ARCHITECTURE,
+                "incomplete MoE layout in GGUF planner: byte-size overflow for '{down_name}' (falling back to non-split resident accounting)"
+            );
             return (Vec::new(), 0);
         };
 
@@ -832,8 +847,7 @@ fn build_qwen4_gguf_profile(
     let gdn_state_bytes =
         (conv_state_elems.saturating_add(rec_state_elems) as u64).saturating_mul(4);
     let quant_label = detect_gguf_quant_label(shards);
-    let disk_backed_label =
-        (ple_nvme_bytes > 0 || !cfg.text.ple_layer_ids.is_empty()).then_some("PLE (NVMe IQ4_NL)");
+    let disk_backed_label = (ple_nvme_bytes > 0).then_some("PLE (NVMe IQ4_NL)");
     let download_bytes = total_download_bytes
         .unwrap_or_else(|| resident_weight_bytes.saturating_add(ple_nvme_bytes));
 
@@ -1830,7 +1844,17 @@ impl ModelProfile {
                             let file = blocks::gguf::GgufFile::open(&path).map_err(|err| {
                                 format!("cannot open discovered mmproj '{}': {err}", path.display())
                             })?;
-                            file.tensor_bytes()
+                            if qwen4::has_deepstack_features(&file) {
+                                metal::log_warn!(
+                                    metal::log::LogDomain::Engine,
+                                    model = qwen4::GGUF_ARCHITECTURE,
+                                    "ignoring auto-discovered mmproj '{}': Qwen4 does not support deepstack visual features",
+                                    path.display()
+                                );
+                                0u64
+                            } else {
+                                file.tensor_bytes()
+                            }
                         }
                     }
                 };
@@ -1925,6 +1949,16 @@ impl ModelProfile {
                         deepseek_v4_flash::VISION_PROJECTOR_TYPE,
                         cfg.hidden_size,
                     );
+                    if bytes == 0 {
+                        metal::log_warn!(
+                            metal::log::LogDomain::Engine,
+                            model = deepseek_v4_flash::ARCHITECTURE,
+                            "ignoring remote mmproj '{}' for '{}': incompatible projector metadata for hidden_size={}",
+                            meta.mmproj_path.as_deref().unwrap_or("<unknown>"),
+                            meta.spec,
+                            cfg.hidden_size
+                        );
+                    }
                     let dl = if bytes > 0 {
                         meta.mmproj_size_bytes.unwrap_or(bytes)
                     } else {
@@ -1969,6 +2003,16 @@ impl ModelProfile {
                         qwen4::QWEN3VL_MERGER_PROJECTOR_TYPE,
                         cfg.text.hidden_size,
                     );
+                    if bytes == 0 {
+                        metal::log_warn!(
+                            metal::log::LogDomain::Engine,
+                            model = qwen4::GGUF_ARCHITECTURE,
+                            "ignoring remote mmproj '{}' for '{}': incompatible projector metadata for hidden_size={}",
+                            meta.mmproj_path.as_deref().unwrap_or("<unknown>"),
+                            meta.spec,
+                            cfg.text.hidden_size
+                        );
+                    }
                     let dl = if bytes > 0 {
                         meta.mmproj_size_bytes.unwrap_or(bytes)
                     } else {

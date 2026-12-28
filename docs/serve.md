@@ -99,6 +99,30 @@ genie ps --args qwen4
 - `genie cache rm (<id|model>... | --all) [-y|--yes] [--prefix-cache-cold-dir <path>] [--control-socket <path>]` removes selected (or all) SSD cold-tier prefix caches. It accepts a full cache ID, unique ID prefix, or unique model label, refuses removal while a loaded model actively holds the cache directory, and prompts for confirmation unless `-y` / `--yes` is passed.
 - `genie ps [-w|--watch] [--interval <duration>] [--control-socket <path>]` shows an `htop`-style dashboard with live CPU/GPU/UMA/SSD meters, active LaunchAgent / foreground `genie serve` processes, and every attached model with its kind (`generation` / `decision` / `transcription`) and live wake state (`loaded` / `loading` / `sleeping`). Use `genie ps --args [model]` (mutually exclusive with `-w`/`--watch`) to print ready-to-copy `genie attach ... --replace` commands so you can inspect, tweak flags, and re-apply a model's configuration cleanly.
 
+### Downloading Specific GGUF Quant Variants (`--model-hf`)
+
+Every model-loading command (`genie plan`, `genie model pull`, `genie serve`, `genie start`, `genie attach`, `genie generate`, and `genie eval-ppl`, as well as `GENIE_MODEL_HF`) accepts Hugging Face GGUF specifications in the form `<owner>/<repo>[:<variant>][/<subdir>][@<revision>]`:
+
+```sh
+# Single-quant GGUF repo — omit :variant to auto-select the sole build
+genie plan --model-hf ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF
+genie model pull --model-hf ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF
+
+# Multi-quant subdirectory repo (for example IQ3_S/, IQ3_XXS/, IQ2_XS/) — pick one with :variant (case-insensitive)
+genie plan --model-hf ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:IQ3_XXS
+genie serve --model-hf ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:IQ3_XXS --context 131072
+
+# Multi-quant flat repo (multiple quant files in the repo root) — pick one with :variant
+genie attach --served-model-name deepseek41 --model-hf ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF:IQ1_S
+
+# Combine :variant with a pinned Git revision (@<rev>) or text-only download (--no-vision skips mmproj)
+genie model pull --model-hf ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:IQ2_XS@main --no-vision
+```
+
+- **Auto-select vs explicit `:variant`**: If a GGUF repo contains a single quant build, omitting `:variant` selects it automatically. If a repo contains multiple quant builds (either one subdirectory per quant or multiple flat quant files in the root), omitting `:variant` prints the available quant variants and exits without downloading any weights; pass `:<variant>` (case-insensitive, e.g. `:IQ3_XXS` or `:iq1_s`) or a `/subdir` path to select one.
+- **Selective shard & sidecar downloads**: Genie inspects the repository file tree first and downloads **only** the selected variant's backbone shards (`00001-of-0000N`..`N`), any required shared PLE/Engram shard (`*Engram*.gguf` / split PLE shard), and the highest-precision compatible `mmproj` projector (`BF16 > Q8_0`, skipped when `--no-vision` is passed). Other quant builds and unrelated drafter GGUFs in the same repository are never downloaded.
+- **Multi-variant coexistence & offline reuse**: Multiple `:variant` builds from the same Hugging Face repository coexist in `$HF_HUB_CACHE` and can be attached concurrently under distinct `--served-model-name` entries without colliding. Once cached, `HF_HUB_OFFLINE=1` reuses the exact requested variant locally without network access.
+
 ## Shell Completion (`genie completion`)
 
 Genie ships built-in completion scripts for `zsh` and `bash` covering all subcommands, flags, enum values, path arguments, and attached model names from `attached-models.json`. `genie start` and `make package install` automatically detect `$SHELL` and install completion idempotently (pass `--no-completion` or set `GENIE_NO_SHELL_COMPLETION=1` to opt out):

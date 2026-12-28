@@ -1833,8 +1833,16 @@ fn discover_from_file(
 
     let mut has_explicit_ple = false;
     for aux_path in auxiliary_shards {
-        if GgufFile::open(aux_path)?.is_ple_only() {
+        let aux = GgufFile::open(aux_path).map_err(|err| match err {
+            GgufError::Io { message, .. } => GgufError::Io {
+                path: Some(aux_path.to_path_buf()),
+                message: format!("explicit auxiliary shard: {message}"),
+            },
+            other => other,
+        })?;
+        if aux.is_ple_only() {
             has_explicit_ple = true;
+            break;
         }
     }
 
