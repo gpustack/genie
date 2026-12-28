@@ -2641,9 +2641,102 @@ kernel void hc_inject_scale_add_rmsnorm_f32(
     threadgroup float simd_totals[GATED_HC_MAX_SIMDGROUPS];
     const uint num_sg = threads >> 5u;
 
-    // Fast register-cached `float4` path (`threads == 256`, `width <= 4096`, `width % 4 == 0`):
-    // holds updated `hyper_out` values in registers (`u0..u3`) so `hyper_out` is never re-read from DRAM.
-    if (threads == 256u && ((width & 3u) == 0u) && width <= 4096u) {
+    // Fast register-cached `float4` path (`threads == 256`, `width % 4 == 0`):
+    // keep `width <= 2048` on its original 2-register (`u0..u1`) layout so
+    // `width = 2048` callers retain identical VGPR pressure, and handle
+    // `2048 < width <= 4096` with `u0..u3` without re-reading `hyper_out` from DRAM.
+    if (threads == 256u && ((width & 3u) == 0u) && width <= 2048u) {
+        const uint quads = width >> 2u;
+        device const float4* hs4 = reinterpret_cast<device const float4*>(h_src);
+        device const float4* nw4 = reinterpret_cast<device const float4*>(nw);
+        device float4* hd4 = reinterpret_cast<device float4*>(h_dst);
+        device float4* nd4 = reinterpret_cast<device float4*>(n_dst);
+
+        float partial = 0.0f;
+        float4 u0 = float4(0.0f);
+        float4 u1 = float4(0.0f);
+        const uint q1 = 256u + lane;
+        if (p.branch_bf16_rows == 9u) {
+            device const ushort4* b16 = static_cast<device const ushort4*>(branch_raw);
+            const ulong st = ulong(quads);
+            if (lane < quads) {
+                const ulong c = ulong(lane);
+                const ushort4 r0 = b16[0ul * st + c], r1 = b16[1ul * st + c], r2 = b16[2ul * st + c];
+                const ushort4 r3 = b16[3ul * st + c], r4 = b16[4ul * st + c], r5 = b16[5ul * st + c];
+                const ushort4 r6 = b16[6ul * st + c], r7 = b16[7ul * st + c], r8 = b16[8ul * st + c];
+                const float4 bsum = ((as_type<float4>(uint4(r0) << 16u) + as_type<float4>(uint4(r1) << 16u))
+                                   + (as_type<float4>(uint4(r2) << 16u) + as_type<float4>(uint4(r3) << 16u)))
+                                  + ((as_type<float4>(uint4(r4) << 16u) + as_type<float4>(uint4(r5) << 16u))
+                                   + (as_type<float4>(uint4(r6) << 16u) + as_type<float4>(uint4(r7) << 16u))
+                                   + as_type<float4>(uint4(r8) << 16u));
+                u0 = fma(bsum, w_s, hs4[lane]);
+                hd4[lane] = u0;
+                partial = fma(u0.x, u0.x, fma(u0.y, u0.y, fma(u0.z, u0.z, fma(u0.w, u0.w, partial))));
+            }
+            if (q1 < quads) {
+                const ulong c = ulong(q1);
+                const ushort4 r0 = b16[0ul * st + c], r1 = b16[1ul * st + c], r2 = b16[2ul * st + c];
+                const ushort4 r3 = b16[3ul * st + c], r4 = b16[4ul * st + c], r5 = b16[5ul * st + c];
+                const ushort4 r6 = b16[6ul * st + c], r7 = b16[7ul * st + c], r8 = b16[8ul * st + c];
+                const float4 bsum = ((as_type<float4>(uint4(r0) << 16u) + as_type<float4>(uint4(r1) << 16u))
+                                   + (as_type<float4>(uint4(r2) << 16u) + as_type<float4>(uint4(r3) << 16u)))
+                                  + ((as_type<float4>(uint4(r4) << 16u) + as_type<float4>(uint4(r5) << 16u))
+                                   + (as_type<float4>(uint4(r6) << 16u) + as_type<float4>(uint4(r7) << 16u))
+                                   + as_type<float4>(uint4(r8) << 16u));
+                u1 = fma(bsum, w_s, hs4[q1]);
+                hd4[q1] = u1;
+                partial = fma(u1.x, u1.x, fma(u1.y, u1.y, fma(u1.z, u1.z, fma(u1.w, u1.w, partial))));
+            }
+        } else if (p.branch_bf16_rows > 0u) {
+            device const ushort4* b16 = static_cast<device const ushort4*>(branch_raw);
+            if (lane < quads) {
+                float4 bsum = float4(0.0f);
+                for (uint r = 0u; r < p.branch_bf16_rows; ++r) {
+                    bsum += as_type<float4>(uint4(b16[ulong(r) * ulong(quads) + ulong(lane)]) << 16u);
+                }
+                u0 = fma(bsum, w_s, hs4[lane]);
+                hd4[lane] = u0;
+                partial = fma(u0.x, u0.x, fma(u0.y, u0.y, fma(u0.z, u0.z, fma(u0.w, u0.w, partial))));
+            }
+            if (q1 < quads) {
+                float4 bsum = float4(0.0f);
+                for (uint r = 0u; r < p.branch_bf16_rows; ++r) {
+                    bsum += as_type<float4>(uint4(b16[ulong(r) * ulong(quads) + ulong(q1)]) << 16u);
+                }
+                u1 = fma(bsum, w_s, hs4[q1]);
+                hd4[q1] = u1;
+                partial = fma(u1.x, u1.x, fma(u1.y, u1.y, fma(u1.z, u1.z, fma(u1.w, u1.w, partial))));
+            }
+        } else {
+            device const float4* bs4 = reinterpret_cast<device const float4*>(
+                static_cast<device const float*>(branch_raw) + ulong(t) * ulong(width));
+            if (lane < quads) {
+                u0 = fma(bs4[lane], w_s, hs4[lane]);
+                hd4[lane] = u0;
+                partial = fma(u0.x, u0.x, fma(u0.y, u0.y, fma(u0.z, u0.z, fma(u0.w, u0.w, partial))));
+            }
+            if (q1 < quads) {
+                u1 = fma(bs4[q1], w_s, hs4[q1]);
+                hd4[q1] = u1;
+                partial = fma(u1.x, u1.x, fma(u1.y, u1.y, fma(u1.z, u1.z, fma(u1.w, u1.w, partial))));
+            }
+        }
+        partial = simd_sum(partial);
+        if ((lane & 31u) == 0u) {
+            simd_totals[lane >> 5u] = partial;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint sg_lane = lane & 31u;
+        const float sum = simd_sum(sg_lane < 8u ? simd_totals[sg_lane] : 0.0f);
+        const float inv_rms = rsqrt(sum / float(width) + p.eps);
+        if (lane < quads) {
+            nd4[lane] = (u0 * inv_rms) * nw4[lane];
+        }
+        if (q1 < quads) {
+            nd4[q1] = (u1 * inv_rms) * nw4[q1];
+        }
+        return;
+    } else if (threads == 256u && ((width & 3u) == 0u) && width <= 4096u) {
         const uint quads = width >> 2u;
         device const float4* hs4 = reinterpret_cast<device const float4*>(h_src);
         device const float4* nw4 = reinterpret_cast<device const float4*>(nw);

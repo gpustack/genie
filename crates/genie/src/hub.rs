@@ -6032,30 +6032,9 @@ fn build_gguf_header_http_client(label: &str) -> Result<reqwest::Client, HfDownl
 }
 
 /// Fetch and parse a remote GGUF v3 file's header via bounded HTTP `Range`
-/// requests, starting at `1 MiB` and doubling incrementally (fetching only the
-/// delta bytes on truncated headers, capped at `64 MiB`), without downloading
-/// any tensor payload beyond the header.
-#[allow(dead_code)]
-pub async fn fetch_remote_gguf_header_async(
-    client: &HFClient,
-    spec: &HfRepoSpec,
-    revision: &str,
-    repo_path: &str,
-    total_len: u64,
-) -> Result<blocks::gguf::GgufFile, HfDownloadError> {
-    fetch_remote_gguf_header_with_bounds_async(
-        client,
-        spec,
-        revision,
-        repo_path,
-        total_len,
-        DEFAULT_REMOTE_GGUF_HEADER_BYTES,
-        MAX_REMOTE_GGUF_HEADER_BYTES,
-    )
-    .await
-}
-
-#[allow(dead_code)]
+/// Test-only helper exercising bounded HTTP Range GGUF header fetch with custom
+/// initial/maximum byte bounds without downloading tensor payloads.
+#[cfg(test)]
 async fn fetch_remote_gguf_header_with_bounds_async(
     client: &HFClient,
     spec: &HfRepoSpec,

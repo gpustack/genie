@@ -1,18 +1,32 @@
-# Apple10 Metal 4 `matmul2d` for GGML Dense (`Q8_0`/`Q5_K`) and Grouped MoE (`IQ1_S`..`IQ2_S`, `MXFP4`)
+# Apple10 Metal 4 `matmul2d` for GGML Dense (8 Formats) and Grouped MoE (11 Formats)
 
 > Target family: `apple10` (`apple10`, `apple11`) · Metal: `metal4` (`genie-tensor.metallib`)
 > Status: `✅ Verified`
 
 ## Purpose
-Accelerate zero-copy GGUF dense `Q8_0`/`Q5_K` linear projections and grouped MoE (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, and interleaved `17 B` `MXFP4`) projections on Apple10+ Metal 4 matrix units via single-pass `4 KiB` `w_tile` TG SRAM staging and hardware `dextents` activation DMA, eliminating the `<= 160 MiB` two-pass FP16 DRAM dequantization round-trip.
+Accelerate zero-copy GGUF dense linear projections across all **8 formats** (`Q8_0`, `Q5_K`, `Q6_K`, `Q4_K`, `IQ4_XS`, `IQ4_NL`, `IQ3_S`, `Q2_0`) and grouped MoE projections across all **11 formats** (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `IQ4_NL`, `Q2_0`, and interleaved `17 B` `MXFP4`, including `K = 640` `down` via a 3-regime `Block32`/`Block64`/`SuperBlock256` stepper) on Apple10+ Metal 4 matrix units via single-pass `4 KiB` `w_tile` TG SRAM staging and hardware `dextents` activation DMA, eliminating the `<= 160 MiB` two-pass FP16 DRAM dequantization round-trip.
 
 ## Hardware Fact & Roofline
 - **Occupancy & Static TG SRAM (`nn_ggml_linear_tensor.metal`, `nn_ggml_moe_tensor.metal`)** `[MEASURED]`:
-  - All 6 dense PSOs (`ggml_{q8_0,q5_k}_f16_matmul_tensor_m{16,32,64}`) and all 12 grouped MoE PSOs (`ggml_moe_grouped_{gate_up,down}_{iq1s,iq1m,iq2xxs,iq2xs,iq2s,mxfp4}_f16_tensor_m64`) compile at exact **`static_threadgroup_memory_length = 4,096 B` (`4 KiB`)** with `execution_simdgroups<4>` (`128` threads/TG; `maxTotalThreadsPerThreadgroup = 1024` across all 10 IQ PSOs and `>= 128` across `MXFP4` with cold FP32 extreme-`e` epilogue).
-  - All four 2-bit packed IQ codebooks (`IQ1_S` `4 KiB`, `IQ2_S` `2 KiB`, `IQ2_XS` `1 KiB`, `IQ2_XXS` `0.5 KiB`) remain in Metal **`constant` address space** (`0 B` TG SRAM).
-  - Super-block (`256`-element) header hoisting across the 8 contiguous `BK = 32` sub-blocks eliminates 7/8 redundant device-memory reloads of `Q5_K` (`d`, `dmin`, `scales[12]`, `qh[16]`) and `IQ1`/`IQ2` (`d`, `IQ1_M` `sc01`/`sc23`) headers; `Q5_K` additionally reuses `qs` across each low/high-nibble pair.
-  - Grouped MoE `gate_up` uses **`BM = 32`** (`acc_gate` + `acc_up` = `32` floats/thread, fusing `PreClampedSwiGlu` `act_kind == 3` in registers with zero TG shuffle) and `down` uses **`BM = 64`** (`acc` = `32` floats/thread, single pass over `valid_rows <= 64`), reusing `ws.expert_y` as contiguous `x_grouped_half` (`moe_gather_x_half_f32`) before `down` overwrites it — **zero extra UMA allocation**.
-- **Apple M5 Max (`40c`, `64 GiB` UMA, `apple10/metal4`, `--release`, `6` warmup + `21` timed runs, median) Dense `Q8_0` & `Q5_K` (`K = 5120`)** `[MEASURED]`:
+  - All 24 dense PSOs (`8` formats × `m{16,32,64}`) and all 22 grouped MoE PSOs (`11` formats × `{gate_up,down}_*_f16_tensor_m64`) compile at exact **`static_threadgroup_memory_length = 4,096 B` (`4 KiB`)** with `execution_simdgroups<4>` (`128` threads/TG; `maxTotalThreadsPerThreadgroup >= 256` across all dense/MoE PSOs, `1024` across IQ formats, and `>= 128` across `MXFP4` with cold FP32 extreme-`e` epilogue).
+  - All 2-bit packed IQ codebooks (`IQ1_S` `4 KiB`, `IQ2_S` `2 KiB`, `IQ2_XS` `1 KiB`, `IQ2_XXS` `0.5 KiB`, `IQ3_S` `1 KiB` `ushort[512]`) remain in Metal **`constant` address space** (`0 B` TG SRAM).
+  - Super-block (`256`-element) header hoisting across the 8 contiguous `BK = 32` sub-blocks eliminates 7/8 redundant device-memory reloads across `Q5_K`, `Q6_K`, `Q4_K`, `IQ4_XS`, `IQ3_S`, and `IQ1`..`IQ3` formats; small-block `Q8_0`/`IQ4_NL` (`Block32`) and `Q2_0` (`Block64`, `2 × BK=32` sub-steps/block) traverse directly via the 3-regime `Block32`/`Block64`/`SuperBlock256` stepper so `K = 640` `down` executes without truncation.
+  - **`Q2_0` (`ggml_type = 42`, `18 B / 64`, linear LSB-first `(q - 1) * d`) vs `IQ*` trade-off** `[MEASURED]`: `Q2_0` reaches the highest Metal 4 compute throughput across all 8 dense formats (**`50.35 TFLOPS`** at `M = 512`, `0 B` LUT, branchless bit shifts and zero codebook indirection), whereas `IQ*` formats achieve lower bits-per-weight (`1.56–3.44 bpw`) at slightly lower peak TFLOPS (`44.51–48.09 TFLOPS`) due to constant-space codebook lookups.
+  - Grouped MoE `gate_up` uses **`BM = 32`** (`acc_gate` + `acc_up` = `32` floats/thread, fusing `PreClampedSwiGlu` `act_kind == 3` and NaN-preserving clamp on `act_kind == 0` in registers with zero TG shuffle) and `down` uses **`BM = 64`** (`acc` = `32` floats/thread, single pass over `valid_rows <= 64`), reusing `ws.expert_y` as contiguous `x_grouped_half` (`moe_gather_x_half_f32`) before `down` overwrites it — **zero extra UMA allocation**.
+- **Apple M5 Max (`40c`, `64 GiB` UMA, `apple10/metal4`, `--release`, `N = 32768, K = 5120`) Peak Throughput Across All 8 Dense Formats vs Metal 3.1** `[MEASURED]`:
+
+| Format | Peak Metal 4 `matmul2d` (`TFLOPS`) | Peak `M` | Speedup vs Metal 3.1 (`Peak M` / `M = 320` or highlight) | Notes |
+| --- | ---: | ---: | ---: | --- |
+| **`Q2_0`** | **`50.35 TFLOPS`** (`49.93` @ `M=1024`) | `512` | **`3.59×`** (`4.00×` @ `M=16`) | `18 B / 64`, `0 B` LUT, branchless `(q - 1) * d` |
+| **`Q4_K`** | **`50.15 TFLOPS`** | `1024` | **`3.40×`** (`3.52×` @ `M=320`) | `144 B / 256`, hoisted `scales[12]` |
+| **`IQ4_XS`** | **`48.09 TFLOPS`** | `1024` | **`3.25×`** (`3.40×` @ `M=512`) | `136 B / 256`, split-half nibbles + `ls - 32` |
+| **`Q8_0`** | **`47.62 TFLOPS`** | `1024` | **`3.24×`** (`3.45×` @ `M=320`) | `34 B / 32`, `Block32` |
+| **`IQ4_NL`** | **`46.88 TFLOPS`** | `512` | **`3.36×`** (`3.44×` @ `M=320`) | `18 B / 32`, `Block32` + 16-entry LUT |
+| **`Q5_K`** | **`46.83 TFLOPS`** | `1024` | **`3.18×`** (`3.33×` @ `M=320`) | `176 B / 256`, hoisted `qh[16]` + `qs` reuse |
+| **`IQ3_S`** | **`44.51 TFLOPS`** | `512` | **`3.19×`** (`3.27×` @ `M=320`) | `110 B / 256`, `ushort[512]` `constant` LUT |
+| **`Q6_K`** | **`40.94 TFLOPS`** | `1024` | **`2.77×`** (`2.91×` @ `M=320`) | `210 B / 256`, `d@208`, signed `int8` `scales[16]` |
+
+- **Apple M5 Max (`40c`, `64 GiB` UMA, `apple10/metal4`, `--release`, `6` warmup + `21` timed runs, median) Dense `Q8_0` & `Q5_K` Sweep (`K = 5120`)** `[MEASURED]`:
 
 | Format | `M` | `N` | Metal 3.1 (`us` / `TFLOPS`) | Metal 4 `matmul2d` (`us` / `TFLOPS`) | Speedup |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -41,6 +55,14 @@ Accelerate zero-copy GGUF dense `Q8_0`/`Q5_K` linear projections and grouped MoE
     - `IQ2_XS`: `16` = `483.4 -> 444.2 us` (**`1.09×`**), `32` = `801.6 -> 447.8 us` (**`1.79×`**), `64` = `1,412.0 -> 675.4 us` (**`2.09×`**).
     - `IQ2_S`: `16` = `494.6 -> 439.5 us` (**`1.13×`**), `32` = `817.2 -> 447.7 us` (**`1.83×`**), `64` = `1,480.7 -> 671.3 us` (**`2.21×`**).
     - `MXFP4` (`17 B / 32` elements, `BK = 32` direct single-block loop): `16` = `1,253.6 -> 855.3 us` (**`1.47×`**), `32` = `1,158.4 -> 518.3 us` (**`2.23×`**), `64` = `1,493.8 -> 660.4 us` (**`2.26×`**).
+    - `IQ3_XXS` (`98 B / 256` elements): `16` = `539.7 -> 424.1 us` (**`1.27×`**), `32` = `781.0 -> 424.5 us` (**`1.84×`**), `64` = `1,391.9 -> 601.8 us` (**`2.31×`**).
+    - `IQ3_S` (`110 B / 256` elements): `16` = `456.5 -> 399.9 us` (**`1.14×`**), `32` = `780.1 -> 410.6 us` (**`1.90×`**), `64` = `1,388.2 -> 604.3 us` (**`2.30×`**).
+    - `IQ4_XS` (`136 B / 256` elements): `16` = `514.3 -> 441.5 us` (**`1.16×`**), `32` = `802.1 -> 434.5 us` (**`1.85×`**), `64` = `1,444.3 -> 630.4 us` (**`2.29×`**).
+    - `IQ4_NL` (`18 B / 32` elements): `16` = `482.4 -> 431.0 us` (**`1.12×`**), `32` = `787.5 -> 443.2 us` (**`1.78×`**), `64` = `1,442.5 -> 643.2 us` (**`2.24×`**).
+    - `Q2_0` (`18 B / 64` elements): `16` = `460.3 -> 404.3 us` (**`1.14×`**), `32` = `719.0 -> 436.8 us` (**`1.65×`**), `64` = `1,262.7 -> 594.8 us` (**`2.12×`**).
+  - **Single-expert `K = 640` `Block32`/`Block64` MoE tile (`H = 3584, I = 640`, non-256-multiple `down`)** `[MEASURED]`:
+    - `IQ4_NL` (`Block32`, `20` blocks/row): `16` = `376.1 -> 347.5 us` (**`1.08×`**), `32` = `524.2 -> 350.8 us` (**`1.49×`**), `64` = `898.3 -> 473.5 us` (**`1.90×`**).
+    - `Q2_0` (`Block64`, `10` blocks/row): `16` = `359.4 -> 325.0 us` (**`1.11×`**), `32` = `502.0 -> 303.9 us` (**`1.65×`**), `64` = `833.5 -> 437.6 us` (**`1.90×`**).
   - **Full `E = 128, top-3, H = 5120, I = 2304` `MXFP4` sparse-MoE grouped execution (`~2.46 GiB` 128-expert UMA footprint)**:
     - `MXFP4`: `T = 20`: `5.02 -> 3.95 ms` (**`1.27×`**), `T = 64`: `9.73 -> 7.76 ms` (**`1.25×`**), `T = 256`: `12.15 -> 9.90 ms` (**`1.23×`**).
   - **Full `E = 384, top-6, H = 5120, I = 2304` sparse-MoE prefill (authentic multi-GiB 384-expert UMA footprint)**:
@@ -50,10 +72,10 @@ Accelerate zero-copy GGUF dense `Q8_0`/`Q5_K` linear projections and grouped MoE
 
 ## When Needed (Trigger)
 - **Apple10+ Metal 4 (`supports_ggml_linear_tensor()`)**:
-  - Route dense `Q8_0` and `Q5_K` for **`M >= 9`** (`BM = 16` for `9..=16`, `BM = 32` for `17..=32`, `BM = 64` for `>= 33`) directly to `nn_ggml_linear_tensor.metal`, bypassing two-pass `w_tiled_scratch` (`<= 160 MiB`) completely.
-  - **When NOT to use**: `M <= 8` (`M = 1` `_r1`, `2 <= M <= 4` `_r4`/`grid.y`, `5 <= M <= 8` `_r8` skinny HMMA), or non-Apple10 (`apple7`/`apple8`/`apple9`).
+  - Route all **8 dense GGML formats** (`Q8_0`, `Q5_K`, `Q6_K`, `Q4_K`, `IQ4_XS`, `IQ4_NL`, `IQ3_S`, `Q2_0`) for **`M >= 9`** (`BM = 16` for `9..=16`, `BM = 32` for `17..=32`, `BM = 64` for `>= 33`) directly to `nn_ggml_linear_tensor.metal`, bypassing two-pass `w_tiled_scratch` (`<= 160 MiB`) completely.
+  - **When NOT to use**: `M <= 8` (`M = 1` `_r1`, `2 <= M <= 4` `_r4` / Option 1A `skinny_r8`, `5 <= M <= 8` `_r8` skinny HMMA), or non-Apple10 (`apple7`/`apple8`/`apple9`).
 - **Apple10+ Metal 4 (`supports_ggml_moe_tensor()`)**:
-  - Route grouped sub-2-bit MoE (`T > 16`, both full-resident `encode_ggml_moe_grouped_hmma` and `MoeSlotPool` `RawSplit` `encode_ggml_moe_grouped_hmma_wave`) to `moe_gather_x_half_f32` (reusing `ws.expert_y`) + `nn_ggml_moe_tensor.metal`.
+  - Route all **11 grouped MoE formats** (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `IQ4_NL`, `Q2_0`, `MXFP4`) for `T > 16` (both full-resident `encode_ggml_moe_grouped_hmma` and `MoeSlotPool` `RawSplit` `encode_ggml_moe_grouped_hmma_wave`) to `moe_gather_x_half_f32` (reusing `ws.expert_y`) + `nn_ggml_moe_tensor.metal`.
   - **When NOT to use**: `T <= 16` (memory-bandwidth-bound indirect FP32 GEMV `_r16`), or non-Apple10 (`apple7`/`apple8`/`apple9`).
 
 ## Data Orchestration & Minimal MSL Pattern

@@ -26,10 +26,6 @@ use cache::cold::{
 };
 use cache::page::{Page, PageRef};
 use cache::Namespace;
-use deepseek_v4_flash::{
-    discover_compatible_mmproj, inspect_mmproj_gguf, MmprojDiscovery, MmprojHeaderMetadata,
-    MmprojPrecision,
-};
 use dflash2::model::{
     encode_bf16_strided, encode_fp8_strided, BatchContextCommit, BatchDraftLane,
     DrafterBatchScratch, DrafterWeight, PendingCommitSpec,
@@ -66,6 +62,10 @@ use qwen4::model::{
 use qwen4::ple::DEFAULT_GGUF_PLE_CACHE_BYTES;
 use qwen4::vision::VisionGrid;
 use qwen4::weights::{Qwen4GgufFormatSummary, Qwen4GgufWeights, Qwen4Weights};
+use qwen4::{
+    discover_compatible_mmproj, inspect_mmproj_gguf, MmprojDiscovery, MmprojHeaderMetadata,
+    MmprojPrecision,
+};
 use sampling::verify_match::StopIds;
 use serde_json::{json, Value as JsonValue};
 use spec::gate::{DeviceReport, GateBytes, MemoryGate};
@@ -4396,6 +4396,22 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
             .map(|(_, tokens, ckpt)| (tokens, ckpt))
             .collect()
     }
+}
+
+/// Build a chunk-local `vision_positions` mask for `start..end` from global
+/// multimodal visual token indices. Returns `None` when no visual token falls
+/// inside `start..end` so pure-text chunks avoid allocating a mask.
+fn build_chunk_vision_mask(token_indices: &[usize], start: usize, end: usize) -> Option<Vec<bool>> {
+    if end <= start || token_indices.is_empty() {
+        return None;
+    }
+    let mut mask: Option<Vec<bool>> = None;
+    for &idx in token_indices {
+        if idx >= start && idx < end {
+            mask.get_or_insert_with(|| vec![false; end - start])[idx - start] = true;
+        }
+    }
+    mask
 }
 
 fn plan_qwen4_checkpoint_depths(
@@ -11481,9 +11497,14 @@ impl Qwen4Resident {
                     chunk0_end = first_ckpt;
                 }
             }
-            let _ = self
-                .model
-                .start_ple_chunk_readahead(&session, &rendered.tokens[cached_tokens..chunk0_end]);
+            let chunk0_vision_mask = rendered.multimodal.as_ref().and_then(|mm| {
+                build_chunk_vision_mask(&mm.token_indices, cached_tokens, chunk0_end)
+            });
+            let _ = self.model.start_ple_chunk_readahead_with_vision_mask(
+                &session,
+                &rendered.tokens[cached_tokens..chunk0_end],
+                chunk0_vision_mask.as_deref(),
+            );
         }
 
         let resolved = SamplingResolution::resolve(
@@ -12383,8 +12404,15 @@ impl Qwen4Resident {
         // submitting chunk `k` so NVMe reader threads overlap with chunk `k` GPU execution.
         if !is_final_chunk {
             let next_end = self.plan_next_prefill_chunk_end(&pre, target_end, has_active_decode);
+            let next_vision_mask = pre
+                .multimodal
+                .as_ref()
+                .and_then(|mm| build_chunk_vision_mask(&mm.token_indices, target_end, next_end));
             self.model
-                .schedule_next_chunk_ple_readahead(&pre.prompt_tokens[target_end..next_end]);
+                .schedule_next_chunk_ple_readahead_with_vision_mask(
+                    &pre.prompt_tokens[target_end..next_end],
+                    next_vision_mask.as_deref(),
+                );
         } else {
             self.model.cancel_ple_chunk_readahead();
         }
@@ -17506,6 +17534,21 @@ mod tests {
             .expect("reverse-attached shallow prefix must preserve deeper checkpoint");
         assert_eq!(matched_len2, 8);
         assert_eq!(hit2.tag, 0x22);
+    }
+
+    #[test]
+    fn build_chunk_vision_mask_maps_chunk_local_indices_and_skips_text_only_chunks() {
+        let indices = [2usize, 3, 7, 10];
+        assert_eq!(build_chunk_vision_mask(&indices, 4, 7), None);
+        assert_eq!(
+            build_chunk_vision_mask(&indices, 1, 6),
+            Some(vec![false, true, true, false, false])
+        );
+        assert_eq!(
+            build_chunk_vision_mask(&indices, 7, 11),
+            Some(vec![true, false, false, true])
+        );
+        assert_eq!(build_chunk_vision_mask(&indices, 5, 5), None);
     }
 
     #[test]

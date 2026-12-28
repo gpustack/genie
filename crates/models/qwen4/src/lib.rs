@@ -18,6 +18,10 @@ pub mod reference;
 pub mod vision;
 pub mod weights;
 
+pub use blocks::gguf::{
+    discover_compatible_mmproj, inspect_mmproj_gguf, MmprojDiscovery, MmprojHeaderMetadata,
+    MmprojPrecision,
+};
 pub use blocks::moe_cache::{
     ExpertHotsetProfile, ExpertResidencyMode, ExpertResidencyPolicy, LayerHotset, MoeCacheError,
     StepPhase, UmaResidencyPlan,
@@ -82,7 +86,7 @@ pub use reference::{
     Qwen4CpuCacheSnapshot, Qwen4CpuModel, Qwen4LayerCpuWeights, ReferenceError, SwigluCpuWeights,
 };
 pub use vision::{
-    build_2d_axial_positions, build_cu_seqlens, gelu_exact, gelu_tanh,
+    build_2d_axial_positions, build_cu_seqlens, gelu_exact, gelu_tanh, has_deepstack_features,
     interleave_mmproj_conv3d_bf16, interpolate_position_embedding, normalize_patch_embed_weight,
     required_vision_kernels, transpose_conv3d_channels_last_bf16, vision_forward_cpu,
     Qwen4VisionCpuWeights, Qwen4VisionError, Qwen4VisionScratchArena, Qwen4VisionTower,

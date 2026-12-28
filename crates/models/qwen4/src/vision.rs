@@ -47,6 +47,30 @@ const ADD_F32_KERNEL: &str = "add_f32";
 /// Default LayerNorm epsilon for the Qwen4 vision encoder.
 pub const VISION_NORM_EPS: f32 = 1e-6;
 
+fn deepstack_feature_rejection(file: &GgufFile) -> Option<&'static str> {
+    if let Some(val) = file.metadata("clip.vision.is_deepstack_layers") {
+        if let Some(GgufMetadataArray::Bool(flags)) = val.as_array() {
+            if flags.iter().any(|&enabled| enabled) {
+                return Some("Qwen4 does not support deepstack visual features");
+            }
+        }
+    }
+    if file
+        .tensors
+        .iter()
+        .any(|t| t.name.starts_with("v.deepstack."))
+    {
+        return Some("unexpected v.deepstack.* tensor in Qwen4 mmproj GGUF");
+    }
+    None
+}
+
+/// Return `true` when `file` declares or contains unsupported deepstack vision
+/// features (`clip.vision.is_deepstack_layers` or `v.deepstack.*` tensors).
+pub fn has_deepstack_features(file: &GgufFile) -> bool {
+    deepstack_feature_rejection(file).is_some()
+}
+
 /// Errors produced by vision geometry validation, weight loading, CPU reference,
 /// or Metal GPU execution.
 #[derive(Debug)]
@@ -1304,24 +1328,10 @@ impl Qwen4VisionTower {
         let file = GgufFile::open(path)?;
 
         // Qwen4 / Qwen3.8-Flash-Next has `deepstack = []`; reject deepstack checkpoints cleanly.
-        if let Some(val) = file.metadata("clip.vision.is_deepstack_layers") {
-            if let Some(GgufMetadataArray::Bool(flags)) = val.as_array() {
-                if flags.iter().any(|&enabled| enabled) {
-                    return Err(Qwen4VisionError::InvalidShape {
-                        context: "Qwen4VisionTower::from_mmproj_gguf",
-                        detail: "Qwen4 does not support deepstack visual features".to_owned(),
-                    });
-                }
-            }
-        }
-        if file
-            .tensors
-            .iter()
-            .any(|t| t.name.starts_with("v.deepstack."))
-        {
+        if let Some(detail) = deepstack_feature_rejection(&file) {
             return Err(Qwen4VisionError::InvalidShape {
                 context: "Qwen4VisionTower::from_mmproj_gguf",
-                detail: "unexpected v.deepstack.* tensor in Qwen4 mmproj GGUF".to_owned(),
+                detail: detail.to_owned(),
             });
         }
 

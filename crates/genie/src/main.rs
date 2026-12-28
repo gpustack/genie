@@ -1103,6 +1103,15 @@ fn plan_qwen4_gguf_visuals(
                 .to_string(),
         );
     }
+    if visuals
+        .iter()
+        .any(|visual| visual.kind != VisualInputKind::Image)
+    {
+        return Err(
+            "qwen4exp GGUF supports static --image inputs only (--frames is not supported)"
+                .to_string(),
+        );
+    }
     let shards = planner::open_local_gguf_shard_set(model_path, extra_gguf_shards)?;
     let cfg = qwen4::Qwen4Config::from_gguf_shard_set(&shards)
         .map_err(|err| format!("cannot parse qwen4exp GGUF metadata: {err}"))?;
@@ -2388,6 +2397,13 @@ fn generate_via_engine(
                     }));
                 }
                 VisualInputKind::Frames => {
+                    if is_qwen4_gguf_model(model_dir) {
+                        eng.shutdown();
+                        return Err(
+                            "qwen4exp GGUF supports static --image inputs only (--frames is not supported)"
+                                .to_string(),
+                        );
+                    }
                     if !is_qwen4_model(model_dir) && !is_muse_glimmer_model(model_dir) {
                         eng.shutdown();
                         return Err(
@@ -16130,6 +16146,101 @@ mod tests {
         std::fs::remove_file(&iq1).unwrap();
         assert_eq!(loader.lookup_cached_snapshot(&spec_iq1), None);
         assert!(loader.lookup_cached_snapshot(&spec_iq2).is_some());
+    }
+
+    #[test]
+    fn real_model_loader_concurrent_multi_variant_attach_coexists() {
+        use crate::planner::tests::gguf_test_fixtures;
+        use std::sync::{Arc, Barrier};
+
+        let dir = TempDir::new("loader_concurrent_multi_variant");
+        let iq1 = dir.path().join("Model-IQ1_S.gguf");
+        let iq2 = dir.path().join("Model-IQ2_XXS.gguf");
+        let ple = dir.path().join("Engram-IQ4_NL.gguf");
+        gguf_test_fixtures::write_single_backbone(&iq1, gguf_test_fixtures::GGML_TYPE_IQ1_S);
+        gguf_test_fixtures::write_single_backbone(&iq2, gguf_test_fixtures::GGML_TYPE_IQ2_XXS);
+        gguf_test_fixtures::write_ple_shard(&ple, 64);
+
+        let loader = Arc::new(RealModelLoader::default());
+        let barrier = Arc::new(Barrier::new(4));
+        let specs = [
+            (
+                hub::parse_hf_repo_spec("owner/flat-gguf:IQ1_S").unwrap(),
+                hub::ResolvedHfModel {
+                    primary_path: iq1.clone(),
+                    ple_path: Some(ple.clone()),
+                    mmproj_path: None,
+                },
+            ),
+            (
+                hub::parse_hf_repo_spec("owner/flat-gguf:IQ2_XXS").unwrap(),
+                hub::ResolvedHfModel {
+                    primary_path: iq2.clone(),
+                    ple_path: Some(ple.clone()),
+                    mmproj_path: None,
+                },
+            ),
+        ];
+
+        let handles: Vec<_> = (0..4)
+            .map(|tid| {
+                let loader = Arc::clone(&loader);
+                let barrier = Arc::clone(&barrier);
+                let (spec, expected) = specs[tid % 2].clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..32 {
+                        loader.remember_snapshot(&spec, &expected);
+                        let got = loader.lookup_cached_snapshot(&spec);
+                        assert_eq!(got.as_ref(), Some(&expected));
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(
+            loader.lookup_cached_snapshot(&specs[0].0),
+            Some(specs[0].1.clone())
+        );
+        assert_eq!(
+            loader.lookup_cached_snapshot(&specs[1].0),
+            Some(specs[1].1.clone())
+        );
+    }
+
+    #[test]
+    fn qwen4exp_gguf_plan_visuals_refuses_frames() {
+        use crate::planner::tests::gguf_test_fixtures;
+
+        let root = TempDir::new("qwen4exp_frames_refusal");
+        let variant_dir = root.path().join("IQ1_M");
+        std::fs::create_dir_all(&variant_dir).unwrap();
+        let (shard1, shard2, _, _) = gguf_test_fixtures::write_qwen4exp_split_ple_backbone(
+            &variant_dir,
+            "Qwen3.8-Flash-Next-IQ1_M",
+            gguf_test_fixtures::GGML_TYPE_IQ1_M,
+            gguf_test_fixtures::GGML_TYPE_IQ4_NL,
+        );
+        let frames_dir = root.path().join("frames");
+        std::fs::create_dir_all(&frames_dir).unwrap();
+
+        let err = plan_qwen4_gguf_visuals(
+            &shard1,
+            std::slice::from_ref(&shard2),
+            None,
+            false,
+            &[VisualInput {
+                kind: VisualInputKind::Frames,
+                source: frames_dir,
+            }],
+        )
+        .expect_err("qwen4exp GGUF must refuse --frames");
+        assert!(
+            err.contains("--frames") && err.contains("--image"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

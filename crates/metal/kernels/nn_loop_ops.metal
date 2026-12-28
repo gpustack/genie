@@ -5221,7 +5221,7 @@ kernel void f32_matmul_row(device const float* x [[buffer(0)]],
                                     uint2 group [[threadgroup_position_in_grid]],
                                     uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float shared_part[INK2_ROW_SIMDGROUPS * INK2_ROW_TILE];
-    ink2_dense_matmul_row_impl<false, true>(x, weight, out, dims, group, tid, shared_part);
+    ink2_dense_matmul_row_impl<false, false>(x, weight, out, dims, group, tid, shared_part);
 }
 
 // Tiled `64 x 64` `simdgroup_half8x8` MMA for dense BF16 2D projections (`rows > 8`),

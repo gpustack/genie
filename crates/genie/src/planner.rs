@@ -512,19 +512,6 @@ fn is_trailing_qwen4_mtp_tensor(name: &str, num_hidden_layers: usize) -> bool {
         .is_ok_and(|layer_idx| layer_idx >= num_hidden_layers)
 }
 
-fn has_qwen4_deepstack(file: &blocks::gguf::GgufFile) -> bool {
-    if let Some(val) = file.metadata("clip.vision.is_deepstack_layers") {
-        if let Some(blocks::gguf::GgufMetadataArray::Bool(flags)) = val.as_array() {
-            if flags.iter().any(|&enabled| enabled) {
-                return true;
-            }
-        }
-    }
-    file.tensors
-        .iter()
-        .any(|t| t.name.starts_with("v.deepstack."))
-}
-
 pub(crate) fn validate_qwen4_mmproj_header(
     path: &Path,
     meta: &blocks::gguf::MmprojHeaderMetadata,
@@ -547,7 +534,7 @@ pub(crate) fn validate_qwen4_mmproj_header(
     }
     let file = blocks::gguf::GgufFile::open(path)
         .map_err(|err| format!("cannot open --mmproj '{}': {err}", path.display()))?;
-    if has_qwen4_deepstack(&file) {
+    if qwen4::has_deepstack_features(&file) {
         return Err(format!(
             "incompatible --mmproj '{}': Qwen4 does not support deepstack visual features",
             path.display()
@@ -594,7 +581,9 @@ fn remote_mmproj_compatible_bytes(
     if proj_dim != expected_hidden_size {
         return 0;
     }
-    if expected_projector == qwen4::QWEN3VL_MERGER_PROJECTOR_TYPE && has_qwen4_deepstack(file) {
+    if expected_projector == qwen4::QWEN3VL_MERGER_PROJECTOR_TYPE
+        && qwen4::has_deepstack_features(file)
+    {
         return 0;
     }
     file.tensor_bytes()

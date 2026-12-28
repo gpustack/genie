@@ -121,6 +121,7 @@ See [docs/serve.md](./docs/serve.md) for full CLI flags, environment variables, 
 | --- | --- | --- | --- | --- |
 | [**NemoChonk-Nano-95B-A7B**](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | 95B/7B Hybrid MoE | ~47–54 GiB | 48 / 64–128 GiB | Text, Vision · Native MTP / DFlash2 |
 | [**DeepSeek-V4.1-Flash-1214**](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) | 763B Sparse MoE *(GGUF)* | ~113 GiB (+103 GiB SSD) | 64 / 192 GiB+ | Text, Image (`mmproj`) |
+| [**Qwen3.8-Flash-Next**](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF) | Hybrid MoE *(GGUF)* | ~28–55 GiB (+27 GiB SSD) | 48 / 64–128 GiB | Text, Image (`mmproj`) |
 | [**Muse-Glimmer-1.5-30B**](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) | 30B Dense Split-KV | ~16–18 GiB | 36 / 64 GiB+ | Text, Image, Video · DFlash2 |
 | [**Qwen4-35B-A3B**](https://huggingface.co/Qwen/Qwen4-35B-A3B) | 35B/3B Hybrid MoE | ~30 GiB (+11 GiB SSD) | 24 / 48–64 GiB+ | Text, Vision · DFlash2 |
 | [**Clover-35B-A3B-Preview**](https://huggingface.co/Diffuspace/Clover-35B-A3B-Preview) | 35B/3B Block-Diffusion MoE | ~19 GiB | 24 / 32–48 GiB+ | Text · Native Self-Speculative |

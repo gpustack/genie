@@ -6212,6 +6212,8 @@ impl Qwen4Model {
         let mrope_selector = device.buffer_from_bytes(&selector_bytes)?;
 
         // 4. Decoder layers (`blk.{l}.*`).
+        let per_layer_ple_cache_bytes =
+            options.ple_host_cache_bytes / text.ple_layer_ids.len().max(1);
         let mut layers = Vec::with_capacity(text.num_hidden_layers);
         for layer_idx in 0..text.num_hidden_layers {
             let ple = if text.is_ple_layer(layer_idx) {
@@ -6227,7 +6229,7 @@ impl Qwen4Model {
                     &text,
                     layer_idx,
                     ple_tensor,
-                    options.ple_host_cache_bytes,
+                    per_layer_ple_cache_bytes,
                     options.ple_pread_threads,
                 )?)
             } else {

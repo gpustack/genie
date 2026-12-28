@@ -3862,7 +3862,7 @@ pub fn encode_q4_matmul_row_f32(
     encoder.dispatch_threadgroups("q4_matmul_row_f32", gx, gy, 128)
 }
 
-/// Shared host/MSL `split_k` predicate for `bf16_matmul_row_f32` and `f32_matmul_row`.
+/// Shared host/MSL `split_k` predicate for `bf16_matmul_row_f32`.
 const fn dense_matmul_row_uses_split_k(output: usize, input: usize) -> bool {
     (output < 256 && input >= 256) || (output <= 512 && input >= 4096)
 }
@@ -4063,7 +4063,7 @@ pub fn encode_f32_matmul_row(
     encoder.bind(1, weight);
     encoder.bind(2, out);
     encoder.set_u32x3(3, [rows as u32, output as u32, input as u32]);
-    let split_k = dense_matmul_row_uses_split_k(output, input);
+    let split_k = output < 256 && input >= 256;
     let gx = if split_k { output } else { output.div_ceil(4) };
     encoder.dispatch_threadgroups("f32_matmul_row", gx, rows.div_ceil(8), 128)
 }

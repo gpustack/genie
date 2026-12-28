@@ -25846,9 +25846,8 @@ mod affine_q6_q8_binding_tests {
         };
 
         let buf_f32 = |vals: &[f32]| {
-            let bytes: &[u8] =
-                unsafe { std::slice::from_raw_parts(vals.as_ptr().cast(), vals.len() * 4) };
-            dev.buffer_from_bytes(bytes).unwrap()
+            let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_ne_bytes()).collect();
+            dev.buffer_from_bytes(&bytes).unwrap()
         };
 
         // 1. `encode_gdn_step` (single-token `T = 1` + multi-token `T = 4`).
@@ -25979,9 +25978,8 @@ mod affine_q6_q8_binding_tests {
             let (conv_g, g_g, beta_g, _, conv_t, g_t, beta_t, _) =
                 make_inputs(tokens, &mut next_f32);
             let parents: [i32; 5] = [-1, 0, 0, 1, 2];
-            let pbytes: &[u8] =
-                unsafe { std::slice::from_raw_parts(parents.as_ptr().cast(), parents.len() * 4) };
-            let b_parent = dev.buffer_from_bytes(pbytes).unwrap();
+            let pbytes: Vec<u8> = parents.iter().flat_map(|v| v.to_ne_bytes()).collect();
+            let b_parent = dev.buffer_from_bytes(&pbytes).unwrap();
 
             let b_pcg = buf_f32(&pconv_g);
             let b_pgg = buf_f32(&pg_g);
