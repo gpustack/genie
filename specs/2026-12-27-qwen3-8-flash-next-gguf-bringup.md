@@ -248,7 +248,7 @@ Wave parallelism summary: `T0`/`T1`/`T2` run in parallel (Wave 0); `T3` and `T4`
       Acceptance: Replace hardcoded `>> 8u` / `>> 5u` super-block stepping in `nn_ggml_moe.metal` and `nn_ggml_moe_tensor.metal` with a 3-regime `Block32` (`IQ4_NL`), `Block64` (`Q2_0`), and `SuperBlock256` (`IQ1`/`IQ2`/`IQ3`/`IQ4_XS`) stepper so `K = 640` `down` executes without truncation. Instantiate total `gate_up` + `down` Metal 3.1 (`_r16` indirect GEMV, `5,760 B` `BM = 16` `bk32_constlut_m64` with NaN-preserving clamp on unclamped `act_kind == 0` `SwiGLU`) and Apple10 Metal 4 `matmul2d` (`4 KiB` `w_tile`, `0x7E00` NaN-tail isolation) kernels across `IQ3_XXS` (`* 0.5f`), `IQ3_S` (`1 + 2*sc4`), `IQ4_XS`, `IQ4_NL`, and `Q2_0`, covering both full-resident and `MoeSlotPool` `RawSplit` wave paths with zero `KernelFamily::Other` and zero warnings from `make build metallib`.
       Verify: `make build metallib && MTL_DEBUG_LAYER=1 cargo test -p metal --test test_ggml_moe && cargo test -p metal --lib metallib::tests`
 
-- [ ] **T4 · `qwen4` GGUF config, `ReasoningEffort::Medium`, `mmproj` Conv3D vision & `PleTableBackend` `IQ4_NL` seam**
+- [x] **T4 · `qwen4` GGUF config, `ReasoningEffort::Medium`, `mmproj` Conv3D vision & `PleTableBackend` `IQ4_NL` seam**
       Blocked by: T0
       Owns: `crates/models/qwen4/src/config.rs`, `crates/models/qwen4/src/chat.rs`, `crates/models/qwen4/src/ple.rs`, `crates/models/qwen4/src/vision.rs`
       Gate: review

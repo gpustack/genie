@@ -25,9 +25,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
+use blocks::engram::{
+    dequant_iq4_nl_row, EngramCacheStats, EngramRowKey, RawEngramClockCache, IQ4_NL_BLOCK_BYTES,
+    IQ4_NL_BLOCK_VALUES, KVALUES_IQ4_NL,
+};
+use blocks::gguf::{GgmlType, GgufFile, GgufShardSet, PLE_TENSOR_NAME};
 use sha2::{Digest, Sha256};
 
 use metal::nn::gated_hc::{RowCacheAffineBits, RowCacheAffineG64Format};
+use metal::nn::ihc_engram::{
+    encode_iq4_nl_unpack_rows, Iq4NlOutDtype, IQ4_NL_UNPACK_ROWS_F16_KERNEL,
+    IQ4_NL_UNPACK_ROWS_F32_KERNEL,
+};
 use metal::nn::quant_tensor::{
     bf16_planar_sibling_m16_schedule_and_kernel, encode_bf16_planar_sibling_gemv_r1_f32,
     encode_planar_siblings_bf16a_typed, encode_planar_siblings_f16a_m16_typed,
@@ -46,12 +55,12 @@ use metal::nn::{
     F32_TO_F16_KERNEL,
 };
 
-use crate::config::Qwen4TextConfig;
+use crate::config::{Qwen4TextConfig, DEFAULT_IMAGE_TOKEN_ID};
 use crate::hc::{
     encode_gpu_linear_pair, grouped_rmsnorm_zero_centered_cpu, matmul_nt_cpu, sigmoid_f64,
     silu_f64, HcError,
 };
-use crate::weights::{GpuLinearWeight, PleMmapLayout, PleMmapTable, Qwen4WeightError};
+use crate::weights::{f16_to_f32, GpuLinearWeight, PleMmapLayout, PleMmapTable, Qwen4WeightError};
 
 /// SplitMix64 additive increment (`floor(2^64 / phi)`).
 pub const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -69,6 +78,15 @@ pub const DEFAULT_PLE_CACHE_ROWS: usize = 2_097_152;
 /// 32 workers saturate Apple Silicon NVMe random `F_NOCACHE` QD32 IOPS when
 /// `(weight, scales, biases)` reads are fanned out independently across the pool.
 const DEFAULT_PLE_PREAD_THREADS: usize = 32;
+/// Default persistent per-worker-`fd` NVMe `pread` worker count (`QD = 16`) for
+/// GGUF `IQ4_NL` single-`pread` PLE tables (`90 B/row` for `ple_head_dim = 160`).
+pub const DEFAULT_GGUF_PLE_PREAD_THREADS: usize = 16;
+/// Default host-RAM Clock-LRU byte budget (`256 MiB`) for compressed GGUF `IQ4_NL` PLE rows.
+pub const DEFAULT_GGUF_PLE_CACHE_BYTES: usize = 256 * 1024 * 1024;
+/// Minimum unique cache misses before fanning out across the `QD = 16` per-worker-`fd` pool.
+const MIN_GGUF_PLE_PARALLEL_PREAD_MISSES: usize = 4;
+/// Background coordinator threads for GGUF `IQ4_NL` cross-chunk async read-ahead.
+const GGUF_PLE_PREFETCH_WORKERS: usize = 2;
 /// Epsilon inside `sqrt(max(|raw_gate|, eps))` for signed-sqrt gating.
 pub const PLE_GATE_EPS: f32 = 1e-6;
 
@@ -231,6 +249,10 @@ pub struct PleHashSpec {
     pub ngram_heads: usize,
     pub ple_head_dim: usize,
     pub eos_token_id: i64,
+    /// Optional image placeholder token ID substituted for vision embedding
+    /// positions (`qwen4exp.ple.image_token_id`, e.g. `248056`); falls back to
+    /// `eos_token_id` when `None` or `Some(0)` (matching `llama.cpp`).
+    pub image_token_id: Option<u32>,
     pub layer_multipliers: Vec<i64>,
     pub head_vocab_sizes: Vec<i64>,
     pub head_offsets: Vec<i64>,
@@ -242,6 +264,22 @@ impl PleHashSpec {
     /// Context window length (`ngram_size - 1`).
     pub const fn context_len(&self) -> usize {
         self.ngram_size - 1
+    }
+
+    /// Effective token ID hashed for vision embedding positions, matching
+    /// `llama.cpp/src/models/qwen4exp.cpp:1694-1696` (`ple_image_token_id != 0 ?
+    /// ple_image_token_id : ple_eos_token_id`).
+    pub const fn effective_image_token_id(&self) -> u32 {
+        match self.image_token_id {
+            Some(id) if id != 0 => id,
+            _ => self.eos_token_id as u32,
+        }
+    }
+
+    /// Override the optional `image_token_id` substituted at vision positions.
+    pub const fn with_image_token_id(mut self, image_token_id: Option<u32>) -> Self {
+        self.image_token_id = image_token_id;
+        self
     }
 
     /// Derive the PLE hash specification purely from [`Qwen4TextConfig`].
@@ -283,6 +321,76 @@ impl PleHashSpec {
             });
         }
 
+        if let Some(gguf_meta) = &config.ple_gguf_metadata {
+            if gguf_meta.layer_multipliers.len() != config.ngram_size {
+                return Err(PleError::InvalidShape {
+                    context: "PleHashSpec::from_config",
+                    detail: format!(
+                        "GGUF ple.layer_multipliers length {} != ngram_size {}",
+                        gguf_meta.layer_multipliers.len(),
+                        config.ngram_size
+                    ),
+                });
+            }
+            if gguf_meta.head_vocab_sizes.len() != ngram_heads
+                || gguf_meta.head_offsets.len() != ngram_heads
+            {
+                return Err(PleError::InvalidShape {
+                    context: "PleHashSpec::from_config",
+                    detail: format!(
+                        "GGUF PLE head arrays (sizes={}, offsets={}) != ngram_heads ({ngram_heads})",
+                        gguf_meta.head_vocab_sizes.len(),
+                        gguf_meta.head_offsets.len()
+                    ),
+                });
+            }
+            let mut total_vocab_size = 0usize;
+            let mut padded_vocab_size = 0usize;
+            for (&off, &sz) in gguf_meta
+                .head_offsets
+                .iter()
+                .zip(gguf_meta.head_vocab_sizes.iter())
+            {
+                if off < 0 || sz <= 0 {
+                    return Err(PleError::InvalidShape {
+                        context: "PleHashSpec::from_config",
+                        detail: format!("invalid GGUF PLE head range offset={off}, size={sz}"),
+                    });
+                }
+                let sz_u = sz as usize;
+                let end_u =
+                    (off as usize)
+                        .checked_add(sz_u)
+                        .ok_or_else(|| PleError::InvalidShape {
+                            context: "PleHashSpec::from_config",
+                            detail: "GGUF PLE head end overflow".to_owned(),
+                        })?;
+                total_vocab_size =
+                    total_vocab_size
+                        .checked_add(sz_u)
+                        .ok_or_else(|| PleError::InvalidShape {
+                            context: "PleHashSpec::from_config",
+                            detail: "total PLE vocab size overflow".to_owned(),
+                        })?;
+                padded_vocab_size = padded_vocab_size.max(end_u);
+            }
+            return Ok(Self {
+                layer_idx,
+                ple_layer_index,
+                ngram_size: config.ngram_size,
+                heads_per_ngram: config.heads_per_ngram,
+                ngram_heads,
+                ple_head_dim,
+                eos_token_id: i64::from(gguf_meta.eos_token_id),
+                image_token_id: gguf_meta.image_token_id,
+                layer_multipliers: gguf_meta.layer_multipliers.clone(),
+                head_vocab_sizes: gguf_meta.head_vocab_sizes.clone(),
+                head_offsets: gguf_meta.head_offsets.clone(),
+                total_vocab_size,
+                padded_vocab_size,
+            });
+        }
+
         let mut head_vocab_sizes = Vec::with_capacity(ngram_heads);
         let mut head_offsets = Vec::with_capacity(ngram_heads);
         let mut total_vocab_size = 0usize;
@@ -318,6 +426,7 @@ impl PleHashSpec {
             ngram_heads,
             ple_head_dim,
             eos_token_id: i64::from(eos),
+            image_token_id: Some(DEFAULT_IMAGE_TOKEN_ID),
             layer_multipliers,
             head_vocab_sizes,
             head_offsets,
@@ -474,6 +583,68 @@ impl PleHashSpec {
             }
         }
         Ok(out)
+    }
+
+    /// Substitute [`Self::effective_image_token_id`] (`ple.image_token_id`, e.g.
+    /// `248056`, or `ple.eos_token_id` when absent) at every position marked
+    /// `true` in `vision_positions`, matching `llama.cpp/src/models/qwen4exp.cpp:1694-1700`.
+    pub fn substitute_vision_tokens(
+        &self,
+        input_ids: &[u32],
+        vision_positions: &[bool],
+    ) -> Result<Vec<u32>, PleError> {
+        if input_ids.len() != vision_positions.len() {
+            return Err(PleError::InvalidShape {
+                context: "PleHashSpec::substitute_vision_tokens",
+                detail: format!(
+                    "input_ids len {} != vision_positions len {}",
+                    input_ids.len(),
+                    vision_positions.len()
+                ),
+            });
+        }
+        let img_tok = self.effective_image_token_id();
+        Ok(input_ids
+            .iter()
+            .zip(vision_positions.iter())
+            .map(|(&tok, &is_vis)| if is_vis { img_tok } else { tok })
+            .collect())
+    }
+
+    /// Compute per-head lookups while substituting [`Self::effective_image_token_id`]
+    /// at every vision embedding position (`vision_positions[i] == true`) instead of
+    /// zero-masking, and advancing `token_context` with the substituted token stream.
+    pub fn hash_tokens_with_vision_mask(
+        &self,
+        input_ids: &[u32],
+        vision_positions: Option<&[bool]>,
+        token_context: &mut [i64],
+    ) -> Result<Vec<PleHeadLookup>, PleError> {
+        match vision_positions {
+            Some(mask) => {
+                let effective = self.substitute_vision_tokens(input_ids, mask)?;
+                self.hash_tokens(&effective, token_context)
+            }
+            None => self.hash_tokens(input_ids, token_context),
+        }
+    }
+
+    /// Non-mutating tree n-gram hashing with [`Self::effective_image_token_id`]
+    /// substitution at vision embedding positions (`vision_positions[i] == true`).
+    pub fn hash_tokens_tree_with_vision_mask(
+        &self,
+        input_ids: &[u32],
+        parents: &[i32],
+        vision_positions: Option<&[bool]>,
+        token_context: &[i64],
+    ) -> Result<Vec<PleHeadLookup>, PleError> {
+        match vision_positions {
+            Some(mask) => {
+                let effective = self.substitute_vision_tokens(input_ids, mask)?;
+                self.hash_tokens_tree(&effective, parents, token_context)
+            }
+            None => self.hash_tokens_tree(input_ids, parents, token_context),
+        }
     }
 
     /// Non-mutating tree n-gram hashing for speculative tree verification (`parents[t] < t`,
@@ -3281,6 +3452,25 @@ impl<S: PleTableSource> PleRowCache<S> {
         self.entries.is_empty()
     }
 
+    /// Current resident host-RAM byte footprint of cached PLE rows (`0` for GPU slabs).
+    pub fn host_cache_resident_bytes(&self) -> usize {
+        match &self.slab {
+            PleRowSlab::Fp32(_) => self.entries.len() * self.row_width * size_of::<f32>(),
+            PleRowSlab::Bf16(_) => self.entries.len() * self.row_width * size_of::<u16>(),
+            PleRowSlab::GpuAffineG64 { .. } => 0,
+        }
+    }
+
+    /// Clear all cached entries while retaining backing storage.
+    pub fn clear_host_cache(&mut self) {
+        self.entries.clear();
+        self.slot_keys.clear();
+        self.referenced.clear();
+        self.slot_pin_epoch.clear();
+        self.evict_cursor = 0;
+        self.eviction_generation = self.eviction_generation.wrapping_add(1);
+    }
+
     fn bump_round_epoch(&mut self) -> u32 {
         self.round_epoch = self.round_epoch.wrapping_add(1);
         if self.round_epoch == 0 {
@@ -3866,15 +4056,35 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
         token_context: &[i64],
         input_ids: &[u32],
     ) -> Result<PleReadaheadTicket, PleError> {
+        self.prefetch_chunk_readahead_with_vision_mask(hash_spec, token_context, input_ids, None)
+    }
+
+    /// Like [`Self::prefetch_chunk_readahead`], substituting
+    /// [`PleHashSpec::effective_image_token_id`] at vision embedding positions
+    /// marked `true` in `vision_positions`.
+    pub fn prefetch_chunk_readahead_with_vision_mask(
+        &mut self,
+        hash_spec: &PleHashSpec,
+        token_context: &[i64],
+        input_ids: &[u32],
+        vision_positions: Option<&[bool]>,
+    ) -> Result<PleReadaheadTicket, PleError> {
+        let effective_ids: std::borrow::Cow<'_, [u32]> = match vision_positions {
+            Some(mask) => {
+                std::borrow::Cow::Owned(hash_spec.substitute_vision_tokens(input_ids, mask)?)
+            }
+            None => std::borrow::Cow::Borrowed(input_ids),
+        };
         let mut post_token_context = token_context.to_vec();
-        let lookups = hash_spec.hash_tokens(input_ids, &mut post_token_context)?;
+        let lookups = hash_spec.hash_tokens(&effective_ids, &mut post_token_context)?;
         let (ticket, hit_count, miss_count) =
-            self.prefetch_embeddings_inner(input_ids.len(), hash_spec.ngram_heads, &lookups)?;
+            self.prefetch_embeddings_inner(effective_ids.len(), hash_spec.ngram_heads, &lookups)?;
+        let fingerprint = fingerprint_chunk_readahead(token_context, &effective_ids);
         Ok(PleReadaheadTicket {
             pre_token_context: token_context.to_vec(),
             post_token_context,
-            token_ids: input_ids.to_vec(),
-            fingerprint: fingerprint_chunk_readahead(token_context, input_ids),
+            token_ids: effective_ids.into_owned(),
+            fingerprint,
             eviction_generation: self.eviction_generation,
             hit_count,
             miss_count,
@@ -4649,10 +4859,1430 @@ pub fn ple_forward_cpu<S: PleTableSource>(
     input_ids: &[u32],
     state: &mut PleState,
 ) -> Result<Vec<f32>, PleError> {
-    let lookups = hash_spec.hash_tokens(input_ids, &mut state.token_context)?;
+    ple_forward_cpu_with_vision_mask(hash_spec, weights, cache, hyper_in, input_ids, None, state)
+}
+
+/// End-to-end CPU PLE forward with [`PleHashSpec::effective_image_token_id`]
+/// substitution at vision embedding positions (`vision_positions[i] == true`).
+pub fn ple_forward_cpu_with_vision_mask<S: PleTableSource>(
+    hash_spec: &PleHashSpec,
+    weights: &PleCpuWeights,
+    cache: &mut PleRowCache<S>,
+    hyper_in: &[f32],
+    input_ids: &[u32],
+    vision_positions: Option<&[bool]>,
+    state: &mut PleState,
+) -> Result<Vec<f32>, PleError> {
+    let lookups = hash_spec.hash_tokens_with_vision_mask(
+        input_ids,
+        vision_positions,
+        &mut state.token_context,
+    )?;
     let ple_embeddings =
         cache.gather_embeddings(input_ids.len(), hash_spec.ngram_heads, &lookups)?;
     ple_residual_forward_cpu(weights, hyper_in, &ple_embeddings, input_ids.len(), state)
+}
+
+// ---------------------------------------------------------------------------
+// GGUF NVMe `IQ4_NL` PLE backend (`90 B/row` for `head_dim = 160`, generalized
+// via `(head_dim / 32) * 18`), `QD = 16` per-worker-`fd` `F_NOCACHE` `pread`,
+// bounded host `RawEngramClockCache`, async read-ahead & GPU unpack
+// ---------------------------------------------------------------------------
+
+/// Encoded GGML `IQ4_NL` byte width per PLE row (`(head_dim / 32) * 18`, e.g.
+/// `90 B` for `ple_head_dim = 160`).
+pub const fn iq4_nl_row_bytes(head_dim: usize) -> Option<usize> {
+    if head_dim == 0 || !head_dim.is_multiple_of(IQ4_NL_BLOCK_VALUES) {
+        return None;
+    }
+    Some((head_dim / IQ4_NL_BLOCK_VALUES) * IQ4_NL_BLOCK_BYTES)
+}
+
+/// Shipped Metal kernel name used by [`encode_ple_iq4_nl_unpack_gpu`].
+pub const fn ple_iq4_nl_unpack_kernel(out_dtype: Iq4NlOutDtype) -> &'static str {
+    match out_dtype {
+        Iq4NlOutDtype::F32 => IQ4_NL_UNPACK_ROWS_F32_KERNEL,
+        Iq4NlOutDtype::F16 => IQ4_NL_UNPACK_ROWS_F16_KERNEL,
+    }
+}
+
+/// Dequantize one raw GGML `IQ4_NL` row (`(head_dim / 32) * 18` bytes) into FP32,
+/// matching `llama.cpp` `dequantize_row_iq4_nl` and `nn_ihc_engram.metal`.
+pub fn dequant_iq4_nl_row_f32(raw_row: &[u8], dst: &mut [f32]) -> Result<(), PleError> {
+    dequant_iq4_nl_row(raw_row, dst).map_err(|err| PleError::InvalidShape {
+        context: "dequant_iq4_nl_row_f32",
+        detail: err.to_string(),
+    })
+}
+
+/// FP64 reference dequantization of one raw GGML `IQ4_NL` row.
+pub fn dequant_iq4_nl_row_f64(raw_row: &[u8], dst: &mut [f64]) -> Result<(), PleError> {
+    let expected_bytes = iq4_nl_row_bytes(dst.len()).ok_or_else(|| PleError::InvalidShape {
+        context: "dequant_iq4_nl_row_f64",
+        detail: format!(
+            "dst len ({}) must be a positive multiple of {IQ4_NL_BLOCK_VALUES}",
+            dst.len()
+        ),
+    })?;
+    if raw_row.len() != expected_bytes {
+        return Err(PleError::InvalidShape {
+            context: "dequant_iq4_nl_row_f64",
+            detail: format!(
+                "expected {expected_bytes} raw IQ4_NL bytes for width {}, got {}",
+                dst.len(),
+                raw_row.len()
+            ),
+        });
+    }
+    let blocks = dst.len() / IQ4_NL_BLOCK_VALUES;
+    for b in 0..blocks {
+        let blk = &raw_row[b * IQ4_NL_BLOCK_BYTES..(b + 1) * IQ4_NL_BLOCK_BYTES];
+        let d = f64::from(f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])));
+        let out_base = b * IQ4_NL_BLOCK_VALUES;
+        for j in 0..16 {
+            let q = blk[2 + j];
+            dst[out_base + j] = d * f64::from(KVALUES_IQ4_NL[(q & 0x0F) as usize]);
+            dst[out_base + j + 16] = d * f64::from(KVALUES_IQ4_NL[(q >> 4) as usize]);
+        }
+    }
+    Ok(())
+}
+
+/// Unpack gathered raw GGML `IQ4_NL` PLE rows (`[tokens, ngram_heads, row_bytes]`)
+/// directly on Metal GPU via [`encode_iq4_nl_unpack_rows`] into contiguous
+/// `[tokens, ngram_heads * ple_head_dim]` FP32 or FP16 activations.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_ple_iq4_nl_unpack_gpu(
+    encoder: &Encoder<'_>,
+    tokens: usize,
+    ngram_heads: usize,
+    ple_head_dim: usize,
+    out_dtype: Iq4NlOutDtype,
+    raw_iq4_nl_bytes: &Buffer,
+    raw_offset_bytes: usize,
+    out_ple_embeddings: &Buffer,
+) -> Result<(), PleError> {
+    if tokens == 0 || ngram_heads == 0 || iq4_nl_row_bytes(ple_head_dim).is_none() {
+        return Err(PleError::InvalidShape {
+            context: "encode_ple_iq4_nl_unpack_gpu",
+            detail: format!(
+                "invalid shape tokens={tokens}, ngram_heads={ngram_heads}, ple_head_dim={ple_head_dim}"
+            ),
+        });
+    }
+    let blocks_per_row = ple_head_dim / IQ4_NL_BLOCK_VALUES;
+    let total_blocks = tokens
+        .checked_mul(ngram_heads)
+        .and_then(|v| v.checked_mul(blocks_per_row))
+        .ok_or_else(|| PleError::InvalidShape {
+            context: "encode_ple_iq4_nl_unpack_gpu",
+            detail: "total_blocks overflow".to_owned(),
+        })?;
+    encode_iq4_nl_unpack_rows(
+        encoder,
+        total_blocks,
+        out_dtype,
+        raw_iq4_nl_bytes,
+        raw_offset_bytes,
+        out_ple_embeddings,
+    )?;
+    Ok(())
+}
+
+/// Descriptor for an external NVMe GGUF `IQ4_NL` PLE table (`per_layer_token_embd.weight`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GgufIq4NlPleTensor {
+    /// Backing GGUF shard path (Shard 2 or explicit `--ple` file).
+    pub path: PathBuf,
+    /// Absolute byte offset of row `0` inside `path`.
+    pub file_offset: u64,
+    /// Total rows in `per_layer_token_embd.weight` (`ne[1]`).
+    pub total_rows: u64,
+    /// Per-head element width (`ne[0]`, e.g. `160` for Qwen3.8-Flash-Next).
+    pub head_dim: usize,
+    /// Encoded byte width per row (`(head_dim / 32) * 18`, e.g. `90 B`).
+    pub row_bytes: usize,
+}
+
+impl GgufIq4NlPleTensor {
+    /// Resolve `per_layer_token_embd.weight` from a [`GgufShardSet`] (checks both
+    /// auxiliary/partitioned PLE shards and backbone shards).
+    pub fn from_gguf_shard_set(shards: &GgufShardSet) -> Result<Self, PleError> {
+        let entry = shards.tensor(PLE_TENSOR_NAME).ok_or_else(|| {
+            PleError::InvalidState(format!("missing GGUF tensor '{PLE_TENSOR_NAME}'"))
+        })?;
+        let shard = shards
+            .shards()
+            .get(entry.shard_index)
+            .ok_or_else(|| PleError::InvalidState("PLE shard index out of bounds".to_owned()))?;
+        let path = shard.path.clone().ok_or_else(|| {
+            PleError::InvalidState("PLE GGUF shard has no filesystem path".to_owned())
+        })?;
+        Self::from_tensor_info(path, &entry.info)
+    }
+
+    /// Resolve `per_layer_token_embd.weight` from an individual [`GgufFile`] on disk.
+    pub fn from_gguf_file(file: &GgufFile, path: impl AsRef<Path>) -> Result<Self, PleError> {
+        let info = file.tensor(PLE_TENSOR_NAME).ok_or_else(|| {
+            PleError::InvalidState(format!("missing GGUF tensor '{PLE_TENSOR_NAME}'"))
+        })?;
+        Self::from_tensor_info(path.as_ref().to_path_buf(), info)
+    }
+
+    fn from_tensor_info(
+        path: PathBuf,
+        info: &blocks::gguf::GgufTensorInfo,
+    ) -> Result<Self, PleError> {
+        if info.ggml_type != GgmlType::Iq4Nl {
+            return Err(PleError::InvalidState(format!(
+                "GGUF '{PLE_TENSOR_NAME}' has type {}, expected iq4_nl",
+                info.ggml_type
+            )));
+        }
+        if info.dims.len() != 2 {
+            return Err(PleError::InvalidShape {
+                context: "GgufIq4NlPleTensor",
+                detail: format!("expected 2D tensor, got dims {:?}", info.dims),
+            });
+        }
+        let head_dim = usize::try_from(info.dims[0]).map_err(|_| PleError::InvalidShape {
+            context: "GgufIq4NlPleTensor",
+            detail: "head_dim overflows usize".to_owned(),
+        })?;
+        let row_bytes = iq4_nl_row_bytes(head_dim).ok_or_else(|| PleError::InvalidShape {
+            context: "GgufIq4NlPleTensor",
+            detail: format!(
+                "IQ4_NL head_dim ({head_dim}) must be a positive multiple of {IQ4_NL_BLOCK_VALUES}"
+            ),
+        })?;
+        let total_rows = info.dims[1];
+        if total_rows == 0 {
+            return Err(PleError::InvalidShape {
+                context: "GgufIq4NlPleTensor",
+                detail: "total_rows must be non-zero".to_owned(),
+            });
+        }
+        Ok(Self {
+            path,
+            file_offset: info.data_offset,
+            total_rows,
+            head_dim,
+            row_bytes,
+        })
+    }
+
+    /// Validate that this GGUF `IQ4_NL` PLE tensor matches `spec`'s per-head
+    /// embedding width and covers at least `spec.padded_vocab_size` rows.
+    pub fn validate_against_hash_spec(&self, spec: &PleHashSpec) -> Result<(), PleError> {
+        if self.head_dim != spec.ple_head_dim {
+            return Err(PleError::InvalidShape {
+                context: "GgufIq4NlPleTensor::validate_against_hash_spec",
+                detail: format!(
+                    "GGUF PLE head_dim ({}) != spec.ple_head_dim ({})",
+                    self.head_dim, spec.ple_head_dim
+                ),
+            });
+        }
+        let required_rows = spec.padded_vocab_size as u64;
+        if self.total_rows < required_rows {
+            return Err(PleError::InvalidShape {
+                context: "GgufIq4NlPleTensor::validate_against_hash_spec",
+                detail: format!(
+                    "GGUF PLE total_rows ({}) < spec.padded_vocab_size ({required_rows})",
+                    self.total_rows
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Per-batch cache and NVMe I/O statistics returned by [`GgufNvmeIq4NlPleStore::gather_raw_iq4_nl_into`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PleIq4NlBatchStats {
+    pub lookups: usize,
+    pub hits: usize,
+    pub misses: usize,
+    pub unique_disk_reads: usize,
+}
+
+struct GgufPreadBatchJob {
+    row_ids: Vec<u64>,
+    file_offset: u64,
+    row_bytes: usize,
+    total_rows: u64,
+    next_index: AtomicUsize,
+    remaining: Mutex<usize>,
+    done_cv: Condvar,
+    results: Mutex<Vec<u8>>,
+    first_error: Mutex<Option<String>>,
+}
+
+struct GgufPreadQueueState {
+    queue: VecDeque<Arc<GgufPreadBatchJob>>,
+    closed: bool,
+}
+
+struct GgufPreadPoolShared {
+    state: Mutex<GgufPreadQueueState>,
+    cv: Condvar,
+}
+
+struct GgufPerWorkerFdPreadPool {
+    path: PathBuf,
+    shared: Arc<GgufPreadPoolShared>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl fmt::Debug for GgufPerWorkerFdPreadPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GgufPerWorkerFdPreadPool")
+            .field("path", &self.path)
+            .field("workers", &self.workers.len())
+            .finish()
+    }
+}
+
+impl GgufPerWorkerFdPreadPool {
+    fn open(path: &Path, num_workers: usize) -> Result<Self, PleError> {
+        let count = num_workers.max(1);
+        let mut fds = Vec::with_capacity(count);
+        for _ in 0..count {
+            let file = crate::mmap::open_nocache_readonly(path).map_err(|err| {
+                PleError::InvalidState(format!(
+                    "failed to open F_NOCACHE fd for PLE '{}': {err}",
+                    path.display()
+                ))
+            })?;
+            fds.push(file);
+        }
+
+        let shared = Arc::new(GgufPreadPoolShared {
+            state: Mutex::new(GgufPreadQueueState {
+                queue: VecDeque::new(),
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        });
+
+        let mut workers = Vec::with_capacity(count);
+        for (worker_idx, file) in fds.into_iter().enumerate() {
+            let shared_ref = Arc::clone(&shared);
+            let handle = std::thread::Builder::new()
+                .name(format!("qwen4-gguf-ple-io-{worker_idx}"))
+                .spawn(move || gguf_pread_worker_loop(file, shared_ref))
+                .map_err(|err| {
+                    PleError::InvalidState(format!("failed to spawn GGUF PLE pread worker: {err}"))
+                })?;
+            workers.push(handle);
+        }
+
+        Ok(Self {
+            path: path.to_path_buf(),
+            shared,
+            workers,
+        })
+    }
+
+    fn read_rows_batch(
+        &self,
+        row_ids: &[u64],
+        file_offset: u64,
+        row_bytes: usize,
+        total_rows: u64,
+    ) -> Result<Vec<u8>, PleError> {
+        if row_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        for &row in row_ids {
+            if row >= total_rows {
+                return Err(PleError::InvalidShape {
+                    context: "GgufPerWorkerFdPreadPool::read_rows_batch",
+                    detail: format!("PLE row {row} out of bounds 0..{total_rows}"),
+                });
+            }
+        }
+        let total_bytes =
+            row_ids
+                .len()
+                .checked_mul(row_bytes)
+                .ok_or_else(|| PleError::InvalidShape {
+                    context: "GgufPerWorkerFdPreadPool::read_rows_batch",
+                    detail: "pread batch byte overflow".to_owned(),
+                })?;
+        let job = Arc::new(GgufPreadBatchJob {
+            row_ids: row_ids.to_vec(),
+            file_offset,
+            row_bytes,
+            total_rows,
+            next_index: AtomicUsize::new(0),
+            remaining: Mutex::new(row_ids.len()),
+            done_cv: Condvar::new(),
+            results: Mutex::new(vec![0u8; total_bytes]),
+            first_error: Mutex::new(None),
+        });
+
+        {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            let wake_count = row_ids.len().min(self.workers.len());
+            for _ in 0..wake_count {
+                state.queue.push_back(Arc::clone(&job));
+            }
+        }
+        self.shared.cv.notify_all();
+
+        let mut rem = job.remaining.lock().unwrap_or_else(|e| e.into_inner());
+        while *rem > 0 {
+            rem = job.done_cv.wait(rem).unwrap_or_else(|e| e.into_inner());
+        }
+
+        if let Some(msg) = job
+            .first_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            return Err(PleError::InvalidState(format!(
+                "GGUF PLE pread failed on '{}': {msg}",
+                self.path.display()
+            )));
+        }
+
+        let mut data = job.results.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(std::mem::take(&mut *data))
+    }
+
+    fn worker_count(&self) -> usize {
+        self.workers.len()
+    }
+}
+
+impl Drop for GgufPerWorkerFdPreadPool {
+    fn drop(&mut self) {
+        {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+        }
+        self.shared.cv.notify_all();
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn gguf_pread_worker_loop(file: File, shared: Arc<GgufPreadPoolShared>) {
+    let mut local_buf = Vec::new();
+    loop {
+        let job = {
+            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(job) = state.queue.pop_front() {
+                    break job;
+                }
+                if state.closed {
+                    return;
+                }
+                state = shared.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+
+        if local_buf.len() < job.row_bytes {
+            local_buf.resize(job.row_bytes, 0);
+        }
+        let scratch = &mut local_buf[..job.row_bytes];
+
+        loop {
+            let idx = job.next_index.fetch_add(1, Ordering::Relaxed);
+            if idx >= job.row_ids.len() {
+                break;
+            }
+            let row = job.row_ids[idx];
+            let byte_off = job
+                .file_offset
+                .saturating_add(row.saturating_mul(job.row_bytes as u64));
+            let res = if row >= job.total_rows {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("row {row} out of bounds 0..{}", job.total_rows),
+                ))
+            } else {
+                read_exact_at(&file, byte_off, scratch)
+            };
+
+            match res {
+                Ok(()) => {
+                    let mut out = job.results.lock().unwrap_or_else(|e| e.into_inner());
+                    let start = idx * job.row_bytes;
+                    out[start..start + job.row_bytes].copy_from_slice(scratch);
+                }
+                Err(err) => {
+                    let mut e = job.first_error.lock().unwrap_or_else(|e| e.into_inner());
+                    if e.is_none() {
+                        *e = Some(err.to_string());
+                    }
+                }
+            }
+
+            let mut rem = job.remaining.lock().unwrap_or_else(|e| e.into_inner());
+            *rem -= 1;
+            if *rem == 0 {
+                job.done_cv.notify_all();
+            }
+        }
+    }
+}
+
+struct GgufPrefetchState {
+    done: Mutex<bool>,
+    cv: Condvar,
+    canceled: AtomicBool,
+    result: Mutex<Option<Result<PleIq4NlBatchStats, String>>>,
+}
+
+/// Cross-chunk async read-ahead handle for [`GgufNvmeIq4NlPleStore`].
+pub struct GgufPleReadaheadTicket {
+    pre_token_context: Vec<i64>,
+    post_token_context: Vec<i64>,
+    effective_token_ids: Vec<u32>,
+    fingerprint: u64,
+    state: Arc<GgufPrefetchState>,
+}
+
+impl fmt::Debug for GgufPleReadaheadTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GgufPleReadaheadTicket")
+            .field("tokens", &self.effective_token_ids.len())
+            .field("done", &self.is_done())
+            .finish()
+    }
+}
+
+impl GgufPleReadaheadTicket {
+    /// Returns `true` when `(token_context, effective_token_ids)` match the
+    /// exact chunk this read-ahead was launched for.
+    pub fn matches(&self, token_context: &[i64], effective_token_ids: &[u32]) -> bool {
+        if self.effective_token_ids.len() != effective_token_ids.len()
+            || self.pre_token_context.len() != token_context.len()
+        {
+            return false;
+        }
+        if self.fingerprint != fingerprint_chunk_readahead(token_context, effective_token_ids) {
+            return false;
+        }
+        self.pre_token_context == token_context && self.effective_token_ids == effective_token_ids
+    }
+
+    /// Post-chunk `token_context` computed when launching this read-ahead.
+    pub fn post_token_context(&self) -> &[i64] {
+        &self.post_token_context
+    }
+
+    /// Non-blocking check for whether the background read-ahead has completed.
+    pub fn is_done(&self) -> bool {
+        *self.state.done.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Mark the read-ahead ticket canceled (workers skip unstarted work cleanly).
+    pub fn cancel(self) {
+        self.state.canceled.store(true, Ordering::Release);
+    }
+
+    /// Block until background prefetch finishes and return batch statistics.
+    pub fn wait(self) -> Result<PleIq4NlBatchStats, PleError> {
+        let mut done = self.state.done.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            done = self.state.cv.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+        let res = self
+            .state
+            .result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        match res {
+            Some(Ok(stats)) => Ok(stats),
+            Some(Err(msg)) => Err(PleError::InvalidState(msg)),
+            None => Ok(PleIq4NlBatchStats::default()),
+        }
+    }
+}
+
+impl Drop for GgufPleReadaheadTicket {
+    fn drop(&mut self) {
+        self.state.canceled.store(true, Ordering::Release);
+    }
+}
+
+struct GgufPrefetchTask {
+    unique_rows: Vec<u64>,
+    state: Arc<GgufPrefetchState>,
+}
+
+struct GgufPrefetchQueueState {
+    tasks: VecDeque<GgufPrefetchTask>,
+    closed: bool,
+}
+
+struct GgufPrefetchQueue {
+    state: Mutex<GgufPrefetchQueueState>,
+    cv: Condvar,
+}
+
+struct GgufPleStoreInner {
+    tensor: GgufIq4NlPleTensor,
+    direct_fd: File,
+    pool: GgufPerWorkerFdPreadPool,
+    cache: Mutex<RawEngramClockCache>,
+}
+
+impl fmt::Debug for GgufPleStoreInner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GgufPleStoreInner")
+            .field("tensor", &self.tensor)
+            .field("workers", &self.pool.worker_count())
+            .finish()
+    }
+}
+
+impl GgufPleStoreInner {
+    fn read_single_row_raw(&self, row: u64, dst: &mut [u8]) -> Result<(), PleError> {
+        if dst.len() != self.tensor.row_bytes {
+            return Err(PleError::InvalidShape {
+                context: "GgufPleStoreInner::read_single_row_raw",
+                detail: format!(
+                    "expected {} bytes, got {}",
+                    self.tensor.row_bytes,
+                    dst.len()
+                ),
+            });
+        }
+        if row >= self.tensor.total_rows {
+            return Err(PleError::InvalidShape {
+                context: "GgufPleStoreInner::read_single_row_raw",
+                detail: format!("PLE row {row} out of bounds 0..{}", self.tensor.total_rows),
+            });
+        }
+        let byte_off = self
+            .tensor
+            .file_offset
+            .checked_add(row.saturating_mul(self.tensor.row_bytes as u64))
+            .ok_or_else(|| PleError::InvalidShape {
+                context: "GgufPleStoreInner::read_single_row_raw",
+                detail: "row byte offset overflow".to_owned(),
+            })?;
+        read_exact_at(&self.direct_fd, byte_off, dst).map_err(|err| {
+            PleError::InvalidState(format!(
+                "GGUF PLE pread failed on '{}' at row {row}: {err}",
+                self.tensor.path.display()
+            ))
+        })
+    }
+
+    fn warm_rows(&self, unique_rows: &[u64]) -> Result<PleIq4NlBatchStats, PleError> {
+        if unique_rows.is_empty() {
+            return Ok(PleIq4NlBatchStats::default());
+        }
+        let mut misses = Vec::new();
+        let mut hits = 0usize;
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            for &row in unique_rows {
+                let key = EngramRowKey {
+                    module: 0,
+                    row_id: row,
+                };
+                if cache.get(key).is_some() {
+                    hits += 1;
+                } else {
+                    misses.push(row);
+                }
+            }
+        }
+        if misses.is_empty() {
+            return Ok(PleIq4NlBatchStats {
+                lookups: unique_rows.len(),
+                hits,
+                misses: 0,
+                unique_disk_reads: 0,
+            });
+        }
+        let fetched = if misses.len() >= MIN_GGUF_PLE_PARALLEL_PREAD_MISSES {
+            self.pool.read_rows_batch(
+                &misses,
+                self.tensor.file_offset,
+                self.tensor.row_bytes,
+                self.tensor.total_rows,
+            )?
+        } else {
+            let mut buf = vec![0u8; misses.len() * self.tensor.row_bytes];
+            for (i, &row) in misses.iter().enumerate() {
+                let off = i * self.tensor.row_bytes;
+                self.read_single_row_raw(row, &mut buf[off..off + self.tensor.row_bytes])?;
+            }
+            buf
+        };
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            for (i, &row) in misses.iter().enumerate() {
+                let off = i * self.tensor.row_bytes;
+                let key = EngramRowKey {
+                    module: 0,
+                    row_id: row,
+                };
+                cache
+                    .insert(key, &fetched[off..off + self.tensor.row_bytes])
+                    .map_err(|err| PleError::InvalidState(err.to_string()))?;
+            }
+        }
+        Ok(PleIq4NlBatchStats {
+            lookups: unique_rows.len(),
+            hits,
+            misses: misses.len(),
+            unique_disk_reads: misses.len(),
+        })
+    }
+
+    fn gather_raw_iq4_nl_into(
+        &self,
+        lookups: &[PleHeadLookup],
+        dst_raw_bytes: &mut [u8],
+    ) -> Result<PleIq4NlBatchStats, PleError> {
+        let row_bytes = self.tensor.row_bytes;
+        let expected_bytes =
+            lookups
+                .len()
+                .checked_mul(row_bytes)
+                .ok_or_else(|| PleError::InvalidShape {
+                    context: "GgufNvmeIq4NlPleStore::gather_raw_iq4_nl_into",
+                    detail: "output raw byte length overflow".to_owned(),
+                })?;
+        if dst_raw_bytes.len() != expected_bytes {
+            return Err(PleError::InvalidShape {
+                context: "GgufNvmeIq4NlPleStore::gather_raw_iq4_nl_into",
+                detail: format!(
+                    "expected {expected_bytes} bytes for {} lookups * {row_bytes}B, got {}",
+                    lookups.len(),
+                    dst_raw_bytes.len()
+                ),
+            });
+        }
+        if lookups.is_empty() {
+            return Ok(PleIq4NlBatchStats::default());
+        }
+
+        let mut miss_positions: Vec<(usize, u64)> = Vec::new();
+        let mut unique_miss_idx: HashMap<u64, usize> = HashMap::new();
+        let mut unique_misses: Vec<u64> = Vec::new();
+        let mut hits = 0usize;
+
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            for (pos, &lk) in lookups.iter().enumerate() {
+                let row = lk.global_row as u64;
+                if row >= self.tensor.total_rows {
+                    return Err(PleError::InvalidShape {
+                        context: "GgufNvmeIq4NlPleStore::gather_raw_iq4_nl_into",
+                        detail: format!(
+                            "global_row {row} out of bounds 0..{}",
+                            self.tensor.total_rows
+                        ),
+                    });
+                }
+                let key = EngramRowKey {
+                    module: 0,
+                    row_id: row,
+                };
+                let dst = &mut dst_raw_bytes[pos * row_bytes..(pos + 1) * row_bytes];
+                if cache
+                    .get_into(key, dst)
+                    .map_err(|err| PleError::InvalidState(err.to_string()))?
+                {
+                    hits += 1;
+                } else {
+                    miss_positions.push((pos, row));
+                    if let std::collections::hash_map::Entry::Vacant(e) = unique_miss_idx.entry(row)
+                    {
+                        e.insert(unique_misses.len());
+                        unique_misses.push(row);
+                    }
+                }
+            }
+        }
+
+        if !unique_misses.is_empty() {
+            let fetched = if unique_misses.len() >= MIN_GGUF_PLE_PARALLEL_PREAD_MISSES {
+                self.pool.read_rows_batch(
+                    &unique_misses,
+                    self.tensor.file_offset,
+                    row_bytes,
+                    self.tensor.total_rows,
+                )?
+            } else {
+                let mut buf = vec![0u8; unique_misses.len() * row_bytes];
+                for (i, &row) in unique_misses.iter().enumerate() {
+                    let off = i * row_bytes;
+                    self.read_single_row_raw(row, &mut buf[off..off + row_bytes])?;
+                }
+                buf
+            };
+
+            {
+                let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                for (i, &row) in unique_misses.iter().enumerate() {
+                    let off = i * row_bytes;
+                    let key = EngramRowKey {
+                        module: 0,
+                        row_id: row,
+                    };
+                    cache
+                        .insert(key, &fetched[off..off + row_bytes])
+                        .map_err(|err| PleError::InvalidState(err.to_string()))?;
+                }
+            }
+
+            for &(pos, row) in &miss_positions {
+                let idx = unique_miss_idx[&row];
+                let src = &fetched[idx * row_bytes..(idx + 1) * row_bytes];
+                let dst = &mut dst_raw_bytes[pos * row_bytes..(pos + 1) * row_bytes];
+                dst.copy_from_slice(src);
+            }
+        }
+
+        Ok(PleIq4NlBatchStats {
+            lookups: lookups.len(),
+            hits,
+            misses: miss_positions.len(),
+            unique_disk_reads: unique_misses.len(),
+        })
+    }
+}
+
+fn gguf_prefetch_worker_loop(inner: Arc<GgufPleStoreInner>, queue: Arc<GgufPrefetchQueue>) {
+    loop {
+        let task = {
+            let mut st = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(t) = st.tasks.pop_front() {
+                    break t;
+                }
+                if st.closed {
+                    return;
+                }
+                st = queue.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+
+        let outcome = if task.state.canceled.load(Ordering::Acquire) {
+            Ok(PleIq4NlBatchStats::default())
+        } else {
+            inner
+                .warm_rows(&task.unique_rows)
+                .map_err(|err| err.to_string())
+        };
+        {
+            let mut r = task.state.result.lock().unwrap_or_else(|e| e.into_inner());
+            *r = Some(outcome);
+        }
+        {
+            let mut done = task.state.done.lock().unwrap_or_else(|e| e.into_inner());
+            *done = true;
+        }
+        task.state.cv.notify_all();
+    }
+}
+
+/// NVMe-backed GGUF `IQ4_NL` PLE store (`90 B/row` for `ple_head_dim = 160`)
+/// with `QD = 16` independent `O_RDONLY + F_NOCACHE + F_RDAHEAD = 0` file
+/// descriptors, bounded compressed host `RawEngramClockCache`, memory-pressure
+/// shedding, and cross-chunk async read-ahead. Never maps the PLE shard into GPU UMA.
+pub struct GgufNvmeIq4NlPleStore {
+    inner: Arc<GgufPleStoreInner>,
+    prefetch_queue: Arc<GgufPrefetchQueue>,
+    prefetch_workers: Vec<JoinHandle<()>>,
+}
+
+impl fmt::Debug for GgufNvmeIq4NlPleStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GgufNvmeIq4NlPleStore")
+            .field("inner", &self.inner)
+            .field("prefetch_workers", &self.prefetch_workers.len())
+            .finish()
+    }
+}
+
+impl GgufNvmeIq4NlPleStore {
+    /// Open `per_layer_token_embd.weight` with `pread_threads` (`0` -> `QD = 16`)
+    /// independent `F_NOCACHE` file descriptors and a bounded host Clock-LRU
+    /// cache sized to `host_cache_bytes`.
+    pub fn open(
+        tensor: GgufIq4NlPleTensor,
+        host_cache_bytes: usize,
+        pread_threads: usize,
+    ) -> Result<Self, PleError> {
+        let expected_row_bytes =
+            iq4_nl_row_bytes(tensor.head_dim).ok_or_else(|| PleError::InvalidShape {
+                context: "GgufNvmeIq4NlPleStore::open",
+                detail: format!(
+                    "head_dim ({}) must be a positive multiple of {IQ4_NL_BLOCK_VALUES}",
+                    tensor.head_dim
+                ),
+            })?;
+        if tensor.row_bytes != expected_row_bytes {
+            return Err(PleError::InvalidShape {
+                context: "GgufNvmeIq4NlPleStore::open",
+                detail: format!(
+                    "row_bytes ({}) != expected {expected_row_bytes} for head_dim {}",
+                    tensor.row_bytes, tensor.head_dim
+                ),
+            });
+        }
+        let meta = fs::metadata(&tensor.path).map_err(|err| {
+            PleError::InvalidState(format!(
+                "failed to stat GGUF PLE file '{}': {err}",
+                tensor.path.display()
+            ))
+        })?;
+        let payload_bytes = tensor
+            .total_rows
+            .checked_mul(tensor.row_bytes as u64)
+            .ok_or_else(|| PleError::InvalidShape {
+                context: "GgufNvmeIq4NlPleStore::open",
+                detail: "PLE payload byte size overflow".to_owned(),
+            })?;
+        let expected_end = tensor
+            .file_offset
+            .checked_add(payload_bytes)
+            .ok_or_else(|| PleError::InvalidShape {
+                context: "GgufNvmeIq4NlPleStore::open",
+                detail: "PLE file end offset overflow".to_owned(),
+            })?;
+        if meta.len() < expected_end {
+            return Err(PleError::InvalidState(format!(
+                "GGUF PLE file '{}' length {} < required end offset {expected_end}",
+                tensor.path.display(),
+                meta.len()
+            )));
+        }
+
+        let direct_fd = crate::mmap::open_nocache_readonly(&tensor.path).map_err(|err| {
+            PleError::InvalidState(format!(
+                "failed to open F_NOCACHE fd for PLE '{}': {err}",
+                tensor.path.display()
+            ))
+        })?;
+        let pool = GgufPerWorkerFdPreadPool::open(
+            &tensor.path,
+            if pread_threads == 0 {
+                DEFAULT_GGUF_PLE_PREAD_THREADS
+            } else {
+                pread_threads
+            },
+        )?;
+        let cache = RawEngramClockCache::with_byte_budget(host_cache_bytes, tensor.row_bytes)
+            .map_err(|err| PleError::InvalidState(err.to_string()))?;
+
+        let inner = Arc::new(GgufPleStoreInner {
+            tensor,
+            direct_fd,
+            pool,
+            cache: Mutex::new(cache),
+        });
+        let prefetch_queue = Arc::new(GgufPrefetchQueue {
+            state: Mutex::new(GgufPrefetchQueueState {
+                tasks: VecDeque::new(),
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        });
+
+        let mut prefetch_workers = Vec::with_capacity(GGUF_PLE_PREFETCH_WORKERS);
+        for idx in 0..GGUF_PLE_PREFETCH_WORKERS {
+            let inner_ref = Arc::clone(&inner);
+            let queue_ref = Arc::clone(&prefetch_queue);
+            let handle = std::thread::Builder::new()
+                .name(format!("qwen4-gguf-ple-prefetch-{idx}"))
+                .spawn(move || gguf_prefetch_worker_loop(inner_ref, queue_ref))
+                .map_err(|err| {
+                    PleError::InvalidState(format!(
+                        "failed to spawn GGUF PLE prefetch worker: {err}"
+                    ))
+                })?;
+            prefetch_workers.push(handle);
+        }
+
+        Ok(Self {
+            inner,
+            prefetch_queue,
+            prefetch_workers,
+        })
+    }
+
+    /// Backing external `IQ4_NL` tensor descriptor.
+    pub fn tensor(&self) -> &GgufIq4NlPleTensor {
+        &self.inner.tensor
+    }
+
+    /// Per-head element width (`ne[0]`, e.g. `160`).
+    pub fn row_width(&self) -> usize {
+        self.inner.tensor.head_dim
+    }
+
+    /// Encoded `IQ4_NL` byte width per row (`90 B` for `head_dim = 160`).
+    pub fn row_bytes(&self) -> usize {
+        self.inner.tensor.row_bytes
+    }
+
+    /// Number of independent per-worker `F_NOCACHE` file descriptors in the `pread` pool.
+    pub fn pread_worker_count(&self) -> usize {
+        self.inner.pool.worker_count()
+    }
+
+    /// Gather compressed `IQ4_NL` rows into `dst_raw_bytes` (`lookups.len() * row_bytes`).
+    pub fn gather_raw_iq4_nl_into(
+        &self,
+        lookups: &[PleHeadLookup],
+        dst_raw_bytes: &mut [u8],
+    ) -> Result<PleIq4NlBatchStats, PleError> {
+        self.inner.gather_raw_iq4_nl_into(lookups, dst_raw_bytes)
+    }
+
+    /// Gather and dequantize per-head embeddings into contiguous FP32
+    /// (`[tokens, ngram_heads * ple_head_dim]`).
+    pub fn gather_embeddings_f32(
+        &self,
+        tokens: usize,
+        ngram_heads: usize,
+        lookups: &[PleHeadLookup],
+    ) -> Result<Vec<f32>, PleError> {
+        if lookups.len() != tokens * ngram_heads {
+            return Err(PleError::InvalidShape {
+                context: "GgufNvmeIq4NlPleStore::gather_embeddings_f32",
+                detail: format!(
+                    "expected {} lookups, got {}",
+                    tokens * ngram_heads,
+                    lookups.len()
+                ),
+            });
+        }
+        let row_bytes = self.row_bytes();
+        let width = self.row_width();
+        let mut raw = vec![0u8; lookups.len() * row_bytes];
+        let _ = self.gather_raw_iq4_nl_into(lookups, &mut raw)?;
+        let mut out = vec![0.0f32; lookups.len() * width];
+        for i in 0..lookups.len() {
+            dequant_iq4_nl_row_f32(
+                &raw[i * row_bytes..(i + 1) * row_bytes],
+                &mut out[i * width..(i + 1) * width],
+            )?;
+        }
+        Ok(out)
+    }
+
+    /// Launch non-blocking cross-chunk async read-ahead for chunk `k + 1` while
+    /// chunk `k` runs on GPU, substituting [`PleHashSpec::effective_image_token_id`]
+    /// at any vision embedding positions.
+    pub fn prefetch_chunk_readahead(
+        &self,
+        hash_spec: &PleHashSpec,
+        token_context: &[i64],
+        input_ids: &[u32],
+        vision_positions: Option<&[bool]>,
+    ) -> Result<GgufPleReadaheadTicket, PleError> {
+        let effective_token_ids = match vision_positions {
+            Some(mask) => hash_spec.substitute_vision_tokens(input_ids, mask)?,
+            None => input_ids.to_vec(),
+        };
+        let mut post_token_context = token_context.to_vec();
+        let lookups = hash_spec.hash_tokens(&effective_token_ids, &mut post_token_context)?;
+
+        let mut seen = HashMap::with_capacity(lookups.len());
+        let mut unique_rows = Vec::with_capacity(lookups.len());
+        for lk in lookups {
+            let row = lk.global_row as u64;
+            if row >= self.inner.tensor.total_rows {
+                return Err(PleError::InvalidShape {
+                    context: "GgufNvmeIq4NlPleStore::prefetch_chunk_readahead",
+                    detail: format!(
+                        "global_row {row} out of bounds 0..{}",
+                        self.inner.tensor.total_rows
+                    ),
+                });
+            }
+            if seen.insert(row, ()).is_none() {
+                unique_rows.push(row);
+            }
+        }
+
+        let state = Arc::new(GgufPrefetchState {
+            done: Mutex::new(false),
+            cv: Condvar::new(),
+            canceled: AtomicBool::new(false),
+            result: Mutex::new(None),
+        });
+        let task = GgufPrefetchTask {
+            unique_rows,
+            state: Arc::clone(&state),
+        };
+        {
+            let mut st = self
+                .prefetch_queue
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.tasks.push_back(task);
+        }
+        self.prefetch_queue.cv.notify_one();
+
+        let fingerprint = fingerprint_chunk_readahead(token_context, &effective_token_ids);
+        Ok(GgufPleReadaheadTicket {
+            pre_token_context: token_context.to_vec(),
+            post_token_context,
+            effective_token_ids,
+            fingerprint,
+            state,
+        })
+    }
+
+    /// Raw compressed payload bytes currently resident in the host Clock-LRU cache.
+    pub fn host_cache_resident_bytes(&self) -> usize {
+        self.inner
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resident_payload_bytes()
+    }
+
+    /// Estimated host-RAM byte budget currently allocated for the Clock-LRU cache.
+    pub fn host_cache_budget_bytes(&self) -> usize {
+        self.inner
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .estimated_bytes()
+    }
+
+    /// Number of currently cached compressed rows.
+    pub fn host_cache_len(&self) -> usize {
+        self.inner
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    /// Snapshot current host Clock-LRU hit/miss/eviction counters.
+    pub fn host_cache_stats(&self) -> EngramCacheStats {
+        self.inner
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stats()
+    }
+
+    /// Non-destructively evict resident rows in Clock second-chance order to free
+    /// at least `bytes_to_free` raw payload bytes (for `MacOsMemoryPressure::Warn`).
+    pub fn shed_host_cache_bytes(&self, bytes_to_free: usize) -> usize {
+        self.inner
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .evict_bytes(bytes_to_free)
+    }
+
+    /// Dynamically shrink the host Clock-LRU capacity to fit within `max_bytes`,
+    /// releasing backing storage (for `MacOsMemoryPressure::Critical`).
+    pub fn shrink_host_cache_to_bytes(&self, max_bytes: usize) -> usize {
+        self.inner
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shrink_to_bytes(max_bytes)
+    }
+
+    /// Evict all resident entries while retaining allocated storage.
+    pub fn clear_host_cache(&self) {
+        self.inner
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
+impl Drop for GgufNvmeIq4NlPleStore {
+    fn drop(&mut self) {
+        {
+            let mut st = self
+                .prefetch_queue
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.closed = true;
+        }
+        self.prefetch_queue.cv.notify_all();
+        for handle in self.prefetch_workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl PleTableSource for GgufNvmeIq4NlPleStore {
+    fn row_width(&self) -> usize {
+        self.row_width()
+    }
+
+    fn row_count(&self) -> Option<usize> {
+        usize::try_from(self.inner.tensor.total_rows).ok()
+    }
+
+    fn read_lookup_f32(&self, lookup: PleHeadLookup, dst: &mut [f32]) -> Result<(), PleError> {
+        let row_bytes = self.row_bytes();
+        let mut stack_buf = [0u8; 256];
+        let mut heap_buf;
+        let raw: &mut [u8] = if row_bytes <= stack_buf.len() {
+            &mut stack_buf[..row_bytes]
+        } else {
+            heap_buf = vec![0u8; row_bytes];
+            &mut heap_buf
+        };
+        let _ = self.gather_raw_iq4_nl_into(&[lookup], raw)?;
+        dequant_iq4_nl_row_f32(raw, dst)
+    }
+}
+
+impl PleTableSource for Arc<GgufNvmeIq4NlPleStore> {
+    fn row_width(&self) -> usize {
+        (**self).row_width()
+    }
+
+    fn row_count(&self) -> Option<usize> {
+        (**self).row_count()
+    }
+
+    fn read_lookup_f32(&self, lookup: PleHeadLookup, dst: &mut [f32]) -> Result<(), PleError> {
+        (**self).read_lookup_f32(lookup, dst)
+    }
+}
+
+/// Unified cross-chunk read-ahead handle across [`PleTableBackend`] implementations.
+#[derive(Debug)]
+pub enum PleBackendReadaheadTicket {
+    Safetensors(PleReadaheadTicket),
+    GgufIq4Nl(GgufPleReadaheadTicket),
+}
+
+impl PleBackendReadaheadTicket {
+    /// Cancel any in-flight background NVMe read-ahead.
+    pub fn cancel(self) {
+        match self {
+            Self::Safetensors(t) => t.cancel(),
+            Self::GgufIq4Nl(t) => t.cancel(),
+        }
+    }
+}
+
+/// Unified PLE table storage backend separating SafeTensors mmap/packed tables
+/// from GGUF NVMe-streamed `IQ4_NL` tables (`per_layer_token_embd.weight`).
+#[derive(Debug)]
+pub enum PleTableBackend {
+    /// Existing SafeTensors `PleMmapTable` + optional single-`pread` packed cache
+    /// + `PleRowCache` (preserves `Qwen4-35B-A3B` SafeTensors behavior bit-for-bit).
+    SafetensorsMmap {
+        row_cache: Arc<Mutex<PleRowCache<PackedPleTable<PleMmapTable>>>>,
+    },
+    /// External NVMe GGUF `IQ4_NL` PLE shard (`90 B/row` for `head_dim = 160`)
+    /// read via `QD = 16` per-worker-`fd` `F_NOCACHE` `pread` + bounded host
+    /// `RawEngramClockCache`.
+    GgufNvmeIq4Nl(Arc<GgufNvmeIq4NlPleStore>),
+}
+
+impl PleTableBackend {
+    /// Wrap an existing SafeTensors [`PleRowCache`] without altering behavior.
+    pub fn from_safetensors(
+        row_cache: Arc<Mutex<PleRowCache<PackedPleTable<PleMmapTable>>>>,
+    ) -> Self {
+        Self::SafetensorsMmap { row_cache }
+    }
+
+    /// Open a GGUF NVMe-streamed `IQ4_NL` PLE backend.
+    pub fn open_gguf_iq4_nl(
+        tensor: GgufIq4NlPleTensor,
+        host_cache_bytes: usize,
+        pread_threads: usize,
+    ) -> Result<Self, PleError> {
+        Ok(Self::GgufNvmeIq4Nl(Arc::new(GgufNvmeIq4NlPleStore::open(
+            tensor,
+            host_cache_bytes,
+            pread_threads,
+        )?)))
+    }
+
+    /// Whether this backend streams compressed `IQ4_NL` rows from a GGUF shard.
+    pub const fn is_gguf_iq4_nl(&self) -> bool {
+        matches!(self, Self::GgufNvmeIq4Nl(_))
+    }
+
+    /// Borrow the underlying GGUF `IQ4_NL` store when active.
+    pub fn as_gguf_iq4_nl(&self) -> Option<&Arc<GgufNvmeIq4NlPleStore>> {
+        match self {
+            Self::GgufNvmeIq4Nl(store) => Some(store),
+            Self::SafetensorsMmap { .. } => None,
+        }
+    }
+
+    /// Per-head embedding width (`ple_head_dim`).
+    pub fn row_width(&self) -> usize {
+        match self {
+            Self::SafetensorsMmap { row_cache } => row_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .source()
+                .row_width(),
+            Self::GgufNvmeIq4Nl(store) => store.row_width(),
+        }
+    }
+
+    /// Compressed `IQ4_NL` byte width per row (`Some(90)` for `head_dim = 160` on
+    /// `GgufNvmeIq4Nl`, `None` for `SafetensorsMmap`).
+    pub fn raw_iq4_nl_row_bytes(&self) -> Option<usize> {
+        match self {
+            Self::GgufNvmeIq4Nl(store) => Some(store.row_bytes()),
+            Self::SafetensorsMmap { .. } => None,
+        }
+    }
+
+    /// Gather compressed `IQ4_NL` rows (`lookups.len() * row_bytes`) when backed
+    /// by `GgufNvmeIq4Nl`.
+    pub fn gather_raw_iq4_nl_into(
+        &self,
+        lookups: &[PleHeadLookup],
+        dst_raw_bytes: &mut [u8],
+    ) -> Result<PleIq4NlBatchStats, PleError> {
+        match self {
+            Self::GgufNvmeIq4Nl(store) => store.gather_raw_iq4_nl_into(lookups, dst_raw_bytes),
+            Self::SafetensorsMmap { .. } => Err(PleError::InvalidState(
+                "gather_raw_iq4_nl_into requires PleTableBackend::GgufNvmeIq4Nl".to_owned(),
+            )),
+        }
+    }
+
+    /// Gather FP32 embeddings `[tokens, ngram_heads * ple_head_dim]` across either backend.
+    pub fn gather_embeddings_f32(
+        &self,
+        tokens: usize,
+        ngram_heads: usize,
+        lookups: &[PleHeadLookup],
+    ) -> Result<Vec<f32>, PleError> {
+        match self {
+            Self::SafetensorsMmap { row_cache } => row_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .gather_embeddings(tokens, ngram_heads, lookups),
+            Self::GgufNvmeIq4Nl(store) => store.gather_embeddings_f32(tokens, ngram_heads, lookups),
+        }
+    }
+
+    /// Launch cross-chunk async read-ahead across either backend with
+    /// [`PleHashSpec::effective_image_token_id`] vision-position substitution.
+    pub fn prefetch_chunk_readahead(
+        &self,
+        hash_spec: &PleHashSpec,
+        token_context: &[i64],
+        input_ids: &[u32],
+        vision_positions: Option<&[bool]>,
+    ) -> Result<PleBackendReadaheadTicket, PleError> {
+        match self {
+            Self::SafetensorsMmap { row_cache } => {
+                let ticket = row_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .prefetch_chunk_readahead_with_vision_mask(
+                        hash_spec,
+                        token_context,
+                        input_ids,
+                        vision_positions,
+                    )?;
+                Ok(PleBackendReadaheadTicket::Safetensors(ticket))
+            }
+            Self::GgufNvmeIq4Nl(store) => Ok(PleBackendReadaheadTicket::GgufIq4Nl(
+                store.prefetch_chunk_readahead(
+                    hash_spec,
+                    token_context,
+                    input_ids,
+                    vision_positions,
+                )?,
+            )),
+        }
+    }
+
+    /// Resident host-RAM cache bytes (reported into `HotCacheStats`).
+    pub fn host_cache_resident_bytes(&self) -> usize {
+        match self {
+            Self::SafetensorsMmap { row_cache } => row_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .host_cache_resident_bytes(),
+            Self::GgufNvmeIq4Nl(store) => store.host_cache_resident_bytes(),
+        }
+    }
+
+    /// Configured host-RAM Clock-LRU byte budget.
+    pub fn host_cache_budget_bytes(&self) -> usize {
+        match self {
+            Self::SafetensorsMmap { row_cache } => row_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .host_cache_resident_bytes(),
+            Self::GgufNvmeIq4Nl(store) => store.host_cache_budget_bytes(),
+        }
+    }
+
+    /// Evict at least `bytes_to_free` host-cache payload bytes under memory pressure.
+    pub fn shed_host_cache_bytes(&self, bytes_to_free: usize) -> usize {
+        match self {
+            Self::SafetensorsMmap { row_cache } => {
+                let mut guard = row_cache.lock().unwrap_or_else(|e| e.into_inner());
+                let before = guard.host_cache_resident_bytes();
+                if bytes_to_free > 0 && before > 0 {
+                    guard.clear_host_cache();
+                    before
+                } else {
+                    0
+                }
+            }
+            Self::GgufNvmeIq4Nl(store) => store.shed_host_cache_bytes(bytes_to_free),
+        }
+    }
+
+    /// Shrink host Clock-LRU capacity to `max_bytes` under critical memory pressure.
+    pub fn shrink_host_cache_to_bytes(&self, max_bytes: usize) -> usize {
+        match self {
+            Self::SafetensorsMmap { row_cache } => {
+                let mut guard = row_cache.lock().unwrap_or_else(|e| e.into_inner());
+                let before = guard.host_cache_resident_bytes();
+                if before > max_bytes {
+                    guard.clear_host_cache();
+                    before
+                } else {
+                    0
+                }
+            }
+            Self::GgufNvmeIq4Nl(store) => store.shrink_host_cache_to_bytes(max_bytes),
+        }
+    }
+
+    /// Evict all host-cached PLE rows.
+    pub fn clear_host_cache(&self) {
+        match self {
+            Self::SafetensorsMmap { row_cache } => {
+                row_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear_host_cache();
+            }
+            Self::GgufNvmeIq4Nl(store) => store.clear_host_cache(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -7466,5 +9096,451 @@ mod tests {
         table
             .read_flat_rows_interleaved_affine_g64(6, 2, &mut ok_dst, &mut sw, &mut ss, &mut sb)
             .unwrap();
+    }
+
+    fn make_synthetic_iq4_nl_table(num_rows: usize, head_dim: usize) -> Vec<u8> {
+        let row_bytes = iq4_nl_row_bytes(head_dim).unwrap();
+        let blocks_per_row = head_dim / IQ4_NL_BLOCK_VALUES;
+        let mut bytes = vec![0u8; num_rows * row_bytes];
+        for r in 0..num_rows {
+            for b in 0..blocks_per_row {
+                let off = r * row_bytes + b * IQ4_NL_BLOCK_BYTES;
+                let scale = (((r * 7 + b * 3) % 19) as f32 + 1.0) * 0.015_625;
+                let d_bits = f32_to_f16_bits_test(scale);
+                bytes[off..off + 2].copy_from_slice(&d_bits.to_le_bytes());
+                for j in 0..16 {
+                    let lo = ((r + b * 5 + j) & 0x0F) as u8;
+                    let hi = ((r * 3 + b + j * 7 + 1) & 0x0F) as u8;
+                    bytes[off + 2 + j] = lo | (hi << 4);
+                }
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn gguf_nvme_iq4_nl_90b_row_pread_clock_lru_shedding_and_readahead() {
+        let dir = temp_dir("gguf-iq4nl");
+        let path = dir.join("ple-iq4nl.bin");
+        let head_dim = 160usize;
+        let row_bytes = iq4_nl_row_bytes(head_dim).unwrap();
+        assert_eq!(row_bytes, 90);
+        let num_rows = 128usize;
+        let file_offset = 64u64;
+        let raw_table = make_synthetic_iq4_nl_table(num_rows, head_dim);
+        let mut file_bytes = vec![0xA5u8; file_offset as usize];
+        file_bytes.extend_from_slice(&raw_table);
+        fs::write(&path, &file_bytes).unwrap();
+
+        let tensor = GgufIq4NlPleTensor {
+            path: path.clone(),
+            file_offset,
+            total_rows: num_rows as u64,
+            head_dim,
+            row_bytes,
+        };
+        // Budget enough for ~64 cached rows (slot_bytes > 90 B).
+        let backend = PleTableBackend::open_gguf_iq4_nl(tensor, 16 * 1024, 0).unwrap();
+        assert!(backend.is_gguf_iq4_nl());
+        assert_eq!(backend.row_width(), 160);
+        assert_eq!(backend.raw_iq4_nl_row_bytes(), Some(90));
+        let store = backend.as_gguf_iq4_nl().unwrap();
+        assert_eq!(store.pread_worker_count(), DEFAULT_GGUF_PLE_PREAD_THREADS);
+        assert_eq!(backend.host_cache_resident_bytes(), 0);
+
+        // Cold parallel gather (`12` unique rows >= MIN_GGUF_PLE_PARALLEL_PREAD_MISSES)
+        let lookups: Vec<PleHeadLookup> = (0..12)
+            .map(|i| PleHeadLookup {
+                head_idx: i % 4,
+                local_row: i * 5 + 3,
+                global_row: i * 5 + 3,
+            })
+            .collect();
+        let mut dst = vec![0u8; lookups.len() * row_bytes];
+        let stats1 = backend.gather_raw_iq4_nl_into(&lookups, &mut dst).unwrap();
+        assert_eq!(stats1.lookups, 12);
+        assert_eq!(stats1.hits, 0);
+        assert_eq!(stats1.misses, 12);
+        assert_eq!(stats1.unique_disk_reads, 12);
+        assert_eq!(backend.host_cache_resident_bytes(), 12 * row_bytes);
+        for (i, lk) in lookups.iter().enumerate() {
+            let expected = &raw_table[lk.global_row * row_bytes..(lk.global_row + 1) * row_bytes];
+            assert_eq!(&dst[i * row_bytes..(i + 1) * row_bytes], expected);
+        }
+
+        // Second gather of identical rows is 100% cache hit (`0` disk reads).
+        let mut dst2 = vec![0u8; lookups.len() * row_bytes];
+        let stats2 = backend.gather_raw_iq4_nl_into(&lookups, &mut dst2).unwrap();
+        assert_eq!(stats2.hits, 12);
+        assert_eq!(stats2.misses, 0);
+        assert_eq!(stats2.unique_disk_reads, 0);
+        assert_eq!(dst, dst2);
+
+        // Memory-pressure shedding (`shed_host_cache_bytes` and `clear_host_cache`).
+        let evicted = backend.shed_host_cache_bytes(5 * row_bytes);
+        assert_eq!(evicted, 5 * row_bytes);
+        assert_eq!(backend.host_cache_resident_bytes(), 7 * row_bytes);
+        let budget_before = backend.host_cache_budget_bytes();
+        let shrunk = backend.shrink_host_cache_to_bytes(4 * 1024);
+        assert!(shrunk > 0);
+        assert!(backend.host_cache_budget_bytes() < budget_before);
+        backend.clear_host_cache();
+        assert_eq!(backend.host_cache_resident_bytes(), 0);
+
+        // Cross-chunk async read-ahead warms the cache before chunk `k + 1` gathers.
+        let spec = PleHashSpec {
+            layer_idx: 1,
+            ple_layer_index: 0,
+            ngram_size: 3,
+            heads_per_ngram: 2,
+            ngram_heads: 4,
+            ple_head_dim: head_dim,
+            eos_token_id: 15,
+            image_token_id: Some(248_056),
+            layer_multipliers: vec![131, 257, 521],
+            head_vocab_sizes: vec![31, 29, 31, 29],
+            head_offsets: vec![0, 31, 60, 91],
+            total_vocab_size: 120,
+            padded_vocab_size: 128,
+        };
+        let pre_ctx = vec![15i64, 15i64];
+        let chunk_ids = [10u32, 99, 20];
+        let vis_mask = [false, true, false];
+        let ticket = store
+            .prefetch_chunk_readahead(&spec, &pre_ctx, &chunk_ids, Some(&vis_mask))
+            .unwrap();
+        let expected_eff = spec
+            .substitute_vision_tokens(&chunk_ids, &vis_mask)
+            .unwrap();
+        assert!(ticket.matches(&pre_ctx, &expected_eff));
+        let pf_stats = ticket.wait().unwrap();
+        assert!(pf_stats.unique_disk_reads > 0);
+
+        // Gathering the prefetched chunk now hits 100% in Clock-LRU (`0` disk reads).
+        let mut ctx_now = pre_ctx.clone();
+        let prefetched_lookups = spec
+            .hash_tokens_with_vision_mask(&chunk_ids, Some(&vis_mask), &mut ctx_now)
+            .unwrap();
+        let mut raw_pf = vec![0u8; prefetched_lookups.len() * row_bytes];
+        let gather_pf = store
+            .gather_raw_iq4_nl_into(&prefetched_lookups, &mut raw_pf)
+            .unwrap();
+        assert_eq!(gather_pf.misses, 0);
+        assert_eq!(gather_pf.unique_disk_reads, 0);
+        assert_eq!(gather_pf.hits, prefetched_lookups.len());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn gguf_iq4_nl_gpu_unpack_matches_fp64_reference_for_90b_rows() {
+        let device = Device::open(&[IQ4_NL_UNPACK_ROWS_F32_KERNEL, IQ4_NL_UNPACK_ROWS_F16_KERNEL])
+            .expect("open Metal device for IQ4_NL unpack");
+
+        let tokens = 5usize;
+        let ngram_heads = 16usize;
+        let head_dim = 160usize;
+        let row_bytes = iq4_nl_row_bytes(head_dim).unwrap();
+        assert_eq!(row_bytes, 90); // `% 4 == 2` stride!
+
+        let total_rows = tokens * ngram_heads;
+        let raw_bytes = make_synthetic_iq4_nl_table(total_rows, head_dim);
+        let raw_buf = device.buffer_from_bytes(&raw_bytes).unwrap();
+        let out_f32_buf = device
+            .buffer(total_rows * head_dim * size_of::<f32>())
+            .unwrap();
+        let out_f16_buf = device
+            .buffer(total_rows * head_dim * size_of::<u16>())
+            .unwrap();
+
+        let enc = device.encode().unwrap();
+        encode_ple_iq4_nl_unpack_gpu(
+            &enc,
+            tokens,
+            ngram_heads,
+            head_dim,
+            Iq4NlOutDtype::F32,
+            &raw_buf,
+            0,
+            &out_f32_buf,
+        )
+        .unwrap();
+        encode_ple_iq4_nl_unpack_gpu(
+            &enc,
+            tokens,
+            ngram_heads,
+            head_dim,
+            Iq4NlOutDtype::F16,
+            &raw_buf,
+            0,
+            &out_f16_buf,
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        let gpu_f32 = out_f32_buf.read_f32().unwrap();
+        let gpu_f16_bytes = out_f16_buf.read_bytes();
+
+        let mut ref_row = vec![0.0f64; head_dim];
+        let mut max_err_f32 = 0.0f64;
+        let mut max_err_f16 = 0.0f64;
+        for r in 0..total_rows {
+            dequant_iq4_nl_row_f64(&raw_bytes[r * row_bytes..(r + 1) * row_bytes], &mut ref_row)
+                .unwrap();
+            for (c, &ref_val) in ref_row.iter().enumerate() {
+                let idx = r * head_dim + c;
+                let err32 = (f64::from(gpu_f32[idx]) - ref_val).abs();
+                max_err_f32 = max_err_f32.max(err32);
+                let h_bits =
+                    u16::from_le_bytes([gpu_f16_bytes[idx * 2], gpu_f16_bytes[idx * 2 + 1]]);
+                let err16 = (f64::from(f16_to_f32(h_bits)) - ref_val).abs();
+                max_err_f16 = max_err_f16.max(err16);
+            }
+        }
+        assert!(
+            max_err_f32 < 1e-6,
+            "GPU IQ4_NL F32 unpack max abs error vs FP64 ref = {max_err_f32}"
+        );
+        assert!(
+            max_err_f16 < 2e-2,
+            "GPU IQ4_NL F16 unpack max abs error vs FP64 ref = {max_err_f16}"
+        );
+    }
+
+    #[test]
+    fn ple_image_token_id_substitution_consistent_across_sequential_tree_readahead_and_9_conv_tail()
+    {
+        let cfg = Qwen4Config::from_json_str(&tiny_ple_config_json(17, 1)).unwrap();
+        let spec_with_img = PleHashSpec::from_config(&cfg.text, 1)
+            .unwrap()
+            .with_image_token_id(Some(248_056));
+        assert_eq!(spec_with_img.effective_image_token_id(), 248_056);
+
+        // When `ple.image_token_id` is absent (`None`), falls back to `ple.eos_token_id`.
+        let spec_fallback = spec_with_img.clone().with_image_token_id(None);
+        assert_eq!(
+            spec_fallback.effective_image_token_id(),
+            spec_fallback.eos_token_id as u32
+        );
+
+        // Sequence with 2 vision positions followed by 10 text tokens (covering all
+        // 9 trailing dilated-conv1d history slots: `(kernel=4 - 1) * dilation=3 = 9`).
+        // Caller passes arbitrary sentinel `0` at vision slots; substitution replaces
+        // them with `248_056` (NOT zero-masking!).
+        let raw_tokens = [4u32, 0, 0, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17];
+        let vision_mask = [
+            false, true, true, false, false, false, false, false, false, false, false, false, false,
+        ];
+        let explicit_img_tokens = [4u32, 248_056, 248_056, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17];
+
+        // 1. Sequential hashing with vision mask == hashing explicit `248_056` stream.
+        let mut ctx_masked = vec![spec_with_img.eos_token_id; spec_with_img.context_len()];
+        let lk_masked = spec_with_img
+            .hash_tokens_with_vision_mask(&raw_tokens, Some(&vision_mask), &mut ctx_masked)
+            .unwrap();
+        let mut ctx_explicit = vec![spec_with_img.eos_token_id; spec_with_img.context_len()];
+        let lk_explicit = spec_with_img
+            .hash_tokens(&explicit_img_tokens, &mut ctx_explicit)
+            .unwrap();
+        assert_eq!(lk_masked, lk_explicit);
+        assert_eq!(ctx_masked, ctx_explicit);
+
+        // 2. Tree-verify hashing along a chain matches sequential bit-for-bit.
+        let parents: Vec<i32> = (0..raw_tokens.len()).map(|i| i as i32 - 1).collect();
+        let init_ctx = vec![spec_with_img.eos_token_id; spec_with_img.context_len()];
+        let lk_tree = spec_with_img
+            .hash_tokens_tree_with_vision_mask(&raw_tokens, &parents, Some(&vision_mask), &init_ctx)
+            .unwrap();
+        assert_eq!(lk_tree, lk_explicit);
+
+        // 3. Readahead path produces identical effective token stream and post context.
+        let total_rows = spec_with_img.padded_vocab_size;
+        let head_dim = spec_with_img.ple_head_dim;
+        let table = InMemoryPleTable::new(
+            total_rows,
+            head_dim,
+            det_vec(total_rows * head_dim, 701, 0.5),
+        )
+        .unwrap();
+        let mut cache_ra = PleRowCache::new(table.clone(), 128);
+        let ra = cache_ra
+            .prefetch_chunk_readahead_with_vision_mask(
+                &spec_with_img,
+                &init_ctx,
+                &raw_tokens,
+                Some(&vision_mask),
+            )
+            .unwrap();
+        assert!(ra.matches(&init_ctx, &explicit_img_tokens));
+        let mut ctx_ra = init_ctx.clone();
+        let ticket = cache_ra
+            .consume_chunk_readahead(ra, &mut ctx_ra, &explicit_img_tokens)
+            .unwrap()
+            .expect("readahead must match substituted tokens");
+        assert_eq!(ctx_ra, ctx_explicit);
+        ticket.cancel();
+
+        // 4. End-to-end CPU PLE forward (`ple_forward_cpu_with_vision_mask`) matches
+        // explicit `248_056` stream across all 13 tokens (including all 9 trailing
+        // dilated-conv1d tokens), while zero-masking vision positions diverges!
+        let hc_hidden = cfg.text.hc_hidden_size();
+        let weights = PleCpuWeights {
+            hc_count: cfg.text.hc_count,
+            hidden_size: cfg.text.hidden_size,
+            ple_embed_dim: cfg.text.ple_embed_dim,
+            ple_conv_kernel_size: cfg.text.ple_conv_kernel_size,
+            ngram_size: cfg.text.ngram_size,
+            rms_norm_eps: cfg.text.rms_norm_eps,
+            key_proj: det_vec(hc_hidden * cfg.text.ple_embed_dim, 710, 0.2),
+            value_proj: det_vec(cfg.text.hidden_size * cfg.text.ple_embed_dim, 711, 0.2),
+            norm_key: det_vec(hc_hidden, 712, 0.1),
+            norm_query: det_vec(hc_hidden, 713, 0.1),
+            norm_conv: det_vec(hc_hidden, 714, 0.1),
+            conv1d_weight: det_vec(hc_hidden * cfg.text.ple_conv_kernel_size, 715, 0.3),
+        };
+        let hyper_in = det_vec(raw_tokens.len() * hc_hidden, 720, 0.4);
+
+        let mut st_masked = PleState::new(
+            cfg.text.ngram_size,
+            cfg.text.ple_conv_kernel_size,
+            hc_hidden,
+            cfg.text.primary_eos_token_id().unwrap(),
+        )
+        .unwrap();
+        let mut cache_masked = PleRowCache::new(table.clone(), 128);
+        let out_masked = ple_forward_cpu_with_vision_mask(
+            &spec_with_img,
+            &weights,
+            &mut cache_masked,
+            &hyper_in,
+            &raw_tokens,
+            Some(&vision_mask),
+            &mut st_masked,
+        )
+        .unwrap();
+
+        let mut st_explicit = PleState::new(
+            cfg.text.ngram_size,
+            cfg.text.ple_conv_kernel_size,
+            hc_hidden,
+            cfg.text.primary_eos_token_id().unwrap(),
+        )
+        .unwrap();
+        let mut cache_explicit = PleRowCache::new(table.clone(), 128);
+        let out_explicit = ple_forward_cpu(
+            &spec_with_img,
+            &weights,
+            &mut cache_explicit,
+            &hyper_in,
+            &explicit_img_tokens,
+            &mut st_explicit,
+        )
+        .unwrap();
+
+        assert_eq!(out_masked, out_explicit);
+        assert_eq!(st_masked, st_explicit);
+
+        // Negative control: zero-masking vision PLE embeddings instead of hashing
+        // `248_056` diverges on the vision positions AND across the 9 trailing
+        // dilated-conv1d tokens (positions `2 + 3`, `2 + 6`, `2 + 9`, i.e., up to index 11).
+        let mut zero_emb = cache_explicit
+            .gather_embeddings(raw_tokens.len(), spec_with_img.ngram_heads, &lk_explicit)
+            .unwrap();
+        for (t, &is_vis) in vision_mask.iter().enumerate() {
+            if is_vis {
+                zero_emb[t * cfg.text.ple_embed_dim..(t + 1) * cfg.text.ple_embed_dim].fill(0.0);
+            }
+        }
+        let mut st_zero = PleState::new(
+            cfg.text.ngram_size,
+            cfg.text.ple_conv_kernel_size,
+            hc_hidden,
+            cfg.text.primary_eos_token_id().unwrap(),
+        )
+        .unwrap();
+        let out_zero = ple_residual_forward_cpu(
+            &weights,
+            &hyper_in,
+            &zero_emb,
+            raw_tokens.len(),
+            &mut st_zero,
+        )
+        .unwrap();
+        // Verify divergence specifically on the 9th trailing token after vision index 2 (t = 11 = 2 + 3*3).
+        let tail_t = 11usize;
+        let tail_diff = max_abs_diff(
+            &out_masked[tail_t * hc_hidden..(tail_t + 1) * hc_hidden],
+            &out_zero[tail_t * hc_hidden..(tail_t + 1) * hc_hidden],
+        );
+        assert!(
+            tail_diff > 1e-4,
+            "zero-masking must diverge at 9th trailing conv1d token (diff={tail_diff})"
+        );
+    }
+
+    #[test]
+    fn gguf_iq4_nl_ple_tensor_validate_against_hash_spec() {
+        let mut cfg = Qwen4Config::from_json_str(&tiny_ple_config_json(17, 1)).unwrap();
+        cfg.text.ple_embed_dim = 160 * cfg.text.ngram_heads();
+        let spec = PleHashSpec::from_config(&cfg.text, 1).unwrap();
+
+        let valid = GgufIq4NlPleTensor {
+            path: PathBuf::from("ple.gguf"),
+            file_offset: 0,
+            total_rows: spec.padded_vocab_size as u64,
+            head_dim: spec.ple_head_dim,
+            row_bytes: iq4_nl_row_bytes(spec.ple_head_dim).unwrap(),
+        };
+        assert!(valid.validate_against_hash_spec(&spec).is_ok());
+
+        let larger = GgufIq4NlPleTensor {
+            total_rows: spec.padded_vocab_size as u64 + 64,
+            ..valid.clone()
+        };
+        assert!(larger.validate_against_hash_spec(&spec).is_ok());
+
+        let bad_head_dim = GgufIq4NlPleTensor {
+            head_dim: spec.ple_head_dim + 32,
+            row_bytes: iq4_nl_row_bytes(spec.ple_head_dim + 32).unwrap(),
+            ..valid.clone()
+        };
+        assert!(matches!(
+            bad_head_dim.validate_against_hash_spec(&spec),
+            Err(PleError::InvalidShape { .. })
+        ));
+
+        let truncated_rows = GgufIq4NlPleTensor {
+            total_rows: (spec.padded_vocab_size - 1) as u64,
+            ..valid
+        };
+        assert!(matches!(
+            truncated_rows.validate_against_hash_spec(&spec),
+            Err(PleError::InvalidShape { .. })
+        ));
+    }
+
+    #[test]
+    fn gguf_ple_readahead_ticket_drop_sets_canceled() {
+        let state = Arc::new(GgufPrefetchState {
+            done: Mutex::new(false),
+            cv: Condvar::new(),
+            canceled: AtomicBool::new(false),
+            result: Mutex::new(None),
+        });
+        {
+            let _ticket = GgufPleReadaheadTicket {
+                pre_token_context: vec![1, 2],
+                post_token_context: vec![2, 3],
+                effective_token_ids: vec![3],
+                fingerprint: 0,
+                state: Arc::clone(&state),
+            };
+            assert!(!state.canceled.load(Ordering::Acquire));
+        }
+        assert!(
+            state.canceled.load(Ordering::Acquire),
+            "dropping an unconsumed GgufPleReadaheadTicket must cancel pending prefetch work"
+        );
     }
 }
