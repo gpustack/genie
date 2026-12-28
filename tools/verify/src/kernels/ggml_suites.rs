@@ -408,6 +408,12 @@ fn dequant_ggml_dense_row_f64(
     match format {
         GgmlWeightFormat::Q8_0 => dequant_q8_0_row_f64(bytes, base_off, row, k),
         GgmlWeightFormat::Q5K => dequant_q5_k_row_f64(bytes, base_off, row, k),
+        GgmlWeightFormat::Q6K
+        | GgmlWeightFormat::Q4K
+        | GgmlWeightFormat::Iq4Xs
+        | GgmlWeightFormat::Iq4Nl
+        | GgmlWeightFormat::Iq3S
+        | GgmlWeightFormat::Q2_0 => unreachable!("covered in T5 verify expansion"),
     }
 }
 
@@ -471,6 +477,12 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
         let raw = match format {
             GgmlWeightFormat::Q8_0 => build_q8_0_bytes(total_n, k, byte_offset, 0xA101),
             GgmlWeightFormat::Q5K => build_q5_k_bytes(total_n, k, byte_offset, 0xA202),
+            GgmlWeightFormat::Q6K
+            | GgmlWeightFormat::Q4K
+            | GgmlWeightFormat::Iq4Xs
+            | GgmlWeightFormat::Iq4Nl
+            | GgmlWeightFormat::Iq3S
+            | GgmlWeightFormat::Q2_0 => unreachable!("covered in T5 verify expansion"),
         };
         let w_buf = device
             .buffer_from_bytes(&raw)
@@ -652,6 +664,12 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
         let raw_w = match format {
             GgmlWeightFormat::Q8_0 => build_q8_0_bytes(n, k, byte_offset, 0x1000 + case_idx as u64),
             GgmlWeightFormat::Q5K => build_q5_k_bytes(n, k, byte_offset, 0x2000 + case_idx as u64),
+            GgmlWeightFormat::Q6K
+            | GgmlWeightFormat::Q4K
+            | GgmlWeightFormat::Iq4Xs
+            | GgmlWeightFormat::Iq4Nl
+            | GgmlWeightFormat::Iq3S
+            | GgmlWeightFormat::Q2_0 => unreachable!("covered in T5 verify expansion"),
         };
         let x_f32 = prng_f32(m * k, 0x3000 + case_idx as u64, 1.25);
 
@@ -714,6 +732,15 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
                 (GgmlWeightFormat::Q5K, GgmlTensorTileM::M16) => GgmlLinearBackend::Q5KTensorM16,
                 (GgmlWeightFormat::Q5K, GgmlTensorTileM::M32) => GgmlLinearBackend::Q5KTensorM32,
                 (GgmlWeightFormat::Q5K, GgmlTensorTileM::M64) => GgmlLinearBackend::Q5KTensorM64,
+                (
+                    GgmlWeightFormat::Q6K
+                    | GgmlWeightFormat::Q4K
+                    | GgmlWeightFormat::Iq4Xs
+                    | GgmlWeightFormat::Iq4Nl
+                    | GgmlWeightFormat::Iq3S
+                    | GgmlWeightFormat::Q2_0,
+                    _,
+                ) => unreachable!("covered in T5 verify expansion"),
             }
         } else {
             expected_backend
@@ -846,6 +873,12 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
                 GgmlWeightFormat::Q5K => {
                     build_q5_k_bytes(start_row + n + 5, k, byte_offset, 0x5502)
                 }
+                GgmlWeightFormat::Q6K
+                | GgmlWeightFormat::Q4K
+                | GgmlWeightFormat::Iq4Xs
+                | GgmlWeightFormat::Iq4Nl
+                | GgmlWeightFormat::Iq3S
+                | GgmlWeightFormat::Q2_0 => unreachable!("covered in T5 verify expansion"),
             };
             let x_f32 = prng_f32(m * k, 0x5503 + m as u64, 1.0);
             let bm = tile_m.tile_rows();
@@ -1018,6 +1051,12 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
                 build_q8_0_bytes(vocab_size, hidden_size, byte_offset, 0xE101)
             }
             GgmlWeightFormat::Q5K => build_q5_k_bytes(vocab_size, hidden_size, byte_offset, 0xE202),
+            GgmlWeightFormat::Q6K
+            | GgmlWeightFormat::Q4K
+            | GgmlWeightFormat::Iq4Xs
+            | GgmlWeightFormat::Iq4Nl
+            | GgmlWeightFormat::Iq3S
+            | GgmlWeightFormat::Q2_0 => unreachable!("covered in T5 verify expansion"),
         };
         let token_ids: Vec<u32> = vec![0, 17, 63, 17, 99, 5];
         let token_bytes: Vec<u8> = token_ids.iter().flat_map(|t| t.to_le_bytes()).collect();
