@@ -13,7 +13,6 @@ default = ["device-tests"]
 
 [dependencies]
 blocks = { path = "../blocks" }
-cache = { path = "../../cache" }
 fancy-regex = "0.14.0"
 memmap2 = "0.9.11"
 metal = { path = "../../metal", default-features = false }
