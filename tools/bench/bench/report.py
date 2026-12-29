@@ -23,6 +23,34 @@ def _fmt(value: float | int | str | None, suffix: str = "") -> str:
     return f"{value}{suffix}"
 
 
+def _fmt_peak_memory_cell(
+    metrics: dict,
+    *,
+    footprint_key: str = "peak_phys_footprint_gib",
+    rss_key: str = "peak_rss_gib",
+    fallback_footprint_key: str | None = None,
+    fallback_rss_key: str | None = None,
+) -> str:
+    """Format dual-metric `Peak Footprint / RSS` with graceful legacy-JSON fallback."""
+
+    fp = metrics.get(footprint_key)
+    if fp is None and fallback_footprint_key is not None:
+        fp = metrics.get(fallback_footprint_key)
+    rss = metrics.get(rss_key)
+    if rss is None and fallback_rss_key is not None:
+        rss = metrics.get(fallback_rss_key)
+
+    has_fp = isinstance(fp, (int, float)) and not isinstance(fp, bool)
+    has_rss = isinstance(rss, (int, float)) and not isinstance(rss, bool)
+    if has_fp and has_rss:
+        return f"{_fmt(fp)} / {_fmt(rss, ' GiB')}"
+    if has_rss:
+        return _fmt(rss, " GiB")
+    if has_fp:
+        return f"{_fmt(fp, ' GiB')} / —"
+    return "—"
+
+
 def _row_label(row: dict) -> str:
     return str(row.get("display_name") or row.get("engine") or "unknown")
 
@@ -270,7 +298,7 @@ def _render_model_table(
         + " | ".join(f"Prefill {n} (tok/s / TTFT)" for n in prefill_lengths)
         + " | Decode 1× (tok/s) | DFlash2 Speedup | Cached TTFT | "
         + " | ".join(f"Decode {c}× (tok/s)" for c in concurrencies)
-        + " | Peak RSS | Greedy Match |",
+        + " | Peak Footprint / RSS | Greedy Match |",
         "| --- | --- | --- | ---: | "
         + " | ".join("---:" for _ in prefill_lengths)
         + " | ---: | ---: | ---: | "
@@ -309,7 +337,7 @@ def _render_model_table(
             + f" | {_fmt(m.get('cached_ttft_ms'), ' ms')}"
             + " | "
             + " | ".join(conc_cells)
-            + f" | {_fmt(m.get('peak_rss_gib'), ' GiB')}"
+            + f" | {_fmt_peak_memory_cell(m)}"
             + f" | {match} |"
         )
         if row.get("skip_reason"):
@@ -398,7 +426,7 @@ def _render_vision_table(
         for c in concurrencies:
             cols.append(f"Reuse {c}× (p50 TTFT / agg tok/s)")
             aligns.append("---:")
-    cols.append("Peak RSS")
+    cols.append("Peak Footprint / RSS")
     aligns.append("---:")
 
     lines = [
@@ -443,7 +471,7 @@ def _render_vision_table(
                     cells.append(f"{float(rttft):.0f} ms / {float(ragg):.1f}")
                 else:
                     cells.append("—")
-        cells.append(_fmt(m.get("peak_rss_gib"), " GiB"))
+        cells.append(_fmt_peak_memory_cell(m))
         lines.append("| " + " | ".join(cells) + " |")
         if m.get("vision_skip_reason"):
             notes.append(f"- **`{_row_label(row)}`** vision skipped: {m['vision_skip_reason']}")
@@ -457,7 +485,7 @@ def _render_multiturn_table(results: list[dict]) -> list[str]:
     sims = (0, 20, 50, 80)
     lines = [
         "| Engine | Mode | Multi-Turn 0% (1× / 8× tok/s) | Multi-Turn 20% (1× / 8× tok/s) "
-        "| Multi-Turn 50% (1× / 8× tok/s) | Multi-Turn 80% (1× / 8× tok/s) | 80% 8× Wall | Peak RSS |",
+        "| Multi-Turn 50% (1× / 8× tok/s) | Multi-Turn 80% (1× / 8× tok/s) | 80% 8× Wall | Peak Footprint / RSS |",
         "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for row in results:
@@ -481,7 +509,7 @@ def _render_multiturn_table(results: list[dict]) -> list[str]:
         lines.append(
             f"| {_row_label(row)} | {_row_mode(row)} | "
             + " | ".join(cells)
-            + f" | {wall_str} | {_fmt(m.get('peak_rss_gib'), ' GiB')} |"
+            + f" | {wall_str} | {_fmt_peak_memory_cell(m)} |"
         )
     return lines
 
@@ -599,7 +627,7 @@ def _render_asr_eval_table(results: list[dict]) -> list[str]:
 
 def _render_asr_perf_table(results: list[dict]) -> list[str]:
     lines = [
-        "| Engine | Short JSON RTFx | Long JSON RTFx | Short 10ms RTFx | Long 10ms RTFx | Short 80ms RTFx | Align RTFx (S/L) | Conc 1/4/8 RTFx | Peak RSS |",
+        "| Engine | Short JSON RTFx | Long JSON RTFx | Short 10ms RTFx | Long 10ms RTFx | Short 80ms RTFx | Align RTFx (S/L) | Conc 1/4/8 RTFx | Peak Footprint / RSS |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for row in results:
@@ -631,7 +659,7 @@ def _render_asr_perf_table(results: list[dict]) -> list[str]:
             f"{_fmt(m.get('asr_perf_short_10ms_rtfx'), '×')} | "
             f"{_fmt(m.get('asr_perf_long_10ms_rtfx'), '×')} | "
             f"{_fmt(m.get('asr_perf_short_80ms_rtfx'), '×')} | "
-            f"{align} | {conc} | {_fmt(m.get('asr_perf_peak_rss_gib', m.get('peak_rss_gib')), ' GiB')} |"
+            f"{align} | {conc} | {_fmt_peak_memory_cell(m, footprint_key='asr_perf_peak_phys_footprint_gib', rss_key='asr_perf_peak_rss_gib', fallback_footprint_key='peak_phys_footprint_gib', fallback_rss_key='peak_rss_gib')} |"
         )
     return lines
 
@@ -1078,7 +1106,7 @@ def _render_systemone_extended_tables(results: list[dict]) -> list[str]:
 
 def _render_systemone_perf_table(results: list[dict]) -> list[str]:
     lines = [
-        "| Engine | Mode | Cold p50 / p95 / mean (ms) | Fan-out 1 / 16 / 64 (ms) | Prefix Cold / Warm (Speedup) | Conc 1× QPS (p50/p95) | Conc 4× QPS (p50/p95) | Conc 8× QPS (p50/p95) | Peak RSS |",
+        "| Engine | Mode | Cold p50 / p95 / mean (ms) | Fan-out 1 / 16 / 64 (ms) | Prefix Cold / Warm (Speedup) | Conc 1× QPS (p50/p95) | Conc 4× QPS (p50/p95) | Conc 8× QPS (p50/p95) | Peak Footprint / RSS |",
         "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for row in results:
@@ -1112,7 +1140,7 @@ def _render_systemone_perf_table(results: list[dict]) -> list[str]:
         lines.append(
             f"| {_row_label(row)} | {_row_mode(row)} | {cold} | {fan} | {pfx} | "
             + " | ".join(conc_cells)
-            + f" | {_fmt(m.get('peak_rss_gib'), ' GiB')} |"
+            + f" | {_fmt_peak_memory_cell(m)} |"
         )
     return lines
 

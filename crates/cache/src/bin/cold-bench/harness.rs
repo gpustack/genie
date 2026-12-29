@@ -39,6 +39,15 @@ use cache::namespace::Namespace;
 use cache::page::Page;
 use cache::restore::{GatedDelta, Snapshot};
 
+use crate::sys::{
+    file_ubc_residency, reset_self_footprint_interval, self_memory_footprint, FileResidency,
+    NocacheMode, ProcessMemoryFootprint,
+};
+
+/// Maximum UBC page residency fraction (`5%`) allowed for a file to be
+/// classified as `PurgeStatus::NoCacheAssumedCold` via `mmap + mincore`.
+const MAX_COLD_MINCORE_RESIDENCY: f64 = 0.05;
+
 // ---------------------------------------------------------------------------
 // The verdict
 // ---------------------------------------------------------------------------
@@ -84,27 +93,52 @@ pub trait PayloadReader {
     /// The name the report carries for this method.
     fn name(&self) -> &'static str;
 
+    /// Whether this reader bypasses the OS page cache (e.g. macOS `F_NOCACHE`).
+    fn bypasses_page_cache(&self) -> bool {
+        false
+    }
+
     /// Read `length` bytes at `offset` from `path`.
     fn read_at(&mut self, path: &Path, offset: u64, length: u64) -> io::Result<Vec<u8>>;
 
     /// Read the whole of `path`.
     fn read_all(&mut self, path: &Path) -> io::Result<Vec<u8>>;
+
+    /// Read the whole of `path` allowing OS page caching, used for the explicit
+    /// `warm_hit` case so warm measurements genuinely exercise warm UBC hits.
+    fn read_all_warm(&mut self, path: &Path) -> io::Result<Vec<u8>> {
+        self.read_all(path)
+    }
 }
 
 /// The method the tier uses today: an ordinary read into a buffer it owns.
 ///
-/// This is the tier's own read, and the report says so. It is not a claim
-/// about the production read method, which the specification leaves open.
+/// Applies macOS `F_NOCACHE` by default unless configured with
+/// `NocacheMode::AllowPageCache`.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct DirectReader;
+pub struct DirectReader {
+    pub nocache_mode: NocacheMode,
+}
+
+impl DirectReader {
+    /// Construct a `DirectReader` with an explicit page-cache bypass mode.
+    pub fn with_nocache_mode(nocache_mode: NocacheMode) -> Self {
+        Self { nocache_mode }
+    }
+}
 
 impl PayloadReader for DirectReader {
     fn name(&self) -> &'static str {
         "direct"
     }
 
+    fn bypasses_page_cache(&self) -> bool {
+        self.nocache_mode.bypasses_page_cache()
+    }
+
     fn read_at(&mut self, path: &Path, offset: u64, length: u64) -> io::Result<Vec<u8>> {
         let file = fs::File::open(path)?;
+        self.nocache_mode.apply(&file);
         let mut buffer = vec![0u8; usize::try_from(length).unwrap_or(usize::MAX)];
         let mut filled = 0usize;
         while filled < buffer.len() {
@@ -119,6 +153,14 @@ impl PayloadReader for DirectReader {
     }
 
     fn read_all(&mut self, path: &Path) -> io::Result<Vec<u8>> {
+        let mut file = fs::File::open(path)?;
+        self.nocache_mode.apply(&file);
+        let mut buffer = Vec::new();
+        file.read_to_end(&mut buffer)?;
+        Ok(buffer)
+    }
+
+    fn read_all_warm(&mut self, path: &Path) -> io::Result<Vec<u8>> {
         let mut file = fs::File::open(path)?;
         let mut buffer = Vec::new();
         file.read_to_end(&mut buffer)?;
@@ -156,20 +198,50 @@ impl Purge {
     /// Run the purge and report what happened.
     pub fn run(&self) -> PurgeOutcome {
         match Command::new("sh").arg("-c").arg(&self.command).output() {
-            Ok(output) => PurgeOutcome {
-                command: self.command.clone(),
-                attempted: true,
-                exit_status: output.status.code(),
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            },
+            Ok(output) => {
+                let exit_status = output.status.code();
+                let status = match exit_status {
+                    Some(0) => PurgeStatus::Purged,
+                    Some(_) => PurgeStatus::Failed,
+                    None => PurgeStatus::DidNotRun,
+                };
+                PurgeOutcome {
+                    command: self.command.clone(),
+                    status,
+                    attempted: true,
+                    exit_status,
+                    stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+                    mincore_resident_pct_tenths: None,
+                    mincore_probe_error: None,
+                }
+            }
             Err(error) => PurgeOutcome {
                 command: self.command.clone(),
+                status: PurgeStatus::DidNotRun,
                 attempted: true,
                 exit_status: None,
                 stderr: error.to_string(),
+                mincore_resident_pct_tenths: None,
+                mincore_probe_error: None,
             },
         }
     }
+}
+
+/// Classification of page-cache coldness before a measurement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PurgeStatus {
+    /// Privileged purge command ran and succeeded (`exit 0`).
+    Purged,
+    /// `F_NOCACHE` was active on write and read, and `mmap + mincore` verified
+    /// `< 5%` UBC residency without requiring privileged `purge`.
+    NoCacheAssumedCold,
+    /// No purge was attempted (for example, an explicit warm case).
+    NotAttempted,
+    /// The purge command failed (or `mincore` detected warm UBC pages).
+    Failed,
+    /// The purge command could not be spawned.
+    DidNotRun,
 }
 
 /// What one purge did.
@@ -177,16 +249,19 @@ impl Purge {
 pub struct PurgeOutcome {
     /// The command that was named.
     pub command: String,
-    /// Whether a command was run at all.
-    ///
-    /// A warm measurement runs no purge, and that is a different fact from a
-    /// purge that was named and could not be run. The report keeps them
-    /// apart rather than leaving a null that reads as either.
+    /// Structured coldness status.
+    pub status: PurgeStatus,
+    /// Whether a purge command was run at all.
     pub attempted: bool,
     /// Its exit status, or `None` when it did not run at all.
     pub exit_status: Option<i32>,
     /// What it wrote to its error stream.
     pub stderr: String,
+    /// Optional `mincore` UBC residency percentage in tenths of a percent
+    /// (e.g. `12` = `1.2%`) when verified under `F_NOCACHE`.
+    pub mincore_resident_pct_tenths: Option<u64>,
+    /// Optional error message if the post-read `mincore` probe failed.
+    pub mincore_probe_error: Option<String>,
 }
 
 impl PurgeOutcome {
@@ -194,59 +269,179 @@ impl PurgeOutcome {
     pub fn not_attempted(command: impl Into<String>) -> Self {
         Self {
             command: command.into(),
+            status: PurgeStatus::NotAttempted,
             attempted: false,
             exit_status: None,
             stderr: String::new(),
+            mincore_resident_pct_tenths: None,
+            mincore_probe_error: None,
         }
     }
 
-    /// Whether the page cache is genuinely cold after this.
-    ///
-    /// A purge that did not run, or that failed, leaves the cache as it was.
+    /// Coldness verified via `F_NOCACHE` + `mmap + mincore` residency probe
+    /// when privileged `purge` was unavailable.
+    pub fn nocache_assumed_cold(
+        command: impl Into<String>,
+        residency: FileResidency,
+        failed_purge: &PurgeOutcome,
+    ) -> Self {
+        let pct_tenths = (residency.percent() * 10.0).round() as u64;
+        Self {
+            command: command.into(),
+            status: PurgeStatus::NoCacheAssumedCold,
+            attempted: failed_purge.attempted,
+            exit_status: failed_purge.exit_status,
+            stderr: failed_purge.stderr.clone(),
+            mincore_resident_pct_tenths: Some(pct_tenths),
+            mincore_probe_error: None,
+        }
+    }
+
+    /// Whether the privileged purge command succeeded and dropped the cache.
     pub fn dropped(&self) -> bool {
-        self.attempted && self.exit_status == Some(0)
+        self.status == PurgeStatus::Purged
+    }
+
+    /// Whether the measurement is confirmed cold (either via privileged `purge`
+    /// or via `F_NOCACHE` paired with `mincore` cold verification).
+    pub fn is_cold(&self) -> bool {
+        matches!(
+            self.status,
+            PurgeStatus::Purged | PurgeStatus::NoCacheAssumedCold
+        )
     }
 
     /// What happened, by name.
-    ///
-    /// The report carries the name beside the exit status, because a null
-    /// exit status alone does not say whether the command was refused or was
-    /// never there.
     pub fn outcome(&self) -> &'static str {
-        if !self.attempted {
-            return "not attempted";
-        }
-        match self.exit_status {
-            Some(0) => "dropped",
-            Some(_) => "failed",
-            None => "did not run",
+        match self.status {
+            PurgeStatus::Purged => "dropped",
+            PurgeStatus::NoCacheAssumedCold => "nocache_assumed_cold",
+            PurgeStatus::NotAttempted => "not attempted",
+            PurgeStatus::Failed => "failed",
+            PurgeStatus::DidNotRun => "did not run",
         }
     }
 
     /// What a reader needs to know about a number taken after this.
-    ///
-    /// The failures are different facts and the report keeps them apart: a
-    /// command that was never there, one that could not be run, and one that
-    /// ran and was refused. All three leave the number warm, and all three
-    /// name the command so the reader can see which.
     pub fn note(&self) -> String {
-        if self.dropped() {
-            return String::new();
-        }
-        let why = match self.outcome() {
-            "not attempted" => "no purge was run before this measurement".to_owned(),
-            "did not run" => {
-                format!("the command {} did not run: {}", self.command, self.stderr)
+        match self.status {
+            PurgeStatus::Purged => String::new(),
+            PurgeStatus::NoCacheAssumedCold => {
+                let pct = self
+                    .mincore_resident_pct_tenths
+                    .map_or(0.0, |tenths| tenths as f64 / 10.0);
+                format!(
+                    "F_NOCACHE active (mincore verified {pct:.1}% resident in UBC); \
+                     privileged purge unavailable ({})",
+                    self.command
+                )
             }
-            _ => format!(
-                "the command {} failed with status {}: {}",
-                self.command,
-                self.exit_status.unwrap_or_default(),
-                self.stderr
+            PurgeStatus::NotAttempted => {
+                "the page cache was not dropped, so this number is a warm number: \
+                 no purge was run before this measurement"
+                    .to_owned()
+            }
+            PurgeStatus::DidNotRun => format!(
+                "the page cache was not dropped, so this number is a warm number: \
+                 the command {} did not run: {}",
+                self.command, self.stderr
             ),
-        };
-        format!("the page cache was not dropped, so this number is a warm number: {why}")
+            PurgeStatus::Failed => {
+                let mincore_suffix = if let Some(err) = self.mincore_probe_error.as_deref() {
+                    format!("; mincore post-read probe failed: {err}")
+                } else if let Some(tenths) = self.mincore_resident_pct_tenths {
+                    format!(
+                        "; mincore measured {:.1}% resident in UBC (threshold < {:.1}%)",
+                        tenths as f64 / 10.0,
+                        MAX_COLD_MINCORE_RESIDENCY * 100.0
+                    )
+                } else {
+                    String::new()
+                };
+                format!(
+                    "the page cache was not dropped, so this number is a warm number: \
+                     the command {} failed with status {}: {}{mincore_suffix}",
+                    self.command,
+                    self.exit_status.unwrap_or_default(),
+                    self.stderr
+                )
+            }
+        }
     }
+}
+
+/// Inspect aggregated UBC page residency across `paths` via `mmap + mincore`.
+fn aggregate_ubc_residency(paths: &[&Path]) -> io::Result<FileResidency> {
+    let mut total = FileResidency::default();
+    for path in paths {
+        let one = file_ubc_residency(path)?;
+        total.resident_pages = total.resident_pages.saturating_add(one.resident_pages);
+        total.total_pages = total.total_pages.saturating_add(one.total_pages);
+    }
+    Ok(total)
+}
+
+/// Ensure a cold measurement precondition: try `purge` first, and if privileged
+/// `purge` is unavailable while `F_NOCACHE` is active (`bypass_ubc == true`),
+/// verify coldness via `mmap + mincore` (`< 5%` resident) and report
+/// `PurgeStatus::NoCacheAssumedCold`.
+fn prepare_cold_read(purge: &Purge, paths: &[&Path], bypass_ubc: bool) -> PurgeOutcome {
+    let mut outcome = purge.run();
+    if outcome.dropped() || !bypass_ubc {
+        return outcome;
+    }
+    if let Ok(residency) = aggregate_ubc_residency(paths) {
+        let pct_tenths = (residency.percent() * 10.0).round() as u64;
+        if residency.total_pages > 0 && residency.fraction() < MAX_COLD_MINCORE_RESIDENCY {
+            return PurgeOutcome::nocache_assumed_cold(purge.command(), residency, &outcome);
+        }
+        outcome.mincore_resident_pct_tenths = Some(pct_tenths);
+    }
+    outcome
+}
+
+/// Apply a post-read `mincore` residency observation to a `NoCacheAssumedCold`
+/// outcome, demoting it to [`PurgeStatus::Failed`] if the timed read
+/// repopulated UBC (for example on a filesystem that declined fail-open
+/// `F_NOCACHE`).
+fn apply_post_read_residency(outcome: &mut PurgeOutcome, residency: FileResidency) {
+    if outcome.status != PurgeStatus::NoCacheAssumedCold {
+        return;
+    }
+    let pct_tenths = (residency.percent() * 10.0).round() as u64;
+    outcome.mincore_resident_pct_tenths = Some(
+        outcome
+            .mincore_resident_pct_tenths
+            .map_or(pct_tenths, |prev| prev.max(pct_tenths)),
+    );
+    if residency.total_pages > 0 && residency.fraction() >= MAX_COLD_MINCORE_RESIDENCY {
+        outcome.status = PurgeStatus::Failed;
+    }
+}
+
+/// Apply the result of a post-read `mincore` probe to a `NoCacheAssumedCold`
+/// outcome, failing closed to [`PurgeStatus::Failed`] if the probe errors so
+/// a failed check never silently passes as cold.
+fn apply_post_read_probe_result(outcome: &mut PurgeOutcome, result: io::Result<FileResidency>) {
+    if outcome.status != PurgeStatus::NoCacheAssumedCold {
+        return;
+    }
+    match result {
+        Ok(residency) => apply_post_read_residency(outcome, residency),
+        Err(err) => {
+            outcome.status = PurgeStatus::Failed;
+            outcome.mincore_probe_error = Some(err.to_string());
+        }
+    }
+}
+
+/// Probe `mmap + mincore` after a timed read (outside the latency window) when
+/// coldness relied on [`PurgeStatus::NoCacheAssumedCold`].
+fn verify_post_read_cold(outcome: &mut PurgeOutcome, paths: &[&Path]) {
+    if outcome.status != PurgeStatus::NoCacheAssumedCold {
+        return;
+    }
+    apply_post_read_probe_result(outcome, aggregate_ubc_residency(paths));
 }
 
 /// This process's resident set size, in bytes.
@@ -310,6 +505,9 @@ pub struct Options {
     pub min_tokens: usize,
     /// The command that drops the page cache.
     pub purge: String,
+    /// Page-cache bypass mode (`F_NOCACHE` default, `F_NOCACHE_EXT`, or
+    /// `AllowPageCache` via `--allow-page-cache`).
+    pub nocache_mode: NocacheMode,
 }
 
 impl Options {
@@ -368,6 +566,12 @@ pub struct Run {
     pub rss_peak_bytes: u64,
     /// The resident set after the read's bytes were released.
     pub rss_released_bytes: u64,
+    /// XNU `ri_phys_footprint` before the read (0 on non-macOS).
+    pub phys_footprint_before_bytes: u64,
+    /// XNU kernel-tracked `ri_interval_max_phys_footprint` peak during the read (0 on non-macOS).
+    pub phys_footprint_peak_bytes: u64,
+    /// XNU `ri_phys_footprint` after the read's bytes were released (0 on non-macOS).
+    pub phys_footprint_released_bytes: u64,
     /// How many bytes the read moved.
     pub bytes_read: u64,
 }
@@ -463,6 +667,48 @@ pub struct TierReport {
     pub tier_restore: TierRestore,
 }
 
+impl TierReport {
+    /// Whether every case and every present tier-restore measurement in this
+    /// tier achieved [`Verdict::Measured`].
+    pub fn is_measured(&self) -> bool {
+        let cases_ok = self
+            .cases
+            .iter()
+            .all(|case| case.verdict == Verdict::Measured);
+        let restores_ok = [
+            &self.tier_restore.cold,
+            &self.tier_restore.warm,
+            &self.tier_restore.aggregate_cold,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|restore| restore.verdict == Verdict::Measured);
+        cases_ok && restores_ok
+    }
+}
+
+/// Resolve peak `phys_footprint` for one timed run.
+///
+/// When Darwin's `proc_reset_footprint_interval` SPI succeeded
+/// (`interval_reset == true`), the kernel-tracked interval watermark is scoped
+/// to this run and captures sub-poll spikes. When the SPI fails or is
+/// unavailable (`interval_reset == false`), ignore stale
+/// `max_interval_phys_footprint_bytes` and fall back to polled live
+/// `phys_footprint_bytes`.
+fn resolve_phys_footprint_peak(
+    phys_before: u64,
+    sample: Option<ProcessMemoryFootprint>,
+    interval_reset: bool,
+) -> u64 {
+    match sample {
+        Some(foot) if interval_reset => phys_before
+            .max(foot.max_interval_phys_footprint_bytes)
+            .max(foot.phys_footprint_bytes),
+        Some(foot) => phys_before.max(foot.phys_footprint_bytes),
+        None => phys_before,
+    }
+}
+
 /// One method's report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
@@ -476,6 +722,8 @@ pub struct Report {
     pub runs: usize,
     /// The purge command.
     pub purge_command: String,
+    /// Page-cache bypass mode label (`f_nocache`, `f_nocache_ext`, or `allow_page_cache`).
+    pub nocache_mode: String,
     /// The directory this method's tier owns.
     ///
     /// Each method gets a tier of its own, so one method's files do not
@@ -496,11 +744,7 @@ pub fn measure(reader: &mut dyn PayloadReader, options: &Options, specs: &[TierS
     for spec in specs {
         match measure_tier(reader, options, spec) {
             Ok(tier) => {
-                if tier
-                    .cases
-                    .iter()
-                    .any(|case| case.verdict != Verdict::Measured)
-                {
+                if !tier.is_measured() {
                     verdict = Verdict::Incomplete;
                 }
                 tiers.push(tier);
@@ -545,6 +789,7 @@ pub fn measure(reader: &mut dyn PayloadReader, options: &Options, specs: &[TierS
         reason: String::new(),
         runs: options.runs,
         purge_command: options.purge.clone(),
+        nocache_mode: options.nocache_mode.name().to_owned(),
         root: options.root.display().to_string(),
         tiers,
     }
@@ -596,7 +841,7 @@ fn measure_tier(
     let expected = usize::try_from(spec.capacity_bytes / entry_demand).unwrap_or(usize::MAX) + 2;
 
     let queue_bytes = options.queue_bytes_for(entry_bytes);
-    let mut tier = open_tier(options, spec, queue_bytes)?;
+    let mut tier = open_tier(options, spec, queue_bytes, options.nocache_mode)?;
     let mut entries: Vec<(Namespace, Vec<u32>)> = Vec::new();
     let mut fill_note = String::new();
     for index in 0..expected {
@@ -643,22 +888,34 @@ fn measure_tier(
     }
 
     let disk_bytes = tier.disk_bytes();
-    let path = tier
-        .payload_path(&entries[0].0, entry_tokens)
+    let entry_paths: Vec<PathBuf> = entries
+        .iter()
+        .map(|(namespace, _)| {
+            tier.payload_path(namespace, entry_tokens).ok_or_else(|| {
+                io::Error::other(format!(
+                    "persisted entry missing payload path (namespace {namespace:?}, depth {entry_tokens})"
+                ))
+            })
+        })
+        .collect::<io::Result<Vec<PathBuf>>>()?;
+    let path = entry_paths
+        .first()
+        .cloned()
         .ok_or_else(|| io::Error::other("the tier holds no payload file"))?;
     tier.shutdown();
 
     let payload_bytes = fs::metadata(&path)?.len();
     let purge = Purge::new(options.purge.clone());
 
-    let cases = vec![
-        measure_case(reader, &path, "cold_hit", &purge, options, true)?,
-        measure_case(reader, &path, "warm_hit", &purge, options, false)?,
-        measure_small_random_read(reader, &path, &purge, options)?,
-        measure_large_sequential_read(reader, &path, &purge, options)?,
-    ];
+    // Run every cold measurement BEFORE any warm measurement so explicit warm
+    // reads never populate UBC ahead of unprivileged F_NOCACHE cold cases.
+    let cold_hit = measure_case(reader, &path, "cold_hit", &purge, options, true)?;
+    let small_random = measure_small_random_read(reader, &path, &purge, options)?;
+    let large_seq = measure_large_sequential_read(reader, &path, &purge, options)?;
+    let tier_restore = measure_tier_restore(options, spec, queue_bytes, &entries, &entry_paths)?;
+    let warm_hit = measure_case(reader, &path, "warm_hit", &purge, options, false)?;
 
-    let tier_restore = measure_tier_restore(options, spec, queue_bytes, &entries)?;
+    let cases = vec![cold_hit, warm_hit, small_random, large_seq];
 
     Ok(TierReport {
         label: spec.label.clone(),
@@ -724,23 +981,25 @@ fn build_point(
 }
 
 /// Open a tier that holds the entries the harness is about to write.
-///
-/// The quota is the tier's capacity. The queue has to be able to hold one
-/// entry, because that is what the harness submits at a time; the tier's
-/// bound itself is the tier's own and stays.
-fn open_tier(options: &Options, spec: &TierSpec, queue_bytes: u64) -> io::Result<ColdTier> {
-    // The quota is the tier's capacity. Headroom here would let the tier
-    // hold more than the size the caller asked for, and the count the
-    // report names would be a number the tier never agreed to.
+fn open_tier(
+    options: &Options,
+    spec: &TierSpec,
+    queue_bytes: u64,
+    nocache_mode: NocacheMode,
+) -> io::Result<ColdTier> {
     let quota = spec.capacity_bytes;
-    let config = ColdConfig::builder()
+    let mut builder = ColdConfig::builder()
         .persistent_restore()
         .root(options.root.clone())
         .disk_quota(quota)
         .queue_bytes(queue_bytes)
         .page_size(options.page_size)
         .grid(options.page_size)
-        .min_tokens(options.min_tokens)
+        .min_tokens(options.min_tokens);
+    if let Some(hook) = nocache_mode.file_prepare_hook() {
+        builder = builder.file_prepare(hook);
+    }
+    let config = builder
         .build()
         .map_err(|error| io::Error::other(error.to_string()))?;
     ColdTier::open(config).map_err(|error| io::Error::other(error.to_string()))
@@ -755,32 +1014,49 @@ fn measure_case(
     options: &Options,
     cold: bool,
 ) -> io::Result<CaseMeasurement> {
+    if !cold {
+        // Prime the OS page cache once so every timed warm run hits UBC.
+        let _ = reader.read_all_warm(path)?;
+    }
     let mut runs = Vec::new();
     let mut last = PurgeOutcome::not_attempted(purge.command().to_owned());
+    let bypass_ubc = cold && reader.bypasses_page_cache();
     for _ in 0..options.runs {
         if cold {
-            last = purge.run();
+            last = prepare_cold_read(purge, &[path], bypass_ubc);
         }
+        let interval_reset = reset_self_footprint_interval();
         let before = resident_bytes().unwrap_or(0);
+        let phys_before = self_memory_footprint().map_or(0, |f| f.phys_footprint_bytes);
         let started = Instant::now();
-        let bytes = reader.read_all(path)?;
+        let bytes = if cold {
+            reader.read_all(path)?
+        } else {
+            reader.read_all_warm(path)?
+        };
         let latency = started.elapsed();
+        if cold {
+            verify_post_read_cold(&mut last, &[path]);
+        }
         let peak = resident_bytes().unwrap_or(0);
+        let phys_peak =
+            resolve_phys_footprint_peak(phys_before, self_memory_footprint(), interval_reset);
         drop(bytes);
         let released = resident_bytes().unwrap_or(0);
+        let phys_released = self_memory_footprint().map_or(0, |f| f.phys_footprint_bytes);
         runs.push(Run {
             latency_us: u64::try_from(latency.as_micros()).unwrap_or(u64::MAX),
             rss_before_bytes: before,
             rss_peak_bytes: peak,
             rss_released_bytes: released,
+            phys_footprint_before_bytes: phys_before,
+            phys_footprint_peak_bytes: phys_peak,
+            phys_footprint_released_bytes: phys_released,
             bytes_read: fs::metadata(path)?.len(),
         });
     }
-    // A case that ran on a warm page cache says so, and says why the drop
-    // did not happen. The warm case says it too: it is the warm measurement,
-    // and a reader should not have to know which case is which to see it.
     let note = last.note();
-    let verdict = if cold && !last.dropped() {
+    let verdict = if cold && !last.is_cold() {
         Verdict::Incomplete
     } else {
         Verdict::Measured
@@ -805,29 +1081,37 @@ fn measure_small_random_read(
     let size = fs::metadata(path)?.len();
     let mut runs = Vec::new();
     let mut last = PurgeOutcome::not_attempted(purge.command().to_owned());
+    let bypass_ubc = reader.bypasses_page_cache();
     for index in 0..options.runs {
-        last = purge.run();
-        // The offset moves so the read is not always the same bytes.
+        last = prepare_cold_read(purge, &[path], bypass_ubc);
         let span = size.saturating_sub(SMALL_READ).max(1);
         let offset = span.saturating_mul(index as u64) / options.runs.max(1) as u64;
+        let interval_reset = reset_self_footprint_interval();
         let before = resident_bytes().unwrap_or(0);
+        let phys_before = self_memory_footprint().map_or(0, |f| f.phys_footprint_bytes);
         let started = Instant::now();
         let bytes = reader.read_at(path, offset, SMALL_READ)?;
         let latency = started.elapsed();
+        verify_post_read_cold(&mut last, &[path]);
         let read = bytes_len(&bytes);
         let peak = resident_bytes().unwrap_or(0);
+        let phys_peak =
+            resolve_phys_footprint_peak(phys_before, self_memory_footprint(), interval_reset);
         drop(bytes);
         let released = resident_bytes().unwrap_or(0);
+        let phys_released = self_memory_footprint().map_or(0, |f| f.phys_footprint_bytes);
         runs.push(Run {
             latency_us: u64::try_from(latency.as_micros()).unwrap_or(u64::MAX),
             rss_before_bytes: before,
             rss_peak_bytes: peak,
             rss_released_bytes: released,
+            phys_footprint_before_bytes: phys_before,
+            phys_footprint_peak_bytes: phys_peak,
+            phys_footprint_released_bytes: phys_released,
             bytes_read: read,
         });
     }
-    let dropped = last.dropped();
-    let verdict = if dropped {
+    let verdict = if last.is_cold() {
         Verdict::Measured
     } else {
         Verdict::Incomplete
@@ -854,35 +1138,46 @@ fn measure_large_sequential_read(
 
 /// Measure the tier's own restore: one entry cold, one entry warm, and the
 /// whole tier cold.
-///
-/// The aggregate is the number the filled tier exists for. A tier that holds
-/// one entry answers from the page cache whether the cache was dropped or
-/// not, so the cold case is only cold when the tier holds more than the
-/// cache can keep.
 fn measure_tier_restore(
     options: &Options,
     spec: &TierSpec,
     queue_bytes: u64,
     entries: &[(Namespace, Vec<u32>)],
+    entry_paths: &[PathBuf],
 ) -> io::Result<TierRestore> {
-    let mut tier = ColdTier::open(
-        ColdConfig::builder()
-            .persistent_restore()
-            .root(options.root.clone())
-            .disk_quota(spec.capacity_bytes)
-            .queue_bytes(queue_bytes)
-            .page_size(options.page_size)
-            .grid(options.page_size)
-            .min_tokens(options.min_tokens)
-            .build()
-            .map_err(|error| io::Error::other(error.to_string()))?,
-    )
-    .map_err(|error| io::Error::other(error.to_string()))?;
+    let mut cold_tier = open_tier(options, spec, queue_bytes, options.nocache_mode)?;
+    let all_path_refs: Vec<&Path> = entry_paths.iter().map(PathBuf::as_path).collect();
+    let first_path_ref: Vec<&Path> = entry_paths
+        .first()
+        .map(PathBuf::as_path)
+        .into_iter()
+        .collect();
 
-    let aggregate_cold = restore_all(&mut tier, entries, options)?;
-    let cold = restore_once(&mut tier, &entries[0].0, &entries[0].1, options, true)?;
-    let warm = restore_once(&mut tier, &entries[0].0, &entries[0].1, options, false)?;
-    tier.shutdown();
+    let aggregate_cold = restore_all(&mut cold_tier, entries, &all_path_refs, options)?;
+    let cold = restore_once(
+        &mut cold_tier,
+        &entries[0].0,
+        &entries[0].1,
+        &first_path_ref,
+        options,
+        true,
+    )?;
+    cold_tier.shutdown();
+
+    // Open a separate warm-only tier with `AllowPageCache` so `tier_restore.warm`
+    // disables `F_NOCACHE`, primes UBC, and genuinely measures warm restore.
+    let mut warm_tier = open_tier(options, spec, queue_bytes, NocacheMode::AllowPageCache)?;
+    let _ = restore_payload(&mut warm_tier, &entries[0].0, &entries[0].1)?;
+    let warm = restore_once(
+        &mut warm_tier,
+        &entries[0].0,
+        &entries[0].1,
+        &first_path_ref,
+        options,
+        false,
+    )?;
+    warm_tier.shutdown();
+
     Ok(TierRestore {
         cold,
         warm,
@@ -892,31 +1187,36 @@ fn measure_tier_restore(
 
 /// Restore every entry the tier holds, one after another, and report what
 /// the whole pass cost.
-///
-/// Each entry is released before the next is asked for, so the resident set
-/// the report carries is the peak of one entry rather than the sum of the
-/// tier.
 fn restore_all(
     tier: &mut ColdTier,
     entries: &[(Namespace, Vec<u32>)],
+    entry_paths: &[&Path],
     options: &Options,
 ) -> io::Result<Option<Restore>> {
     let purge = Purge::new(options.purge.clone());
-    let outcome = purge.run();
+    let mut outcome = prepare_cold_read(
+        &purge,
+        entry_paths,
+        options.nocache_mode.bypasses_page_cache(),
+    );
+    let interval_reset = reset_self_footprint_interval();
     let before = resident_bytes().unwrap_or(0);
+    let phys_before = self_memory_footprint().map_or(0, |f| f.phys_footprint_bytes);
     let started = Instant::now();
     let mut bytes_read = 0u64;
     let mut peak = before;
+    let mut phys_peak = phys_before;
     for (namespace, tokens) in entries {
         let restored = restore_payload(tier, namespace, tokens)?;
         bytes_read = bytes_read.saturating_add(restored);
         peak = peak.max(resident_bytes().unwrap_or(0));
+        phys_peak = resolve_phys_footprint_peak(phys_peak, self_memory_footprint(), interval_reset);
     }
     let latency = started.elapsed();
+    verify_post_read_cold(&mut outcome, entry_paths);
     let released = resident_bytes().unwrap_or(0);
-    // A pass that ran on a warm page cache is not the cold measurement, and
-    // the report says so rather than letting the number pass for one.
-    let verdict = if outcome.dropped() {
+    let phys_released = self_memory_footprint().map_or(0, |f| f.phys_footprint_bytes);
+    let verdict = if outcome.is_cold() {
         Verdict::Measured
     } else {
         Verdict::Incomplete
@@ -928,6 +1228,9 @@ fn restore_all(
             rss_before_bytes: before,
             rss_peak_bytes: peak,
             rss_released_bytes: released,
+            phys_footprint_before_bytes: phys_before,
+            phys_footprint_peak_bytes: phys_peak,
+            phys_footprint_released_bytes: phys_released,
             bytes_read,
         },
         purge: outcome,
@@ -941,27 +1244,36 @@ fn restore_once(
     tier: &mut ColdTier,
     namespace: &Namespace,
     tokens: &[u32],
+    entry_paths: &[&Path],
     options: &Options,
     cold: bool,
 ) -> io::Result<Option<Restore>> {
     let purge = Purge::new(options.purge.clone());
-    // A warm restore runs no purge, and the report says so by name rather
-    // than leaving a null that could be read as a command that failed.
-    let outcome = if cold {
-        purge.run()
+    let mut outcome = if cold {
+        prepare_cold_read(
+            &purge,
+            entry_paths,
+            options.nocache_mode.bypasses_page_cache(),
+        )
     } else {
         PurgeOutcome::not_attempted(purge.command().to_owned())
     };
+    let interval_reset = reset_self_footprint_interval();
     let before = resident_bytes().unwrap_or(0);
+    let phys_before = self_memory_footprint().map_or(0, |f| f.phys_footprint_bytes);
     let started = Instant::now();
     let bytes_read = restore_payload(tier, namespace, tokens)?;
     let latency = started.elapsed();
+    if cold {
+        verify_post_read_cold(&mut outcome, entry_paths);
+    }
     let peak = resident_bytes().unwrap_or(0);
+    let phys_peak =
+        resolve_phys_footprint_peak(phys_before, self_memory_footprint(), interval_reset);
     let released = resident_bytes().unwrap_or(0);
+    let phys_released = self_memory_footprint().map_or(0, |f| f.phys_footprint_bytes);
     let note = outcome.note();
-    // A restore that ran on a warm page cache is not the cold measurement,
-    // and the report says so rather than letting the number pass for one.
-    let verdict = if cold && !outcome.dropped() {
+    let verdict = if cold && !outcome.is_cold() {
         Verdict::Incomplete
     } else {
         Verdict::Measured
@@ -972,6 +1284,9 @@ fn restore_once(
             rss_before_bytes: before,
             rss_peak_bytes: peak,
             rss_released_bytes: released,
+            phys_footprint_before_bytes: phys_before,
+            phys_footprint_peak_bytes: phys_peak,
+            phys_footprint_released_bytes: phys_released,
             bytes_read,
         },
         purge: outcome,
@@ -1133,13 +1448,14 @@ impl Report {
     /// The report says so rather than staying silent, because a reader of the
     /// directory has to be able to tell "the mapped read was measured" from
     /// "the mapped read was never possible here".
-    pub fn unavailable(method: &str, reason: &str) -> Self {
+    pub fn unavailable(method: &str, reason: &str, nocache_mode: NocacheMode) -> Self {
         Report {
             method: method.to_owned(),
             verdict: Verdict::Unavailable,
             reason: reason.to_owned(),
             runs: 0,
             purge_command: String::new(),
+            nocache_mode: nocache_mode.name().to_owned(),
             root: String::new(),
             tiers: Vec::new(),
         }
@@ -1234,6 +1550,10 @@ impl Report {
                 "purge_command".to_owned(),
                 Json::Text(self.purge_command.clone()),
             ),
+            (
+                "nocache_mode".to_owned(),
+                Json::Text(self.nocache_mode.clone()),
+            ),
             ("root".to_owned(), Json::Text(self.root.clone())),
             ("tiers".to_owned(), Json::List(tiers)),
         ])
@@ -1302,6 +1622,13 @@ fn purge_to_json(purge: &PurgeOutcome) -> Json {
         ),
         ("stderr".to_owned(), Json::Text(purge.stderr.clone())),
         ("page_cache_dropped".to_owned(), Json::Bool(purge.dropped())),
+        ("is_cold".to_owned(), Json::Bool(purge.is_cold())),
+        (
+            "mincore_resident_pct_tenths".to_owned(),
+            purge
+                .mincore_resident_pct_tenths
+                .map_or(Json::Null, Json::Number),
+        ),
     ])
 }
 
@@ -1320,6 +1647,18 @@ fn run_to_json(run: &Run) -> Json {
         (
             "rss_released_bytes".to_owned(),
             Json::Number(run.rss_released_bytes),
+        ),
+        (
+            "phys_footprint_before_bytes".to_owned(),
+            Json::Number(run.phys_footprint_before_bytes),
+        ),
+        (
+            "phys_footprint_peak_bytes".to_owned(),
+            Json::Number(run.phys_footprint_peak_bytes),
+        ),
+        (
+            "phys_footprint_released_bytes".to_owned(),
+            Json::Number(run.phys_footprint_released_bytes),
         ),
         ("bytes_read".to_owned(), Json::Number(run.bytes_read)),
     ])
@@ -1346,6 +1685,7 @@ mod tests {
         json_string, measure, percentile, DirectReader, Json, Options, PayloadReader, Purge,
         PurgeOutcome, TierSpec, Verdict,
     };
+    use crate::sys::NocacheMode;
     use std::path::PathBuf;
 
     /// A directory this test owns, removed when the test ends.
@@ -1385,6 +1725,7 @@ mod tests {
             // The purge is a command that succeeds without touching the
             // machine's page cache, so the test does not need privileges.
             purge: "true".to_owned(),
+            nocache_mode: NocacheMode::NoCache,
         }
     }
 
@@ -1475,7 +1816,7 @@ mod tests {
         let path = root.path.join("payload");
         let bytes: Vec<u8> = (0..64u8).collect();
         std::fs::write(&path, &bytes).expect("a file to read");
-        let mut reader = DirectReader;
+        let mut reader = DirectReader::default();
         assert_eq!(reader.name(), "direct");
         assert_eq!(
             reader.read_at(&path, 8, 4).expect("a range"),
@@ -1492,7 +1833,7 @@ mod tests {
             label: "64KiB".to_owned(),
             capacity_bytes: 64 << 10,
         }];
-        let mut reader = DirectReader;
+        let mut reader = DirectReader::default();
         let report = measure(&mut reader, &options, &specs);
 
         assert_eq!(report.verdict, Verdict::Measured, "{}", report.reason);
@@ -1598,6 +1939,19 @@ mod tests {
         assert!(json.contains("\"method\": \"direct\""), "{json}");
         assert!(json.contains("\"verdict\": \"measured\""), "{json}");
         assert!(json.contains("\"page_cache_dropped\": true"), "{json}");
+        assert!(json.contains("\"phys_footprint_before_bytes\":"), "{json}");
+        assert!(json.contains("\"phys_footprint_peak_bytes\":"), "{json}");
+        assert!(
+            json.contains("\"phys_footprint_released_bytes\":"),
+            "{json}"
+        );
+        #[cfg(target_os = "macos")]
+        {
+            let first_run = &tier.cases[0].runs[0];
+            assert!(first_run.phys_footprint_before_bytes > 0);
+            assert!(first_run.phys_footprint_peak_bytes >= first_run.phys_footprint_before_bytes);
+            assert!(first_run.phys_footprint_released_bytes > 0);
+        }
     }
 
     #[test]
@@ -1609,7 +1963,7 @@ mod tests {
             label: "1KiB".to_owned(),
             capacity_bytes: 1 << 10,
         }];
-        let mut reader = DirectReader;
+        let mut reader = DirectReader::default();
         let report = measure(&mut reader, &options, &specs);
         assert_eq!(
             report.verdict,
@@ -1643,7 +1997,7 @@ mod tests {
             label: "64KiB".to_owned(),
             capacity_bytes: capacity,
         }];
-        let mut reader = DirectReader;
+        let mut reader = DirectReader::default();
         let report = measure(&mut reader, &options, &specs);
         assert_eq!(report.verdict, Verdict::Measured, "{}", report.reason);
         let tier = &report.tiers[0];
@@ -1676,13 +2030,15 @@ mod tests {
     fn a_restore_that_ran_on_a_warm_page_cache_says_so() {
         let root = Root::new("warm");
         let mut options = options(&root);
-        // A purge that runs and is refused, so every number below is warm.
+        // With page caching allowed and a purge that is refused, every cold
+        // number below is genuinely warm and must report Incomplete.
         options.purge = "false".to_owned();
+        options.nocache_mode = NocacheMode::AllowPageCache;
         let specs = vec![TierSpec {
             label: "64KiB".to_owned(),
             capacity_bytes: 64 << 10,
         }];
-        let mut reader = DirectReader;
+        let mut reader = DirectReader::with_nocache_mode(NocacheMode::AllowPageCache);
         let report = measure(&mut reader, &options, &specs);
         assert_eq!(
             report.verdict,
@@ -1741,7 +2097,7 @@ mod tests {
             label: "8KiB".to_owned(),
             capacity_bytes: 8 << 10,
         }];
-        let mut reader = DirectReader;
+        let mut reader = DirectReader::default();
         let report = measure(&mut reader, &options, &specs);
         assert_eq!(
             report.verdict,
@@ -1760,5 +2116,361 @@ mod tests {
             aggregate.run.bytes_read > 0,
             "and the aggregate moved the entries' bytes"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unprivileged_nocache_run_reports_nocache_assumed_cold_when_purge_fails() {
+        let root = Root::new("nocache-assumed-cold");
+        let mut options = options(&root);
+        options.purge = "false".to_owned();
+        options.nocache_mode = NocacheMode::NoCache;
+        // Use >= 2 MiB payload so mincore checks hundreds of pages cleanly.
+        options.page_bytes = 64 << 10;
+        options.entry_tokens = 32 * 32; // 32 pages -> 2 MiB
+        let specs = vec![TierSpec {
+            label: "4MiB".to_owned(),
+            capacity_bytes: 4 << 20,
+        }];
+        let mut reader = DirectReader::with_nocache_mode(NocacheMode::NoCache);
+        let report = measure(&mut reader, &options, &specs);
+        assert_eq!(
+            report.verdict,
+            Verdict::Measured,
+            "F_NOCACHE + mincore cold verification must yield Measured: {}",
+            report.to_json()
+        );
+        let tier = &report.tiers[0];
+        for case in &tier.cases {
+            if case.case == "warm_hit" {
+                continue;
+            }
+            assert_eq!(case.verdict, Verdict::Measured, "{}", case.case);
+            assert_eq!(
+                case.purge.outcome(),
+                "nocache_assumed_cold",
+                "{}: {}",
+                case.case,
+                case.note
+            );
+            assert!(case.purge.is_cold(), "{}", case.case);
+            assert!(!case.purge.dropped(), "{}", case.case);
+        }
+        let cold_restore = tier.tier_restore.cold.as_ref().expect("cold restore");
+        assert_eq!(cold_restore.verdict, Verdict::Measured);
+        assert_eq!(cold_restore.purge.outcome(), "nocache_assumed_cold");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mincore_ubc_residency_positive_and_negative_controls() {
+        use super::{open_tier, restore_payload, wait_for_persist};
+        use crate::sys::file_ubc_residency;
+        use cache::cold::RestorePoint;
+        use cache::namespace::Namespace;
+        use cache::page::Page;
+        use cache::restore::{GatedDelta, Snapshot};
+
+        // 64 MiB payload (256 pages * 256 KiB) per control run.
+        const PAGE_SIZE: usize = 32;
+        const PAGE_COUNT: usize = 256;
+        const PAGE_BYTES: usize = 256 << 10;
+        const TOKENS: usize = PAGE_SIZE * PAGE_COUNT;
+
+        let run_control = |tag: &str, mode: NocacheMode| -> (f64, f64, u64) {
+            let root = Root::new(tag);
+            let opts = Options {
+                root: root.path.clone(),
+                runs: 1,
+                page_bytes: PAGE_BYTES,
+                page_size: PAGE_SIZE,
+                entry_tokens: TOKENS,
+                snapshot_convolution_bytes: 512,
+                snapshot_recurrent_bytes: 1024,
+                min_tokens: PAGE_SIZE,
+                purge: "false".to_owned(),
+                nocache_mode: mode,
+            };
+            let spec = TierSpec {
+                label: "128MiB".to_owned(),
+                capacity_bytes: 128 << 20,
+            };
+            let queue_bytes = opts.queue_bytes_for(opts.entry_bytes());
+            let ns = Namespace::new("cold-bench", "mincore", tag).with_salt("ubc-gate");
+            let token_ids: Vec<u32> = (0..TOKENS).map(|t| t as u32).collect();
+
+            // Build non-zero patterned pages so CRC32C and payload round-trip are verified.
+            let pages: Vec<_> = (0..PAGE_COUNT)
+                .map(|i| {
+                    Page::new(
+                        i as u64,
+                        vec![(i as u8).wrapping_mul(31).wrapping_add(7); PAGE_BYTES],
+                    )
+                })
+                .collect();
+            let snapshot = Snapshot::complete(
+                TOKENS,
+                GatedDelta {
+                    convolution: vec![0x3Cu8; 512],
+                    recurrent: vec![0xC3u8; 1024],
+                },
+            );
+            let point = RestorePoint::new(
+                &ns,
+                &token_ids,
+                &pages,
+                Some(snapshot),
+                PAGE_SIZE,
+                PAGE_SIZE,
+            )
+            .expect("build 64 MiB restore point");
+
+            // 1. Write 64 MiB payload through ColdTier.
+            let mut writer_tier =
+                open_tier(&opts, &spec, queue_bytes, mode).expect("open writer tier");
+            let res = writer_tier.reserve(point.disk_demand()).expect("reserve");
+            writer_tier.submit(point, res, 0).expect("submit");
+            wait_for_persist(&mut writer_tier).expect("persist");
+            let pay_path = writer_tier
+                .payload_path(&ns, TOKENS)
+                .expect("persisted .pay path");
+            writer_tier.shutdown();
+
+            let after_write = file_ubc_residency(&pay_path).expect("mincore after write");
+            assert!(
+                after_write.total_pages >= 4000,
+                "expected >= 4000 OS pages in 64 MiB .pay, got {}",
+                after_write.total_pages
+            );
+
+            // 2. Reopen ColdTier (verifying .rec directory recovery) and restore (CRC32C verified).
+            let mut reader_tier =
+                open_tier(&opts, &spec, queue_bytes, mode).expect("reopen reader tier");
+            let restored_bytes =
+                restore_payload(&mut reader_tier, &ns, &token_ids).expect("restore");
+            reader_tier.shutdown();
+            assert_eq!(
+                restored_bytes,
+                (PAGE_COUNT * PAGE_BYTES) as u64,
+                "CRC32C-verified restore must return all 64 MiB of page bytes"
+            );
+
+            let after_read = file_ubc_residency(&pay_path).expect("mincore after read");
+            (after_write.percent(), after_read.percent(), restored_bytes)
+        };
+
+        // Positive control (F_NOCACHE ON): residency must be < 5% after write AND after read.
+        let (pos_write_pct, pos_read_pct, pos_bytes) =
+            run_control("mincore-pos-nocache", NocacheMode::NoCache);
+        assert_eq!(pos_bytes, (PAGE_COUNT * PAGE_BYTES) as u64);
+        assert!(
+            pos_write_pct < 5.0,
+            "POSITIVE CONTROL FAILED: F_NOCACHE write left {pos_write_pct:.2}% resident in UBC (expected < 5%)"
+        );
+        assert!(
+            pos_read_pct < 5.0,
+            "POSITIVE CONTROL FAILED: F_NOCACHE read left {pos_read_pct:.2}% resident in UBC (expected < 5%)"
+        );
+
+        // Negative control (F_NOCACHE OFF / --allow-page-cache): residency must be >= 80%.
+        let (neg_write_pct, neg_read_pct, neg_bytes) =
+            run_control("mincore-neg-cached", NocacheMode::AllowPageCache);
+        assert_eq!(neg_bytes, (PAGE_COUNT * PAGE_BYTES) as u64);
+        assert!(
+            neg_read_pct >= 80.0,
+            "NEGATIVE CONTROL FAILED: AllowPageCache read only had {neg_read_pct:.2}% resident (write={neg_write_pct:.2}%, expected >= 80%)"
+        );
+        eprintln!(
+            "[MEASURED] mincore UBC 64 MiB gate: F_NOCACHE write={pos_write_pct:.2}% read={pos_read_pct:.2}% | AllowPageCache write={neg_write_pct:.2}% read={neg_read_pct:.2}%"
+        );
+    }
+
+    #[test]
+    fn resolve_phys_footprint_peak_falls_back_to_polled_live_when_spi_reset_fails() {
+        use super::resolve_phys_footprint_peak;
+        use crate::sys::ProcessMemoryFootprint;
+
+        let sample = Some(ProcessMemoryFootprint {
+            phys_footprint_bytes: 24 << 20,
+            max_lifetime_phys_footprint_bytes: 512 << 20,
+            max_interval_phys_footprint_bytes: 256 << 20,
+            resident_bytes: 32 << 20,
+            wired_bytes: 0,
+        });
+
+        // When SPI interval reset succeeded, kernel interval peak captures transient spikes.
+        assert_eq!(
+            resolve_phys_footprint_peak(16 << 20, sample, true),
+            256 << 20
+        );
+
+        // When SPI interval reset failed, stale `max_interval_phys_footprint_bytes` is ignored
+        // and we fall back to `phys_before.max(phys_footprint_bytes)`.
+        assert_eq!(
+            resolve_phys_footprint_peak(16 << 20, sample, false),
+            24 << 20
+        );
+        assert_eq!(
+            resolve_phys_footprint_peak(40 << 20, sample, false),
+            40 << 20
+        );
+        assert_eq!(resolve_phys_footprint_peak(16 << 20, None, true), 16 << 20);
+        assert_eq!(resolve_phys_footprint_peak(16 << 20, None, false), 16 << 20);
+    }
+
+    #[test]
+    fn tier_report_is_incomplete_when_any_tier_restore_is_incomplete() {
+        use super::{CaseMeasurement, Restore, Run, TierReport, TierRestore};
+
+        let make_run = || Run {
+            latency_us: 100,
+            rss_before_bytes: 1024,
+            rss_peak_bytes: 2048,
+            rss_released_bytes: 1024,
+            phys_footprint_before_bytes: 1024,
+            phys_footprint_peak_bytes: 2048,
+            phys_footprint_released_bytes: 1024,
+            bytes_read: 4096,
+        };
+        let make_restore = |verdict: Verdict| Restore {
+            run: make_run(),
+            purge: PurgeOutcome::not_attempted("false"),
+            verdict,
+            note: String::new(),
+        };
+        let mut tier = TierReport {
+            label: "64KiB".to_owned(),
+            capacity_bytes: 64 << 10,
+            entry_count: 1,
+            entry_bytes: 4096,
+            entry_demand: 4096,
+            entry_file_bytes: 4096,
+            page_count: 1,
+            token_count: 32,
+            disk_bytes: 4096,
+            queue_bytes: 1 << 20,
+            fill_note: String::new(),
+            cases: vec![CaseMeasurement {
+                case: "cold_hit",
+                verdict: Verdict::Measured,
+                runs: vec![make_run()],
+                purge: PurgeOutcome::not_attempted("false"),
+                note: String::new(),
+            }],
+            tier_restore: TierRestore {
+                cold: Some(make_restore(Verdict::Measured)),
+                warm: Some(make_restore(Verdict::Measured)),
+                aggregate_cold: Some(make_restore(Verdict::Measured)),
+            },
+        };
+
+        assert!(tier.is_measured());
+
+        tier.tier_restore.aggregate_cold = Some(make_restore(Verdict::Incomplete));
+        assert!(
+            !tier.is_measured(),
+            "incomplete aggregate_cold must make tier incomplete even when all cases are Measured"
+        );
+
+        tier.tier_restore.aggregate_cold = Some(make_restore(Verdict::Measured));
+        tier.tier_restore.cold = Some(make_restore(Verdict::Incomplete));
+        assert!(
+            !tier.is_measured(),
+            "incomplete cold restore must make tier incomplete"
+        );
+    }
+
+    #[test]
+    fn post_read_mincore_demotes_nocache_assumed_cold_and_preserves_purge_stderr() {
+        use super::{apply_post_read_probe_result, apply_post_read_residency, PurgeStatus};
+        use crate::sys::FileResidency;
+
+        let failed_purge = PurgeOutcome {
+            command: "sudo -n /usr/sbin/purge".to_owned(),
+            status: PurgeStatus::Failed,
+            attempted: true,
+            exit_status: Some(1),
+            stderr: "sudo: a password is required".to_owned(),
+            mincore_resident_pct_tenths: None,
+            mincore_probe_error: None,
+        };
+        let pre_cold = FileResidency {
+            resident_pages: 1,
+            total_pages: 1000,
+        };
+
+        // 1. Post-read residency stays < 5% -> remains NoCacheAssumedCold with max(pre, post).
+        let mut stayed_cold =
+            PurgeOutcome::nocache_assumed_cold(&failed_purge.command, pre_cold, &failed_purge);
+        apply_post_read_residency(
+            &mut stayed_cold,
+            FileResidency {
+                resident_pages: 20,
+                total_pages: 1000,
+            },
+        );
+        assert_eq!(stayed_cold.status, PurgeStatus::NoCacheAssumedCold);
+        assert!(stayed_cold.is_cold());
+        assert_eq!(stayed_cold.mincore_resident_pct_tenths, Some(20));
+        assert_eq!(stayed_cold.stderr, "sudo: a password is required");
+
+        // 2. Post-read residency >= 5% -> demotes to Failed, keeps stderr pure, notes residency.
+        let mut repopulated =
+            PurgeOutcome::nocache_assumed_cold(&failed_purge.command, pre_cold, &failed_purge);
+        apply_post_read_residency(
+            &mut repopulated,
+            FileResidency {
+                resident_pages: 850,
+                total_pages: 1000,
+            },
+        );
+        assert_eq!(repopulated.status, PurgeStatus::Failed);
+        assert!(!repopulated.is_cold());
+        assert_eq!(repopulated.mincore_resident_pct_tenths, Some(850));
+        assert_eq!(
+            repopulated.stderr, "sudo: a password is required",
+            "stderr must remain strictly the purge command stderr"
+        );
+        let note = repopulated.note();
+        assert!(note.contains("85.0% resident in UBC"), "note: {note}");
+        assert!(
+            note.contains("sudo: a password is required"),
+            "note: {note}"
+        );
+
+        // 3. Post-read probe error -> fails closed to Failed, keeps stderr pure, notes error.
+        let mut probe_err =
+            PurgeOutcome::nocache_assumed_cold(&failed_purge.command, pre_cold, &failed_purge);
+        apply_post_read_probe_result(
+            &mut probe_err,
+            Err(std::io::Error::other("mincore syscall failed")),
+        );
+        assert_eq!(probe_err.status, PurgeStatus::Failed);
+        assert!(!probe_err.is_cold());
+        assert_eq!(
+            probe_err.mincore_probe_error.as_deref(),
+            Some("mincore syscall failed")
+        );
+        assert_eq!(
+            probe_err.stderr, "sudo: a password is required",
+            "stderr must remain strictly the purge command stderr"
+        );
+        let err_note = probe_err.note();
+        assert!(
+            err_note.contains("mincore post-read probe failed: mincore syscall failed"),
+            "err_note: {err_note}"
+        );
+    }
+
+    #[test]
+    fn unavailable_report_records_actual_nocache_mode() {
+        use super::Report;
+
+        let allow = Report::unavailable("mapped", "no feature", NocacheMode::AllowPageCache);
+        assert_eq!(allow.nocache_mode, "allow_page_cache");
+        assert_eq!(allow.verdict, Verdict::Unavailable);
+
+        let ext = Report::unavailable("mapped", "no feature", NocacheMode::NoCacheExt);
+        assert_eq!(ext.nocache_mode, "f_nocache_ext");
     }
 }

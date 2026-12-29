@@ -412,6 +412,147 @@ pub fn process_phys_footprint_bytes() -> Option<u64> {
     None
 }
 
+/// Per-process physical memory footprint snapshot queried via Darwin
+/// `proc_pid_rusage(pid, RUSAGE_INFO_V4)`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProcessMemoryFootprint {
+    pub phys_footprint_bytes: u64,
+    pub max_lifetime_phys_footprint_bytes: u64,
+    pub max_interval_phys_footprint_bytes: u64,
+    pub resident_bytes: u64,
+    pub wired_bytes: u64,
+}
+
+/// Exact 1:1 mirror of macOS `<sys/resource.h>` `struct rusage_info_v4` (`296` bytes).
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct RusageInfoV4 {
+    ri_uuid: [u8; 16],
+    ri_user_time: u64,
+    ri_system_time: u64,
+    ri_pkg_idle_wkups: u64,
+    ri_interrupt_wkups: u64,
+    ri_pageins: u64,
+    ri_wired_size: u64,
+    ri_resident_size: u64,
+    ri_phys_footprint: u64,
+    ri_proc_start_abstime: u64,
+    ri_proc_exit_abstime: u64,
+    ri_child_user_time: u64,
+    ri_child_system_time: u64,
+    ri_child_pkg_idle_wkups: u64,
+    ri_child_interrupt_wkups: u64,
+    ri_child_pageins: u64,
+    ri_child_elapsed_abstime: u64,
+    ri_diskio_bytesread: u64,
+    ri_diskio_byteswritten: u64,
+    ri_cpu_time_qos_default: u64,
+    ri_cpu_time_qos_maintenance: u64,
+    ri_cpu_time_qos_background: u64,
+    ri_cpu_time_qos_utility: u64,
+    ri_cpu_time_qos_legacy: u64,
+    ri_cpu_time_qos_user_initiated: u64,
+    ri_cpu_time_qos_user_interactive: u64,
+    ri_billed_system_time: u64,
+    ri_serviced_system_time: u64,
+    ri_logical_writes: u64,
+    ri_lifetime_max_phys_footprint: u64,
+    ri_instructions: u64,
+    ri_cycles: u64,
+    ri_billed_energy: u64,
+    ri_serviced_energy: u64,
+    ri_interval_max_phys_footprint: u64,
+    ri_runnable_time: u64,
+}
+
+#[cfg(target_os = "macos")]
+const _: () = {
+    assert!(std::mem::size_of::<RusageInfoV4>() == 296);
+    assert!(std::mem::offset_of!(RusageInfoV4, ri_wired_size) == 56);
+    assert!(std::mem::offset_of!(RusageInfoV4, ri_resident_size) == 64);
+    assert!(std::mem::offset_of!(RusageInfoV4, ri_phys_footprint) == 72);
+    assert!(std::mem::offset_of!(RusageInfoV4, ri_lifetime_max_phys_footprint) == 240);
+    assert!(std::mem::offset_of!(RusageInfoV4, ri_interval_max_phys_footprint) == 280);
+};
+
+/// Query a same-UID process's physical memory footprint via Darwin
+/// `proc_pid_rusage(pid, RUSAGE_INFO_V4)` without elevated privileges or Mach
+/// task ports.
+///
+/// Returns `None` for invalid/exited PIDs, processes owned by another UID
+/// (e.g. `launchd` PID `1` when unprivileged), or non-macOS targets.
+#[cfg(target_os = "macos")]
+pub fn pid_memory_footprint(pid: u32) -> Option<ProcessMemoryFootprint> {
+    const RUSAGE_INFO_V4: std::ffi::c_int = 4;
+
+    extern "C" {
+        fn proc_pid_rusage(
+            pid: std::ffi::c_int,
+            flavor: std::ffi::c_int,
+            buffer: *mut std::ffi::c_void,
+        ) -> std::ffi::c_int;
+    }
+
+    if pid == 0 {
+        return None;
+    }
+    let pid_i32 = std::ffi::c_int::try_from(pid).ok()?;
+    let mut info = std::mem::MaybeUninit::<RusageInfoV4>::zeroed();
+    // SAFETY: `info` is a zeroed `#[repr(C)]` `RusageInfoV4` whose `296`-byte
+    // layout matches Darwin `<sys/resource.h>` `RUSAGE_INFO_V4` (verified by
+    // compile-time size and field-offset assertions above).
+    let rc = unsafe { proc_pid_rusage(pid_i32, RUSAGE_INFO_V4, info.as_mut_ptr().cast()) };
+    if rc == 0 {
+        // SAFETY: `proc_pid_rusage` succeeded and populated `info`.
+        let info = unsafe { info.assume_init() };
+        Some(ProcessMemoryFootprint {
+            phys_footprint_bytes: info.ri_phys_footprint,
+            max_lifetime_phys_footprint_bytes: info.ri_lifetime_max_phys_footprint,
+            max_interval_phys_footprint_bytes: info.ri_interval_max_phys_footprint,
+            resident_bytes: info.ri_resident_size,
+            wired_bytes: info.ri_wired_size,
+        })
+    } else {
+        None
+    }
+}
+
+/// Non-macOS fallback for [`pid_memory_footprint`].
+#[cfg(not(target_os = "macos"))]
+pub fn pid_memory_footprint(_pid: u32) -> Option<ProcessMemoryFootprint> {
+    None
+}
+
+/// Reset a same-UID process's kernel-tracked `ri_interval_max_phys_footprint`
+/// watermark back to its live `ri_phys_footprint`.
+///
+/// Uses Darwin's undocumented `proc_reset_footprint_interval(pid)` SPI
+/// exported by `libsystem_kernel.tbd` (not declared in public `<libproc.h>`).
+/// Returns `false` gracefully when `rc != 0` (for example on permission errors,
+/// invalid PIDs, or if a future OS release restricts the SPI).
+#[cfg(target_os = "macos")]
+pub fn reset_pid_footprint_interval(pid: u32) -> bool {
+    extern "C" {
+        fn proc_reset_footprint_interval(pid: std::ffi::c_int) -> std::ffi::c_int;
+    }
+
+    if pid == 0 {
+        return false;
+    }
+    let Ok(pid_i32) = std::ffi::c_int::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: `proc_reset_footprint_interval` takes a single `c_int` PID and
+    // returns `0` on success or `-1` with `errno` on failure.
+    unsafe { proc_reset_footprint_interval(pid_i32) == 0 }
+}
+
+/// Non-macOS fallback for [`reset_pid_footprint_interval`].
+#[cfg(not(target_os = "macos"))]
+pub fn reset_pid_footprint_interval(_pid: u32) -> bool {
+    false
+}
+
 /// Snapshot of host unified-memory page classes from Darwin `host_statistics64`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostVmSnapshot {
@@ -959,6 +1100,157 @@ mod tests {
         assert!(
             delta < 64,
             "host_vm_snapshot leaked Mach host port send rights over {CALLS} calls: before={before}, after={after} (delta={delta})"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pid_memory_footprint_matches_task_vm_info_for_self() {
+        let pid = std::process::id();
+        let rusage = pid_memory_footprint(pid).expect("proc_pid_rusage must succeed for self");
+        let task_vm = process_phys_footprint_bytes().expect("task_info must succeed for self");
+        assert!(rusage.phys_footprint_bytes > 0);
+        assert!(rusage.max_lifetime_phys_footprint_bytes >= rusage.phys_footprint_bytes);
+        assert!(rusage.max_interval_phys_footprint_bytes >= rusage.phys_footprint_bytes);
+        let diff = rusage.phys_footprint_bytes.abs_diff(task_vm);
+        assert!(
+            diff <= 4 * 1024 * 1024,
+            "proc_pid_rusage ({}) and task_vm_info ({}) diverged by {} bytes",
+            rusage.phys_footprint_bytes,
+            task_vm,
+            diff
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pid_memory_footprint_rejects_invalid_exited_and_root_pids() {
+        extern "C" {
+            fn geteuid() -> u32;
+        }
+
+        assert_eq!(pid_memory_footprint(0), None);
+        assert_eq!(pid_memory_footprint(u32::MAX), None);
+        assert!(!reset_pid_footprint_interval(0));
+        assert!(!reset_pid_footprint_interval(u32::MAX));
+
+        // Spawn and reap a short-lived child so its PID is known to have exited.
+        let mut child = std::process::Command::new("/usr/bin/true")
+            .spawn()
+            .expect("spawn /usr/bin/true");
+        let exited_pid = child.id();
+        let status = child.wait().expect("reap /usr/bin/true");
+        assert!(status.success());
+        assert_eq!(
+            pid_memory_footprint(exited_pid),
+            None,
+            "exited PID {exited_pid} must return None"
+        );
+        assert!(
+            !reset_pid_footprint_interval(exited_pid),
+            "exited PID {exited_pid} interval reset must return false"
+        );
+
+        // SAFETY: `geteuid` is a thread-safe POSIX query with no preconditions.
+        if unsafe { geteuid() } != 0 {
+            assert_eq!(
+                pid_memory_footprint(1),
+                None,
+                "unprivileged query for root PID 1 must return None"
+            );
+            assert!(
+                !reset_pid_footprint_interval(1),
+                "unprivileged interval reset for root PID 1 must return false"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pid_memory_footprint_tracks_and_resets_interval_peak_via_anonymous_mmap() {
+        const EXPECTED_DELTA_BYTES: u64 = 32 * 1024 * 1024;
+        // Reserve 36 MiB so concurrent test-thread stack/heap churn (~a few OS
+        // pages) cannot pull the observed delta slightly below 32 MiB.
+        const SPIKE_BYTES: usize = 36 * 1024 * 1024;
+        const SLACK_BYTES: u64 = 8 * 1024 * 1024;
+
+        let pid = std::process::id();
+        assert!(
+            reset_pid_footprint_interval(pid),
+            "proc_reset_footprint_interval must succeed for self"
+        );
+        let baseline = pid_memory_footprint(pid).expect("baseline self footprint");
+
+        let page_size = crate::darwin_vm::os_page_size();
+        let mapping = crate::darwin_vm::reserve_anonymous(SPIKE_BYTES)
+            .expect("reserve 36 MiB anonymous mmap");
+        // Fault every OS page so XNU charges the allocation to phys_footprint.
+        // SAFETY: `mapping` owns `SPIKE_BYTES` writable bytes reserved via `MAP_ANON`.
+        unsafe {
+            let base = mapping.as_ptr().cast::<u8>();
+            let mut offset = 0usize;
+            while offset < SPIKE_BYTES {
+                base.add(offset).write_volatile(0xA5);
+                offset += page_size;
+            }
+        }
+
+        let spiked = pid_memory_footprint(pid).expect("spiked self footprint");
+        let interval_delta = spiked
+            .max_interval_phys_footprint_bytes
+            .saturating_sub(baseline.phys_footprint_bytes);
+        assert!(
+            interval_delta >= EXPECTED_DELTA_BYTES,
+            "expected interval peak delta >= {EXPECTED_DELTA_BYTES} bytes, got {interval_delta} (baseline={}, interval_max={})",
+            baseline.phys_footprint_bytes,
+            spiked.max_interval_phys_footprint_bytes
+        );
+
+        // Release via `munmap` (unlike `libmalloc` / `Vec`, XNU drops the anonymous
+        // VM region immediately from `phys_footprint`).
+        crate::darwin_vm::unmap_anonymous(mapping.as_ptr(), SPIKE_BYTES);
+
+        let after_unmap = pid_memory_footprint(pid).expect("post-unmap self footprint");
+        assert!(
+            after_unmap.phys_footprint_bytes + (SPIKE_BYTES as u64 / 2)
+                < spiked.phys_footprint_bytes,
+            "expected phys_footprint to drop after munmap: spiked={}, after_unmap={}",
+            spiked.phys_footprint_bytes,
+            after_unmap.phys_footprint_bytes
+        );
+        assert!(
+            after_unmap.max_interval_phys_footprint_bytes
+                >= spiked.max_interval_phys_footprint_bytes,
+            "interval peak must stay elevated prior to reset"
+        );
+
+        assert!(
+            reset_pid_footprint_interval(pid),
+            "interval reset must succeed after munmap"
+        );
+        let after_reset = pid_memory_footprint(pid).expect("post-reset self footprint");
+        assert!(
+            after_reset.max_interval_phys_footprint_bytes
+                < spiked.max_interval_phys_footprint_bytes,
+            "interval peak must drop after reset: spiked={}, after_reset={}",
+            spiked.max_interval_phys_footprint_bytes,
+            after_reset.max_interval_phys_footprint_bytes
+        );
+        assert!(
+            after_reset
+                .max_interval_phys_footprint_bytes
+                .saturating_sub(after_reset.phys_footprint_bytes)
+                <= SLACK_BYTES,
+            "interval peak after reset ({}) should sit near live phys_footprint ({})",
+            after_reset.max_interval_phys_footprint_bytes,
+            after_reset.phys_footprint_bytes
+        );
+        assert!(
+            after_reset.max_lifetime_phys_footprint_bytes
+                >= spiked.max_interval_phys_footprint_bytes,
+            "lifetime max ({}) must remain elevated at or above spike ({})",
+            after_reset.max_lifetime_phys_footprint_bytes,
+            spiked.max_interval_phys_footprint_bytes
         );
     }
 }

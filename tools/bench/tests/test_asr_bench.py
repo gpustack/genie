@@ -1125,12 +1125,15 @@ class TestMockServerAndCliWiring(unittest.TestCase):
                 "asr_perf_conc_1_rtfx": 120.0,
                 "asr_perf_conc_4_rtfx": 310.0,
                 "asr_perf_conc_8_rtfx": 420.0,
+                "asr_perf_peak_phys_footprint_gib": 1.35,
                 "asr_perf_peak_rss_gib": 1.8,
             },
         }]
         md = render_markdown("Cohere-Transcribe-2.0-Nano", {"chip": "Apple M5 Max", "memory_gib": 64}, results, (512,), 4)
         self.assertIn("## ASR Evaluation", md)
         self.assertIn("## ASR Performance", md)
+        self.assertIn("Peak Footprint / RSS", md)
+        self.assertIn("1.35 / 1.80 GiB", md)
         self.assertNotIn("Cold Prefill", md)
         multi_md = render_multi_model_markdown(
             (MODEL_CATALOG["cohere-transcribe-2.0-nano"],),

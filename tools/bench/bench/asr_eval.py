@@ -1875,6 +1875,7 @@ def run_asr_perf_suite(
     model_id: str,
     config: BenchConfig,
     sample_rss_fn: Callable[[], int] | None = None,
+    sample_footprint_gib_fn: Callable[[], float | None] | None = None,
     short_durations_s: tuple[float, ...] = PERF_SHORT_DURATIONS_S,
     long_duration_s: float = PERF_LONG_DURATION_S,
     concurrencies: tuple[int, ...] = PERF_CONCURRENCIES,
@@ -2047,5 +2048,9 @@ def run_asr_perf_suite(
         )
 
     metrics["asr_perf_peak_rss_gib"] = round(peak_rss_kib / (1024 * 1024), 2)
+    if sample_footprint_gib_fn is not None:
+        fp_gib = sample_footprint_gib_fn()
+        if isinstance(fp_gib, (int, float)):
+            metrics["asr_perf_peak_phys_footprint_gib"] = round(float(fp_gib), 2)
     metrics["asr_perf_errors"] = total_errors
     return metrics
