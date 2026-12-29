@@ -2789,8 +2789,12 @@ impl MuseGlimmerModel {
                         )?;
                     }
                 } else {
-                    let group_size = tc.num_attention_heads / tc.num_key_value_heads;
-                    let base_tgs = rows * tc.num_key_value_heads * group_size.div_ceil(16);
+                    let base_tgs = metal::nn::hq_kv_tensor_decode_base_tgs(
+                        rows,
+                        tc.num_attention_heads,
+                        tc.num_key_value_heads,
+                        tc.head_dim,
+                    );
                     let (ns, sk) = metal::nn::hq_kv_tensor_split_plan(base_tgs, kv_len);
                     if ns == 1 {
                         metal::nn::encode_attn_decode_tensor_paged_split_hqk4v3(
@@ -4926,8 +4930,12 @@ impl MuseGlimmerModel {
         )?;
 
         // 2. Plan Split-KV per lane and pack aligned offsets into one shared scratch pair.
-        let group_size = tc.num_attention_heads / tc.num_key_value_heads;
-        let decode_base_tgs = tc.num_key_value_heads * group_size.div_ceil(16);
+        let decode_base_tgs = metal::nn::hq_kv_tensor_decode_base_tgs(
+            1,
+            tc.num_attention_heads,
+            tc.num_key_value_heads,
+            tc.head_dim,
+        );
         let mut lane_plans: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(lanes.len());
         let mut p_total = 0usize;
         let mut s_total = 0usize;
