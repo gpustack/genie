@@ -649,8 +649,20 @@ impl Default for HqHostCodec {
     }
 }
 
+static HOST_CODEC: std::sync::OnceLock<HqHostCodec> = std::sync::OnceLock::new();
+
 impl HqHostCodec {
+    /// Return a process-wide cached reference to the constant `HqHostCodec`
+    /// tables without rebuilding the `128x128` shortlist LUTs.
+    pub fn shared() -> &'static Self {
+        HOST_CODEC.get_or_init(Self::build_uncached)
+    }
+
     pub fn new() -> Self {
+        Self::shared().clone()
+    }
+
+    fn build_uncached() -> Self {
         let mut k4_centroids = [[0.0f32; 2]; HQ_K4_CENTROID_COUNT];
         for (dst, &[a, b]) in k4_centroids.iter_mut().zip(HQ_K4_CENTROIDS_F16.iter()) {
             *dst = [f16_bits_to_f32(a), f16_bits_to_f32(b)];
@@ -1491,7 +1503,7 @@ pub fn encode_kv_compact_tree_paged_hqk4v3(
             layout.format
         )));
     }
-    if accepted_rows.len() <= 1 || layout.num_attn_layers == 0 {
+    if accepted_rows.is_empty() || layout.num_attn_layers == 0 {
         return Ok(());
     }
     if accepted_rows.len() > HQ_TREE_MAX_WIDTH {
@@ -1499,6 +1511,15 @@ pub fn encode_kv_compact_tree_paged_hqk4v3(
             "kv_compact_tree_paged_hqk4v3 accepted_rows ({}) exceeds {HQ_TREE_MAX_WIDTH}",
             accepted_rows.len()
         )));
+    }
+    if accepted_rows[0] != 0 || !accepted_rows.windows(2).all(|w| w[0] < w[1]) {
+        return Err(GpuError::Encode(
+            "kv_compact_tree_paged_hqk4v3 accepted_rows must start at 0 and be strictly ascending"
+                .into(),
+        ));
+    }
+    if accepted_rows.len() <= 1 {
+        return Ok(());
     }
     let mut rows = [0u32; HQ_TREE_MAX_WIDTH];
     for (dst, &src) in rows.iter_mut().zip(accepted_rows.iter()) {

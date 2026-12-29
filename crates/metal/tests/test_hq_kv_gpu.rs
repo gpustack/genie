@@ -794,6 +794,26 @@ fn hq_tree_attention_mrope_and_compaction_gpu_parity() {
         "tree attention parity failed: {max_tree_err}"
     );
 
+    // Negative controls: compaction must reject non-zero root or non-ascending row lists.
+    {
+        let enc_err = device.encode().unwrap();
+        for invalid in [&[1usize][..], &[0, 3, 1][..], &[0, 2, 2][..]] {
+            assert!(
+                encode_kv_compact_tree_paged_hqk4v3(
+                    &enc_err,
+                    layout,
+                    pool.buffer(),
+                    &pt_buf,
+                    prefix,
+                    invalid,
+                )
+                .is_err(),
+                "expected error for invalid accepted_rows={invalid:?}"
+            );
+        }
+        let _ = enc_err.finish();
+    }
+
     // Compact accepted branch [0, 2, 4] -> positions [prefix+0, prefix+1, prefix+2] across BOTH layers.
     let accepted = [0usize, 2, 4];
     let enc = device.encode().unwrap();
@@ -1364,9 +1384,18 @@ fn bench_hq_kv_vs_bf16_int8() {
         .unwrap();
         enc.finish().unwrap();
 
-        let part_buf = device.buffer(32 * stride * size_of::<f32>()).unwrap();
+        let (tensor_part_bytes, tensor_meta_bytes) = hq_kv_tensor_split_scratch_bytes(
+            1,
+            num_q_heads,
+            head_dim,
+            metal::nn::hq_kv_tensor::MAX_HQ_KV_TENSOR_COMBINE_SPLITS,
+        )
+        .unwrap();
+        let part_buf = device
+            .buffer(tensor_part_bytes.max(32 * stride * size_of::<f32>()))
+            .unwrap();
         let meta_buf = device
-            .buffer(32 * num_q_heads * 2 * size_of::<f32>())
+            .buffer(tensor_meta_bytes.max(32 * num_q_heads * 2 * size_of::<f32>()))
             .unwrap();
 
         eprintln!(
