@@ -362,9 +362,12 @@ pub use host_step::{
     SharedEventHandle, DEFAULT_HOST_STEP_TIMEOUT_MS,
 };
 pub use hq_kv_tensor::{
-    encode_attn_decode_tensor_paged_split_hqk4v3, encode_attn_hqk4v3_tensor_split_combine_f32,
+    align_hq_kv_tensor_split_offset, encode_attn_decode_tensor_paged_split_hqk4v3,
+    encode_attn_decode_tensor_paged_split_hqk4v3_stage_at,
+    encode_attn_hqk4v3_tensor_split_combine_at_f32, encode_attn_hqk4v3_tensor_split_combine_f32,
     encode_attn_prefill_tensor_paged_split_hqk4v3,
-    encode_attn_prefill_tensor_paged_split_tree_hqk4v3, hq_kv_tensor_split_plan,
+    encode_attn_prefill_tensor_paged_split_tree_hqk4v3,
+    encode_attn_prefill_tensor_paged_split_tree_hqk4v3_stage_at, hq_kv_tensor_split_plan,
     hq_kv_tensor_split_scratch_bytes, ATTN_DECODE_TENSOR_PAGED_SPLIT_HQK4V3_HD128_R1_KERNEL,
     ATTN_DECODE_TENSOR_PAGED_SPLIT_HQK4V3_HD256_R1_KERNEL,
     ATTN_HQK4V3_TENSOR_SPLIT_COMBINE_F32_KERNEL,
@@ -372,7 +375,7 @@ pub use hq_kv_tensor::{
     ATTN_PREFILL_TENSOR_PAGED_SPLIT_HQK4V3_HD256_M32_KERNEL,
     ATTN_PREFILL_TENSOR_PAGED_SPLIT_TREE_HQK4V3_HD128_M32_KERNEL,
     ATTN_PREFILL_TENSOR_PAGED_SPLIT_TREE_HQK4V3_HD256_M32_KERNEL, HQ_KV_TENSOR_KERNELS,
-    HQ_KV_TENSOR_KERNEL_STEM, MAX_HQ_KV_TENSOR_SPLITS,
+    HQ_KV_TENSOR_KERNEL_STEM, HQ_KV_TENSOR_SPLIT_OFFSET_ALIGN, MAX_HQ_KV_TENSOR_SPLITS,
 };
 pub use ihc_engram::{
     encode_ihc_expand_4stream, encode_ihc_head_reduce, encode_ihc_post_scatter,

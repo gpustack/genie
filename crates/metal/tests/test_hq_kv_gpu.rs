@@ -16,10 +16,14 @@ use metal::hq_kv::{
 };
 use metal::kv_pool::{KvFormat, KvPagePool, KvPoolLayout};
 use metal::nn::{
-    encode_attention_combine, encode_attn_decode_tensor_paged_split_hqk4v3,
-    encode_attn_hqk4v3_tensor_split_combine_f32, encode_attn_prefill_tensor_paged_split_hqk4v3,
-    encode_attn_prefill_tensor_paged_split_tree_hqk4v3, hq_kv_tensor_split_scratch_bytes,
-    AttentionSplitShape, Device, HQ_KV_TENSOR_KERNELS,
+    align_hq_kv_tensor_split_offset, encode_attention_combine,
+    encode_attn_decode_tensor_paged_split_hqk4v3,
+    encode_attn_decode_tensor_paged_split_hqk4v3_stage_at,
+    encode_attn_hqk4v3_tensor_split_combine_at_f32, encode_attn_hqk4v3_tensor_split_combine_f32,
+    encode_attn_prefill_tensor_paged_split_hqk4v3,
+    encode_attn_prefill_tensor_paged_split_tree_hqk4v3,
+    encode_attn_prefill_tensor_paged_split_tree_hqk4v3_stage_at, hq_kv_tensor_split_plan,
+    hq_kv_tensor_split_scratch_bytes, AttentionSplitShape, Device, HQ_KV_TENSOR_KERNELS,
 };
 
 struct Rng(u64);
@@ -1284,6 +1288,546 @@ fn hq_tensor_apple10_decode_prefill_tree_and_pso_bounds() {
         )
         .is_err());
         let _ = enc_err.finish();
+    }
+}
+
+#[test]
+fn hq_tensor_apple10_overlapped_multilane_stage_combine_parity() {
+    let mut kernels = HQ_KV_KERNELS.to_vec();
+    kernels.extend_from_slice(HQ_KV_TENSOR_KERNELS);
+    let Ok(device) = Device::open(&kernels) else {
+        return;
+    };
+    if !device.supports_hq_kv_tensor() {
+        return;
+    }
+
+    let mut rng = Rng(0x0AFE_2026_4444);
+    for &(head_dim, rotary_dim, num_q_heads, num_kv_heads) in
+        &[(128usize, 128usize, 16usize, 2usize), (256, 64, 16, 2)]
+    {
+        let page_size = 32usize;
+        let num_layers = 1usize;
+        let stride = num_q_heads * head_dim;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let layout = KvPoolLayout::new(
+            KvFormat::HqK4V3,
+            num_layers,
+            page_size,
+            num_kv_heads,
+            head_dim,
+        )
+        .unwrap();
+        let tables = HqCodebookTables::new(&device, num_layers, num_kv_heads, head_dim).unwrap();
+
+        // Heterogeneous 4-lane batch: w=1 decode (ns>1), w=4 tree (ns=1), w=7 tree (ns>1), w=11 tree (ns>1).
+        let lane_specs: [(usize, &[u32]); 4] = [
+            (180, &[0b1]),
+            (40, &[0b0001, 0b0011, 0b0101, 0b1011]),
+            (
+                155,
+                &[
+                    0b000_0001, 0b000_0011, 0b000_0101, 0b000_1011, 0b001_0101, 0b010_1011,
+                    0b101_0101,
+                ],
+            ),
+            (
+                205,
+                &[
+                    0b000_0000_0001,
+                    0b000_0000_0011,
+                    0b000_0000_0101,
+                    0b000_0000_1011,
+                    0b000_0001_0101,
+                    0b000_0010_1011,
+                    0b000_0101_0101,
+                    0b000_1000_1011,
+                    0b001_0001_0101,
+                    0b010_0010_1011,
+                    0b100_0101_0101,
+                ],
+            ),
+        ];
+
+        let pages_per_lane = 8usize;
+        let total_pages = lane_specs.len() * pages_per_lane;
+        let pool = KvPagePool::new(&device, layout, total_pages).unwrap();
+        fill_pool_with_nan_sentinel(&pool);
+
+        // Assign distinct shuffled physical pages to each lane.
+        let mut pt_bufs = Vec::with_capacity(lane_specs.len());
+        let mut row_offsets = Vec::with_capacity(lane_specs.len());
+        let mut total_rows = 0usize;
+        for (l, &(start_pos, masks)) in lane_specs.iter().enumerate() {
+            let w = masks.len();
+            row_offsets.push(total_rows);
+            total_rows += w;
+            let seq_len = start_pos + w;
+            assert!(seq_len <= pages_per_lane * page_size);
+            let mut pt = Vec::with_capacity(pages_per_lane);
+            for p in 0..pages_per_lane {
+                pt.push((l * pages_per_lane + ((p * 5 + 3) % pages_per_lane)) as u32);
+            }
+            let pt_buf = device.buffer_from_bytes(&u32_bytes(&pt)).unwrap();
+
+            let k_raw = rng.vec(seq_len * num_kv_heads * head_dim, 0.7);
+            let v_raw = rng.vec(seq_len * num_kv_heads * head_dim, 0.6);
+            let k_buf = device.buffer_from_bytes(&f32_bytes(&k_raw)).unwrap();
+            let v_buf = device.buffer_from_bytes(&f32_bytes(&v_raw)).unwrap();
+
+            let enc = device.encode().unwrap();
+            encode_rope_k_paged_hqk4v3(
+                &enc,
+                layout,
+                &tables,
+                0,
+                &k_buf,
+                0,
+                num_kv_heads * head_dim,
+                0,
+                pool.buffer(),
+                &pt_buf,
+                seq_len,
+                0,
+                rotary_dim,
+                0,
+                10_000.0,
+                None,
+            )
+            .unwrap();
+            encode_cache_write_v_paged_hqk4v3(
+                &enc,
+                layout,
+                &tables,
+                0,
+                &v_buf,
+                0,
+                pool.buffer(),
+                &pt_buf,
+                seq_len,
+                0,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+            pt_bufs.push(pt_buf);
+        }
+
+        let q_raw = rng.vec(total_rows * stride, 0.5);
+        let q_buf = device.buffer_from_bytes(&f32_bytes(&q_raw)).unwrap();
+        let q_rot_buf = device
+            .buffer(total_rows * stride * size_of::<f32>())
+            .unwrap();
+        let out_overlapped_buf = device
+            .buffer(total_rows * stride * size_of::<f32>())
+            .unwrap();
+        let out_ref_buf = device
+            .buffer(total_rows * stride * size_of::<f32>())
+            .unwrap();
+
+        let group_size = num_q_heads / num_kv_heads;
+        let decode_base_tgs = num_kv_heads * group_size.div_ceil(16);
+        let mut plans = Vec::with_capacity(lane_specs.len());
+        let mut p_total = 0usize;
+        let mut s_total = 0usize;
+        for &(start_pos, masks) in &lane_specs {
+            let w = masks.len();
+            let base_tgs = if w == 1 {
+                decode_base_tgs
+            } else {
+                w.div_ceil(32) * num_q_heads
+            };
+            let (ns, sk) = hq_kv_tensor_split_plan(base_tgs, start_pos + w);
+            let (po, so) = if ns > 1 {
+                let (pb, sb) =
+                    hq_kv_tensor_split_scratch_bytes(w, num_q_heads, head_dim, ns).unwrap();
+                let po = p_total;
+                let so = s_total;
+                p_total += align_hq_kv_tensor_split_offset(pb);
+                s_total += align_hq_kv_tensor_split_offset(sb);
+                (po, so)
+            } else {
+                (0, 0)
+            };
+            plans.push((ns, sk, po, so));
+        }
+        assert!(p_total > 0 && s_total > 0);
+        let shared_part = device.buffer(p_total).unwrap();
+        let shared_stats = device.buffer(s_total).unwrap();
+
+        // Negative controls: reject misaligned offsets (128 and 4) on _stage_at and _combine_at.
+        {
+            let enc_err = device.encode().unwrap();
+            for bad_off in [128usize, 4usize] {
+                assert!(encode_attn_decode_tensor_paged_split_hqk4v3_stage_at(
+                    &enc_err,
+                    layout,
+                    &tables,
+                    0,
+                    1,
+                    num_q_heads,
+                    stride,
+                    stride,
+                    lane_specs[0].0,
+                    3,
+                    64,
+                    scale,
+                    &q_rot_buf,
+                    0,
+                    pool.buffer(),
+                    &pt_bufs[0],
+                    &shared_part,
+                    bad_off,
+                    Some(&shared_stats),
+                    0,
+                )
+                .is_err());
+                assert!(encode_attn_decode_tensor_paged_split_hqk4v3_stage_at(
+                    &enc_err,
+                    layout,
+                    &tables,
+                    0,
+                    1,
+                    num_q_heads,
+                    stride,
+                    stride,
+                    lane_specs[0].0,
+                    3,
+                    64,
+                    scale,
+                    &q_rot_buf,
+                    0,
+                    pool.buffer(),
+                    &pt_bufs[0],
+                    &shared_part,
+                    0,
+                    Some(&shared_stats),
+                    bad_off,
+                )
+                .is_err());
+                assert!(encode_attn_prefill_tensor_paged_split_tree_hqk4v3_stage_at(
+                    &enc_err,
+                    layout,
+                    &tables,
+                    0,
+                    num_q_heads,
+                    stride,
+                    stride,
+                    lane_specs[2].0,
+                    3,
+                    64,
+                    scale,
+                    lane_specs[2].1,
+                    &q_rot_buf,
+                    0,
+                    pool.buffer(),
+                    &pt_bufs[2],
+                    &shared_part,
+                    bad_off,
+                    Some(&shared_stats),
+                    0,
+                )
+                .is_err());
+                assert!(encode_attn_prefill_tensor_paged_split_tree_hqk4v3_stage_at(
+                    &enc_err,
+                    layout,
+                    &tables,
+                    0,
+                    num_q_heads,
+                    stride,
+                    stride,
+                    lane_specs[2].0,
+                    3,
+                    64,
+                    scale,
+                    lane_specs[2].1,
+                    &q_rot_buf,
+                    0,
+                    pool.buffer(),
+                    &pt_bufs[2],
+                    &shared_part,
+                    0,
+                    Some(&shared_stats),
+                    bad_off,
+                )
+                .is_err());
+                assert!(encode_attn_hqk4v3_tensor_split_combine_at_f32(
+                    &enc_err,
+                    num_q_heads,
+                    1,
+                    head_dim,
+                    3,
+                    stride,
+                    &shared_part,
+                    bad_off,
+                    &shared_stats,
+                    0,
+                    &out_overlapped_buf,
+                    0,
+                )
+                .is_err());
+                assert!(encode_attn_hqk4v3_tensor_split_combine_at_f32(
+                    &enc_err,
+                    num_q_heads,
+                    1,
+                    head_dim,
+                    3,
+                    stride,
+                    &shared_part,
+                    0,
+                    &shared_stats,
+                    bad_off,
+                    &out_overlapped_buf,
+                    0,
+                )
+                .is_err());
+            }
+            let _ = enc_err.finish();
+        }
+
+        // Run overlapped stage wave + combine wave into one shared contiguous scratch buffer.
+        let enc = device.encode().unwrap();
+        encode_hq_rot_q_f32(
+            &enc,
+            &tables,
+            0,
+            total_rows,
+            num_q_heads,
+            &q_buf,
+            0,
+            stride,
+            &q_rot_buf,
+            0,
+            stride,
+        )
+        .unwrap();
+        for (l, (&(start_pos, masks), &(ns, sk, po, so))) in
+            lane_specs.iter().zip(plans.iter()).enumerate()
+        {
+            let q_off = row_offsets[l] * stride * size_of::<f32>();
+            let (out_buf, out_off, stats_opt, stats_off) = if ns == 1 {
+                (&out_overlapped_buf, q_off, None, 0)
+            } else {
+                (&shared_part, po, Some(&shared_stats), so)
+            };
+            if masks.len() == 1 {
+                encode_attn_decode_tensor_paged_split_hqk4v3_stage_at(
+                    &enc,
+                    layout,
+                    &tables,
+                    0,
+                    1,
+                    num_q_heads,
+                    stride,
+                    stride,
+                    start_pos,
+                    ns,
+                    sk,
+                    scale,
+                    &q_rot_buf,
+                    q_off,
+                    pool.buffer(),
+                    &pt_bufs[l],
+                    out_buf,
+                    out_off,
+                    stats_opt,
+                    stats_off,
+                )
+                .unwrap();
+            } else {
+                encode_attn_prefill_tensor_paged_split_tree_hqk4v3_stage_at(
+                    &enc,
+                    layout,
+                    &tables,
+                    0,
+                    num_q_heads,
+                    stride,
+                    stride,
+                    start_pos,
+                    ns,
+                    sk,
+                    scale,
+                    masks,
+                    &q_rot_buf,
+                    q_off,
+                    pool.buffer(),
+                    &pt_bufs[l],
+                    out_buf,
+                    out_off,
+                    stats_opt,
+                    stats_off,
+                )
+                .unwrap();
+            }
+        }
+        for (l, (&(_, masks), &(ns, _sk, po, so))) in
+            lane_specs.iter().zip(plans.iter()).enumerate()
+        {
+            if ns <= 1 {
+                continue;
+            }
+            encode_attn_hqk4v3_tensor_split_combine_at_f32(
+                &enc,
+                num_q_heads,
+                masks.len(),
+                head_dim,
+                ns,
+                stride,
+                &shared_part,
+                po,
+                &shared_stats,
+                so,
+                &out_overlapped_buf,
+                row_offsets[l] * stride * size_of::<f32>(),
+            )
+            .unwrap();
+        }
+        enc.finish().unwrap();
+
+        // Independent c=1 reference calls into isolated scratch buffers.
+        for (l, (&(start_pos, masks), &(ns, sk, _, _))) in
+            lane_specs.iter().zip(plans.iter()).enumerate()
+        {
+            let w = masks.len();
+            let q_off = row_offsets[l] * stride * size_of::<f32>();
+            let (pb, sb) =
+                hq_kv_tensor_split_scratch_bytes(w, num_q_heads, head_dim, ns.max(1)).unwrap();
+            let iso_part = device.buffer(pb.max(256)).unwrap();
+            let iso_stats = device.buffer(sb.max(256)).unwrap();
+            let enc = device.encode().unwrap();
+            if w == 1 {
+                if ns == 1 {
+                    encode_attn_decode_tensor_paged_split_hqk4v3(
+                        &enc,
+                        layout,
+                        &tables,
+                        0,
+                        1,
+                        num_q_heads,
+                        stride,
+                        stride,
+                        start_pos,
+                        1,
+                        sk,
+                        scale,
+                        &q_rot_buf,
+                        q_off,
+                        pool.buffer(),
+                        &pt_bufs[l],
+                        &out_ref_buf,
+                        q_off,
+                        None,
+                    )
+                    .unwrap();
+                } else {
+                    encode_attn_decode_tensor_paged_split_hqk4v3(
+                        &enc,
+                        layout,
+                        &tables,
+                        0,
+                        1,
+                        num_q_heads,
+                        stride,
+                        stride,
+                        start_pos,
+                        ns,
+                        sk,
+                        scale,
+                        &q_rot_buf,
+                        q_off,
+                        pool.buffer(),
+                        &pt_bufs[l],
+                        &iso_part,
+                        0,
+                        Some(&iso_stats),
+                    )
+                    .unwrap();
+                    encode_attn_hqk4v3_tensor_split_combine_f32(
+                        &enc,
+                        num_q_heads,
+                        1,
+                        head_dim,
+                        ns,
+                        stride,
+                        &iso_part,
+                        &iso_stats,
+                        &out_ref_buf,
+                        q_off,
+                    )
+                    .unwrap();
+                }
+            } else if ns == 1 {
+                encode_attn_prefill_tensor_paged_split_tree_hqk4v3(
+                    &enc,
+                    layout,
+                    &tables,
+                    0,
+                    num_q_heads,
+                    stride,
+                    stride,
+                    start_pos,
+                    1,
+                    sk,
+                    scale,
+                    masks,
+                    &q_rot_buf,
+                    q_off,
+                    pool.buffer(),
+                    &pt_bufs[l],
+                    &out_ref_buf,
+                    q_off,
+                    None,
+                )
+                .unwrap();
+            } else {
+                encode_attn_prefill_tensor_paged_split_tree_hqk4v3(
+                    &enc,
+                    layout,
+                    &tables,
+                    0,
+                    num_q_heads,
+                    stride,
+                    stride,
+                    start_pos,
+                    ns,
+                    sk,
+                    scale,
+                    masks,
+                    &q_rot_buf,
+                    q_off,
+                    pool.buffer(),
+                    &pt_bufs[l],
+                    &iso_part,
+                    0,
+                    Some(&iso_stats),
+                )
+                .unwrap();
+                encode_attn_hqk4v3_tensor_split_combine_f32(
+                    &enc,
+                    num_q_heads,
+                    w,
+                    head_dim,
+                    ns,
+                    stride,
+                    &iso_part,
+                    &iso_stats,
+                    &out_ref_buf,
+                    q_off,
+                )
+                .unwrap();
+            }
+            enc.finish().unwrap();
+        }
+
+        let got = out_overlapped_buf.read_f32().unwrap();
+        let want = out_ref_buf.read_f32().unwrap();
+        let max_err = got.iter().zip(want.iter()).fold(0.0f32, |m, (&a, &b)| {
+            assert!(a.is_finite() && b.is_finite());
+            m.max((a - b).abs())
+        });
+        assert!(
+            max_err < 1e-6,
+            "hd={head_dim} overlapped multi-lane stage_at/combine_at mismatch: max_err={max_err}"
+        );
     }
 }
 

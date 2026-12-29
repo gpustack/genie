@@ -48,6 +48,24 @@ pub const MAX_HQ_KV_TENSOR_SPLITS: usize = 32;
 /// Hard upper bound on Split-KV partitions supported by `attn_hqk4v3_tensor_split_combine_f32`.
 pub const MAX_HQ_KV_TENSOR_COMBINE_SPLITS: usize = 64;
 
+/// Byte alignment required for sub-slice offsets into shared `HqK4V3` TensorOps
+/// Split-KV scratch buffers (`partial_out` / `partial_stats`).
+pub const HQ_KV_TENSOR_SPLIT_OFFSET_ALIGN: usize = 256;
+
+/// Round `bytes` up to the next multiple of [`HQ_KV_TENSOR_SPLIT_OFFSET_ALIGN`].
+pub const fn align_hq_kv_tensor_split_offset(bytes: usize) -> usize {
+    bytes.next_multiple_of(HQ_KV_TENSOR_SPLIT_OFFSET_ALIGN)
+}
+
+fn validate_split_offset(name: &str, offset: usize) -> Result<(), GpuError> {
+    if offset != 0 && !offset.is_multiple_of(HQ_KV_TENSOR_SPLIT_OFFSET_ALIGN) {
+        return Err(GpuError::Encode(format!(
+            "nn_hq_kv_tensor {name} ({offset}) must be aligned to {HQ_KV_TENSOR_SPLIT_OFFSET_ALIGN} bytes"
+        )));
+    }
+    Ok(())
+}
+
 const HQ_TENSOR_DECODE_THREADS: usize = 128;
 const HQ_TENSOR_PREFILL_THREADS: usize = 256;
 const HQ_TENSOR_COMBINE_THREADS: usize = 128;
@@ -219,6 +237,103 @@ fn validate_tensor_launch(
     Ok(())
 }
 
+/// Encode Apple10+ Metal 4 dense paged `HqK4V3` decode (`_r1`, `BM = 16` Q-heads/TG)
+/// with explicit sub-slice offsets for overlapped multi-lane Split-KV scratch buffers.
+///
+/// When `num_splits == 1`, writes normalized outputs directly to `out_or_partial` at
+/// `out_or_partial_offset`. When `num_splits > 1`, writes unnormalized split partials to
+/// `out_or_partial` at `out_or_partial_offset` and base-2 `(m, l)` stats to `partial_stats`
+/// at `partial_stats_offset`; follow with [`encode_attn_hqk4v3_tensor_split_combine_at_f32`].
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attn_decode_tensor_paged_split_hqk4v3_stage_at(
+    encoder: &Encoder<'_>,
+    layout: KvPoolLayout,
+    tables: &HqCodebookTables,
+    attn_layer: usize,
+    tokens: usize,
+    q_heads: usize,
+    q_stride: usize,
+    out_stride: usize,
+    offset: usize,
+    num_splits: usize,
+    split_keys: usize,
+    scale: f32,
+    q_rot: &Buffer,
+    q_rot_offset: usize,
+    pool: &Buffer,
+    page_table: &Buffer,
+    out_or_partial: &Buffer,
+    out_or_partial_offset: usize,
+    partial_stats: Option<&Buffer>,
+    partial_stats_offset: usize,
+) -> Result<(), GpuError> {
+    if tokens == 0 || num_splits == 0 {
+        return Ok(());
+    }
+    validate_tensor_launch(
+        encoder, layout, tables, attn_layer, q_heads, num_splits, split_keys,
+    )?;
+    if num_splits > 1 {
+        validate_split_offset("partial_out_offset", out_or_partial_offset)?;
+    }
+    validate_split_offset("partial_stats_offset", partial_stats_offset)?;
+    let kernel = match layout.head_dim {
+        128 => ATTN_DECODE_TENSOR_PAGED_SPLIT_HQK4V3_HD128_R1_KERNEL,
+        256 => ATTN_DECODE_TENSOR_PAGED_SPLIT_HQK4V3_HD256_R1_KERNEL,
+        other => {
+            return Err(GpuError::Encode(format!(
+                "nn_hq_kv_tensor decode supports head_dim in {{128, 256}}, got {other}"
+            )));
+        }
+    };
+    let group_size = q_heads / layout.kv_heads;
+    let groups_per_kv = group_size.div_ceil(16);
+    let (stats_buf, stats_offset) = if num_splits > 1 {
+        let buf = partial_stats.ok_or_else(|| {
+            GpuError::Encode("nn_hq_kv_tensor split decode requires partial_stats buffer".into())
+        })?;
+        (buf, partial_stats_offset)
+    } else if let Some(buf) = partial_stats {
+        (buf, partial_stats_offset)
+    } else {
+        (out_or_partial, out_or_partial_offset)
+    };
+    let params = HqTensorDecodeParams {
+        slot_bytes: layout.slot_bytes() as u64,
+        k_data_offset: layout.k_offset(attn_layer),
+        k_scale_offset: layout.k_scale_offset(attn_layer),
+        v_data_offset: layout.v_offset(attn_layer),
+        v_scale_offset: layout.v_scale_offset(attn_layer),
+        q_heads: q_heads as u32,
+        kv_heads: layout.kv_heads as u32,
+        group_size: group_size as u32,
+        groups_per_kv: groups_per_kv as u32,
+        q_stride: q_stride as u32,
+        out_stride: out_stride as u32,
+        page_size: layout.page_size as u32,
+        offset: offset as u32,
+        tokens: tokens as u32,
+        num_splits: num_splits as u32,
+        split_keys: split_keys as u32,
+        scale,
+    };
+    encoder.bind_at(0, q_rot, q_rot_offset);
+    encoder.bind(1, pool);
+    encoder.bind(2, page_table);
+    encoder.bind(3, &tables.k4_centroids);
+    encoder.bind(4, &tables.v3_centroids);
+    encoder.bind_at(5, out_or_partial, out_or_partial_offset);
+    encoder.bind_at(6, stats_buf, stats_offset);
+    encoder.set_bytes(7, params.as_bytes());
+    encoder.dispatch_threadgroups_3d(
+        kernel,
+        layout.kv_heads * groups_per_kv,
+        tokens,
+        num_splits,
+        HQ_TENSOR_DECODE_THREADS,
+    )
+}
+
 /// Encode Apple10+ Metal 4 dense paged `HqK4V3` decode (`_r1`, `BM = 16` Q-heads/TG).
 ///
 /// When `num_splits == 1`, writes normalized outputs directly to `out_or_partial`.
@@ -246,63 +361,27 @@ pub fn encode_attn_decode_tensor_paged_split_hqk4v3(
     out_or_partial_offset: usize,
     partial_stats: Option<&Buffer>,
 ) -> Result<(), GpuError> {
-    if tokens == 0 || num_splits == 0 {
-        return Ok(());
-    }
-    validate_tensor_launch(
-        encoder, layout, tables, attn_layer, q_heads, num_splits, split_keys,
-    )?;
-    let kernel = match layout.head_dim {
-        128 => ATTN_DECODE_TENSOR_PAGED_SPLIT_HQK4V3_HD128_R1_KERNEL,
-        256 => ATTN_DECODE_TENSOR_PAGED_SPLIT_HQK4V3_HD256_R1_KERNEL,
-        other => {
-            return Err(GpuError::Encode(format!(
-                "nn_hq_kv_tensor decode supports head_dim in {{128, 256}}, got {other}"
-            )));
-        }
-    };
-    let group_size = q_heads / layout.kv_heads;
-    let groups_per_kv = group_size.div_ceil(16);
-    let stats_buf = if num_splits > 1 {
-        partial_stats.ok_or_else(|| {
-            GpuError::Encode("nn_hq_kv_tensor split decode requires partial_stats buffer".into())
-        })?
-    } else {
-        partial_stats.unwrap_or(out_or_partial)
-    };
-    let params = HqTensorDecodeParams {
-        slot_bytes: layout.slot_bytes() as u64,
-        k_data_offset: layout.k_offset(attn_layer),
-        k_scale_offset: layout.k_scale_offset(attn_layer),
-        v_data_offset: layout.v_offset(attn_layer),
-        v_scale_offset: layout.v_scale_offset(attn_layer),
-        q_heads: q_heads as u32,
-        kv_heads: layout.kv_heads as u32,
-        group_size: group_size as u32,
-        groups_per_kv: groups_per_kv as u32,
-        q_stride: q_stride as u32,
-        out_stride: out_stride as u32,
-        page_size: layout.page_size as u32,
-        offset: offset as u32,
-        tokens: tokens as u32,
-        num_splits: num_splits as u32,
-        split_keys: split_keys as u32,
-        scale,
-    };
-    encoder.bind_at(0, q_rot, q_rot_offset);
-    encoder.bind(1, pool);
-    encoder.bind(2, page_table);
-    encoder.bind(3, &tables.k4_centroids);
-    encoder.bind(4, &tables.v3_centroids);
-    encoder.bind_at(5, out_or_partial, out_or_partial_offset);
-    encoder.bind(6, stats_buf);
-    encoder.set_bytes(7, params.as_bytes());
-    encoder.dispatch_threadgroups_3d(
-        kernel,
-        layout.kv_heads * groups_per_kv,
+    encode_attn_decode_tensor_paged_split_hqk4v3_stage_at(
+        encoder,
+        layout,
+        tables,
+        attn_layer,
         tokens,
+        q_heads,
+        q_stride,
+        out_stride,
+        offset,
         num_splits,
-        HQ_TENSOR_DECODE_THREADS,
+        split_keys,
+        scale,
+        q_rot,
+        q_rot_offset,
+        pool,
+        page_table,
+        out_or_partial,
+        out_or_partial_offset,
+        partial_stats,
+        0,
     )
 }
 
@@ -385,9 +464,10 @@ pub fn encode_attn_prefill_tensor_paged_split_hqk4v3(
     )
 }
 
-/// Encode Apple10+ Metal 4 speculative tree verify (`_tree_*_m32`, `W <= 32`, `256` threads).
+/// Encode Apple10+ Metal 4 speculative tree verify (`_tree_*_m32`, `W <= 32`, `256` threads)
+/// with explicit sub-slice offsets for overlapped multi-lane Split-KV scratch buffers.
 #[allow(clippy::too_many_arguments)]
-pub fn encode_attn_prefill_tensor_paged_split_tree_hqk4v3(
+pub fn encode_attn_prefill_tensor_paged_split_tree_hqk4v3_stage_at(
     encoder: &Encoder<'_>,
     layout: KvPoolLayout,
     tables: &HqCodebookTables,
@@ -407,6 +487,7 @@ pub fn encode_attn_prefill_tensor_paged_split_tree_hqk4v3(
     out_or_partial: &Buffer,
     out_or_partial_offset: usize,
     partial_stats: Option<&Buffer>,
+    partial_stats_offset: usize,
 ) -> Result<(), GpuError> {
     let tokens = anc_masks.len();
     if tokens == 0 || num_splits == 0 {
@@ -420,6 +501,10 @@ pub fn encode_attn_prefill_tensor_paged_split_tree_hqk4v3(
     validate_tensor_launch(
         encoder, layout, tables, attn_layer, q_heads, num_splits, split_keys,
     )?;
+    if num_splits > 1 {
+        validate_split_offset("partial_out_offset", out_or_partial_offset)?;
+    }
+    validate_split_offset("partial_stats_offset", partial_stats_offset)?;
     let kernel = match layout.head_dim {
         128 => ATTN_PREFILL_TENSOR_PAGED_SPLIT_TREE_HQK4V3_HD128_M32_KERNEL,
         256 => ATTN_PREFILL_TENSOR_PAGED_SPLIT_TREE_HQK4V3_HD256_M32_KERNEL,
@@ -429,12 +514,15 @@ pub fn encode_attn_prefill_tensor_paged_split_tree_hqk4v3(
             )));
         }
     };
-    let stats_buf = if num_splits > 1 {
-        partial_stats.ok_or_else(|| {
+    let (stats_buf, stats_offset) = if num_splits > 1 {
+        let buf = partial_stats.ok_or_else(|| {
             GpuError::Encode("nn_hq_kv_tensor split tree requires partial_stats buffer".into())
-        })?
+        })?;
+        (buf, partial_stats_offset)
+    } else if let Some(buf) = partial_stats {
+        (buf, partial_stats_offset)
     } else {
-        partial_stats.unwrap_or(out_or_partial)
+        (out_or_partial, out_or_partial_offset)
     };
     let mut masks = [0u32; HQ_TREE_MAX_WIDTH];
     masks[..tokens].copy_from_slice(anc_masks);
@@ -464,7 +552,7 @@ pub fn encode_attn_prefill_tensor_paged_split_tree_hqk4v3(
     encoder.bind(3, &tables.k4_centroids);
     encoder.bind(4, &tables.v3_centroids);
     encoder.bind_at(5, out_or_partial, out_or_partial_offset);
-    encoder.bind(6, stats_buf);
+    encoder.bind_at(6, stats_buf, stats_offset);
     encoder.set_inline_bytes(7, params.as_bytes());
     encoder.dispatch_threadgroups_3d(
         kernel,
@@ -472,6 +560,105 @@ pub fn encode_attn_prefill_tensor_paged_split_tree_hqk4v3(
         q_heads,
         num_splits,
         HQ_TENSOR_PREFILL_THREADS,
+    )
+}
+
+/// Encode Apple10+ Metal 4 speculative tree verify (`_tree_*_m32`, `W <= 32`, `256` threads).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attn_prefill_tensor_paged_split_tree_hqk4v3(
+    encoder: &Encoder<'_>,
+    layout: KvPoolLayout,
+    tables: &HqCodebookTables,
+    attn_layer: usize,
+    q_heads: usize,
+    q_stride: usize,
+    out_stride: usize,
+    offset: usize,
+    num_splits: usize,
+    split_keys: usize,
+    scale: f32,
+    anc_masks: &[u32],
+    q_rot: &Buffer,
+    q_rot_offset: usize,
+    pool: &Buffer,
+    page_table: &Buffer,
+    out_or_partial: &Buffer,
+    out_or_partial_offset: usize,
+    partial_stats: Option<&Buffer>,
+) -> Result<(), GpuError> {
+    encode_attn_prefill_tensor_paged_split_tree_hqk4v3_stage_at(
+        encoder,
+        layout,
+        tables,
+        attn_layer,
+        q_heads,
+        q_stride,
+        out_stride,
+        offset,
+        num_splits,
+        split_keys,
+        scale,
+        anc_masks,
+        q_rot,
+        q_rot_offset,
+        pool,
+        page_table,
+        out_or_partial,
+        out_or_partial_offset,
+        partial_stats,
+        0,
+    )
+}
+
+/// Encode warp-reduced base-2 `(m, l)` Split-KV combine for `nn_hq_kv_tensor` (`<= 64` splits)
+/// reading from aligned sub-slice offsets in shared `partial_out` and `partial_stats` buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attn_hqk4v3_tensor_split_combine_at_f32(
+    encoder: &Encoder<'_>,
+    q_heads: usize,
+    tokens: usize,
+    head_dim: usize,
+    num_splits: usize,
+    out_stride: usize,
+    partial_out: &Buffer,
+    partial_out_offset: usize,
+    partial_stats: &Buffer,
+    partial_stats_offset: usize,
+    out: &Buffer,
+    out_offset: usize,
+) -> Result<(), GpuError> {
+    if tokens == 0 || num_splits == 0 {
+        return Ok(());
+    }
+    if num_splits > MAX_HQ_KV_TENSOR_COMBINE_SPLITS {
+        return Err(GpuError::Encode(format!(
+            "attn_hqk4v3_tensor_split_combine_f32 num_splits ({num_splits}) exceeds {MAX_HQ_KV_TENSOR_COMBINE_SPLITS}"
+        )));
+    }
+    if head_dim != 128 && head_dim != 256 {
+        return Err(GpuError::Encode(format!(
+            "attn_hqk4v3_tensor_split_combine_f32 supports head_dim in {{128, 256}}, got {head_dim}"
+        )));
+    }
+    validate_split_offset("partial_out_offset", partial_out_offset)?;
+    validate_split_offset("partial_stats_offset", partial_stats_offset)?;
+    let params = HqTensorCombineParams {
+        q_heads: q_heads as u32,
+        tokens: tokens as u32,
+        num_splits: num_splits as u32,
+        out_stride: out_stride as u32,
+        head_dim: head_dim as u32,
+        _pad0: 0,
+    };
+    encoder.bind_at(0, partial_out, partial_out_offset);
+    encoder.bind_at(1, partial_stats, partial_stats_offset);
+    encoder.bind_at(2, out, out_offset);
+    encoder.set_bytes(3, params.as_bytes());
+    encoder.dispatch_threadgroups(
+        ATTN_HQK4V3_TENSOR_SPLIT_COMBINE_F32_KERNEL,
+        q_heads,
+        tokens,
+        HQ_TENSOR_COMBINE_THREADS,
     )
 }
 
@@ -489,35 +676,18 @@ pub fn encode_attn_hqk4v3_tensor_split_combine_f32(
     out: &Buffer,
     out_offset: usize,
 ) -> Result<(), GpuError> {
-    if tokens == 0 || num_splits == 0 {
-        return Ok(());
-    }
-    if num_splits > MAX_HQ_KV_TENSOR_COMBINE_SPLITS {
-        return Err(GpuError::Encode(format!(
-            "attn_hqk4v3_tensor_split_combine_f32 num_splits ({num_splits}) exceeds {MAX_HQ_KV_TENSOR_COMBINE_SPLITS}"
-        )));
-    }
-    if head_dim != 128 && head_dim != 256 {
-        return Err(GpuError::Encode(format!(
-            "attn_hqk4v3_tensor_split_combine_f32 supports head_dim in {{128, 256}}, got {head_dim}"
-        )));
-    }
-    let params = HqTensorCombineParams {
-        q_heads: q_heads as u32,
-        tokens: tokens as u32,
-        num_splits: num_splits as u32,
-        out_stride: out_stride as u32,
-        head_dim: head_dim as u32,
-        _pad0: 0,
-    };
-    encoder.bind(0, partial_out);
-    encoder.bind(1, partial_stats);
-    encoder.bind_at(2, out, out_offset);
-    encoder.set_bytes(3, params.as_bytes());
-    encoder.dispatch_threadgroups(
-        ATTN_HQK4V3_TENSOR_SPLIT_COMBINE_F32_KERNEL,
+    encode_attn_hqk4v3_tensor_split_combine_at_f32(
+        encoder,
         q_heads,
         tokens,
-        HQ_TENSOR_COMBINE_THREADS,
+        head_dim,
+        num_splits,
+        out_stride,
+        partial_out,
+        0,
+        partial_stats,
+        0,
+        out,
+        out_offset,
     )
 }
