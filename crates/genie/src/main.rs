@@ -98,8 +98,8 @@ genie generate (--model <dir-or-gguf> | --model-hf <owner/repo[:variant][/subdir
   --reasoning-effort
                 thinking/reasoning effort level (`1..=100`, `0`/`off`/`none`,
                 or `low`/`medium`/`high`/`xhigh`/`max`; env: GENIE_REASONING_EFFORT)
-  --kv-format   full-attention KV cache precision: bf16 (default), int8, or fp32;
-                Gated DeltaNet states always stay fp32
+  --kv-format   full-attention KV cache precision: bf16 (default), int8, hqk4v3,
+                or fp32; Gated DeltaNet states always stay fp32
   --activation-format
                 prefill intermediate activation precision: bf16 (default), int8,
                 auto, or fp32; residual stream, RMSNorm, and GDN states stay fp32
@@ -193,7 +193,7 @@ genie serve [--model <dir-or-gguf> | --model-hf <owner/repo[:variant][/subdir][@
   --context          how many tokens the caches hold, or \"auto\" (default: auto,
                      UMA-aware and 1024-aligned)
   --kv-format        full-attention KV cache precision: bf16 (default), int8,
-                     or fp32; Gated DeltaNet states always stay fp32
+                     hqk4v3, or fp32; Gated DeltaNet states always stay fp32
   --activation-format
                      prefill intermediate activation precision: bf16 (default),
                      int8, auto, or fp32; residual stream, RMSNorm, and GDN stay fp32
@@ -569,7 +569,7 @@ const PLAN_USAGE: &str = "\
 genie plan (--model <dir-or-gguf> | --model-hf <owner/repo[:variant][/subdir][@rev]> | <path-or-hf-repo>)
            [--gguf-shard <path> ... | --ple <path>]
            [--mmproj <path> | --no-vision]
-           [--context <n|auto>] [--kv-format <bf16|int8|fp32>]
+           [--context <n|auto>] [--kv-format <bf16|int8|hqk4v3|fp32>]
            [--activation-format <bf16|int8|auto|fp32>]
            [--cached-state-format <exact|int8>] [--concurrency <n>]
            [--speculative <dir-or-gguf> | --speculative-hf <repo> | --no-speculative]
@@ -599,7 +599,7 @@ genie plan (--model <dir-or-gguf> | --model-hf <owner/repo[:variant][/subdir][@r
   --model-hf <repo>           Hugging Face repo spec (`owner/repo[:variant][/subdir][@rev]`)
   --context <n|auto>          pin a target context window (default: model max,
                               capped at 256k)
-  --kv-format <fmt>           pin KV cache precision (`bf16`, `int8`, `fp32`)
+  --kv-format <fmt>           pin KV cache precision (`bf16`, `int8`, `hqk4v3`, `fp32`)
   --activation-format <fmt>   pin prefill activation precision (`bf16`, `int8`,
                               `auto`, `fp32`)
   --cached-state-format <fmt> pin GDN prefix-cache snapshot format (`exact`, `int8`)
@@ -649,7 +649,7 @@ genie transcribe (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
 const EVAL_PPL_USAGE: &str = "\
 genie eval-ppl (<path-or-hf> | --model <dir-or-gguf> | --model-hf <owner/repo[:variant][/subdir][@rev]>)
                [--gguf-shard <path> ... | --ple <path>]
-               --corpus <path> [--max-tokens <n>] [--kv-format <bf16|int8|fp32>]
+               --corpus <path> [--max-tokens <n>] [--kv-format <bf16|int8|hqk4v3|fp32>]
                [--activation-format <auto|bf16|int8|fp32>]
 
   Compute teacher-forced negative log-likelihood and perplexity over a UTF-8
@@ -662,7 +662,7 @@ genie eval-ppl (<path-or-hf> | --model <dir-or-gguf> | --model-hf <owner/repo[:v
   --model-hf <repo>        Hugging Face Hub repo (`owner/repo[:variant][/subdir][@rev]`)
   --corpus <path>          UTF-8 text file evaluated with teacher forcing
   --max-tokens <n>         optional maximum tokenized corpus length (>= 2)
-  --kv-format <fmt>        global KV cache precision: bf16 (default), int8, or fp32
+  --kv-format <fmt>        global KV cache precision: bf16 (default), int8, hqk4v3, or fp32
   --activation-format <f>  activation precision: auto (default), bf16, int8, or fp32
 ";
 
@@ -784,7 +784,7 @@ fn parse_byte_size(raw: &str) -> Result<usize, String> {
 /// did not explicitly specify `--cached-state-format` / `GENIE_CACHED_STATE_FORMAT`.
 fn derive_cached_state_format(kv_format: KvFormat) -> engine::CachedStateFormat {
     match kv_format {
-        KvFormat::Int8 => engine::CachedStateFormat::Int8,
+        KvFormat::Int8 | KvFormat::HqK4V3 => engine::CachedStateFormat::Int8,
         KvFormat::Bf16 | KvFormat::Fp32 => engine::CachedStateFormat::Exact,
     }
 }
@@ -2267,6 +2267,12 @@ fn resolve_generate_plan(
             disable_vision: options.disable_vision,
         },
     )?;
+    if options.kv_format_explicit
+        && options.kv_format == KvFormat::HqK4V3
+        && !profile.supports_hqk4v3_kv()
+    {
+        return Err(profile.hqk4v3_unsupported_message());
+    }
     let host = planner::HostProfile::probe_current();
     let mut constraints = build_generate_planner_constraints(
         model_dir,
@@ -5238,6 +5244,10 @@ fn plan_command(arguments: &[String]) -> Result<(), String> {
             )?
         }
     };
+
+    if options.kv_format == Some(KvFormat::HqK4V3) && !profile.supports_hqk4v3_kv() {
+        return Err(profile.hqk4v3_unsupported_message());
+    }
 
     let drafter_context_hint = options
         .context
@@ -9969,6 +9979,14 @@ mod tests {
         .expect("int8 serve");
         assert_eq!(int8_serve.kv_format, KvFormat::Int8);
         assert_eq!(int8_serve.kv_pool_bytes, Some(268_435_456));
+
+        let hq_serve = parse_serve(&arguments(&["--model", "m", "--kv-format", "hqk4v3"]))
+            .expect("hqk4v3 serve");
+        assert_eq!(hq_serve.kv_format, KvFormat::HqK4V3);
+        assert_eq!(
+            hq_serve.cached_state_format,
+            engine::CachedStateFormat::Int8
+        );
 
         let fp32_gen = parse(&arguments(&[
             "--model",

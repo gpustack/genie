@@ -965,6 +965,11 @@ pub fn encode_k_rmsnorm_unit_scale_rope_paged(
         KvFormat::Fp32 => K_RMSNORM_UNIT_SCALE_ROPE_PAGED_F32_KERNEL,
         KvFormat::Bf16 => K_RMSNORM_UNIT_SCALE_ROPE_PAGED_BF16_KERNEL,
         KvFormat::Int8 => K_RMSNORM_UNIT_SCALE_ROPE_PAGED_I8_KERNEL,
+        KvFormat::HqK4V3 => {
+            return Err(GpuError::Encode(
+                "k_rmsnorm_unit_scale_rope_paged does not support KvFormat::HqK4V3".into(),
+            ));
+        }
     };
     let params = PagedKRmsNormUnitScaleRopeParams {
         slot_bytes: layout.slot_bytes() as u64,

@@ -26,6 +26,7 @@ pub mod cache;
 #[allow(unsafe_code)]
 pub(crate) mod darwin_vm;
 pub mod dflash;
+pub mod hq_kv;
 pub mod identity;
 #[allow(unsafe_code)]
 pub mod io;

@@ -826,7 +826,7 @@ impl MeasuredStepCosts {
         let drafter_2_ms = drafter_1_ms * 1.18;
 
         // Measure global KV scan slopes directly at `W = 8` (`BQ = 32`) and `W = 16` (`BQ = 64`).
-        let default_slope = if model.kv_format().element_bytes() >= 2 {
+        let default_slope = if model.kv_format().is_wide_float() {
             0.060
         } else {
             0.035
@@ -1059,15 +1059,8 @@ impl InklingSpeculator {
             })
             .count();
         let local_visits = total_visits.saturating_sub(global_visits);
-        let kv_elem_bytes = model.kv_format().element_bytes() as u64;
-        let kv_scale_per_tok = if model.kv_format() == metal::kv_pool::KvFormat::Int8 {
-            (tcfg.num_key_value_heads as u64).saturating_mul(8)
-        } else {
-            0
-        };
-        let row_kv_bytes = (tcfg.kv_dim() as u64)
-            .saturating_mul(2 * kv_elem_bytes)
-            .saturating_add(kv_scale_per_tok);
+        let row_kv_bytes = (tcfg.num_key_value_heads as u64)
+            .saturating_mul(model.kv_format().bytes_per_token_per_head(tcfg.head_dim) as u64);
         let swa_bytes = (local_visits as u64)
             .saturating_mul(tcfg.sliding_window_size as u64)
             .saturating_mul(row_kv_bytes);
@@ -2930,7 +2923,7 @@ impl InklingSpeculator {
         }
         let deep_kv = kv_tokens >= 8_192;
         let long_ctx = kv_tokens >= 512;
-        let wide_kv_bytes = kv_format.element_bytes() >= 2;
+        let wide_kv_bytes = kv_format.is_wide_float();
         // Crossing `w = 8 -> 16` switches from skinny projections and single-pass
         // GQA Split-KV into wider MoE tiles and multi-group attention, with
         // higher KV bandwidth pressure when `kv_format` uses >= 2 bytes/element.
@@ -2994,7 +2987,7 @@ impl InklingSpeculator {
         let rows = total_rows.max(2);
         let deep_kv = max_kv_tokens >= 8_192;
         let long_ctx = max_kv_tokens >= 512;
-        let wide_kv_bytes = kv_format.element_bytes() >= 2;
+        let wide_kv_bytes = kv_format.is_wide_float();
         if rows <= 2 {
             1.0
         } else if rows <= 16 {
@@ -4248,7 +4241,7 @@ impl InklingSpeculator {
             if kv_tokens > 0 {
                 let ref_r = ref_rows.max(1);
                 let scale = moe_scale(w, ref_r);
-                let max_slope = if kv_format.element_bytes() >= 2 {
+                let max_slope = if kv_format.is_wide_float() {
                     base_ms * 0.030
                 } else {
                     base_ms * 0.015
@@ -4570,7 +4563,7 @@ impl InklingSpeculator {
                     if max_kv > 0 {
                         let ref_r = ref_rows.max(2);
                         let scale = moe_scale(total_rows, ref_r);
-                        let max_slope = if kv_format.element_bytes() >= 2 {
+                        let max_slope = if kv_format.is_wide_float() {
                             base_ms * 0.030
                         } else {
                             base_ms * 0.015
@@ -4700,7 +4693,7 @@ impl InklingSpeculator {
             let f_ref = moe_frac(ref_r).max(1.0e-3);
             let scale = 0.42 + 0.58 * (moe_frac(total_rows) / f_ref);
             let sum_kv_1k: f64 = kv_tokens.iter().map(|&k| k as f64 / 1_000.0).sum();
-            let kv_weight = if kv_format.element_bytes() >= 2 {
+            let kv_weight = if kv_format.is_wide_float() {
                 0.008
             } else {
                 0.004

@@ -45,15 +45,17 @@ pub enum KvPassGeometry {
     RowBlock8,
     /// Paged tensor Split-KV attention geometry parameterized by GQA ratio
     /// (`num_q_heads / num_kv_heads`), `head_dim`, and whether KV pages use
-    /// `Int8` quantization (`Bq32` at `HD = 256`) vs `Bf16`/`Fp16` (`Bq32`
-    /// for `total_q_rows <= 64`, `Bq48` for `65..=96`, `Bq64` above `96`).
+    /// 32-query-row (`Bq32`) quantized KV formats (`Int8` and `HqK4V3` at
+    /// `HD = 256`) vs `Bf16`/`Fp16` (`Bq32` for `total_q_rows <= 64`, `Bq48`
+    /// for `65..=96`, `Bq64` above `96`).
     TensorSplit {
         /// Query heads per KV head (`num_q_heads / num_kv_heads`).
         gqa: usize,
         /// Attention head dimension (`128` or `256`).
         head_dim: usize,
-        /// True for `Int8` quantized KV pages, false for `Bf16`/`Fp16`.
-        is_int8: bool,
+        /// True for 32-query-row (`Bq32`) quantized KV pages (`Int8` and `HqK4V3`),
+        /// false for `Bf16`/`Fp16`.
+        is_bq32_quant: bool,
     },
 }
 
@@ -77,11 +79,11 @@ impl KvPassGeometry {
             Self::TensorSplit {
                 gqa,
                 head_dim,
-                is_int8,
+                is_bq32_quant,
             } => {
                 let total_q_rows = clamped.saturating_mul(gqa.max(1));
                 if head_dim == 256 {
-                    if is_int8 || total_q_rows <= 64 {
+                    if is_bq32_quant || total_q_rows <= 64 {
                         let q_blocks = total_q_rows.div_ceil(32);
                         ((q_blocks * 32) as f64 / 48.0).max(1.0)
                     } else if total_q_rows <= 96 {
@@ -2138,7 +2140,7 @@ mod tests {
         let bf16_hd256 = KvPassGeometry::TensorSplit {
             gqa: 6,
             head_dim: 256,
-            is_int8: false,
+            is_bq32_quant: false,
         };
         // W = 1..=5 (6..=30 Q-rows): Bq32, 1 q_block -> 1.0 pass
         for w in 1..=5 {
@@ -2171,7 +2173,7 @@ mod tests {
         let hd128 = KvPassGeometry::TensorSplit {
             gqa: 6,
             head_dim: 128,
-            is_int8: false,
+            is_bq32_quant: false,
         };
         assert!((hd128.effective_passes(10) - 1.0).abs() < 1.0e-9);
         assert!((hd128.effective_passes(11) - 2.0).abs() < 1.0e-9);
@@ -2182,7 +2184,7 @@ mod tests {
         let geom = KvPassGeometry::TensorSplit {
             gqa: 6,
             head_dim: 256,
-            is_int8: false,
+            is_bq32_quant: false,
         };
         let mut tracker = KvPassCostTracker::with_geometry(geom);
         // Synthetic cold PSO-compile spike on warmup round (`kv = 59`, `W = 3`, `153.76 ms`).

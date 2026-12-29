@@ -3267,6 +3267,20 @@ fn kv_row_bytes(kv_format: KvFormat, kv_dim: usize) -> Result<usize, Qwen4ModelE
             }
             Ok(state_codec_i8_b32_layer_bytes(kv_dim).next_multiple_of(4))
         }
+        KvFormat::HqK4V3 => Err(Qwen4ModelError::InvalidShape {
+            context: "kv_row_bytes",
+            detail: "qwen4 planar QSA cache does not support KvFormat::HqK4V3".into(),
+        }),
+    }
+}
+
+fn planar_qsa_scales_offset(kv_format: KvFormat, kv_dim: usize) -> Result<usize, Qwen4ModelError> {
+    match kv_format {
+        KvFormat::Int8 => Ok(state_codec_i8_b32_scales_offset(kv_dim)),
+        KvFormat::Fp32 | KvFormat::Bf16 => Ok(0),
+        KvFormat::HqK4V3 => Err(Qwen4ModelError::InvalidSession(
+            "qwen4 planar QSA cache does not support KvFormat::HqK4V3".to_owned(),
+        )),
     }
 }
 
@@ -3275,6 +3289,7 @@ fn kv_format_to_u8(fmt: KvFormat) -> u8 {
         KvFormat::Fp32 => 0,
         KvFormat::Bf16 => 1,
         KvFormat::Int8 => 2,
+        KvFormat::HqK4V3 => 3,
     }
 }
 
@@ -3283,6 +3298,7 @@ fn kv_format_from_u8(tag: u8) -> Result<KvFormat, Qwen4ModelError> {
         0 => Ok(KvFormat::Fp32),
         1 => Ok(KvFormat::Bf16),
         2 => Ok(KvFormat::Int8),
+        3 => Ok(KvFormat::HqK4V3),
         other => Err(Qwen4ModelError::InvalidSnapshot(format!(
             "unknown kv_format tag {other}"
         ))),
@@ -5605,6 +5621,12 @@ impl Qwen4Model {
         extra_kernels: &[&'static str],
         hotset_profile: Option<&ExpertHotsetProfile>,
     ) -> Result<Self, Qwen4ModelError> {
+        if options.kv_format == KvFormat::HqK4V3 {
+            return Err(Qwen4ModelError::InvalidShape {
+                context: "Qwen4Model::open",
+                detail: "qwen4 planar QSA cache does not support KvFormat::HqK4V3; use bf16, int8, or fp32".into(),
+            });
+        }
         let weights = Qwen4Weights::open(dir)?;
         Self::from_weights_with_kernels_and_hotset(&weights, options, extra_kernels, hotset_profile)
     }
@@ -5635,6 +5657,12 @@ impl Qwen4Model {
         extra_kernels: &[&'static str],
         hotset_profile: Option<&ExpertHotsetProfile>,
     ) -> Result<Self, Qwen4ModelError> {
+        if options.kv_format == KvFormat::HqK4V3 {
+            return Err(Qwen4ModelError::InvalidShape {
+                context: "Qwen4Model::from_weights",
+                detail: "qwen4 planar QSA cache does not support KvFormat::HqK4V3; use bf16, int8, or fp32".into(),
+            });
+        }
         let config = weights.config().clone();
         let text = &config.text;
         if let Some(warn) = weights.norm_weight_centering_warning() {
@@ -16142,10 +16170,7 @@ impl Qwen4Model {
             }
 
             if all_lanes_ok {
-                let kv_scales_offset = match first_kv_fmt {
-                    KvFormat::Int8 => state_codec_i8_b32_scales_offset(kv_dim),
-                    KvFormat::Fp32 | KvFormat::Bf16 => 0,
-                };
+                let kv_scales_offset = planar_qsa_scales_offset(first_kv_fmt, kv_dim)?;
                 let cfg = BlockSparseTreeBufR8Batched8Config {
                     num_q_heads: nq,
                     num_kv_heads: nkv,
@@ -16669,6 +16694,11 @@ impl Qwen4Model {
                                 old_len * qsa_state.kv_row_bytes,
                             )?;
                         }
+                        KvFormat::HqK4V3 => {
+                            return Err(Qwen4ModelError::InvalidSession(
+                                "qwen4 planar QSA cache does not support KvFormat::HqK4V3".into(),
+                            ));
+                        }
                     }
                 }
 
@@ -16888,10 +16918,7 @@ impl Qwen4Model {
 
                 // Direct-KV (`Fp32` / `Bf16` / `Int8`) block-sparse GQA — reads only the
                 // selected `<= effective_topk * compress_ratio` KV tokens (zero O(KV) decode!).
-                let kv_scales_offset = match sess.kv_format {
-                    KvFormat::Int8 => state_codec_i8_b32_scales_offset(kv_dim),
-                    KvFormat::Fp32 | KvFormat::Bf16 => 0,
-                };
+                let kv_scales_offset = planar_qsa_scales_offset(sess.kv_format, kv_dim)?;
                 if let Some(ref tree_masks) = spec.tree_anc_masks {
                     let tree_blocks_buf = if active_blocks == 0 {
                         &self.scratch.qsa_tree_empty_blocks

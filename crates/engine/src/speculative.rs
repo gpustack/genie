@@ -3772,7 +3772,7 @@ fn gpu_tree_step_cost_ms(
     let pass_slope_per_1k = if per_pass_ms_per_1k_kv.is_finite() && per_pass_ms_per_1k_kv > 0.0 {
         per_pass_ms_per_1k_kv
     } else {
-        0.048 * (kv_format.element_bytes() as f64)
+        0.048 * kv_format.effective_elem_bytes()
     };
     let total_rows: usize = widths.iter().sum();
     let compute_factor = if n == 1 {
@@ -3839,7 +3839,10 @@ pub fn plan_gpu_tree_widths(
     let default_geometry = spec::verify_budget::KvPassGeometry::TensorSplit {
         gqa: 6,
         head_dim: 256,
-        is_int8: matches!(kv_format, metal::kv_pool::KvFormat::Int8),
+        is_bq32_quant: matches!(
+            kv_format,
+            metal::kv_pool::KvFormat::Int8 | metal::kv_pool::KvFormat::HqK4V3
+        ),
     };
     plan_gpu_tree_widths_with_geometry(
         lanes,
@@ -5025,7 +5028,7 @@ mod tests {
         let bf16_hd256 = spec::verify_budget::KvPassGeometry::TensorSplit {
             gqa: 6,
             head_dim: 256,
-            is_int8: false,
+            is_bq32_quant: false,
         };
         let base_ms = 39.5f64;
         let per_pass_ms = 0.145f64;

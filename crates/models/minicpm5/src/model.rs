@@ -291,21 +291,10 @@ pub enum MiniCpm5LogitMode {
 
 /// KV cache bytes per token across all layers of `config` for `format`.
 pub fn minicpm5_kv_bytes_per_token(config: &MiniCpm5Config, format: KvFormat) -> usize {
-    let data = config
+    config
         .num_hidden_layers
-        .saturating_mul(2)
         .saturating_mul(config.num_key_value_heads)
-        .saturating_mul(config.head_dim)
-        .saturating_mul(format.element_bytes());
-    let scales = match format {
-        KvFormat::Int8 => config
-            .num_hidden_layers
-            .saturating_mul(2)
-            .saturating_mul(config.num_key_value_heads)
-            .saturating_mul(4),
-        KvFormat::Bf16 | KvFormat::Fp32 => 0,
-    };
-    data.saturating_add(scales)
+        .saturating_mul(format.bytes_per_token_per_head(config.head_dim))
 }
 
 /// Collect every Metal kernel needed by [`MiniCpm5Model`] across all supported
@@ -1267,6 +1256,11 @@ impl MiniCpm5Model {
         residency: MiniCpm5ResidencyOptions,
         extra_kernels: &[&'static str],
     ) -> Result<Self, MiniCpm5ModelError> {
+        if options.kv.format == KvFormat::HqK4V3 {
+            return Err(MiniCpm5ModelError::InvalidInput(
+                "minicpm5 does not support KvFormat::HqK4V3; use bf16, int8, or fp32".into(),
+            ));
+        }
         let config = MiniCpm5Config::load(dir)?;
         let weights = MiniCpm5Weights::open(dir, config)?;
         Self::from_weights_with_residency(&weights, options, residency, extra_kernels)
@@ -1322,6 +1316,11 @@ impl MiniCpm5Model {
         extra_kernels: &[&'static str],
         force_pread: bool,
     ) -> Result<Self, MiniCpm5ModelError> {
+        if options.kv.format == KvFormat::HqK4V3 {
+            return Err(MiniCpm5ModelError::InvalidInput(
+                "minicpm5 does not support KvFormat::HqK4V3; use bf16, int8, or fp32".into(),
+            ));
+        }
         if weights.config.topk_group < weights.config.n_group {
             return Err(MiniCpm5ModelError::InvalidInput(format!(
                 "GPU MoE router currently supports ungrouped routing (topk_group == n_group); got topk_group={}, n_group={}",

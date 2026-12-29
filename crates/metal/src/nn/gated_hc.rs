@@ -1072,6 +1072,11 @@ impl BlockSparseGqaDirectShape {
                 }
                 kv_scales_offset + (kv_dim / 32) * size_of::<u16>()
             }
+            KvFormat::HqK4V3 => {
+                return Err(GpuError::Encode(
+                    "BlockSparseGqaDirectShape does not support KvFormat::HqK4V3".to_owned(),
+                ));
+            }
         };
         if kv_row_bytes < min_row_bytes {
             return Err(GpuError::Encode(format!(
@@ -2222,6 +2227,11 @@ pub fn encode_block_sparse_gqa_split(
         KvFormat::Fp32 => BLOCK_SPARSE_GQA_SPLIT_FP32_KERNEL,
         KvFormat::Bf16 => BLOCK_SPARSE_GQA_SPLIT_BF16_KERNEL,
         KvFormat::Int8 => BLOCK_SPARSE_GQA_SPLIT_INT8_KERNEL,
+        KvFormat::HqK4V3 => {
+            return Err(GpuError::Encode(
+                "block_sparse_gqa_split does not support KvFormat::HqK4V3".into(),
+            ));
+        }
     };
     let gqa = shape.num_q_heads / shape.num_kv_heads;
     let q_groups = gqa.div_ceil(8);
@@ -2898,6 +2908,11 @@ pub fn encode_block_sparse_gqa_tree_direct(
             KvFormat::Fp32 => BLOCK_SPARSE_GQA_TREE_SPLIT_FP32_KERNEL,
             KvFormat::Bf16 => BLOCK_SPARSE_GQA_TREE_SPLIT_BF16_KERNEL,
             KvFormat::Int8 => BLOCK_SPARSE_GQA_TREE_SPLIT_INT8_KERNEL,
+            KvFormat::HqK4V3 => {
+                return Err(GpuError::Encode(
+                    "block_sparse_gqa_tree_split does not support KvFormat::HqK4V3".into(),
+                ));
+            }
         };
         let q_groups = gqa.div_ceil(8);
         encoder.dispatch_threadgroups(
@@ -9207,6 +9222,11 @@ pub fn encode_block_sparse_gqa_tree_buf_direct(
             KvFormat::Fp32 => BLOCK_SPARSE_GQA_TREE_BUF_SPLIT_FP32_KERNEL,
             KvFormat::Bf16 => BLOCK_SPARSE_GQA_TREE_BUF_SPLIT_BF16_KERNEL,
             KvFormat::Int8 => BLOCK_SPARSE_GQA_TREE_BUF_SPLIT_INT8_KERNEL,
+            KvFormat::HqK4V3 => {
+                return Err(GpuError::Encode(
+                    "block_sparse_gqa_tree_buf_split does not support KvFormat::HqK4V3".into(),
+                ));
+            }
         };
         encoder.dispatch_threadgroups(
             kernel,
@@ -10746,7 +10766,7 @@ mod tests {
                     kv_dim + (kv_dim / 32) * 4,
                     state_codec_i8_b32_scales_offset(kv_dim),
                 ),
-                KvFormat::Fp32 => unreachable!(),
+                KvFormat::Fp32 | KvFormat::HqK4V3 => unreachable!(),
             };
 
             let mut k_caches = Vec::new();
@@ -10774,7 +10794,7 @@ mod tests {
                         encode_state_codec_quantize_i8_b32(&enc, s, &kf_buf, 0, &kc, 0).unwrap();
                         encode_state_codec_quantize_i8_b32(&enc, s, &vf_buf, 0, &vc, 0).unwrap();
                     }
-                    KvFormat::Fp32 => unreachable!(),
+                    KvFormat::Fp32 | KvFormat::HqK4V3 => unreachable!(),
                 }
                 enc.finish().unwrap();
                 k_caches.push(kc);
@@ -11430,7 +11450,7 @@ mod tests {
                         kv_dim + (kv_dim / 32) * 4,
                         state_codec_i8_b32_scales_offset(kv_dim),
                     ),
-                    KvFormat::Fp32 => unreachable!(),
+                    KvFormat::Fp32 | KvFormat::HqK4V3 => unreachable!(),
                 };
 
                 let mut k_caches = Vec::new();
@@ -11460,7 +11480,7 @@ mod tests {
                             encode_state_codec_quantize_i8_b32(&enc, s, &vf_buf, 0, &vc, 0)
                                 .unwrap();
                         }
-                        KvFormat::Fp32 => unreachable!(),
+                        KvFormat::Fp32 | KvFormat::HqK4V3 => unreachable!(),
                     }
                     enc.finish().unwrap();
                     k_caches.push(kc);

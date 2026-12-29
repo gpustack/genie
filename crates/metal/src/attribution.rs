@@ -1108,6 +1108,25 @@ impl KernelFamily {
             | "mrope_k_paged_fp32"
             | "mrope_k_paged_bf16"
             | "mrope_k_paged_int8"
+            | "hq_rot_q_f32"
+            | "hq_inv_rot_out_f32"
+            | "hq_inv_rot_mul_sigmoid_f32"
+            | "rope_k_paged_hqk4v3"
+            | "mrope_k_paged_hqk4v3"
+            | "rope_k_paged_tree_hqk4v3"
+            | "cache_write_v_paged_hqk4v3"
+            | "cache_write_v_paged_strided_hqk4v3"
+            | "kv_compact_tree_paged_hqk4v3"
+            | "attention_paged_hqk4v3"
+            | "attention_split_online_paged_hqk4v3"
+            | "attention_paged_tree_hqk4v3"
+            | "attn_decode_tensor_paged_split_hqk4v3_hd128_r1"
+            | "attn_decode_tensor_paged_split_hqk4v3_hd256_r1"
+            | "attn_prefill_tensor_paged_split_hqk4v3_hd128_m32"
+            | "attn_prefill_tensor_paged_split_hqk4v3_hd256_m32"
+            | "attn_prefill_tensor_paged_split_tree_hqk4v3_hd128_m32"
+            | "attn_prefill_tensor_paged_split_tree_hqk4v3_hd256_m32"
+            | "attn_hqk4v3_tensor_split_combine_f32"
             | "mrope_trailing_interleaved_f32"
             | "mrope_trailing_interleaved_f16"
             | "split_qgate"
@@ -3007,6 +3026,16 @@ mod tests {
                 KernelFamily::classify(kernel),
                 KernelFamily::Matmul,
                 "{kernel} must classify as KernelFamily::Matmul"
+            );
+        }
+        for &kernel in crate::hq_kv::HQ_KV_KERNELS
+            .iter()
+            .chain(crate::nn::hq_kv_tensor::HQ_KV_TENSOR_KERNELS.iter())
+        {
+            assert_eq!(
+                KernelFamily::classify(kernel),
+                KernelFamily::Attention,
+                "{kernel} must classify as KernelFamily::Attention"
             );
         }
         for &kernel in crate::nn::gdp::GDP_KERNELS {

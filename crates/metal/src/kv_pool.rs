@@ -106,6 +106,9 @@ pub enum KvFormat {
     Bf16,
     /// Symmetric per-token per-KV-head INT8 storage with FP32 scales (~4x smaller).
     Int8,
+    /// Full-head folded-Hadamard 2D VQ KV storage (`4`-bit Keys + `3`-bit split-plane
+    /// Values, `Fp16` norm-correcting scales, `4.41x`–`4.49x` smaller than `Bf16`).
+    HqK4V3,
 }
 
 impl KvFormat {
@@ -115,120 +118,231 @@ impl KvFormat {
             Self::Fp32 => "fp32",
             Self::Bf16 => "bf16",
             Self::Int8 => "int8",
+            Self::HqK4V3 => "hqk4v3",
         }
     }
 
-    /// Bytes per stored K or V scalar element.
-    pub const fn element_bytes(self) -> usize {
+    /// Cache namespace identity string for `PrefixCache` and `ColdTier`.
+    ///
+    /// For `HqK4V3`, includes the rotation kind, seed schedule version, and
+    /// canonical codebook digest so codec changes invalidate cached pages safely.
+    pub fn cache_namespace_tag(self) -> String {
         match self {
-            Self::Fp32 => 4,
-            Self::Bf16 => 2,
-            Self::Int8 => 1,
+            Self::Fp32 | Self::Bf16 | Self::Int8 => self.as_str().to_owned(),
+            Self::HqK4V3 => crate::hq_kv::hq_kv_namespace_tag(),
         }
     }
 
-    const fn rope_k_kernel(self) -> &'static str {
+    /// Packed Key payload bytes per token per KV head for `head_dim`.
+    pub const fn k_row_bytes(self, head_dim: usize) -> usize {
         match self {
-            Self::Fp32 => "rope_k_paged_fp32",
-            Self::Bf16 => "rope_k_paged_bf16",
-            Self::Int8 => "rope_k_paged_int8",
+            Self::Fp32 => head_dim * 4,
+            Self::Bf16 => head_dim * 2,
+            Self::Int8 => head_dim,
+            Self::HqK4V3 => crate::hq_kv::hq_k4_row_bytes(head_dim),
         }
     }
 
-    const fn mrope_k_kernel(self) -> &'static str {
+    /// Packed Value payload bytes per token per KV head for `head_dim`.
+    pub const fn v_row_bytes(self, head_dim: usize) -> usize {
         match self {
-            Self::Fp32 => "mrope_k_paged_fp32",
-            Self::Bf16 => "mrope_k_paged_bf16",
-            Self::Int8 => "mrope_k_paged_int8",
+            Self::Fp32 => head_dim * 4,
+            Self::Bf16 => head_dim * 2,
+            Self::Int8 => head_dim,
+            Self::HqK4V3 => crate::hq_kv::hq_v3_row_bytes(head_dim),
         }
     }
 
-    const fn write_v_kernel(self) -> &'static str {
+    /// Scale bytes per token per KV head for Keys (`0` for `Fp32`/`Bf16`, `4` for `Int8`, `2` for `HqK4V3`).
+    pub const fn k_scale_bytes(self) -> usize {
         match self {
-            Self::Fp32 => "cache_write_v_paged_fp32",
-            Self::Bf16 => "cache_write_v_paged_bf16",
-            Self::Int8 => "cache_write_v_paged_int8",
+            Self::Fp32 | Self::Bf16 => 0,
+            Self::Int8 => 4,
+            Self::HqK4V3 => crate::hq_kv::HQ_SCALE_BYTES,
         }
     }
 
-    const fn write_v_strided_kernel(self) -> &'static str {
+    /// Scale bytes per token per KV head for Values (`0` for `Fp32`/`Bf16`, `4` for `Int8`, `2` for `HqK4V3`).
+    pub const fn v_scale_bytes(self) -> usize {
         match self {
-            Self::Fp32 => "cache_write_v_paged_strided_fp32",
-            Self::Bf16 => "cache_write_v_paged_strided_bf16",
-            Self::Int8 => "cache_write_v_paged_strided_int8",
+            Self::Fp32 | Self::Bf16 => 0,
+            Self::Int8 => 4,
+            Self::HqK4V3 => crate::hq_kv::HQ_SCALE_BYTES,
         }
     }
 
-    const fn attention_kernel(self) -> &'static str {
+    /// Total unaligned K+V payload + scale bytes per token per KV head for `head_dim`.
+    pub const fn bytes_per_token_per_head(self, head_dim: usize) -> usize {
+        self.k_row_bytes(head_dim)
+            + self.k_scale_bytes()
+            + self.v_row_bytes(head_dim)
+            + self.v_scale_bytes()
+    }
+
+    /// Whether this format stores wide uncompressed floating-point elements (`Fp32`/`Bf16`).
+    pub const fn is_wide_float(self) -> bool {
+        matches!(self, Self::Fp32 | Self::Bf16)
+    }
+
+    /// Effective average bytes per K/V scalar element (for Roofline bandwidth estimates).
+    pub const fn effective_elem_bytes(self) -> f64 {
         match self {
-            Self::Fp32 => "attention_paged_fp32",
-            Self::Bf16 => "attention_paged_bf16",
-            Self::Int8 => "attention_paged_int8",
+            Self::Fp32 => 4.0,
+            Self::Bf16 => 2.0,
+            Self::Int8 => 1.03125,
+            Self::HqK4V3 => 0.453125,
         }
     }
 
-    const fn attention_gqa_kernel(self) -> &'static str {
+    /// Exact scalar element width for uniform-width formats (`Fp32`, `Bf16`, `Int8`),
+    /// returning `None` for sub-byte asymmetric `HqK4V3`.
+    pub const fn scalar_element_bytes(self) -> Option<usize> {
         match self {
-            Self::Fp32 => "attention_gqa_paged_fp32",
-            Self::Bf16 => "attention_gqa_paged_bf16",
-            Self::Int8 => "attention_gqa_paged_int8",
+            Self::Fp32 => Some(4),
+            Self::Bf16 => Some(2),
+            Self::Int8 => Some(1),
+            Self::HqK4V3 => None,
         }
     }
 
-    const fn attention_split_online_kernel(self) -> &'static str {
+    fn rope_k_kernel(self) -> Result<&'static str, GpuError> {
         match self {
-            Self::Fp32 => "attention_split_online_paged_fp32",
-            Self::Bf16 => "attention_split_online_paged_bf16",
-            Self::Int8 => "attention_split_online_paged_int8",
+            Self::Fp32 => Ok("rope_k_paged_fp32"),
+            Self::Bf16 => Ok("rope_k_paged_bf16"),
+            Self::Int8 => Ok("rope_k_paged_int8"),
+            Self::HqK4V3 => Err(GpuError::Encode(
+                "KvFormat::HqK4V3 requires encode_rope_k_paged_hqk4v3 with HqCodebookTables".into(),
+            )),
         }
     }
 
-    const fn attention_multirow_kernel(self, ds: usize) -> &'static str {
+    fn mrope_k_kernel(self) -> Result<&'static str, GpuError> {
+        match self {
+            Self::Fp32 => Ok("mrope_k_paged_fp32"),
+            Self::Bf16 => Ok("mrope_k_paged_bf16"),
+            Self::Int8 => Ok("mrope_k_paged_int8"),
+            Self::HqK4V3 => Err(GpuError::Encode(
+                "KvFormat::HqK4V3 requires encode_mrope_k_paged_hqk4v3 with HqCodebookTables"
+                    .into(),
+            )),
+        }
+    }
+
+    fn write_v_kernel(self) -> Result<&'static str, GpuError> {
+        match self {
+            Self::Fp32 => Ok("cache_write_v_paged_fp32"),
+            Self::Bf16 => Ok("cache_write_v_paged_bf16"),
+            Self::Int8 => Ok("cache_write_v_paged_int8"),
+            Self::HqK4V3 => Err(GpuError::Encode(
+                "KvFormat::HqK4V3 requires encode_cache_write_v_paged_hqk4v3 with HqCodebookTables"
+                    .into(),
+            )),
+        }
+    }
+
+    fn write_v_strided_kernel(self) -> Result<&'static str, GpuError> {
+        match self {
+            Self::Fp32 => Ok("cache_write_v_paged_strided_fp32"),
+            Self::Bf16 => Ok("cache_write_v_paged_strided_bf16"),
+            Self::Int8 => Ok("cache_write_v_paged_strided_int8"),
+            Self::HqK4V3 => Err(GpuError::Encode(
+                "KvFormat::HqK4V3 requires encode_cache_write_v_paged_strided_hqk4v3 with HqCodebookTables"
+                    .into(),
+            )),
+        }
+    }
+
+    fn attention_kernel(self) -> Result<&'static str, GpuError> {
+        match self {
+            Self::Fp32 => Ok("attention_paged_fp32"),
+            Self::Bf16 => Ok("attention_paged_bf16"),
+            Self::Int8 => Ok("attention_paged_int8"),
+            Self::HqK4V3 => Err(GpuError::Encode(
+                "KvFormat::HqK4V3 requires encode_attention_paged_hqk4v3 with HqCodebookTables"
+                    .into(),
+            )),
+        }
+    }
+
+    fn attention_gqa_kernel(self) -> Result<&'static str, GpuError> {
+        match self {
+            Self::Fp32 => Ok("attention_gqa_paged_fp32"),
+            Self::Bf16 => Ok("attention_gqa_paged_bf16"),
+            Self::Int8 => Ok("attention_gqa_paged_int8"),
+            Self::HqK4V3 => Err(GpuError::Encode(
+                "KvFormat::HqK4V3 requires encode_attention_paged_hqk4v3 with HqCodebookTables"
+                    .into(),
+            )),
+        }
+    }
+
+    fn attention_split_online_kernel(self) -> Result<&'static str, GpuError> {
+        match self {
+            Self::Fp32 => Ok("attention_split_online_paged_fp32"),
+            Self::Bf16 => Ok("attention_split_online_paged_bf16"),
+            Self::Int8 => Ok("attention_split_online_paged_int8"),
+            Self::HqK4V3 => Err(GpuError::Encode(
+                "KvFormat::HqK4V3 requires encode_attention_split_online_paged_hqk4v3 with HqCodebookTables"
+                    .into(),
+            )),
+        }
+    }
+
+    fn attention_multirow_kernel(self, ds: usize) -> Result<&'static str, GpuError> {
         match (self, ds) {
-            (Self::Fp32, 1) => "attention_multirow_paged_ds1_fp32",
-            (Self::Bf16, 1) => "attention_multirow_paged_ds1_bf16",
-            (Self::Int8, 1) => "attention_multirow_paged_ds1_int8",
-            (Self::Fp32, _) => "attention_multirow_paged_ds2_fp32",
-            (Self::Bf16, _) => "attention_multirow_paged_ds2_bf16",
-            (Self::Int8, _) => "attention_multirow_paged_ds2_int8",
+            (Self::Fp32, 1) => Ok("attention_multirow_paged_ds1_fp32"),
+            (Self::Bf16, 1) => Ok("attention_multirow_paged_ds1_bf16"),
+            (Self::Int8, 1) => Ok("attention_multirow_paged_ds1_int8"),
+            (Self::Fp32, _) => Ok("attention_multirow_paged_ds2_fp32"),
+            (Self::Bf16, _) => Ok("attention_multirow_paged_ds2_bf16"),
+            (Self::Int8, _) => Ok("attention_multirow_paged_ds2_int8"),
+            (Self::HqK4V3, _) => Err(GpuError::Encode(
+                "KvFormat::HqK4V3 does not use Metal 3 multirow paged kernels".into(),
+            )),
         }
     }
 
-    const fn rope_qkv_batch_tree_kernel(self) -> &'static str {
+    fn rope_qkv_batch_tree_kernel(self) -> Result<&'static str, GpuError> {
         match self {
-            Self::Fp32 => "rope_qkv_paged_batch_tree_fp32",
-            Self::Bf16 => "rope_qkv_paged_batch_tree_bf16",
-            Self::Int8 => "rope_qkv_paged_batch_tree_int8",
+            Self::Fp32 => Ok("rope_qkv_paged_batch_tree_fp32"),
+            Self::Bf16 => Ok("rope_qkv_paged_batch_tree_bf16"),
+            Self::Int8 => Ok("rope_qkv_paged_batch_tree_int8"),
+            Self::HqK4V3 => Err(GpuError::Encode(
+                "KvFormat::HqK4V3 requires encode_hq_kv_* tree write path".into(),
+            )),
         }
     }
 
     /// Kernel name for [`encode_attention_multirow_paged_batch_tree`] at head-dim split `ds`.
-    pub const fn attention_multirow_batch_tree_kernel(self, ds: usize) -> &'static str {
+    pub const fn attention_multirow_batch_tree_kernel(self, ds: usize) -> Option<&'static str> {
         match (self, ds) {
-            (Self::Fp32, 1) => "attention_multirow_paged_batch_tree_ds1_fp32",
-            (Self::Bf16, 1) => "attention_multirow_paged_batch_tree_ds1_bf16",
-            (Self::Int8, 1) => "attention_multirow_paged_batch_tree_ds1_int8",
-            (Self::Fp32, _) => "attention_multirow_paged_batch_tree_ds2_fp32",
-            (Self::Bf16, _) => "attention_multirow_paged_batch_tree_ds2_bf16",
-            (Self::Int8, _) => "attention_multirow_paged_batch_tree_ds2_int8",
+            (Self::Fp32, 1) => Some("attention_multirow_paged_batch_tree_ds1_fp32"),
+            (Self::Bf16, 1) => Some("attention_multirow_paged_batch_tree_ds1_bf16"),
+            (Self::Int8, 1) => Some("attention_multirow_paged_batch_tree_ds1_int8"),
+            (Self::Fp32, _) => Some("attention_multirow_paged_batch_tree_ds2_fp32"),
+            (Self::Bf16, _) => Some("attention_multirow_paged_batch_tree_ds2_bf16"),
+            (Self::Int8, _) => Some("attention_multirow_paged_batch_tree_ds2_int8"),
+            (Self::HqK4V3, _) => None,
         }
     }
 
     /// Kernel name for [`encode_attention_paged_batch_decode`].
-    pub const fn attention_batch_decode_kernel(self) -> &'static str {
+    pub const fn attention_batch_decode_kernel(self) -> Option<&'static str> {
         match self {
-            Self::Fp32 => "attention_paged_batch_decode_fp32",
-            Self::Bf16 => "attention_paged_batch_decode_bf16",
-            Self::Int8 => "attention_paged_batch_decode_int8",
+            Self::Fp32 => Some("attention_paged_batch_decode_fp32"),
+            Self::Bf16 => Some("attention_paged_batch_decode_bf16"),
+            Self::Int8 => Some("attention_paged_batch_decode_int8"),
+            Self::HqK4V3 => None,
         }
     }
 
     /// Kernel name for [`encode_rope_qgate_kv_paged_batch`].
-    pub const fn rope_qgate_kv_batch_kernel(self) -> &'static str {
+    pub const fn rope_qgate_kv_batch_kernel(self) -> Option<&'static str> {
         match self {
-            Self::Fp32 => "rope_qgate_kv_paged_batch_fp32",
-            Self::Bf16 => "rope_qgate_kv_paged_batch_bf16",
-            Self::Int8 => "rope_qgate_kv_paged_batch_int8",
+            Self::Fp32 => Some("rope_qgate_kv_paged_batch_fp32"),
+            Self::Bf16 => Some("rope_qgate_kv_paged_batch_bf16"),
+            Self::Int8 => Some("rope_qgate_kv_paged_batch_int8"),
+            Self::HqK4V3 => None,
         }
     }
 }
@@ -247,8 +361,9 @@ impl FromStr for KvFormat {
             "fp32" | "f32" => Ok(Self::Fp32),
             "bf16" => Ok(Self::Bf16),
             "int8" | "q8" => Ok(Self::Int8),
+            "hqk4v3" => Ok(Self::HqK4V3),
             other => Err(format!(
-                "unsupported KV format {other:?}; expected one of: bf16, int8, fp32"
+                "unsupported KV format {other:?}; expected one of: bf16, int8, hqk4v3, fp32"
             )),
         }
     }
@@ -270,7 +385,9 @@ pub struct KvPoolLayout {
     pub kv_heads: usize,
     pub head_dim: usize,
     k_data_bytes: usize,
-    scale_bytes: usize,
+    k_scale_bytes: usize,
+    v_data_bytes: usize,
+    v_scale_bytes: usize,
     layer_bytes: usize,
     slot_bytes: usize,
 }
@@ -294,26 +411,52 @@ impl KvPoolLayout {
                 "paged KV kernels support head_dim <= 512, got {head_dim}"
             )));
         }
-        let raw_data = page_size
+        if format == KvFormat::HqK4V3 {
+            if !crate::hq_kv::is_supported_hq_head_dim(head_dim) {
+                return Err(GpuError::Encode(format!(
+                    "KvFormat::HqK4V3 requires head_dim in {{128, 256}}, got {head_dim}"
+                )));
+            }
+            if !page_size.is_multiple_of(16) {
+                return Err(GpuError::Encode(format!(
+                    "KvFormat::HqK4V3 requires page_size divisible by 16, got {page_size}"
+                )));
+            }
+        }
+        let raw_k = page_size
             .checked_mul(kv_heads)
-            .and_then(|v| v.checked_mul(head_dim))
-            .and_then(|v| v.checked_mul(format.element_bytes()))
-            .ok_or_else(|| GpuError::Encode("KV page data bytes overflow".into()))?;
-        let k_data_bytes = align64(raw_data);
-        let scale_bytes = match format {
-            KvFormat::Int8 => align64(
+            .and_then(|v| v.checked_mul(format.k_row_bytes(head_dim)))
+            .ok_or_else(|| GpuError::Encode("KV page K data bytes overflow".into()))?;
+        let raw_v = page_size
+            .checked_mul(kv_heads)
+            .and_then(|v| v.checked_mul(format.v_row_bytes(head_dim)))
+            .ok_or_else(|| GpuError::Encode("KV page V data bytes overflow".into()))?;
+        let k_data_bytes = align64(raw_k);
+        let v_data_bytes = align64(raw_v);
+        let k_scale_bytes = if format.k_scale_bytes() == 0 {
+            0
+        } else {
+            align64(
                 page_size
                     .checked_mul(kv_heads)
-                    .and_then(|v| v.checked_mul(4))
-                    .ok_or_else(|| GpuError::Encode("KV scale bytes overflow".into()))?,
-            ),
-            KvFormat::Fp32 | KvFormat::Bf16 => 0,
+                    .and_then(|v| v.checked_mul(format.k_scale_bytes()))
+                    .ok_or_else(|| GpuError::Encode("KV K scale bytes overflow".into()))?,
+            )
         };
-        let half_layer = k_data_bytes
-            .checked_add(scale_bytes)
-            .ok_or_else(|| GpuError::Encode("KV layer bytes overflow".into()))?;
-        let layer_bytes = half_layer
-            .checked_mul(2)
+        let v_scale_bytes = if format.v_scale_bytes() == 0 {
+            0
+        } else {
+            align64(
+                page_size
+                    .checked_mul(kv_heads)
+                    .and_then(|v| v.checked_mul(format.v_scale_bytes()))
+                    .ok_or_else(|| GpuError::Encode("KV V scale bytes overflow".into()))?,
+            )
+        };
+        let layer_bytes = k_data_bytes
+            .checked_add(k_scale_bytes)
+            .and_then(|v| v.checked_add(v_data_bytes))
+            .and_then(|v| v.checked_add(v_scale_bytes))
             .ok_or_else(|| GpuError::Encode("KV layer bytes overflow".into()))?;
         let slot_bytes = layer_bytes
             .checked_mul(num_attn_layers)
@@ -325,7 +468,9 @@ impl KvPoolLayout {
             kv_heads,
             head_dim,
             k_data_bytes,
-            scale_bytes,
+            k_scale_bytes,
+            v_data_bytes,
+            v_scale_bytes,
             layer_bytes,
             slot_bytes,
         })
@@ -336,14 +481,19 @@ impl KvPoolLayout {
         self.slot_bytes
     }
 
+    /// Total bytes occupied by one full-attention layer inside a physical page slot.
+    pub const fn layer_bytes(&self) -> usize {
+        self.layer_bytes
+    }
+
     /// Byte offset of K data for full-attention layer ordinal `attn_layer` (`0..num_attn_layers`).
     pub const fn k_offset(&self, attn_layer: usize) -> u32 {
         (attn_layer * self.layer_bytes) as u32
     }
 
-    /// Byte offset of K scales for `attn_layer` (0 when format is not `Int8`).
+    /// Byte offset of K scales for `attn_layer` (0 when format has no K scales).
     pub const fn k_scale_offset(&self, attn_layer: usize) -> u32 {
-        if self.scale_bytes == 0 {
+        if self.k_scale_bytes == 0 {
             0
         } else {
             (attn_layer * self.layer_bytes + self.k_data_bytes) as u32
@@ -352,15 +502,18 @@ impl KvPoolLayout {
 
     /// Byte offset of V data for full-attention layer ordinal `attn_layer`.
     pub const fn v_offset(&self, attn_layer: usize) -> u32 {
-        (attn_layer * self.layer_bytes + self.k_data_bytes + self.scale_bytes) as u32
+        (attn_layer * self.layer_bytes + self.k_data_bytes + self.k_scale_bytes) as u32
     }
 
-    /// Byte offset of V scales for `attn_layer` (0 when format is not `Int8`).
+    /// Byte offset of V scales for `attn_layer` (0 when format has no V scales).
     pub const fn v_scale_offset(&self, attn_layer: usize) -> u32 {
-        if self.scale_bytes == 0 {
+        if self.v_scale_bytes == 0 {
             0
         } else {
-            (attn_layer * self.layer_bytes + 2 * self.k_data_bytes + self.scale_bytes) as u32
+            (attn_layer * self.layer_bytes
+                + self.k_data_bytes
+                + self.k_scale_bytes
+                + self.v_data_bytes) as u32
         }
     }
 }
@@ -1253,7 +1406,7 @@ pub fn encode_rope_k_paged_predicated(
     encoder.set_bytes(3, params.as_bytes());
     encoder.bind(4, abort_buf);
     encoder.dispatch_threadgroups(
-        layout.format.rope_k_kernel(),
+        layout.format.rope_k_kernel()?,
         tokens,
         layout.kv_heads,
         SIMDGROUP_WIDTH,
@@ -1296,7 +1449,7 @@ pub fn encode_mrope_k_paged(
     encoder.bind(4, page_table);
     encoder.set_bytes(5, params.as_bytes());
     encoder.dispatch_threadgroups(
-        layout.format.mrope_k_kernel(),
+        layout.format.mrope_k_kernel()?,
         tokens,
         layout.kv_heads,
         SIMDGROUP_WIDTH,
@@ -1334,7 +1487,7 @@ pub fn encode_cache_write_v_paged(
     encoder.bind(2, page_table);
     encoder.set_bytes(3, params.as_bytes());
     encoder.dispatch_threadgroups(
-        layout.format.write_v_kernel(),
+        layout.format.write_v_kernel()?,
         tokens,
         layout.kv_heads,
         SIMDGROUP_WIDTH,
@@ -1477,7 +1630,7 @@ pub fn encode_cache_write_v_paged_strided_predicated(
     encoder.set_bytes(3, params.as_bytes());
     encoder.bind(4, abort_buf);
     encoder.dispatch_threadgroups(
-        layout.format.write_v_strided_kernel(),
+        layout.format.write_v_strided_kernel()?,
         tokens,
         layout.kv_heads,
         SIMDGROUP_WIDTH,
@@ -1519,7 +1672,7 @@ pub fn encode_attention_paged(
     encoder.bind(3, out);
     encoder.set_bytes(4, params.as_bytes());
     encoder.dispatch_threadgroups(
-        layout.format.attention_kernel(),
+        layout.format.attention_kernel()?,
         shape.tokens,
         shape.qheads,
         SIMDGROUP_WIDTH,
@@ -1562,7 +1715,7 @@ pub fn encode_attention_gqa_paged(
     encoder.bind(3, out);
     encoder.set_bytes(4, params.as_bytes());
     encoder.dispatch_threadgroups(
-        layout.format.attention_gqa_kernel(),
+        layout.format.attention_gqa_kernel()?,
         shape.tokens,
         shape.kv_heads,
         repeat * SIMDGROUP_WIDTH,
@@ -1606,7 +1759,7 @@ pub fn encode_attention_split_online_paged(
     encoder.bind(4, meta);
     encoder.set_bytes(5, params.as_bytes());
     encoder.dispatch_threadgroups(
-        layout.format.attention_split_online_kernel(),
+        layout.format.attention_split_online_kernel()?,
         shape.splits,
         shape.tokens * shape.qheads,
         SIMDGROUP_WIDTH,
@@ -1735,7 +1888,7 @@ pub fn encode_attention_multirow_paged(
     out: &Buffer,
 ) -> Result<(), GpuError> {
     let ds = if shape.head_dim >= 256 { 2 } else { 1 };
-    let kernel = layout.format.attention_multirow_kernel(ds);
+    let kernel = layout.format.attention_multirow_kernel(ds)?;
     let max_threads = encoder
         .device()
         .max_threads_per_threadgroup(kernel)
@@ -1897,7 +2050,7 @@ pub fn encode_rope_qkv_paged_batch_tree(
     encoder.bind(6, lanes_buf);
     encoder.set_bytes(7, params.as_bytes());
     encoder.dispatch_threadgroups2d(
-        layout.format.rope_qkv_batch_tree_kernel(),
+        layout.format.rope_qkv_batch_tree_kernel()?,
         cfg.num_lanes * cfg.max_rows,
         cfg.num_q_heads + 2 * layout.kv_heads,
         SIMDGROUP_WIDTH,
@@ -1956,7 +2109,14 @@ pub fn encode_attention_multirow_paged_batch_tree(
         _pad: 0,
     };
 
-    let kernel = layout.format.attention_multirow_batch_tree_kernel(plan.ds);
+    let kernel = layout
+        .format
+        .attention_multirow_batch_tree_kernel(plan.ds)
+        .ok_or_else(|| {
+            GpuError::Encode(
+                "KvFormat::HqK4V3 does not use Metal 3 multirow batch tree attention".into(),
+            )
+        })?;
     encoder.bind(0, q);
     encoder.bind(1, pool);
     encoder.bind(2, page_tables);
@@ -2047,8 +2207,11 @@ pub fn encode_rope_qgate_kv_paged_batch(
     encoder.bind(6, page_tables);
     encoder.bind(7, lanes_buf);
     encoder.set_bytes(8, params.as_bytes());
+    let kernel = layout.format.rope_qgate_kv_batch_kernel().ok_or_else(|| {
+        GpuError::Encode("KvFormat::HqK4V3 does not use legacy rope_qgate_kv_batch kernel".into())
+    })?;
     encoder.dispatch_threadgroups2d(
-        layout.format.rope_qgate_kv_batch_kernel(),
+        kernel,
         cfg.num_lanes * cfg.max_rows,
         cfg.num_q_heads + 2 * layout.kv_heads,
         SIMDGROUP_WIDTH,
@@ -2103,12 +2266,15 @@ pub fn encode_attention_paged_batch_decode(
     encoder.bind(4, lanes_buf);
     encoder.set_bytes(5, params.as_bytes());
     encoder.bind(6, gate_buf);
-    encoder.dispatch_threadgroups(
-        layout.format.attention_batch_decode_kernel(),
-        cfg.qheads,
-        cfg.num_lanes,
-        SIMDGROUP_WIDTH,
-    )
+    let kernel = layout
+        .format
+        .attention_batch_decode_kernel()
+        .ok_or_else(|| {
+            GpuError::Encode(
+                "KvFormat::HqK4V3 does not use legacy attention_batch_decode kernel".into(),
+            )
+        })?;
+    encoder.dispatch_threadgroups(kernel, cfg.qheads, cfg.num_lanes, SIMDGROUP_WIDTH)
 }
 
 #[cfg(test)]
@@ -2446,7 +2612,7 @@ mod tests {
                 let tol = match format {
                     KvFormat::Fp32 => 2.0e-4f32,
                     KvFormat::Bf16 => 6.0e-3f32,
-                    KvFormat::Int8 => 2.0e-2f32,
+                    KvFormat::Int8 | KvFormat::HqK4V3 => 2.0e-2f32,
                 };
                 let repeat = qheads / kv_heads;
                 for (l, &len) in lane_lens.iter().enumerate() {
@@ -2674,5 +2840,54 @@ mod tests {
         .unwrap();
         enc.finish().unwrap();
         assert_eq!(pool.read_bytes(), pool_sentinel);
+    }
+
+    #[test]
+    fn hqk4v3_kv_format_layout_parsing_and_namespace_tag() {
+        assert_eq!("hqk4v3".parse::<KvFormat>().unwrap(), KvFormat::HqK4V3);
+        assert_eq!("HQK4V3".parse::<KvFormat>().unwrap(), KvFormat::HqK4V3);
+        assert_eq!(KvFormat::HqK4V3.as_str(), "hqk4v3");
+        assert!(KvFormat::HqK4V3.k_scale_bytes() > 0 && KvFormat::HqK4V3.v_scale_bytes() > 0);
+        assert!(!KvFormat::HqK4V3.is_wide_float());
+        assert_eq!(KvFormat::HqK4V3.scalar_element_bytes(), None);
+
+        let tag = KvFormat::HqK4V3.cache_namespace_tag();
+        assert!(
+            tag.starts_with("hqk4v3:full_h_so2_haar:v1:"),
+            "unexpected namespace tag: {tag}"
+        );
+        assert_eq!(KvFormat::Bf16.cache_namespace_tag(), "bf16");
+        assert_eq!(KvFormat::Int8.cache_namespace_tag(), "int8");
+        assert_eq!(KvFormat::Fp32.cache_namespace_tag(), "fp32");
+
+        // Exact per-token per-head geometry:
+        // hd=256: K4=128 B, V3=96 B, K_scale=2 B, V_scale=2 B => 228 B/tok/head
+        assert_eq!(KvFormat::HqK4V3.k_row_bytes(256), 128);
+        assert_eq!(KvFormat::HqK4V3.v_row_bytes(256), 96);
+        assert_eq!(KvFormat::HqK4V3.k_scale_bytes(), 2);
+        assert_eq!(KvFormat::HqK4V3.v_scale_bytes(), 2);
+        assert_eq!(KvFormat::HqK4V3.bytes_per_token_per_head(256), 228);
+        // hd=128: K4=64 B, V3=48 B, K_scale=2 B, V_scale=2 B => 116 B/tok/head
+        assert_eq!(KvFormat::HqK4V3.k_row_bytes(128), 64);
+        assert_eq!(KvFormat::HqK4V3.v_row_bytes(128), 48);
+        assert_eq!(KvFormat::HqK4V3.bytes_per_token_per_head(128), 116);
+
+        // Single-layer slot sizes (page_size=32):
+        // K_data -> K_scales -> V_data -> V_scales (each 64-byte aligned).
+        // 32 * 4 * 228 = 29,184 B (hd=256, kv_heads=4)
+        let l256 = KvPoolLayout::new(KvFormat::HqK4V3, 1, 32, 4, 256).unwrap();
+        assert_eq!(l256.slot_bytes(), 29_184);
+        assert_eq!(l256.k_offset(0), 0);
+        assert_eq!(l256.k_scale_offset(0), 32 * 4 * 128);
+        assert_eq!(l256.v_offset(0), 32 * 4 * (128 + 2));
+        assert_eq!(l256.v_scale_offset(0), 32 * 4 * (128 + 2 + 96));
+
+        // 32 * 8 * 116 = 29,696 B (hd=128, kv_heads=8)
+        let l128 = KvPoolLayout::new(KvFormat::HqK4V3, 1, 32, 8, 128).unwrap();
+        assert_eq!(l128.slot_bytes(), 29_696);
+
+        // Unsupported geometries must fail loudly.
+        assert!(KvPoolLayout::new(KvFormat::HqK4V3, 1, 32, 4, 64).is_err());
+        assert!(KvPoolLayout::new(KvFormat::HqK4V3, 1, 24, 4, 256).is_err());
     }
 }

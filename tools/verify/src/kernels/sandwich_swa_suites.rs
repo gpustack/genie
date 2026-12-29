@@ -150,6 +150,7 @@ fn read_paged_v_f32(
                 .map(|&b| (b as i8) as f32 * scale)
                 .collect()
         }
+        KvFormat::HqK4V3 => unreachable!("sandwich_swa suite covers Fp32/Bf16/Int8 only"),
     }
 }
 
@@ -296,6 +297,7 @@ fn read_paged_k_f32(
                 .map(|&b| (b as i8) as f32 * scale)
                 .collect()
         }
+        KvFormat::HqK4V3 => unreachable!("sandwich_swa suite covers Fp32/Bf16/Int8 only"),
     }
 }
 
@@ -1318,7 +1320,7 @@ pub(super) fn verify_sandwich_norm_swa_attn(
                                 v_ref_lin[dst_off + d] = (pool_bytes[off + d] as i8) as f32 * sc;
                             }
                         }
-                        KvFormat::Fp32 => unreachable!(),
+                        KvFormat::Fp32 | KvFormat::HqK4V3 => unreachable!(),
                     }
                 }
             }

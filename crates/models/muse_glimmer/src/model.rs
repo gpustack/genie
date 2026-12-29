@@ -646,14 +646,26 @@ impl MuseGlimmerSession {
             }
             if self.kv_pool.layout().num_attn_layers > 0 && kept_indices.len() > 1 {
                 let accepted_usize: Vec<usize> = kept_indices.iter().map(|&r| r as usize).collect();
-                encode_kv_compact_tree_paged(
-                    enc,
-                    self.kv_pool.layout(),
-                    self.kv_pool.buffer(),
-                    &self.page_table_buf,
-                    base_len,
-                    &accepted_usize,
-                )?;
+                let layout = self.kv_pool.layout();
+                if layout.format == KvFormat::HqK4V3 {
+                    metal::hq_kv::encode_kv_compact_tree_paged_hqk4v3(
+                        enc,
+                        layout,
+                        self.kv_pool.buffer(),
+                        &self.page_table_buf,
+                        base_len,
+                        &accepted_usize,
+                    )?;
+                } else {
+                    encode_kv_compact_tree_paged(
+                        enc,
+                        layout,
+                        self.kv_pool.buffer(),
+                        &self.page_table_buf,
+                        base_len,
+                        &accepted_usize,
+                    )?;
+                }
             }
         }
         self.truncate_to(new_len)?;
@@ -1070,6 +1082,7 @@ pub struct MuseGlimmerModel {
     vision_tower: Option<MuseGlimmerVisionTower>,
     vision_fallback_warning: Option<String>,
     kv_pool: Arc<KvPagePool>,
+    hq_tables: Option<metal::hq_kv::HqCodebookTables>,
     ane_ffn: Option<SharedExecutor>,
     scratch: MuseGlimmerScratch,
     text_weight_bytes: usize,
@@ -1091,13 +1104,20 @@ impl MuseGlimmerModel {
         let load_vision = options.load_vision && vision_eligible;
 
         // Open a probe-free Device with all required Metal 3 + optional Apple10+ Metal 4 kernels.
-        let kernels = required_muse_glimmer_kernels(
+        let mut kernels = required_muse_glimmer_kernels(
             &linear_formats,
             embed_format,
             HardwareTier::TensorOps,
             load_vision,
             &options.extra_kernels,
         );
+        if options.kv_format == KvFormat::HqK4V3 {
+            for &name in metal::hq_kv::HQ_KV_KERNELS {
+                if !kernels.contains(&name) {
+                    kernels.push(name);
+                }
+            }
+        }
         let device = Device::open(&kernels)?;
         Self::from_parts(device, config, &weights, options)
     }
@@ -1379,6 +1399,19 @@ impl MuseGlimmerModel {
             min_pages
         };
         let kv_pool = KvPagePool::new(&device, kv_layout, pool_pages)?;
+        let hq_tables = if options.kv_format == KvFormat::HqK4V3 && global_layers > 0 {
+            Some(
+                metal::hq_kv::HqCodebookTables::new(
+                    &device,
+                    global_layers,
+                    tc.num_key_value_heads,
+                    tc.head_dim,
+                )
+                .map_err(|e| MuseGlimmerModelError::Gpu(GpuError::Encode(e.to_string())))?,
+            )
+        } else {
+            None
+        };
 
         Ok(Self {
             device,
@@ -1394,6 +1427,7 @@ impl MuseGlimmerModel {
             vision_tower,
             vision_fallback_warning,
             kv_pool,
+            hq_tables,
             ane_ffn: None,
             scratch,
             text_weight_bytes,
@@ -2655,6 +2689,231 @@ impl MuseGlimmerModel {
             scale: tc.attn_scale(),
         };
         let kv_len = start_pos + rows;
+        if let Some(tables) = &self.hq_tables {
+            let stride = tc.q_dim();
+            metal::hq_kv::encode_hq_rot_q_f32(
+                enc,
+                tables,
+                global_ord,
+                rows,
+                tc.num_attention_heads,
+                q_buf,
+                0,
+                stride,
+                q_buf,
+                0,
+                stride,
+            )?;
+            let use_hq_tensor = self.options.activation_format != ActivationFormat::Fp32
+                && enc.supports_hq_kv_tensor();
+            if use_hq_tensor {
+                if rows >= 16 {
+                    let base_tgs = rows.div_ceil(32) * tc.num_attention_heads;
+                    let (ns, sk) = metal::nn::hq_kv_tensor_split_plan(base_tgs, kv_len);
+                    if ns == 1 {
+                        metal::nn::encode_attn_prefill_tensor_paged_split_hqk4v3(
+                            enc,
+                            layout,
+                            tables,
+                            global_ord,
+                            rows,
+                            tc.num_attention_heads,
+                            stride,
+                            stride,
+                            start_pos,
+                            1,
+                            sk,
+                            tc.attn_scale(),
+                            q_buf,
+                            0,
+                            self.kv_pool.buffer(),
+                            &session.page_table_buf,
+                            out_buf,
+                            0,
+                            None,
+                        )?;
+                    } else {
+                        let (pb, sb) = metal::nn::hq_kv_tensor_split_scratch_bytes(
+                            rows,
+                            tc.num_attention_heads,
+                            tc.head_dim,
+                            ns,
+                        )?;
+                        let (partial, stats) =
+                            self.scratch.ensure_split_attn(&self.device, pb, sb)?;
+                        metal::nn::encode_attn_prefill_tensor_paged_split_hqk4v3(
+                            enc,
+                            layout,
+                            tables,
+                            global_ord,
+                            rows,
+                            tc.num_attention_heads,
+                            stride,
+                            stride,
+                            start_pos,
+                            ns,
+                            sk,
+                            tc.attn_scale(),
+                            q_buf,
+                            0,
+                            self.kv_pool.buffer(),
+                            &session.page_table_buf,
+                            &partial,
+                            0,
+                            Some(&stats),
+                        )?;
+                        metal::nn::encode_attn_hqk4v3_tensor_split_combine_f32(
+                            enc,
+                            tc.num_attention_heads,
+                            rows,
+                            tc.head_dim,
+                            ns,
+                            stride,
+                            &partial,
+                            &stats,
+                            out_buf,
+                            0,
+                        )?;
+                    }
+                } else {
+                    let group_size = tc.num_attention_heads / tc.num_key_value_heads;
+                    let base_tgs = rows * tc.num_key_value_heads * group_size.div_ceil(16);
+                    let (ns, sk) = metal::nn::hq_kv_tensor_split_plan(base_tgs, kv_len);
+                    if ns == 1 {
+                        metal::nn::encode_attn_decode_tensor_paged_split_hqk4v3(
+                            enc,
+                            layout,
+                            tables,
+                            global_ord,
+                            rows,
+                            tc.num_attention_heads,
+                            stride,
+                            stride,
+                            start_pos,
+                            1,
+                            sk,
+                            tc.attn_scale(),
+                            q_buf,
+                            0,
+                            self.kv_pool.buffer(),
+                            &session.page_table_buf,
+                            out_buf,
+                            0,
+                            None,
+                        )?;
+                    } else {
+                        let (pb, sb) = metal::nn::hq_kv_tensor_split_scratch_bytes(
+                            rows,
+                            tc.num_attention_heads,
+                            tc.head_dim,
+                            ns,
+                        )?;
+                        let (partial, stats) =
+                            self.scratch.ensure_split_attn(&self.device, pb, sb)?;
+                        metal::nn::encode_attn_decode_tensor_paged_split_hqk4v3(
+                            enc,
+                            layout,
+                            tables,
+                            global_ord,
+                            rows,
+                            tc.num_attention_heads,
+                            stride,
+                            stride,
+                            start_pos,
+                            ns,
+                            sk,
+                            tc.attn_scale(),
+                            q_buf,
+                            0,
+                            self.kv_pool.buffer(),
+                            &session.page_table_buf,
+                            &partial,
+                            0,
+                            Some(&stats),
+                        )?;
+                        metal::nn::encode_attn_hqk4v3_tensor_split_combine_f32(
+                            enc,
+                            tc.num_attention_heads,
+                            rows,
+                            tc.head_dim,
+                            ns,
+                            stride,
+                            &partial,
+                            &stats,
+                            out_buf,
+                            0,
+                        )?;
+                    }
+                }
+            } else if rows == 1 && kv_len >= 512 {
+                let splits = (kv_len / 256).clamp(2, 32);
+                let chunk = kv_len.div_ceil(splits);
+                let split_shape = AttentionSplitShape {
+                    tokens: 1,
+                    qheads: tc.num_attention_heads,
+                    head_dim: tc.head_dim,
+                    kv_heads: tc.num_key_value_heads,
+                    offset: start_pos,
+                    capacity: session.max_context,
+                    scale: tc.attn_scale(),
+                    splits,
+                    chunk,
+                };
+                let (partial, meta) = self.scratch.ensure_split_attn(
+                    &self.device,
+                    splits * stride * size_of::<f32>(),
+                    splits * tc.num_attention_heads * 2 * size_of::<f32>(),
+                )?;
+                metal::hq_kv::encode_attention_split_online_paged_hqk4v3(
+                    enc,
+                    layout,
+                    tables,
+                    global_ord,
+                    1,
+                    tc.num_attention_heads,
+                    start_pos,
+                    splits,
+                    tc.attn_scale(),
+                    q_buf,
+                    0,
+                    self.kv_pool.buffer(),
+                    &session.page_table_buf,
+                    &partial,
+                    &meta,
+                )?;
+                encode_attention_combine(enc, split_shape, &partial, &meta, out_buf)?;
+            } else {
+                metal::hq_kv::encode_attention_paged_hqk4v3(
+                    enc,
+                    layout,
+                    tables,
+                    global_ord,
+                    rows,
+                    tc.num_attention_heads,
+                    start_pos,
+                    tc.attn_scale(),
+                    q_buf,
+                    0,
+                    self.kv_pool.buffer(),
+                    &session.page_table_buf,
+                    out_buf,
+                    0,
+                )?;
+            }
+            return metal::hq_kv::encode_hq_inv_rot_out_f32(
+                enc,
+                tables,
+                global_ord,
+                rows,
+                tc.num_attention_heads,
+                out_buf,
+                0,
+                stride,
+                out_buf,
+                0,
+                stride,
+            );
+        }
         let use_tensor =
             self.options.activation_format != ActivationFormat::Fp32 && enc.supports_w4a8_mxu();
         if rows == 1 {
@@ -2797,6 +3056,123 @@ impl MuseGlimmerModel {
             capacity: session.max_context,
             scale: tc.attn_scale(),
         };
+        if let Some(tables) = &self.hq_tables {
+            let stride = tc.q_dim();
+            let kv_len = start_pos + rows;
+            metal::hq_kv::encode_hq_rot_q_f32(
+                enc,
+                tables,
+                global_ord,
+                rows,
+                tc.num_attention_heads,
+                q_buf,
+                0,
+                stride,
+                q_buf,
+                0,
+                stride,
+            )?;
+            if self.options.activation_format != ActivationFormat::Fp32
+                && enc.supports_hq_kv_tensor()
+            {
+                let base_tgs = rows.div_ceil(32) * tc.num_attention_heads;
+                let (ns, sk) = metal::nn::hq_kv_tensor_split_plan(base_tgs, kv_len);
+                if ns == 1 {
+                    metal::nn::encode_attn_prefill_tensor_paged_split_tree_hqk4v3(
+                        enc,
+                        layout,
+                        tables,
+                        global_ord,
+                        tc.num_attention_heads,
+                        stride,
+                        stride,
+                        start_pos,
+                        1,
+                        sk,
+                        tc.attn_scale(),
+                        anc_masks,
+                        q_buf,
+                        0,
+                        self.kv_pool.buffer(),
+                        &session.page_table_buf,
+                        out_buf,
+                        0,
+                        None,
+                    )?;
+                } else {
+                    let (pb, sb) = metal::nn::hq_kv_tensor_split_scratch_bytes(
+                        rows,
+                        tc.num_attention_heads,
+                        tc.head_dim,
+                        ns,
+                    )?;
+                    let (partial, stats) = self.scratch.ensure_split_attn(&self.device, pb, sb)?;
+                    metal::nn::encode_attn_prefill_tensor_paged_split_tree_hqk4v3(
+                        enc,
+                        layout,
+                        tables,
+                        global_ord,
+                        tc.num_attention_heads,
+                        stride,
+                        stride,
+                        start_pos,
+                        ns,
+                        sk,
+                        tc.attn_scale(),
+                        anc_masks,
+                        q_buf,
+                        0,
+                        self.kv_pool.buffer(),
+                        &session.page_table_buf,
+                        &partial,
+                        0,
+                        Some(&stats),
+                    )?;
+                    metal::nn::encode_attn_hqk4v3_tensor_split_combine_f32(
+                        enc,
+                        tc.num_attention_heads,
+                        rows,
+                        tc.head_dim,
+                        ns,
+                        stride,
+                        &partial,
+                        &stats,
+                        out_buf,
+                        0,
+                    )?;
+                }
+            } else {
+                metal::hq_kv::encode_attention_paged_tree_hqk4v3(
+                    enc,
+                    layout,
+                    tables,
+                    global_ord,
+                    tc.num_attention_heads,
+                    start_pos,
+                    tc.attn_scale(),
+                    anc_masks,
+                    q_buf,
+                    0,
+                    self.kv_pool.buffer(),
+                    &session.page_table_buf,
+                    out_buf,
+                    0,
+                )?;
+            }
+            return metal::hq_kv::encode_hq_inv_rot_out_f32(
+                enc,
+                tables,
+                global_ord,
+                rows,
+                tc.num_attention_heads,
+                out_buf,
+                0,
+                stride,
+                out_buf,
+                0,
+                stride,
+            );
+        }
         if self.options.activation_format != ActivationFormat::Fp32
             && enc.supports_w4a8_mxu()
             && uses_attention_prefill_tensor_paged_split_tree(layout, shape)
@@ -4247,40 +4623,91 @@ impl MuseGlimmerModel {
                     k_off,
                     self.scratch.qkvg_out.len() - k_off,
                 )?;
-                encode_k_rmsnorm_unit_scale_rope_paged(
-                    enc,
-                    layout,
-                    &k_view,
-                    self.kv_pool.buffer(),
-                    &lane.session.page_table_buf,
-                    depths_ref,
-                    PagedKUnitNormArgs {
-                        attn_layer: global_ord,
-                        num_kv_heads: tc.num_key_value_heads,
-                        head_dim: tc.head_dim,
-                        rotary_dim: 0,
-                        tokens: lane.tokens,
-                        src_row_stride: qkvg_dim,
-                        start_pos: lane.start_pos,
-                        eps: tc.rms_norm_eps,
-                        scale: 1.0,
-                        rope_theta: 0.0,
-                        round_bf16: self.options.round_qk_bf16,
-                    },
-                )?;
-                encode_cache_write_v_paged_strided(
-                    enc,
-                    layout,
-                    global_ord,
-                    &self.scratch.qkvg_out,
-                    lane.row_off * qkvg_dim * size_of::<f32>(),
-                    qkvg_dim,
-                    q_dim + kv_dim,
-                    self.kv_pool.buffer(),
-                    &lane.session.page_table_buf,
-                    lane.tokens,
-                    lane.start_pos,
-                )?;
+                if let Some(tables) = &self.hq_tables {
+                    encode_qk_rmsnorm_unit_scale_rope_f32(
+                        enc,
+                        &k_view,
+                        depths_ref,
+                        tc.num_key_value_heads,
+                        tc.head_dim,
+                        0,
+                        lane.tokens,
+                        qkvg_dim,
+                        lane.start_pos,
+                        tc.rms_norm_eps,
+                        1.0,
+                        0.0,
+                        self.options.round_qk_bf16,
+                    )?;
+                    metal::hq_kv::encode_rope_k_paged_hqk4v3(
+                        enc,
+                        layout,
+                        tables,
+                        global_ord,
+                        &self.scratch.qkvg_out,
+                        lane.row_off * qkvg_dim * size_of::<f32>(),
+                        qkvg_dim,
+                        q_dim,
+                        self.kv_pool.buffer(),
+                        &lane.session.page_table_buf,
+                        lane.tokens,
+                        lane.start_pos,
+                        0,
+                        lane.start_pos,
+                        0.0,
+                        None,
+                    )?;
+                    metal::hq_kv::encode_cache_write_v_paged_strided_hqk4v3(
+                        enc,
+                        layout,
+                        tables,
+                        global_ord,
+                        &self.scratch.qkvg_out,
+                        lane.row_off * qkvg_dim * size_of::<f32>(),
+                        qkvg_dim,
+                        q_dim + kv_dim,
+                        self.kv_pool.buffer(),
+                        &lane.session.page_table_buf,
+                        lane.tokens,
+                        lane.start_pos,
+                        None,
+                    )?;
+                } else {
+                    encode_k_rmsnorm_unit_scale_rope_paged(
+                        enc,
+                        layout,
+                        &k_view,
+                        self.kv_pool.buffer(),
+                        &lane.session.page_table_buf,
+                        depths_ref,
+                        PagedKUnitNormArgs {
+                            attn_layer: global_ord,
+                            num_kv_heads: tc.num_key_value_heads,
+                            head_dim: tc.head_dim,
+                            rotary_dim: 0,
+                            tokens: lane.tokens,
+                            src_row_stride: qkvg_dim,
+                            start_pos: lane.start_pos,
+                            eps: tc.rms_norm_eps,
+                            scale: 1.0,
+                            rope_theta: 0.0,
+                            round_bf16: self.options.round_qk_bf16,
+                        },
+                    )?;
+                    encode_cache_write_v_paged_strided(
+                        enc,
+                        layout,
+                        global_ord,
+                        &self.scratch.qkvg_out,
+                        lane.row_off * qkvg_dim * size_of::<f32>(),
+                        qkvg_dim,
+                        q_dim + kv_dim,
+                        self.kv_pool.buffer(),
+                        &lane.session.page_table_buf,
+                        lane.tokens,
+                        lane.start_pos,
+                    )?;
+                }
             } else {
                 let k_view = if lane.row_off == 0 && lane.tokens == total_rows {
                     self.scratch.k_fallback.clone()
@@ -4291,38 +4718,86 @@ impl MuseGlimmerModel {
                         lane.tokens * kv_dim * size_of::<f32>(),
                     )?
                 };
-                encode_k_rmsnorm_unit_scale_rope_paged(
-                    enc,
-                    layout,
-                    &k_view,
-                    self.kv_pool.buffer(),
-                    &lane.session.page_table_buf,
-                    depths_ref,
-                    PagedKUnitNormArgs {
-                        attn_layer: global_ord,
-                        num_kv_heads: tc.num_key_value_heads,
-                        head_dim: tc.head_dim,
-                        rotary_dim: 0,
-                        tokens: lane.tokens,
-                        src_row_stride: kv_dim,
-                        start_pos: lane.start_pos,
-                        eps: tc.rms_norm_eps,
-                        scale: 1.0,
-                        rope_theta: 0.0,
-                        round_bf16: self.options.round_qk_bf16,
-                    },
-                )?;
-                encode_cache_write_v_paged(
-                    enc,
-                    layout,
-                    global_ord,
-                    &self.scratch.v_fallback,
-                    lane.row_off * kv_dim * size_of::<f32>(),
-                    self.kv_pool.buffer(),
-                    &lane.session.page_table_buf,
-                    lane.tokens,
-                    lane.start_pos,
-                )?;
+                if let Some(tables) = &self.hq_tables {
+                    encode_qk_rmsnorm_unit_scale_rope_f32(
+                        enc,
+                        &k_view,
+                        depths_ref,
+                        tc.num_key_value_heads,
+                        tc.head_dim,
+                        0,
+                        lane.tokens,
+                        kv_dim,
+                        lane.start_pos,
+                        tc.rms_norm_eps,
+                        1.0,
+                        0.0,
+                        self.options.round_qk_bf16,
+                    )?;
+                    metal::hq_kv::encode_rope_k_paged_hqk4v3(
+                        enc,
+                        layout,
+                        tables,
+                        global_ord,
+                        &k_view,
+                        0,
+                        kv_dim,
+                        0,
+                        self.kv_pool.buffer(),
+                        &lane.session.page_table_buf,
+                        lane.tokens,
+                        lane.start_pos,
+                        0,
+                        lane.start_pos,
+                        0.0,
+                        None,
+                    )?;
+                    metal::hq_kv::encode_cache_write_v_paged_hqk4v3(
+                        enc,
+                        layout,
+                        tables,
+                        global_ord,
+                        &self.scratch.v_fallback,
+                        lane.row_off * kv_dim * size_of::<f32>(),
+                        self.kv_pool.buffer(),
+                        &lane.session.page_table_buf,
+                        lane.tokens,
+                        lane.start_pos,
+                    )?;
+                } else {
+                    encode_k_rmsnorm_unit_scale_rope_paged(
+                        enc,
+                        layout,
+                        &k_view,
+                        self.kv_pool.buffer(),
+                        &lane.session.page_table_buf,
+                        depths_ref,
+                        PagedKUnitNormArgs {
+                            attn_layer: global_ord,
+                            num_kv_heads: tc.num_key_value_heads,
+                            head_dim: tc.head_dim,
+                            rotary_dim: 0,
+                            tokens: lane.tokens,
+                            src_row_stride: kv_dim,
+                            start_pos: lane.start_pos,
+                            eps: tc.rms_norm_eps,
+                            scale: 1.0,
+                            rope_theta: 0.0,
+                            round_bf16: self.options.round_qk_bf16,
+                        },
+                    )?;
+                    encode_cache_write_v_paged(
+                        enc,
+                        layout,
+                        global_ord,
+                        &self.scratch.v_fallback,
+                        lane.row_off * kv_dim * size_of::<f32>(),
+                        self.kv_pool.buffer(),
+                        &lane.session.page_table_buf,
+                        lane.tokens,
+                        lane.start_pos,
+                    )?;
+                }
             }
         }
 

@@ -1726,6 +1726,11 @@ impl MistralLarge5Model {
         dir: &Path,
         options: MistralLarge5RuntimeOptions,
     ) -> Result<Self, MistralLarge5ModelError> {
+        if options.kv_format == KvFormat::HqK4V3 {
+            return Err(MistralLarge5ModelError::InvalidInput(
+                "mistral_large5 does not support KvFormat::HqK4V3; use bf16, int8, or fp32".into(),
+            ));
+        }
         let config = MistralLarge5Config::from_dir(dir)?;
         let weights = MistralLarge5Weights::open_dir(dir)?;
         let expert_disk_index = weights.build_expert_disk_index(&config)?;
@@ -14266,6 +14271,11 @@ fn read_paged_kv_f32(
                         for d in 0..hd {
                             dst_row[d] = (page_raw[off + d] as i8) as f32 * sc;
                         }
+                    }
+                    KvFormat::HqK4V3 => {
+                        return Err(MistralLarge5ModelError::InvalidInput(
+                            "mistral_large5 does not support KvFormat::HqK4V3".into(),
+                        ));
                     }
                 }
             }

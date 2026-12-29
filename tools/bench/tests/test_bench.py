@@ -2447,6 +2447,8 @@ class BenchSuiteTests(unittest.TestCase):
             self.assertEqual(cfg_cd_default.cooldown_s, 30.0)
             cfg_cd = parse_config(["--home", str(paths.home), "--cooldown-s", "0"])
             self.assertEqual(cfg_cd.cooldown_s, 0.0)
+            cfg_hq = parse_config(["--home", str(paths.home), "--genie-kv-format", "hqk4v3"])
+            self.assertEqual(cfg_hq.genie_kv_format, "hqk4v3")
             with self.assertRaises(ValueError):
                 BenchConfig(paths=paths, model=q38, cooldown_s=-5.0)
 

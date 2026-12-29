@@ -1,0 +1,10 @@
+# Supported GPU families for kernel nn_hq_kv.
+#
+# Universal Metal 3.1+ full-head folded-Hadamard `HqK4V3` dense paged KV
+# codec, rotation bridges, and paged attention kernels (Apple7-Apple11, mac2).
+apple7
+apple8
+apple9
+apple10
+apple11
+mac2

@@ -2781,7 +2781,7 @@ pub fn encode_dsa_mqa_paged_hd256(
     let kernel = match layout.format {
         crate::kv_pool::KvFormat::Bf16 => DSA_MQA_PAGED_HD256_BF16_KERNEL,
         crate::kv_pool::KvFormat::Int8 => DSA_MQA_PAGED_HD256_INT8_KERNEL,
-        crate::kv_pool::KvFormat::Fp32 => {
+        crate::kv_pool::KvFormat::Fp32 | crate::kv_pool::KvFormat::HqK4V3 => {
             return Err(GpuError::Encode(
                 "dsa_mqa_paged_hd256 supports KvFormat::Bf16 and KvFormat::Int8".into(),
             ));
@@ -3186,7 +3186,7 @@ mod paged_gqa_sparse_tests {
             let scalar_kernel = match format {
                 KvFormat::Bf16 => DSA_MQA_PAGED_HD256_BF16_KERNEL,
                 KvFormat::Int8 => DSA_MQA_PAGED_HD256_INT8_KERNEL,
-                KvFormat::Fp32 => unreachable!(),
+                KvFormat::Fp32 | KvFormat::HqK4V3 => unreachable!(),
             };
             for &tokens in &[1usize, 8, 256, 2048] {
                 let q_buf = dev
@@ -3317,14 +3317,14 @@ mod paged_gqa_sparse_tests {
                 let kv_bytes_per_tok = match format {
                     KvFormat::Bf16 => topk * hd * 2 * 2,
                     KvFormat::Int8 => topk * (hd * 2 + 8),
-                    KvFormat::Fp32 => unreachable!(),
+                    KvFormat::Fp32 | KvFormat::HqK4V3 => unreachable!(),
                 };
                 let eff_gb_s = (layers * tokens * kv_bytes_per_tok) as f64 / (t_med * 1e6);
                 let max_tg = dev
                     .max_threads_per_threadgroup(match format {
                         KvFormat::Bf16 => ATTN_PAGED_GQA_SPARSE_TENSOR_HD256_BF16_KERNEL,
                         KvFormat::Int8 => ATTN_PAGED_GQA_SPARSE_TENSOR_HD256_INT8_KERNEL,
-                        KvFormat::Fp32 => unreachable!(),
+                        KvFormat::Fp32 | KvFormat::HqK4V3 => unreachable!(),
                     })
                     .unwrap_or(0);
                 eprintln!(

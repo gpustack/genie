@@ -190,6 +190,7 @@ fn kv_format_to_tag(fmt: KvFormat) -> u8 {
         KvFormat::Fp32 => 0,
         KvFormat::Bf16 => 1,
         KvFormat::Int8 => 2,
+        KvFormat::HqK4V3 => 3,
     }
 }
 
@@ -198,6 +199,7 @@ fn kv_format_from_tag(tag: u8) -> Result<KvFormat, CloverPrefixError> {
         0 => Ok(KvFormat::Fp32),
         1 => Ok(KvFormat::Bf16),
         2 => Ok(KvFormat::Int8),
+        3 => Ok(KvFormat::HqK4V3),
         other => Err(CloverPrefixError::InvalidFormat(format!(
             "unknown kv_format tag {other}"
         ))),

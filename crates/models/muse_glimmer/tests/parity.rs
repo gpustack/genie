@@ -1475,9 +1475,11 @@ fn bidirectional_profile_genie_and_splash_parity_and_multilane_batch_parity() {
     // 1. Bidirectional profile parity vs FP64 CPU reference:
     //    - `--profile genie`: KvFormat::Bf16 + ActivationFormat::Bf16 (W4A16 MXU)
     //    - `--profile splash`: KvFormat::Int8 + ActivationFormat::Auto (W4A8 MXU + Int8 KV)
+    //    - `--kv-format hqk4v3`: KvFormat::HqK4V3 + ActivationFormat::Bf16 (4.41x compressed KV)
     for (name, kv_fmt, act_fmt, max_kl) in [
         ("genie", KvFormat::Bf16, ActivationFormat::Bf16, 1e-3),
         ("splash", KvFormat::Int8, ActivationFormat::Auto, 5e-3),
+        ("hqk4v3", KvFormat::HqK4V3, ActivationFormat::Bf16, 1e-2),
     ] {
         let model = MuseGlimmerModel::open(
             dir.path(),
@@ -1580,9 +1582,15 @@ fn bidirectional_profile_genie_and_splash_parity_and_multilane_batch_parity() {
             for l in 0..batch_c {
                 let row = &batch_logits[l * spec.vocab_size..(l + 1) * spec.vocab_size];
                 let cmp = compare_logits(&c1_decode_logits[l], row);
+                let mut sorted = c1_decode_logits[l].clone();
+                sorted.sort_by(|a, b| b.total_cmp(a));
+                let top2_margin = sorted[0] - sorted[1];
+                let allow_margin = name == "hqk4v3";
                 assert!(
-                    cmp.greedy_match && cmp.max_abs_diff < 5e-2,
-                    "profile {name} decode_batch c={batch_c} lane {l} drifted vs c=1: {cmp:?}"
+                    cmp.kl_divergence < 1e-3
+                        && cmp.max_abs_diff < 5e-2
+                        && (cmp.greedy_match || (allow_margin && top2_margin < 5e-2)),
+                    "profile {name} decode_batch c={batch_c} lane {l} drifted vs c=1 (margin={top2_margin:.5}): {cmp:?}"
                 );
             }
 
@@ -1639,4 +1647,39 @@ fn bidirectional_profile_genie_and_splash_parity_and_multilane_batch_parity() {
             }
         }
     }
+
+    // 3. Multi-page `eval_ppl` stability: `HqK4V3` vs `Bf16` across 96 tokens (> 3x page_size).
+    let ppl_tokens: Vec<u32> = (0..96u32).map(|i| (i * 13 + 7) % 64).collect();
+    let open_ppl = |kv_format: KvFormat| {
+        MuseGlimmerModel::open(
+            dir.path(),
+            MuseGlimmerRuntimeOptions {
+                max_context: 1024,
+                max_batch_tokens: 32,
+                kv_format,
+                swa_dtype: SwaRingDtype::Bf16,
+                activation_format: ActivationFormat::Bf16,
+                page_size: 32,
+                round_qk_bf16: false,
+                load_vision: false,
+                ..Default::default()
+            },
+        )
+        .expect("open eval_ppl model")
+    };
+    let ppl_bf16 = open_ppl(KvFormat::Bf16)
+        .eval_ppl(&ppl_tokens, 32)
+        .expect("eval_ppl bf16");
+    let ppl_hq = open_ppl(KvFormat::HqK4V3)
+        .eval_ppl(&ppl_tokens, 32)
+        .expect("eval_ppl hqk4v3");
+    assert!(ppl_bf16.perplexity.is_finite() && ppl_hq.perplexity.is_finite());
+    let rel_delta = (ppl_hq.perplexity - ppl_bf16.perplexity).abs() / ppl_bf16.perplexity;
+    assert!(
+        rel_delta < 0.02,
+        "HqK4V3 eval_ppl drifted vs Bf16: bf16={:.6}, hqk4v3={:.6} (rel={:.4})",
+        ppl_bf16.perplexity,
+        ppl_hq.perplexity,
+        rel_delta
+    );
 }

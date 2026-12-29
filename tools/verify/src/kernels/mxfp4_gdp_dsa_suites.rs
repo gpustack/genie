@@ -1974,7 +1974,7 @@ pub fn verify_gdp_wide_residual_dsa_mqa(inject_perturbation: bool) -> Result<Sui
                         let sc_off = slot_base + ks_base_off + in_page * size_of::<f32>();
                         pool_bytes[sc_off..sc_off + 4].copy_from_slice(&scale.to_le_bytes());
                     }
-                    KvFormat::Fp32 => unreachable!(),
+                    KvFormat::Fp32 | KvFormat::HqK4V3 => unreachable!(),
                 }
             }
             pool.buffer()
@@ -2085,7 +2085,7 @@ pub fn verify_gdp_wide_residual_dsa_mqa(inject_perturbation: bool) -> Result<Sui
                 let (t_abs, t_rel) = match format {
                     KvFormat::Bf16 => (1.0e-2, 2.0e-2),
                     KvFormat::Int8 => (2.5e-2, 3.5e-2),
-                    KvFormat::Fp32 => unreachable!(),
+                    KvFormat::Fp32 | KvFormat::HqK4V3 => unreachable!(),
                 };
                 let (a, r) = check_parity(&label, &want, &mut got, t_abs, t_rel, false)?;
                 worst_abs = worst_abs.max(a);
@@ -2171,7 +2171,7 @@ pub fn verify_gdp_wide_residual_dsa_mqa(inject_perturbation: bool) -> Result<Sui
                             bytes[ks..ks + 4].copy_from_slice(&k_sc.to_le_bytes());
                             bytes[vs..vs + 4].copy_from_slice(&v_sc.to_le_bytes());
                         }
-                        KvFormat::Fp32 => unreachable!(),
+                        KvFormat::Fp32 | KvFormat::HqK4V3 => unreachable!(),
                     }
                 }
             }
@@ -2276,7 +2276,7 @@ pub fn verify_gdp_wide_residual_dsa_mqa(inject_perturbation: bool) -> Result<Sui
                 let (t_abs, t_rel) = match format {
                     KvFormat::Bf16 => (1.5e-2, 2.5e-2),
                     KvFormat::Int8 => (3.0e-2, 4.0e-2),
-                    KvFormat::Fp32 => unreachable!(),
+                    KvFormat::Fp32 | KvFormat::HqK4V3 => unreachable!(),
                 };
                 for &(q_heads, kv_heads, index_kv_heads) in &[
                     (16usize, 1usize, 1usize),

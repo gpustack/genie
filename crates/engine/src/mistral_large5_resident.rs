@@ -463,34 +463,17 @@ fn mistral_large5_full_context_checkpoint_bytes(
     drafter_geo: Option<&DrafterGeometry>,
 ) -> usize {
     let tc = &cfg.text_config;
-    let elem = kv_format.element_bytes();
     let full_layers = tc.full_attention_layer_count();
+    let per_head = kv_format.bytes_per_token_per_head(tc.head_dim);
     let mqa_kv_per_tok = full_layers
-        .saturating_mul(2)
         .saturating_mul(tc.num_key_value_heads)
-        .saturating_mul(tc.head_dim)
-        .saturating_mul(elem)
-        .saturating_add(if kv_format == KvFormat::Int8 {
-            full_layers
-                .saturating_mul(tc.num_key_value_heads)
-                .saturating_mul(8)
-        } else {
-            0
-        });
+        .saturating_mul(per_head);
     let dsa_per_tok = tc.dsa_indexer_bytes_per_token();
     let trunk_kv_and_dsa = max_context.saturating_mul(mqa_kv_per_tok.saturating_add(dsa_per_tok));
     let gdp_bytes = tc.total_gdp_state_bytes();
 
     let mtp_bytes = if include_mtp {
-        let mtp_kv_per_tok = 2usize
-            .saturating_mul(tc.num_key_value_heads)
-            .saturating_mul(tc.head_dim)
-            .saturating_mul(elem)
-            .saturating_add(if kv_format == KvFormat::Int8 {
-                tc.num_key_value_heads.saturating_mul(8)
-            } else {
-                0
-            });
+        let mtp_kv_per_tok = tc.num_key_value_heads.saturating_mul(per_head);
         let mtp_dsa_per_tok = tc.index_head_dim.saturating_mul(size_of::<u16>());
         max_context.saturating_mul(mtp_kv_per_tok.saturating_add(mtp_dsa_per_tok))
     } else {

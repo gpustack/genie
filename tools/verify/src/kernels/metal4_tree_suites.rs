@@ -441,6 +441,7 @@ fn dequant_page_vec(
                 })
                 .collect()
         }
+        KvFormat::HqK4V3 => unreachable!("metal4_tree suite covers Fp32/Bf16/Int8 only"),
     }
 }
 
