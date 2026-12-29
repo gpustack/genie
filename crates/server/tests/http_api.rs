@@ -1429,6 +1429,11 @@ async fn a_second_generation_while_busy_is_overloaded() {
     held.write_all(post_bytes(&base_body(), true).as_bytes())
         .await
         .unwrap();
+    // Wait for the streaming 200 OK headers so `held` is guaranteed to have
+    // passed admission and hold the busy slot before the competing request
+    // connects; otherwise `post_json` can race ahead and grab the blocked job.
+    let (held_status, _) = read_head(&mut held).await;
+    assert_eq!(held_status, 200);
     let (status, body) = post_json(addr, &base_body()).await;
     assert_eq!(status, 503);
     assert_eq!(body["error"]["code"], "overloaded");
