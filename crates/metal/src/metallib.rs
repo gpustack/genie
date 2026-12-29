@@ -1271,6 +1271,9 @@ pub use crate::nn::dsa::{
     PAGED_GQA_SPARSE_TENSOR_KERNELS, PAGED_GQA_SPARSE_TENSOR_KERNEL_STEM,
 };
 
+/// Re-exported `nn_hq_kv` stem and universal Metal 3.1+ `HqK4V3` kernel manifests.
+pub use crate::hq_kv::{HQ_KV_KERNELS, HQ_KV_KERNEL_STEM};
+
 /// Re-exported `nn_moe_q3` and `nn_moe_q3_tensor` stems and kernel manifests.
 pub use crate::nn::q3_moe::{
     MOE_Q3_SINGLE_KERNELS, MOE_Q3_SINGLE_KERNEL_STEM, MOE_Q3_SINGLE_TENSOR_KERNELS,
@@ -2094,6 +2097,7 @@ mod tests {
             ("SWA_ATTN_TENSOR_KERNELS", super::SWA_ATTN_TENSOR_KERNELS),
             ("GGML_DEQUANT_KERNELS", super::GGML_DEQUANT_KERNELS),
             ("GGML_LINEAR_KERNELS", super::GGML_LINEAR_KERNELS),
+            ("HQ_KV_KERNELS", super::HQ_KV_KERNELS),
             (
                 "GGML_LINEAR_TENSOR_KERNELS",
                 super::GGML_LINEAR_TENSOR_KERNELS,
@@ -2694,6 +2698,7 @@ mod tests {
             crate::nn::gdp::GDP_KERNEL_STEM,
             crate::nn::wide_residual::WIDE_RESIDUAL_KERNEL_STEM,
             crate::nn::dsa::DSA_INDEXER_KERNEL_STEM,
+            crate::hq_kv::HQ_KV_KERNEL_STEM,
         ] {
             for family in ["apple7", "apple8", "apple9", "apple10", "apple11", "mac2"] {
                 assert!(

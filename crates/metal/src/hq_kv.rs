@@ -21,7 +21,45 @@
 use std::fmt;
 use std::mem::{align_of, size_of};
 
-use crate::nn::{Buffer, Device, GpuError};
+use crate::kv_pool::{KvFormat, KvPoolLayout};
+use crate::nn::{Buffer, Device, Encoder, GpuError};
+
+const HQ_SIMDGROUP_WIDTH: usize = 32;
+
+/// Maximum tree verification width supported by `nn_hq_kv.metal`.
+pub const HQ_TREE_MAX_WIDTH: usize = 32;
+
+/// Metal library stem for universal Metal 3.1+ `HqK4V3` kernels (`nn_hq_kv.metal`).
+pub const HQ_KV_KERNEL_STEM: &str = "nn_hq_kv";
+
+pub const HQ_ROT_Q_F32_KERNEL: &str = "hq_rot_q_f32";
+pub const HQ_INV_ROT_OUT_F32_KERNEL: &str = "hq_inv_rot_out_f32";
+pub const HQ_INV_ROT_MUL_SIGMOID_F32_KERNEL: &str = "hq_inv_rot_mul_sigmoid_f32";
+pub const ROPE_K_PAGED_HQK4V3_KERNEL: &str = "rope_k_paged_hqk4v3";
+pub const MROPE_K_PAGED_HQK4V3_KERNEL: &str = "mrope_k_paged_hqk4v3";
+pub const ROPE_K_PAGED_TREE_HQK4V3_KERNEL: &str = "rope_k_paged_tree_hqk4v3";
+pub const CACHE_WRITE_V_PAGED_HQK4V3_KERNEL: &str = "cache_write_v_paged_hqk4v3";
+pub const CACHE_WRITE_V_PAGED_STRIDED_HQK4V3_KERNEL: &str = "cache_write_v_paged_strided_hqk4v3";
+pub const KV_COMPACT_TREE_PAGED_HQK4V3_KERNEL: &str = "kv_compact_tree_paged_hqk4v3";
+pub const ATTENTION_PAGED_HQK4V3_KERNEL: &str = "attention_paged_hqk4v3";
+pub const ATTENTION_SPLIT_ONLINE_PAGED_HQK4V3_KERNEL: &str = "attention_split_online_paged_hqk4v3";
+pub const ATTENTION_PAGED_TREE_HQK4V3_KERNEL: &str = "attention_paged_tree_hqk4v3";
+
+/// Every MSL entry point compiled from `nn_hq_kv.metal`.
+pub const HQ_KV_KERNELS: &[&str] = &[
+    HQ_ROT_Q_F32_KERNEL,
+    HQ_INV_ROT_OUT_F32_KERNEL,
+    HQ_INV_ROT_MUL_SIGMOID_F32_KERNEL,
+    ROPE_K_PAGED_HQK4V3_KERNEL,
+    MROPE_K_PAGED_HQK4V3_KERNEL,
+    ROPE_K_PAGED_TREE_HQK4V3_KERNEL,
+    CACHE_WRITE_V_PAGED_HQK4V3_KERNEL,
+    CACHE_WRITE_V_PAGED_STRIDED_HQK4V3_KERNEL,
+    KV_COMPACT_TREE_PAGED_HQK4V3_KERNEL,
+    ATTENTION_PAGED_HQK4V3_KERNEL,
+    ATTENTION_SPLIT_ONLINE_PAGED_HQK4V3_KERNEL,
+    ATTENTION_PAGED_TREE_HQK4V3_KERNEL,
+];
 
 /// Canonical rotation mechanism identifier stamped into cache namespaces.
 pub const HQ_KV_ROTATION_KIND: &str = "full_h_so2_haar";
@@ -817,87 +855,863 @@ impl HqCodebookTables {
 // 1:1 #[repr(C)] Metal Constant-Buffer Parameter Structs (size_of::<T>())
 // ---------------------------------------------------------------------------
 
-/// Constant-buffer parameters for `hq_rot_q_f32`, `hq_inv_rot_out_f32`, and
-/// `hq_inv_rot_mul_sigmoid_f32` (`nn_hq_kv.metal`).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HqRotParams {
-    pub rows: u32,
-    pub num_q_heads: u32,
-    pub num_kv_heads: u32,
-    pub head_dim: u32,
-    pub attn_layer: u32,
-    pub q_row_stride: u32,
-    pub gate_row_stride: u32,
-    pub out_row_stride: u32,
+metal_params! {
+    /// Constant-buffer parameters for `hq_rot_q_f32`, `hq_inv_rot_out_f32`, and
+    /// `hq_inv_rot_mul_sigmoid_f32` (`nn_hq_kv.metal`).
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct HqRotParams {
+        pub rows: u32,
+        pub num_q_heads: u32,
+        pub num_kv_heads: u32,
+        pub head_dim: u32,
+        pub attn_layer: u32,
+        pub q_row_stride: u32,
+        pub gate_row_stride: u32,
+        pub out_row_stride: u32,
+    }
 }
 
-/// Constant-buffer parameters for `rope_k_paged_hqk4v3` and `mrope_k_paged_hqk4v3`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct HqWriteKPagedParams {
-    pub tokens: u32,
-    pub num_kv_heads: u32,
-    pub head_dim: u32,
-    pub rotary_dim: u32,
-    pub start_pos: u32,
-    pub page_size: u32,
-    pub attn_layer: u32,
-    pub slot_bytes: u32,
-    pub k_data_offset: u32,
-    pub k_scale_offset: u32,
-    pub k_src_row_stride: u32,
-    pub rope_theta: f32,
+metal_params! {
+    /// Constant-buffer parameters for `rope_k_paged_hqk4v3` and `mrope_k_paged_hqk4v3`.
+    #[derive(Debug, PartialEq)]
+    pub struct HqWriteKPagedParams {
+        pub tokens: u32,
+        pub num_kv_heads: u32,
+        pub head_dim: u32,
+        pub rotary_dim: u32,
+        pub start_pos: u32,
+        pub rotary_angle: u32,
+        pub page_size: u32,
+        pub attn_layer: u32,
+        pub slot_bytes: u32,
+        pub k_data_offset: u32,
+        pub k_scale_offset: u32,
+        pub k_src_row_stride: u32,
+        pub k_src_col_offset: u32,
+        pub rope_theta: f32,
+    }
 }
 
-/// Constant-buffer parameters for `cache_write_v_paged_hqk4v3` and
-/// `cache_write_v_paged_strided_hqk4v3`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HqWriteVPagedParams {
-    pub tokens: u32,
-    pub num_kv_heads: u32,
-    pub head_dim: u32,
-    pub start_pos: u32,
-    pub page_size: u32,
-    pub attn_layer: u32,
-    pub slot_bytes: u32,
-    pub v_data_offset: u32,
-    pub v_scale_offset: u32,
-    pub v_src_row_stride: u32,
-    pub _pad0: u32,
-    pub _pad1: u32,
+metal_params! {
+    /// Constant-buffer parameters for `rope_k_paged_tree_hqk4v3`.
+    #[derive(Debug, PartialEq)]
+    pub struct HqWriteKTreePagedParams {
+        pub base: HqWriteKPagedParams,
+        pub depths: [u32; HQ_TREE_MAX_WIDTH],
+    }
 }
 
-/// Constant-buffer parameters for Metal 3.1 and Apple10 Metal 4 dense paged `HqK4V3` attention.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct HqAttnPagedParams {
-    pub tokens: u32,
-    pub num_q_heads: u32,
-    pub num_kv_heads: u32,
-    pub head_dim: u32,
-    pub offset: u32,
-    pub page_size: u32,
-    pub attn_layer: u32,
-    pub slot_bytes: u32,
-    pub k_data_offset: u32,
-    pub k_scale_offset: u32,
-    pub v_data_offset: u32,
-    pub v_scale_offset: u32,
-    pub splits: u32,
-    pub chunk: u32,
-    pub scale: f32,
-    pub _pad0: u32,
+metal_params! {
+    /// Constant-buffer parameters for `cache_write_v_paged_hqk4v3` and
+    /// `cache_write_v_paged_strided_hqk4v3`.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct HqWriteVPagedParams {
+        pub tokens: u32,
+        pub num_kv_heads: u32,
+        pub head_dim: u32,
+        pub start_pos: u32,
+        pub page_size: u32,
+        pub attn_layer: u32,
+        pub slot_bytes: u32,
+        pub v_data_offset: u32,
+        pub v_scale_offset: u32,
+        pub v_src_row_stride: u32,
+        pub v_src_col_offset: u32,
+        pub _pad0: u32,
+    }
+}
+
+metal_params! {
+    /// Constant-buffer parameters for `kv_compact_tree_paged_hqk4v3`.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct HqCompactTreePagedParams {
+        pub slot_bytes: u32,
+        pub layer_stride: u32,
+        pub k_data_offset0: u32,
+        pub k_scale_offset0: u32,
+        pub v_data_offset0: u32,
+        pub v_scale_offset0: u32,
+        pub page_size: u32,
+        pub num_kv_heads: u32,
+        pub head_dim: u32,
+        pub num_layers: u32,
+        pub base_pos: u32,
+        pub accepted_count: u32,
+        pub accepted_rows: [u32; HQ_TREE_MAX_WIDTH],
+    }
+}
+
+metal_params! {
+    /// Constant-buffer parameters for Metal 3.1 and Apple10 Metal 4 dense paged `HqK4V3` attention.
+    #[derive(Debug, PartialEq)]
+    pub struct HqAttnPagedParams {
+        pub tokens: u32,
+        pub num_q_heads: u32,
+        pub num_kv_heads: u32,
+        pub head_dim: u32,
+        pub offset: u32,
+        pub page_size: u32,
+        pub attn_layer: u32,
+        pub slot_bytes: u32,
+        pub k_data_offset: u32,
+        pub k_scale_offset: u32,
+        pub v_data_offset: u32,
+        pub v_scale_offset: u32,
+        pub splits: u32,
+        pub chunk: u32,
+        pub scale: f32,
+        pub _pad0: u32,
+    }
+}
+
+metal_params! {
+    /// Constant-buffer parameters for `attention_paged_tree_hqk4v3`.
+    #[derive(Debug, PartialEq)]
+    pub struct HqAttnTreePagedParams {
+        pub base: HqAttnPagedParams,
+        pub anc_masks: [u32; HQ_TREE_MAX_WIDTH],
+    }
 }
 
 const _: () = {
     assert!(size_of::<HqRotParams>() == size_of::<[u32; 8]>());
     assert!(align_of::<HqRotParams>() == align_of::<u32>());
-    assert!(size_of::<HqWriteKPagedParams>() == size_of::<[u32; 12]>());
+    assert!(size_of::<HqWriteKPagedParams>() == size_of::<[u32; 14]>());
     assert!(align_of::<HqWriteKPagedParams>() == align_of::<u32>());
+    assert!(size_of::<HqWriteKTreePagedParams>() == size_of::<[u32; 46]>());
+    assert!(align_of::<HqWriteKTreePagedParams>() == align_of::<u32>());
     assert!(size_of::<HqWriteVPagedParams>() == size_of::<[u32; 12]>());
     assert!(align_of::<HqWriteVPagedParams>() == align_of::<u32>());
+    assert!(size_of::<HqCompactTreePagedParams>() == size_of::<[u32; 44]>());
+    assert!(align_of::<HqCompactTreePagedParams>() == align_of::<u32>());
     assert!(size_of::<HqAttnPagedParams>() == size_of::<[u32; 16]>());
     assert!(align_of::<HqAttnPagedParams>() == align_of::<u32>());
+    assert!(size_of::<HqAttnTreePagedParams>() == size_of::<[u32; 48]>());
+    assert!(align_of::<HqAttnTreePagedParams>() == align_of::<u32>());
 };
+
+fn validate_hq_layout_and_tables(
+    layout: KvPoolLayout,
+    tables: &HqCodebookTables,
+    attn_layer: usize,
+) -> Result<(), GpuError> {
+    if layout.format != KvFormat::HqK4V3 {
+        return Err(GpuError::Encode(format!(
+            "HqK4V3 dispatch requires KvFormat::HqK4V3, got {}",
+            layout.format
+        )));
+    }
+    if layout.head_dim != tables.head_dim || layout.kv_heads != tables.kv_heads {
+        return Err(GpuError::Encode(format!(
+            "HqCodebookTables geometry (kv_heads={}, head_dim={}) mismatches KvPoolLayout (kv_heads={}, head_dim={})",
+            tables.kv_heads, tables.head_dim, layout.kv_heads, layout.head_dim
+        )));
+    }
+    if attn_layer >= tables.num_attn_layers || attn_layer >= layout.num_attn_layers {
+        return Err(GpuError::Encode(format!(
+            "HqK4V3 attn_layer {attn_layer} out of range (tables={}, layout={})",
+            tables.num_attn_layers, layout.num_attn_layers
+        )));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Universal Metal 3.1+ Host Dispatch Wrappers (`nn_hq_kv.metal`)
+// ---------------------------------------------------------------------------
+
+/// Forward-rotate queries `Q_rot = R_{kv_head}(Q)` into `q_out` (may alias `q_in`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hq_rot_q_f32(
+    encoder: &Encoder<'_>,
+    tables: &HqCodebookTables,
+    attn_layer: usize,
+    rows: usize,
+    num_q_heads: usize,
+    q_in: &Buffer,
+    q_in_offset: usize,
+    q_row_stride: usize,
+    q_out: &Buffer,
+    q_out_offset: usize,
+    out_row_stride: usize,
+) -> Result<(), GpuError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    if num_q_heads == 0 || !num_q_heads.is_multiple_of(tables.kv_heads) {
+        return Err(GpuError::Encode(format!(
+            "hq_rot_q_f32 requires num_q_heads ({num_q_heads}) divisible by kv_heads ({})",
+            tables.kv_heads
+        )));
+    }
+    if attn_layer >= tables.num_attn_layers {
+        return Err(GpuError::Encode(format!(
+            "hq_rot_q_f32 attn_layer {attn_layer} >= {}",
+            tables.num_attn_layers
+        )));
+    }
+    let params = HqRotParams {
+        rows: rows as u32,
+        num_q_heads: num_q_heads as u32,
+        num_kv_heads: tables.kv_heads as u32,
+        head_dim: tables.head_dim as u32,
+        attn_layer: attn_layer as u32,
+        q_row_stride: q_row_stride as u32,
+        gate_row_stride: 0,
+        out_row_stride: out_row_stride as u32,
+    };
+    encoder.bind_at(0, q_in, q_in_offset);
+    encoder.bind_at(1, q_out, q_out_offset);
+    encoder.bind(2, &tables.sign_words);
+    encoder.bind(3, &tables.haar_pairs);
+    encoder.set_bytes(4, params.as_bytes());
+    encoder.dispatch_threadgroups(HQ_ROT_Q_F32_KERNEL, rows, num_q_heads, HQ_SIMDGROUP_WIDTH)
+}
+
+/// Inverse-rotate attention outputs `O = R_{kv_head}^T(O_rot)` into `o_out` (may alias `o_in`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hq_inv_rot_out_f32(
+    encoder: &Encoder<'_>,
+    tables: &HqCodebookTables,
+    attn_layer: usize,
+    rows: usize,
+    num_q_heads: usize,
+    o_in: &Buffer,
+    o_in_offset: usize,
+    in_row_stride: usize,
+    o_out: &Buffer,
+    o_out_offset: usize,
+    out_row_stride: usize,
+) -> Result<(), GpuError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    if num_q_heads == 0 || !num_q_heads.is_multiple_of(tables.kv_heads) {
+        return Err(GpuError::Encode(format!(
+            "hq_inv_rot_out_f32 requires num_q_heads ({num_q_heads}) divisible by kv_heads ({})",
+            tables.kv_heads
+        )));
+    }
+    if attn_layer >= tables.num_attn_layers {
+        return Err(GpuError::Encode(format!(
+            "hq_inv_rot_out_f32 attn_layer {attn_layer} >= {}",
+            tables.num_attn_layers
+        )));
+    }
+    let params = HqRotParams {
+        rows: rows as u32,
+        num_q_heads: num_q_heads as u32,
+        num_kv_heads: tables.kv_heads as u32,
+        head_dim: tables.head_dim as u32,
+        attn_layer: attn_layer as u32,
+        q_row_stride: in_row_stride as u32,
+        gate_row_stride: 0,
+        out_row_stride: out_row_stride as u32,
+    };
+    encoder.bind_at(0, o_in, o_in_offset);
+    encoder.bind_at(1, o_out, o_out_offset);
+    encoder.bind(2, &tables.sign_words);
+    encoder.bind(3, &tables.haar_pairs);
+    encoder.set_bytes(4, params.as_bytes());
+    encoder.dispatch_threadgroups(
+        HQ_INV_ROT_OUT_F32_KERNEL,
+        rows,
+        num_q_heads,
+        HQ_SIMDGROUP_WIDTH,
+    )
+}
+
+/// Fused pre-gate inverse rotation `O = R_{kv_head}^T(O_rot) * sigmoid(gate)`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hq_inv_rot_mul_sigmoid_f32(
+    encoder: &Encoder<'_>,
+    tables: &HqCodebookTables,
+    attn_layer: usize,
+    rows: usize,
+    num_q_heads: usize,
+    o_rot: &Buffer,
+    o_rot_offset: usize,
+    o_rot_row_stride: usize,
+    gate: &Buffer,
+    gate_offset: usize,
+    gate_row_stride: usize,
+    o_out: &Buffer,
+    o_out_offset: usize,
+    out_row_stride: usize,
+) -> Result<(), GpuError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    if num_q_heads == 0 || !num_q_heads.is_multiple_of(tables.kv_heads) {
+        return Err(GpuError::Encode(format!(
+            "hq_inv_rot_mul_sigmoid_f32 requires num_q_heads ({num_q_heads}) divisible by kv_heads ({})",
+            tables.kv_heads
+        )));
+    }
+    if attn_layer >= tables.num_attn_layers {
+        return Err(GpuError::Encode(format!(
+            "hq_inv_rot_mul_sigmoid_f32 attn_layer {attn_layer} >= {}",
+            tables.num_attn_layers
+        )));
+    }
+    let params = HqRotParams {
+        rows: rows as u32,
+        num_q_heads: num_q_heads as u32,
+        num_kv_heads: tables.kv_heads as u32,
+        head_dim: tables.head_dim as u32,
+        attn_layer: attn_layer as u32,
+        q_row_stride: o_rot_row_stride as u32,
+        gate_row_stride: gate_row_stride as u32,
+        out_row_stride: out_row_stride as u32,
+    };
+    encoder.bind_at(0, o_rot, o_rot_offset);
+    encoder.bind_at(1, gate, gate_offset);
+    encoder.bind_at(2, o_out, o_out_offset);
+    encoder.bind(3, &tables.sign_words);
+    encoder.bind(4, &tables.haar_pairs);
+    encoder.set_bytes(5, params.as_bytes());
+    encoder.dispatch_threadgroups(
+        HQ_INV_ROT_MUL_SIGMOID_F32_KERNEL,
+        rows,
+        num_q_heads,
+        HQ_SIMDGROUP_WIDTH,
+    )
+}
+
+/// Fused scalar RoPE + `Full-H_d + SO(2) 2x2 Haar` + `K4` encode into paged `HqK4V3` pool.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_rope_k_paged_hqk4v3(
+    encoder: &Encoder<'_>,
+    layout: KvPoolLayout,
+    tables: &HqCodebookTables,
+    attn_layer: usize,
+    k_input: &Buffer,
+    k_source_offset: usize,
+    k_src_row_stride: usize,
+    k_src_col_offset: usize,
+    pool: &Buffer,
+    page_table: &Buffer,
+    tokens: usize,
+    token_base: usize,
+    rotary_dim: usize,
+    rotary_angle: usize,
+    theta_base: f32,
+    abort_flag: Option<&Buffer>,
+) -> Result<(), GpuError> {
+    if tokens == 0 {
+        return Ok(());
+    }
+    validate_hq_layout_and_tables(layout, tables, attn_layer)?;
+    let abort_buf = if let Some(af) = abort_flag {
+        if af.len() < size_of::<u32>() {
+            return Err(GpuError::Encode(format!(
+                "rope_k_paged_hqk4v3 abort_flag buffer too small ({} < 4 bytes)",
+                af.len()
+            )));
+        }
+        af
+    } else {
+        encoder.device().zero_u32_buffer()
+    };
+    let params = HqWriteKPagedParams {
+        tokens: tokens as u32,
+        num_kv_heads: layout.kv_heads as u32,
+        head_dim: layout.head_dim as u32,
+        rotary_dim: rotary_dim as u32,
+        start_pos: token_base as u32,
+        rotary_angle: rotary_angle as u32,
+        page_size: layout.page_size as u32,
+        attn_layer: attn_layer as u32,
+        slot_bytes: layout.slot_bytes() as u32,
+        k_data_offset: layout.k_offset(attn_layer),
+        k_scale_offset: layout.k_scale_offset(attn_layer),
+        k_src_row_stride: k_src_row_stride as u32,
+        k_src_col_offset: k_src_col_offset as u32,
+        rope_theta: theta_base,
+    };
+    encoder.bind_at(0, k_input, k_source_offset);
+    encoder.bind(1, pool);
+    encoder.bind(2, page_table);
+    encoder.bind(3, &tables.k4_centroids);
+    encoder.bind(4, &tables.k4_shortlist);
+    encoder.bind(5, &tables.sign_words);
+    encoder.bind(6, &tables.haar_pairs);
+    encoder.set_bytes(7, params.as_bytes());
+    encoder.bind(8, abort_buf);
+    encoder.dispatch_threadgroups(
+        ROPE_K_PAGED_HQK4V3_KERNEL,
+        tokens,
+        layout.kv_heads,
+        HQ_SIMDGROUP_WIDTH,
+    )
+}
+
+/// Fused M-RoPE + `Full-H_d + SO(2) 2x2 Haar` + `K4` encode into paged `HqK4V3` pool.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_mrope_k_paged_hqk4v3(
+    encoder: &Encoder<'_>,
+    layout: KvPoolLayout,
+    tables: &HqCodebookTables,
+    attn_layer: usize,
+    k_input: &Buffer,
+    positions: &Buffer,
+    selector: &Buffer,
+    pool: &Buffer,
+    page_table: &Buffer,
+    tokens: usize,
+    token_base: usize,
+    rotary_dim: usize,
+    theta_base: f32,
+) -> Result<(), GpuError> {
+    if tokens == 0 {
+        return Ok(());
+    }
+    validate_hq_layout_and_tables(layout, tables, attn_layer)?;
+    let params = HqWriteKPagedParams {
+        tokens: tokens as u32,
+        num_kv_heads: layout.kv_heads as u32,
+        head_dim: layout.head_dim as u32,
+        rotary_dim: rotary_dim as u32,
+        start_pos: token_base as u32,
+        rotary_angle: token_base as u32,
+        page_size: layout.page_size as u32,
+        attn_layer: attn_layer as u32,
+        slot_bytes: layout.slot_bytes() as u32,
+        k_data_offset: layout.k_offset(attn_layer),
+        k_scale_offset: layout.k_scale_offset(attn_layer),
+        k_src_row_stride: (layout.kv_heads * layout.head_dim) as u32,
+        k_src_col_offset: 0,
+        rope_theta: theta_base,
+    };
+    encoder.bind(0, k_input);
+    encoder.bind(1, positions);
+    encoder.bind(2, selector);
+    encoder.bind(3, pool);
+    encoder.bind(4, page_table);
+    encoder.bind(5, &tables.k4_centroids);
+    encoder.bind(6, &tables.k4_shortlist);
+    encoder.bind(7, &tables.sign_words);
+    encoder.bind(8, &tables.haar_pairs);
+    encoder.set_bytes(9, params.as_bytes());
+    encoder.dispatch_threadgroups(
+        MROPE_K_PAGED_HQK4V3_KERNEL,
+        tokens,
+        layout.kv_heads,
+        HQ_SIMDGROUP_WIDTH,
+    )
+}
+
+/// Fused tree RoPE + `Full-H_d + SO(2) 2x2 Haar` + `K4` encode into paged `HqK4V3` pool.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_rope_k_paged_tree_hqk4v3(
+    encoder: &Encoder<'_>,
+    layout: KvPoolLayout,
+    tables: &HqCodebookTables,
+    attn_layer: usize,
+    k_input: &Buffer,
+    k_source_offset: usize,
+    pool: &Buffer,
+    page_table: &Buffer,
+    token_base: usize,
+    rotary_dim: usize,
+    rotary_angle: usize,
+    theta_base: f32,
+    depths: &[u32],
+) -> Result<(), GpuError> {
+    let tokens = depths.len();
+    if tokens == 0 {
+        return Ok(());
+    }
+    if tokens > HQ_TREE_MAX_WIDTH {
+        return Err(GpuError::Encode(format!(
+            "rope_k_paged_tree_hqk4v3 width {tokens} exceeds {HQ_TREE_MAX_WIDTH}"
+        )));
+    }
+    validate_hq_layout_and_tables(layout, tables, attn_layer)?;
+    let mut depth_arr = [0u32; HQ_TREE_MAX_WIDTH];
+    depth_arr[..tokens].copy_from_slice(depths);
+    let params = HqWriteKTreePagedParams {
+        base: HqWriteKPagedParams {
+            tokens: tokens as u32,
+            num_kv_heads: layout.kv_heads as u32,
+            head_dim: layout.head_dim as u32,
+            rotary_dim: rotary_dim as u32,
+            start_pos: token_base as u32,
+            rotary_angle: rotary_angle as u32,
+            page_size: layout.page_size as u32,
+            attn_layer: attn_layer as u32,
+            slot_bytes: layout.slot_bytes() as u32,
+            k_data_offset: layout.k_offset(attn_layer),
+            k_scale_offset: layout.k_scale_offset(attn_layer),
+            k_src_row_stride: (layout.kv_heads * layout.head_dim) as u32,
+            k_src_col_offset: 0,
+            rope_theta: theta_base,
+        },
+        depths: depth_arr,
+    };
+    encoder.bind_at(0, k_input, k_source_offset);
+    encoder.bind(1, pool);
+    encoder.bind(2, page_table);
+    encoder.bind(3, &tables.k4_centroids);
+    encoder.bind(4, &tables.k4_shortlist);
+    encoder.bind(5, &tables.sign_words);
+    encoder.bind(6, &tables.haar_pairs);
+    encoder.set_inline_bytes(7, params.as_bytes());
+    encoder.dispatch_threadgroups(
+        ROPE_K_PAGED_TREE_HQK4V3_KERNEL,
+        tokens,
+        layout.kv_heads,
+        HQ_SIMDGROUP_WIDTH,
+    )
+}
+
+/// Fused `Full-H_d + SO(2) 2x2 Haar` + `V3` split-plane `4+2` encode into paged `HqK4V3` pool.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_cache_write_v_paged_hqk4v3(
+    encoder: &Encoder<'_>,
+    layout: KvPoolLayout,
+    tables: &HqCodebookTables,
+    attn_layer: usize,
+    v_input: &Buffer,
+    v_source_offset: usize,
+    pool: &Buffer,
+    page_table: &Buffer,
+    tokens: usize,
+    token_base: usize,
+) -> Result<(), GpuError> {
+    if tokens == 0 {
+        return Ok(());
+    }
+    validate_hq_layout_and_tables(layout, tables, attn_layer)?;
+    let params = HqWriteVPagedParams {
+        tokens: tokens as u32,
+        num_kv_heads: layout.kv_heads as u32,
+        head_dim: layout.head_dim as u32,
+        start_pos: token_base as u32,
+        page_size: layout.page_size as u32,
+        attn_layer: attn_layer as u32,
+        slot_bytes: layout.slot_bytes() as u32,
+        v_data_offset: layout.v_offset(attn_layer),
+        v_scale_offset: layout.v_scale_offset(attn_layer),
+        v_src_row_stride: (layout.kv_heads * layout.head_dim) as u32,
+        v_src_col_offset: 0,
+        _pad0: 0,
+    };
+    encoder.bind_at(0, v_input, v_source_offset);
+    encoder.bind(1, pool);
+    encoder.bind(2, page_table);
+    encoder.bind(3, &tables.v3_centroids);
+    encoder.bind(4, &tables.v3_shortlist);
+    encoder.bind(5, &tables.sign_words);
+    encoder.bind(6, &tables.haar_pairs);
+    encoder.set_bytes(7, params.as_bytes());
+    encoder.dispatch_threadgroups(
+        CACHE_WRITE_V_PAGED_HQK4V3_KERNEL,
+        tokens,
+        layout.kv_heads,
+        HQ_SIMDGROUP_WIDTH,
+    )
+}
+
+/// Strided, abort-predicated `V3` paged write into `HqK4V3` pool.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_cache_write_v_paged_strided_hqk4v3(
+    encoder: &Encoder<'_>,
+    layout: KvPoolLayout,
+    tables: &HqCodebookTables,
+    attn_layer: usize,
+    v_input: &Buffer,
+    v_source_offset: usize,
+    v_src_row_stride: usize,
+    v_src_col_offset: usize,
+    pool: &Buffer,
+    page_table: &Buffer,
+    tokens: usize,
+    token_base: usize,
+    abort_flag: Option<&Buffer>,
+) -> Result<(), GpuError> {
+    if tokens == 0 {
+        return Ok(());
+    }
+    validate_hq_layout_and_tables(layout, tables, attn_layer)?;
+    let abort_buf = if let Some(af) = abort_flag {
+        if af.len() < size_of::<u32>() {
+            return Err(GpuError::Encode(format!(
+                "cache_write_v_paged_strided_hqk4v3 abort_flag buffer too small ({} < 4 bytes)",
+                af.len()
+            )));
+        }
+        af
+    } else {
+        encoder.device().zero_u32_buffer()
+    };
+    let params = HqWriteVPagedParams {
+        tokens: tokens as u32,
+        num_kv_heads: layout.kv_heads as u32,
+        head_dim: layout.head_dim as u32,
+        start_pos: token_base as u32,
+        page_size: layout.page_size as u32,
+        attn_layer: attn_layer as u32,
+        slot_bytes: layout.slot_bytes() as u32,
+        v_data_offset: layout.v_offset(attn_layer),
+        v_scale_offset: layout.v_scale_offset(attn_layer),
+        v_src_row_stride: v_src_row_stride as u32,
+        v_src_col_offset: v_src_col_offset as u32,
+        _pad0: 0,
+    };
+    encoder.bind_at(0, v_input, v_source_offset);
+    encoder.bind(1, pool);
+    encoder.bind(2, page_table);
+    encoder.bind(3, &tables.v3_centroids);
+    encoder.bind(4, &tables.v3_shortlist);
+    encoder.bind(5, &tables.sign_words);
+    encoder.bind(6, &tables.haar_pairs);
+    encoder.set_bytes(7, params.as_bytes());
+    encoder.bind(8, abort_buf);
+    encoder.dispatch_threadgroups(
+        CACHE_WRITE_V_PAGED_STRIDED_HQK4V3_KERNEL,
+        tokens,
+        layout.kv_heads,
+        HQ_SIMDGROUP_WIDTH,
+    )
+}
+
+/// Compact accepted speculative tree slots across all attention layers in an `HqK4V3` page pool.
+pub fn encode_kv_compact_tree_paged_hqk4v3(
+    encoder: &Encoder<'_>,
+    layout: KvPoolLayout,
+    pool: &Buffer,
+    page_table: &Buffer,
+    base_pos: usize,
+    accepted_rows: &[usize],
+) -> Result<(), GpuError> {
+    if layout.format != KvFormat::HqK4V3 {
+        return Err(GpuError::Encode(format!(
+            "kv_compact_tree_paged_hqk4v3 requires KvFormat::HqK4V3, got {}",
+            layout.format
+        )));
+    }
+    if accepted_rows.len() <= 1 || layout.num_attn_layers == 0 {
+        return Ok(());
+    }
+    if accepted_rows.len() > HQ_TREE_MAX_WIDTH {
+        return Err(GpuError::Encode(format!(
+            "kv_compact_tree_paged_hqk4v3 accepted_rows ({}) exceeds {HQ_TREE_MAX_WIDTH}",
+            accepted_rows.len()
+        )));
+    }
+    let mut rows = [0u32; HQ_TREE_MAX_WIDTH];
+    for (dst, &src) in rows.iter_mut().zip(accepted_rows.iter()) {
+        *dst = src as u32;
+    }
+    let layer_stride = if layout.num_attn_layers > 1 {
+        layout.k_offset(1) - layout.k_offset(0)
+    } else {
+        0
+    };
+    let params = HqCompactTreePagedParams {
+        slot_bytes: layout.slot_bytes() as u32,
+        layer_stride,
+        k_data_offset0: layout.k_offset(0),
+        k_scale_offset0: layout.k_scale_offset(0),
+        v_data_offset0: layout.v_offset(0),
+        v_scale_offset0: layout.v_scale_offset(0),
+        page_size: layout.page_size as u32,
+        num_kv_heads: layout.kv_heads as u32,
+        head_dim: layout.head_dim as u32,
+        num_layers: layout.num_attn_layers as u32,
+        base_pos: base_pos as u32,
+        accepted_count: accepted_rows.len() as u32,
+        accepted_rows: rows,
+    };
+    encoder.bind(0, pool);
+    encoder.bind(1, page_table);
+    encoder.set_inline_bytes(2, params.as_bytes());
+    encoder.dispatch_threadgroups(
+        KV_COMPACT_TREE_PAGED_HQK4V3_KERNEL,
+        layout.kv_heads,
+        layout.num_attn_layers,
+        HQ_SIMDGROUP_WIDTH,
+    )
+}
+
+/// Universal Metal 3.1 dense paged causal `HqK4V3` attention (`q` and `out` in rotated space).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attention_paged_hqk4v3(
+    encoder: &Encoder<'_>,
+    layout: KvPoolLayout,
+    tables: &HqCodebookTables,
+    attn_layer: usize,
+    tokens: usize,
+    num_q_heads: usize,
+    offset: usize,
+    scale: f32,
+    q_rot: &Buffer,
+    q_rot_offset: usize,
+    pool: &Buffer,
+    page_table: &Buffer,
+    out_rot: &Buffer,
+    out_rot_offset: usize,
+) -> Result<(), GpuError> {
+    if tokens == 0 {
+        return Ok(());
+    }
+    validate_hq_layout_and_tables(layout, tables, attn_layer)?;
+    let params = HqAttnPagedParams {
+        tokens: tokens as u32,
+        num_q_heads: num_q_heads as u32,
+        num_kv_heads: layout.kv_heads as u32,
+        head_dim: layout.head_dim as u32,
+        offset: offset as u32,
+        page_size: layout.page_size as u32,
+        attn_layer: attn_layer as u32,
+        slot_bytes: layout.slot_bytes() as u32,
+        k_data_offset: layout.k_offset(attn_layer),
+        k_scale_offset: layout.k_scale_offset(attn_layer),
+        v_data_offset: layout.v_offset(attn_layer),
+        v_scale_offset: layout.v_scale_offset(attn_layer),
+        splits: 1,
+        chunk: 0,
+        scale,
+        _pad0: 0,
+    };
+    encoder.bind_at(0, q_rot, q_rot_offset);
+    encoder.bind(1, pool);
+    encoder.bind(2, page_table);
+    encoder.bind(3, &tables.k4_centroids);
+    encoder.bind(4, &tables.v3_centroids);
+    encoder.bind_at(5, out_rot, out_rot_offset);
+    encoder.set_bytes(6, params.as_bytes());
+    encoder.dispatch_threadgroups(
+        ATTENTION_PAGED_HQK4V3_KERNEL,
+        tokens,
+        num_q_heads,
+        HQ_SIMDGROUP_WIDTH,
+    )
+}
+
+/// Universal Metal 3.1 Split-KV online-softmax paged causal `HqK4V3` attention
+/// (outputs `partial` & `meta` directly compatible with `attention_combine`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attention_split_online_paged_hqk4v3(
+    encoder: &Encoder<'_>,
+    layout: KvPoolLayout,
+    tables: &HqCodebookTables,
+    attn_layer: usize,
+    tokens: usize,
+    num_q_heads: usize,
+    offset: usize,
+    splits: usize,
+    scale: f32,
+    q_rot: &Buffer,
+    q_rot_offset: usize,
+    pool: &Buffer,
+    page_table: &Buffer,
+    partial: &Buffer,
+    meta: &Buffer,
+) -> Result<(), GpuError> {
+    if tokens == 0 || splits == 0 {
+        return Ok(());
+    }
+    validate_hq_layout_and_tables(layout, tables, attn_layer)?;
+    let visible = offset + tokens;
+    let chunk = visible.div_ceil(splits).max(1);
+    let params = HqAttnPagedParams {
+        tokens: tokens as u32,
+        num_q_heads: num_q_heads as u32,
+        num_kv_heads: layout.kv_heads as u32,
+        head_dim: layout.head_dim as u32,
+        offset: offset as u32,
+        page_size: layout.page_size as u32,
+        attn_layer: attn_layer as u32,
+        slot_bytes: layout.slot_bytes() as u32,
+        k_data_offset: layout.k_offset(attn_layer),
+        k_scale_offset: layout.k_scale_offset(attn_layer),
+        v_data_offset: layout.v_offset(attn_layer),
+        v_scale_offset: layout.v_scale_offset(attn_layer),
+        splits: splits as u32,
+        chunk: chunk as u32,
+        scale,
+        _pad0: 0,
+    };
+    encoder.bind_at(0, q_rot, q_rot_offset);
+    encoder.bind(1, pool);
+    encoder.bind(2, page_table);
+    encoder.bind(3, &tables.k4_centroids);
+    encoder.bind(4, &tables.v3_centroids);
+    encoder.bind(5, partial);
+    encoder.bind(6, meta);
+    encoder.set_bytes(7, params.as_bytes());
+    encoder.dispatch_threadgroups(
+        ATTENTION_SPLIT_ONLINE_PAGED_HQK4V3_KERNEL,
+        splits,
+        tokens * num_q_heads,
+        HQ_SIMDGROUP_WIDTH,
+    )
+}
+
+/// Universal Metal 3.1 dense paged speculative-tree `HqK4V3` attention.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attention_paged_tree_hqk4v3(
+    encoder: &Encoder<'_>,
+    layout: KvPoolLayout,
+    tables: &HqCodebookTables,
+    attn_layer: usize,
+    num_q_heads: usize,
+    offset: usize,
+    scale: f32,
+    anc_masks: &[u32],
+    q_rot: &Buffer,
+    q_rot_offset: usize,
+    pool: &Buffer,
+    page_table: &Buffer,
+    out_rot: &Buffer,
+    out_rot_offset: usize,
+) -> Result<(), GpuError> {
+    let tokens = anc_masks.len();
+    if tokens == 0 {
+        return Ok(());
+    }
+    if tokens > HQ_TREE_MAX_WIDTH {
+        return Err(GpuError::Encode(format!(
+            "attention_paged_tree_hqk4v3 width {tokens} exceeds {HQ_TREE_MAX_WIDTH}"
+        )));
+    }
+    validate_hq_layout_and_tables(layout, tables, attn_layer)?;
+    let mut masks = [0u32; HQ_TREE_MAX_WIDTH];
+    masks[..tokens].copy_from_slice(anc_masks);
+    let params = HqAttnTreePagedParams {
+        base: HqAttnPagedParams {
+            tokens: tokens as u32,
+            num_q_heads: num_q_heads as u32,
+            num_kv_heads: layout.kv_heads as u32,
+            head_dim: layout.head_dim as u32,
+            offset: offset as u32,
+            page_size: layout.page_size as u32,
+            attn_layer: attn_layer as u32,
+            slot_bytes: layout.slot_bytes() as u32,
+            k_data_offset: layout.k_offset(attn_layer),
+            k_scale_offset: layout.k_scale_offset(attn_layer),
+            v_data_offset: layout.v_offset(attn_layer),
+            v_scale_offset: layout.v_scale_offset(attn_layer),
+            splits: 1,
+            chunk: 0,
+            scale,
+            _pad0: 0,
+        },
+        anc_masks: masks,
+    };
+    encoder.bind_at(0, q_rot, q_rot_offset);
+    encoder.bind(1, pool);
+    encoder.bind(2, page_table);
+    encoder.bind(3, &tables.k4_centroids);
+    encoder.bind(4, &tables.v3_centroids);
+    encoder.bind_at(5, out_rot, out_rot_offset);
+    encoder.set_inline_bytes(6, params.as_bytes());
+    encoder.dispatch_threadgroups(
+        ATTENTION_PAGED_TREE_HQK4V3_KERNEL,
+        tokens,
+        num_q_heads,
+        HQ_SIMDGROUP_WIDTH,
+    )
+}
