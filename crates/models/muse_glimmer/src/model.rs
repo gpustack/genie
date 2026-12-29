@@ -821,6 +821,14 @@ struct FullAttnKvLane<'a> {
     depths: Option<Buffer>,
 }
 
+struct HqMultiLaneSpec<'a> {
+    session: &'a MuseGlimmerSession,
+    row_off: usize,
+    tokens: usize,
+    start_pos: usize,
+    anc_masks: Option<&'a [u32]>,
+}
+
 struct LogitsScratch {
     raw: Buffer,
     out: Buffer,
@@ -4053,105 +4061,133 @@ impl MuseGlimmerModel {
                     &kv_lanes,
                 )?;
 
-                // Overlapped `stage_at` + `combine_at` when all lanes qualify for Apple10 decode Split-KV!
-                let shapes: Vec<AttentionShape> = lanes
-                    .iter()
-                    .zip(start_positions.iter())
-                    .map(|((session, _), &start_pos)| AttentionShape {
-                        tokens: 1,
-                        qheads: tc.num_attention_heads,
-                        head_dim: tc.head_dim,
-                        kv_heads: tc.num_key_value_heads,
-                        offset: start_pos,
-                        capacity: session.max_context,
-                        scale: tc.attn_scale(),
-                    })
-                    .collect();
-                let all_split_decode = enc.supports_w4a8_mxu()
-                    && shapes
+                if self.hq_tables.is_some()
+                    && self.options.activation_format != ActivationFormat::Fp32
+                    && enc.supports_hq_kv_tensor()
+                {
+                    let hq_lanes: Vec<HqMultiLaneSpec<'_>> = lanes
                         .iter()
-                        .all(|&s| uses_attention_decode_tensor_paged_split(layout, s));
-
-                if all_split_decode {
-                    let mut plans = Vec::with_capacity(rows);
-                    let mut p_offs = Vec::with_capacity(rows);
-                    let mut m_offs = Vec::with_capacity(rows);
-                    let mut p_total = 0usize;
-                    let mut m_total = 0usize;
-                    for &s in &shapes {
-                        let plan = tensor_split_decode_attn_plan(layout, s)?;
-                        p_offs.push(p_total);
-                        m_offs.push(m_total);
-                        p_total += plan.partial_bytes;
-                        m_total += plan.meta_bytes;
-                        plans.push(plan);
-                    }
-                    let (partial, meta) =
-                        self.scratch
-                            .ensure_split_attn(&self.device, p_total, m_total)?;
-                    for (l, ((session, _), &s)) in lanes.iter().zip(shapes.iter()).enumerate() {
-                        let q_off = if rows == 1 {
-                            0
-                        } else {
-                            l * q_dim * size_of::<f32>()
-                        };
-                        encode_attention_decode_tensor_paged_split_stage_at(
-                            enc,
-                            layout,
-                            global_ord,
-                            s,
-                            &q_all,
-                            q_off,
-                            self.kv_pool.buffer(),
-                            &session.page_table_buf,
-                            0,
-                            &partial,
-                            p_offs[l],
-                            &meta,
-                            m_offs[l],
-                        )?;
-                    }
-                    for (l, (&s, &plan)) in shapes.iter().zip(plans.iter()).enumerate() {
-                        encode_attention_tensor_split_combine_at(
-                            enc,
-                            layout,
-                            global_ord,
-                            s,
-                            plan,
-                            &partial,
-                            p_offs[l],
-                            &meta,
-                            m_offs[l],
-                            &self.scratch.attn_out,
-                            l * q_dim * size_of::<f32>(),
-                        )?;
-                    }
+                        .zip(start_positions.iter())
+                        .enumerate()
+                        .map(|(l, ((session, _), &start_pos))| HqMultiLaneSpec {
+                            session,
+                            row_off: l,
+                            tokens: 1,
+                            start_pos,
+                            anc_masks: None,
+                        })
+                        .collect();
+                    o_input_is_f16 = self.encode_global_attn_hqk4v3_multilane_overlapped_and_gate(
+                        enc,
+                        global_ord,
+                        fused,
+                        rows,
+                        o_f16,
+                        o_padded_rows,
+                        &q_all,
+                        &hq_lanes,
+                    )?;
                 } else {
-                    for (l, ((session, _), &start_pos)) in
-                        lanes.iter().zip(start_positions.iter()).enumerate()
-                    {
-                        let q_l = if rows == 1 {
-                            q_all.clone()
-                        } else {
-                            self.device.buffer_view(
+                    // Overlapped `stage_at` + `combine_at` when all lanes qualify for Apple10 decode Split-KV!
+                    let shapes: Vec<AttentionShape> = lanes
+                        .iter()
+                        .zip(start_positions.iter())
+                        .map(|((session, _), &start_pos)| AttentionShape {
+                            tokens: 1,
+                            qheads: tc.num_attention_heads,
+                            head_dim: tc.head_dim,
+                            kv_heads: tc.num_key_value_heads,
+                            offset: start_pos,
+                            capacity: session.max_context,
+                            scale: tc.attn_scale(),
+                        })
+                        .collect();
+                    let all_split_decode = enc.supports_w4a8_mxu()
+                        && shapes
+                            .iter()
+                            .all(|&s| uses_attention_decode_tensor_paged_split(layout, s));
+
+                    if all_split_decode {
+                        let mut plans = Vec::with_capacity(rows);
+                        let mut p_offs = Vec::with_capacity(rows);
+                        let mut m_offs = Vec::with_capacity(rows);
+                        let mut p_total = 0usize;
+                        let mut m_total = 0usize;
+                        for &s in &shapes {
+                            let plan = tensor_split_decode_attn_plan(layout, s)?;
+                            p_offs.push(p_total);
+                            m_offs.push(m_total);
+                            p_total += plan.partial_bytes;
+                            m_total += plan.meta_bytes;
+                            plans.push(plan);
+                        }
+                        let (partial, meta) =
+                            self.scratch
+                                .ensure_split_attn(&self.device, p_total, m_total)?;
+                        for (l, ((session, _), &s)) in lanes.iter().zip(shapes.iter()).enumerate() {
+                            let q_off = if rows == 1 {
+                                0
+                            } else {
+                                l * q_dim * size_of::<f32>()
+                            };
+                            encode_attention_decode_tensor_paged_split_stage_at(
+                                enc,
+                                layout,
+                                global_ord,
+                                s,
                                 &q_all,
+                                q_off,
+                                self.kv_pool.buffer(),
+                                &session.page_table_buf,
+                                0,
+                                &partial,
+                                p_offs[l],
+                                &meta,
+                                m_offs[l],
+                            )?;
+                        }
+                        for (l, (&s, &plan)) in shapes.iter().zip(plans.iter()).enumerate() {
+                            encode_attention_tensor_split_combine_at(
+                                enc,
+                                layout,
+                                global_ord,
+                                s,
+                                plan,
+                                &partial,
+                                p_offs[l],
+                                &meta,
+                                m_offs[l],
+                                &self.scratch.attn_out,
+                                l * q_dim * size_of::<f32>(),
+                            )?;
+                        }
+                    } else {
+                        for (l, ((session, _), &start_pos)) in
+                            lanes.iter().zip(start_positions.iter()).enumerate()
+                        {
+                            let q_l = if rows == 1 {
+                                q_all.clone()
+                            } else {
+                                self.device.buffer_view(
+                                    &q_all,
+                                    l * q_dim * size_of::<f32>(),
+                                    q_dim * size_of::<f32>(),
+                                )?
+                            };
+                            let out_l = self.device.buffer_view(
+                                &self.scratch.attn_out,
                                 l * q_dim * size_of::<f32>(),
                                 q_dim * size_of::<f32>(),
-                            )?
-                        };
-                        let out_l = self.device.buffer_view(
-                            &self.scratch.attn_out,
-                            l * q_dim * size_of::<f32>(),
-                            q_dim * size_of::<f32>(),
-                        )?;
-                        self.encode_global_attn_causal_single(
-                            enc, global_ord, session, start_pos, 1, &q_l, &out_l,
-                        )?;
+                            )?;
+                            self.encode_global_attn_causal_single(
+                                enc, global_ord, session, start_pos, 1, &q_l, &out_l,
+                            )?;
+                        }
                     }
-                }
 
-                o_input_is_f16 =
-                    self.encode_full_attn_gate(enc, fused, rows, o_f16, o_padded_rows)?;
+                    o_input_is_f16 =
+                        self.encode_full_attn_gate(enc, fused, rows, o_f16, o_padded_rows)?;
+                }
             }
         }
 
@@ -4434,109 +4470,141 @@ impl MuseGlimmerModel {
                     &kv_lanes,
                 )?;
 
-                // Overlapped Split-KV tree attention across all lanes when eligible on Apple10 Metal 4!
-                let shapes: Vec<AttentionShape> = lanes
-                    .iter()
-                    .zip(start_positions.iter())
-                    .map(|(lane, &start_pos)| AttentionShape {
-                        tokens: lane.token_ids.len(),
-                        qheads: tc.num_attention_heads,
-                        head_dim: tc.head_dim,
-                        kv_heads: tc.num_key_value_heads,
-                        offset: start_pos,
-                        capacity: lane.session.max_context,
-                        scale: tc.attn_scale(),
-                    })
-                    .collect();
-                let all_split_tree = self.options.activation_format != ActivationFormat::Fp32
-                    && enc.supports_w4a8_mxu()
-                    && shapes
+                if self.hq_tables.is_some()
+                    && self.options.activation_format != ActivationFormat::Fp32
+                    && enc.supports_hq_kv_tensor()
+                {
+                    let hq_lanes: Vec<HqMultiLaneSpec<'_>> = lanes
                         .iter()
-                        .all(|&s| uses_attention_prefill_tensor_paged_split_tree(layout, s));
-
-                if all_split_tree {
-                    let mut plans = Vec::with_capacity(lanes.len());
-                    let mut p_offs = Vec::with_capacity(lanes.len());
-                    let mut m_offs = Vec::with_capacity(lanes.len());
-                    let mut p_total = 0usize;
-                    let mut m_total = 0usize;
-                    for &s in &shapes {
-                        let plan = tensor_split_attn_plan(layout, s)?;
-                        p_offs.push(p_total);
-                        m_offs.push(m_total);
-                        p_total += plan.partial_bytes;
-                        m_total += plan.meta_bytes;
-                        plans.push(plan);
-                    }
-                    let (partial, meta) =
-                        self.scratch
-                            .ensure_split_attn(&self.device, p_total, m_total)?;
-                    for (l, (lane, &s)) in lanes.iter().zip(shapes.iter()).enumerate() {
-                        encode_attention_prefill_tensor_paged_split_tree_stage_at(
-                            enc,
-                            layout,
-                            global_ord,
-                            s,
-                            lane.anc_masks,
-                            &q_all,
-                            row_offsets[l] * q_dim * size_of::<f32>(),
-                            self.kv_pool.buffer(),
-                            &lane.session.page_table_buf,
-                            0,
-                            &partial,
-                            p_offs[l],
-                            &meta,
-                            m_offs[l],
-                        )?;
-                    }
-                    for (l, (&s, &plan)) in shapes.iter().zip(plans.iter()).enumerate() {
-                        encode_attention_tensor_split_combine_at(
-                            enc,
-                            layout,
-                            global_ord,
-                            s,
-                            plan,
-                            &partial,
-                            p_offs[l],
-                            &meta,
-                            m_offs[l],
-                            &self.scratch.attn_out,
-                            row_offsets[l] * q_dim * size_of::<f32>(),
-                        )?;
-                    }
+                        .zip(start_positions.iter())
+                        .enumerate()
+                        .map(|(l, (lane, &start_pos))| HqMultiLaneSpec {
+                            session: lane.session,
+                            row_off: row_offsets[l],
+                            tokens: lane.token_ids.len(),
+                            start_pos,
+                            anc_masks: if lane.token_ids.len() > 1 {
+                                Some(lane.anc_masks)
+                            } else {
+                                None
+                            },
+                        })
+                        .collect();
+                    o_input_is_f16 = self.encode_global_attn_hqk4v3_multilane_overlapped_and_gate(
+                        enc,
+                        global_ord,
+                        fused,
+                        total_rows,
+                        o_f16,
+                        o_padded_rows,
+                        &q_all,
+                        &hq_lanes,
+                    )?;
                 } else {
-                    for (l, lane) in lanes.iter().enumerate() {
-                        let w = lane.token_ids.len();
-                        let row_off = row_offsets[l];
-                        let q_l = if total_rows == 1 {
-                            q_all.clone()
-                        } else {
-                            self.device.buffer_view(
+                    // Overlapped Split-KV tree attention across all lanes when eligible on Apple10 Metal 4!
+                    let shapes: Vec<AttentionShape> = lanes
+                        .iter()
+                        .zip(start_positions.iter())
+                        .map(|(lane, &start_pos)| AttentionShape {
+                            tokens: lane.token_ids.len(),
+                            qheads: tc.num_attention_heads,
+                            head_dim: tc.head_dim,
+                            kv_heads: tc.num_key_value_heads,
+                            offset: start_pos,
+                            capacity: lane.session.max_context,
+                            scale: tc.attn_scale(),
+                        })
+                        .collect();
+                    let all_split_tree = self.options.activation_format != ActivationFormat::Fp32
+                        && enc.supports_w4a8_mxu()
+                        && shapes
+                            .iter()
+                            .all(|&s| uses_attention_prefill_tensor_paged_split_tree(layout, s));
+
+                    if all_split_tree {
+                        let mut plans = Vec::with_capacity(lanes.len());
+                        let mut p_offs = Vec::with_capacity(lanes.len());
+                        let mut m_offs = Vec::with_capacity(lanes.len());
+                        let mut p_total = 0usize;
+                        let mut m_total = 0usize;
+                        for &s in &shapes {
+                            let plan = tensor_split_attn_plan(layout, s)?;
+                            p_offs.push(p_total);
+                            m_offs.push(m_total);
+                            p_total += plan.partial_bytes;
+                            m_total += plan.meta_bytes;
+                            plans.push(plan);
+                        }
+                        let (partial, meta) =
+                            self.scratch
+                                .ensure_split_attn(&self.device, p_total, m_total)?;
+                        for (l, (lane, &s)) in lanes.iter().zip(shapes.iter()).enumerate() {
+                            encode_attention_prefill_tensor_paged_split_tree_stage_at(
+                                enc,
+                                layout,
+                                global_ord,
+                                s,
+                                lane.anc_masks,
                                 &q_all,
+                                row_offsets[l] * q_dim * size_of::<f32>(),
+                                self.kv_pool.buffer(),
+                                &lane.session.page_table_buf,
+                                0,
+                                &partial,
+                                p_offs[l],
+                                &meta,
+                                m_offs[l],
+                            )?;
+                        }
+                        for (l, (&s, &plan)) in shapes.iter().zip(plans.iter()).enumerate() {
+                            encode_attention_tensor_split_combine_at(
+                                enc,
+                                layout,
+                                global_ord,
+                                s,
+                                plan,
+                                &partial,
+                                p_offs[l],
+                                &meta,
+                                m_offs[l],
+                                &self.scratch.attn_out,
+                                row_offsets[l] * q_dim * size_of::<f32>(),
+                            )?;
+                        }
+                    } else {
+                        for (l, lane) in lanes.iter().enumerate() {
+                            let w = lane.token_ids.len();
+                            let row_off = row_offsets[l];
+                            let q_l = if total_rows == 1 {
+                                q_all.clone()
+                            } else {
+                                self.device.buffer_view(
+                                    &q_all,
+                                    row_off * q_dim * size_of::<f32>(),
+                                    w * q_dim * size_of::<f32>(),
+                                )?
+                            };
+                            let out_l = self.device.buffer_view(
+                                &self.scratch.attn_out,
                                 row_off * q_dim * size_of::<f32>(),
                                 w * q_dim * size_of::<f32>(),
-                            )?
-                        };
-                        let out_l = self.device.buffer_view(
-                            &self.scratch.attn_out,
-                            row_off * q_dim * size_of::<f32>(),
-                            w * q_dim * size_of::<f32>(),
-                        )?;
-                        self.encode_global_attn_tree_single(
-                            enc,
-                            global_ord,
-                            lane.session,
-                            start_positions[l],
-                            w,
-                            lane.anc_masks,
-                            &q_l,
-                            &out_l,
-                        )?;
+                            )?;
+                            self.encode_global_attn_tree_single(
+                                enc,
+                                global_ord,
+                                lane.session,
+                                start_positions[l],
+                                w,
+                                lane.anc_masks,
+                                &q_l,
+                                &out_l,
+                            )?;
+                        }
                     }
-                }
 
-                o_input_is_f16 =
-                    self.encode_full_attn_gate(enc, fused, total_rows, o_f16, o_padded_rows)?;
+                    o_input_is_f16 =
+                        self.encode_full_attn_gate(enc, fused, total_rows, o_f16, o_padded_rows)?;
+                }
             }
         }
 
@@ -4802,6 +4870,226 @@ impl MuseGlimmerModel {
         }
 
         Ok(q_buf)
+    }
+
+    /// Apple10+ Metal 4 overlapped multi-lane `HqK4V3` decode (`w == 1`) and tree verify
+    /// (`w > 1`) attention plus output inverse rotation and sigmoid gating.
+    ///
+    /// Batches Q forward rotation across all lanes in one dispatch, overlaps all lanes'
+    /// Split-KV stage dispatches into one shared 256B-aligned `(partial, stats)` scratch
+    /// buffer followed by an overlapped combine wave, and fuses inverse rotation with
+    /// sigmoid gating when `!o_f16` (avoiding double gating).
+    #[allow(clippy::too_many_arguments)]
+    fn encode_global_attn_hqk4v3_multilane_overlapped_and_gate(
+        &self,
+        enc: &Encoder<'_>,
+        global_ord: usize,
+        fused: bool,
+        total_rows: usize,
+        o_f16: bool,
+        o_padded_rows: usize,
+        q_all: &Buffer,
+        lanes: &[HqMultiLaneSpec<'_>],
+    ) -> Result<bool, GpuError> {
+        let tables = self.hq_tables.as_ref().ok_or_else(|| {
+            GpuError::Encode("HqK4V3 multi-lane attention requires hq_tables".into())
+        })?;
+        let tc = &self.config.text_config;
+        let q_dim = tc.q_dim();
+        let kv_dim = tc.kv_dim();
+        let qkvg_dim = 2 * q_dim + 2 * kv_dim;
+        let layout = self.kv_pool.layout();
+
+        // 1. Rotate all lanes' Q rows in one batched dispatch.
+        metal::hq_kv::encode_hq_rot_q_f32(
+            enc,
+            tables,
+            global_ord,
+            total_rows,
+            tc.num_attention_heads,
+            q_all,
+            0,
+            q_dim,
+            q_all,
+            0,
+            q_dim,
+        )?;
+
+        // 2. Plan Split-KV per lane and pack aligned offsets into one shared scratch pair.
+        let group_size = tc.num_attention_heads / tc.num_key_value_heads;
+        let decode_base_tgs = tc.num_key_value_heads * group_size.div_ceil(16);
+        let mut lane_plans: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(lanes.len());
+        let mut p_total = 0usize;
+        let mut s_total = 0usize;
+        for lane in lanes {
+            let w = lane.tokens;
+            let attend_cap = lane.start_pos + w;
+            let base_tgs = if w == 1 {
+                decode_base_tgs
+            } else {
+                w.div_ceil(32) * tc.num_attention_heads
+            };
+            let (ns, sk) = metal::nn::hq_kv_tensor_split_plan(base_tgs, attend_cap);
+            let (p_off, s_off) = if ns > 1 {
+                let (pb, sb) = metal::nn::hq_kv_tensor_split_scratch_bytes(
+                    w,
+                    tc.num_attention_heads,
+                    tc.head_dim,
+                    ns,
+                )?;
+                let po = p_total;
+                let so = s_total;
+                p_total += metal::nn::align_hq_kv_tensor_split_offset(pb);
+                s_total += metal::nn::align_hq_kv_tensor_split_offset(sb);
+                (po, so)
+            } else {
+                (0, 0)
+            };
+            lane_plans.push((ns, sk, p_off, s_off));
+        }
+        let split_bufs = if p_total > 0 {
+            Some(
+                self.scratch
+                    .ensure_split_attn(&self.device, p_total, s_total)?,
+            )
+        } else {
+            None
+        };
+
+        // 3. Overlapped stage wave across all lanes.
+        for (lane, &(ns, sk, p_off, s_off)) in lanes.iter().zip(lane_plans.iter()) {
+            let q_off = lane.row_off * q_dim * size_of::<f32>();
+            let (out_buf, out_off, stats_opt, stats_off) = if ns == 1 {
+                (
+                    &self.scratch.attn_out,
+                    lane.row_off * q_dim * size_of::<f32>(),
+                    None,
+                    0,
+                )
+            } else {
+                let (ref partial, ref stats) = split_bufs
+                    .as_ref()
+                    .expect("split_bufs allocated whenever any lane has ns > 1");
+                (partial, p_off, Some(stats), s_off)
+            };
+            if lane.tokens == 1 {
+                metal::nn::encode_attn_decode_tensor_paged_split_hqk4v3_stage_at(
+                    enc,
+                    layout,
+                    tables,
+                    global_ord,
+                    1,
+                    tc.num_attention_heads,
+                    q_dim,
+                    q_dim,
+                    lane.start_pos,
+                    ns,
+                    sk,
+                    tc.attn_scale(),
+                    q_all,
+                    q_off,
+                    self.kv_pool.buffer(),
+                    &lane.session.page_table_buf,
+                    out_buf,
+                    out_off,
+                    stats_opt,
+                    stats_off,
+                )?;
+            } else {
+                let anc_masks = lane.anc_masks.ok_or_else(|| {
+                    GpuError::Encode(
+                        "HqK4V3 multi-lane tree attention requires anc_masks when tokens > 1"
+                            .into(),
+                    )
+                })?;
+                metal::nn::encode_attn_prefill_tensor_paged_split_tree_hqk4v3_stage_at(
+                    enc,
+                    layout,
+                    tables,
+                    global_ord,
+                    tc.num_attention_heads,
+                    q_dim,
+                    q_dim,
+                    lane.start_pos,
+                    ns,
+                    sk,
+                    tc.attn_scale(),
+                    anc_masks,
+                    q_all,
+                    q_off,
+                    self.kv_pool.buffer(),
+                    &lane.session.page_table_buf,
+                    out_buf,
+                    out_off,
+                    stats_opt,
+                    stats_off,
+                )?;
+            }
+        }
+
+        // 4. Overlapped combine wave for lanes that split across KV.
+        if let Some((ref partial, ref stats)) = split_bufs {
+            for (lane, &(ns, _sk, p_off, s_off)) in lanes.iter().zip(lane_plans.iter()) {
+                if ns <= 1 {
+                    continue;
+                }
+                metal::nn::encode_attn_hqk4v3_tensor_split_combine_at_f32(
+                    enc,
+                    tc.num_attention_heads,
+                    lane.tokens,
+                    tc.head_dim,
+                    ns,
+                    q_dim,
+                    partial,
+                    p_off,
+                    stats,
+                    s_off,
+                    &self.scratch.attn_out,
+                    lane.row_off * q_dim * size_of::<f32>(),
+                )?;
+            }
+        }
+
+        // 5. Batched inverse rotation + fused `!o_f16` gate (or inverse rotate + FP16 gate).
+        if !o_f16 {
+            let (gate_src, gate_stride, gate_col_off) = if fused {
+                (&self.scratch.qkvg_out, qkvg_dim, q_dim + 2 * kv_dim)
+            } else {
+                (&self.scratch.gate_fallback, q_dim, 0usize)
+            };
+            metal::hq_kv::encode_hq_inv_rot_mul_sigmoid_f32(
+                enc,
+                tables,
+                global_ord,
+                total_rows,
+                tc.num_attention_heads,
+                &self.scratch.attn_out,
+                0,
+                q_dim,
+                gate_src,
+                gate_col_off * size_of::<f32>(),
+                gate_stride,
+                &self.scratch.attn_out,
+                0,
+                q_dim,
+            )?;
+            Ok(false)
+        } else {
+            metal::hq_kv::encode_hq_inv_rot_out_f32(
+                enc,
+                tables,
+                global_ord,
+                total_rows,
+                tc.num_attention_heads,
+                &self.scratch.attn_out,
+                0,
+                q_dim,
+                &self.scratch.attn_out,
+                0,
+                q_dim,
+            )?;
+            self.encode_full_attn_gate(enc, fused, total_rows, o_f16, o_padded_rows)
+        }
     }
 
     /// Apply output gating (`attn_out * sigmoid(gate)`) reading `gate` strided directly out
