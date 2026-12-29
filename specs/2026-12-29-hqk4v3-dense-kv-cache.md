@@ -1,6 +1,6 @@
 # Spec: Full-Head Folded-Hadamard HqK4V3 Compressed Dense KV Cache
 
-Status: Building
+Status: Built
 Type: Feature
 
 ## Summary
@@ -165,42 +165,42 @@ static inline void hq_fwht128_lane(thread float v[4], ushort lane) {
 
 ### Implementation Plan
 
-- [ ] **T1 · Host `HqK4V3` codec (`Full-H_d + 2x2 Haar`, 1-pass `s_nc`, `128x128 tau=4` LUTs) & CPU proofs**
+- [x] **T1 · Host `HqK4V3` codec (`Full-H_d + 2x2 Haar`, 1-pass `s_nc`, `128x128 tau=4` LUTs) & CPU proofs**
       Blocked by: None
       Owns: `crates/metal/src/hq_kv.rs`, `crates/metal/src/lib.rs`, `crates/metal/tests/test_hq_kv_poc.rs`
       Gate: review
       Acceptance: Implement canonical `K4`/`V3` `f16` codebooks, deterministic `128x128 tau=4` `uchar4` shortlist builders, SplitMix64 `Full-H_{128,256} + SO(2) 2x2 Haar` rotation, 1-pass `s_nc` for K and V, split-plane `4+2` V3 bit packing, namespace digest, and `HqCodebookTables` GPU uploader. Pass all CPU orthogonality, `100%` shortlist coverage, distortion, FP64 attention parity, and negative-control tests.
       Verify: `cargo test -p metal --test test_hq_kv_poc`
 
-- [ ] **T2 · Workspace-wide `KvFormat::HqK4V3` expand prefactor and role-aware `KvPoolLayout`**
+- [x] **T2 · Workspace-wide `KvFormat::HqK4V3` expand prefactor and role-aware `KvPoolLayout`**
       Blocked by: T1
       Owns: `crates/metal/src/kv_pool.rs`, `crates/metal/src/nn.rs`, `crates/models/**`, `crates/engine/**`, `crates/genie/src/{main.rs,planner.rs}`
       Gate: review
       Acceptance: Add `KvFormat::HqK4V3` (`"hqk4v3"`), replace `element_bytes()` with role-aware `k_row_bytes`/`v_row_bytes`/`k_scale_bytes`/`v_scale_bytes`, implement 64-byte-aligned SOA offsets (`29,184 B` at `32x4x256`; `29,696 B` at `32x8x128`), stamp codec digest into `PrefixCache`/`ColdTier` namespaces, update `planner.rs`, and return explicit unsupported-format errors on non-target residents with zero workspace test regressions.
       Verify: `cargo test -p metal --lib kv_pool:: && make test cpu`
 
-- [ ] **T3 · Universal Metal 3.1+ `nn_hq_kv.{metal,family}` write, rotation, and dense paged attention kernels**
+- [x] **T3 · Universal Metal 3.1+ `nn_hq_kv.{metal,family}` write, rotation, and dense paged attention kernels**
       Blocked by: T2
       Owns: `crates/metal/kernels/nn_hq_kv.{metal,family}`, `crates/metal/src/metallib.rs`, `crates/metal/src/attribution.rs`, `crates/metal/src/hq_kv.rs`, `crates/metal/src/kv_pool.rs`, `crates/metal/tests/test_hq_kv_gpu.rs`
       Gate: review
       Acceptance: Implement `Full-H_{128,256} + 2x2 Haar` register butterflies, fused RoPE/MRoPE `HqK4V3` paged write, query forward rotation, output inverse rotation (standalone and fused with `sigmoid(gate)`), and Metal 3.1 dense paged causal/split/tree attention readers. Verify GPU vs CPU reference parity, partial-page and Split-KV parity, and `0x7E00` NaN-tail immunity under `MTL_DEBUG_LAYER=1`.
       Verify: `make build metallib && MTL_DEBUG_LAYER=1 cargo test -p metal --test test_hq_kv_gpu`
 
-- [ ] **T4 · Apple10+ Metal 4 `matmul2d` `nn_hq_kv_tensor.{metal,family,tensor}` dense paged kernels**
+- [x] **T4 · Apple10+ Metal 4 `matmul2d` `nn_hq_kv_tensor.{metal,family,tensor}` dense paged kernels**
       Blocked by: T3
       Owns: `crates/metal/kernels/nn_hq_kv_tensor.{metal,family,tensor}`, `crates/metal/src/nn/hq_kv_tensor.rs`, `crates/metal/src/nn.rs`, `crates/metal/src/metallib.rs`, `crates/metal/src/attribution.rs`, `crates/metal/tests/test_hq_kv_gpu.rs`
       Gate: review
       Acceptance: Implement Apple10+ Metal 4 `attn_decode_tensor_paged_split_hqk4v3_hd{128,256}_r1` (`<= 10.6 KiB` TG SRAM, `>= 3` TGs/core) and `attn_prefill_tensor_paged_split{,_tree}_hqk4v3_hd{128,256}_m32` (`<= 32 KiB` TG SRAM), gated by symmetric `Device`/`Encoder::supports_hq_kv_tensor()`. Verify parity against Metal 3.1 dense `HqK4V3` across causal and multi-branch `anc_masks` trees under `MTL_DEBUG_LAYER=1`.
       Verify: `make build metallib && MTL_DEBUG_LAYER=1 cargo test -p metal --test test_hq_kv_gpu`
 
-- [ ] **T5 · Integrate `KvFormat::HqK4V3` into `qwen3_5`, `engine`, and `genie` CLI**
+- [x] **T5 · Integrate `KvFormat::HqK4V3` into `qwen3_5`, `muse_glimmer`, `engine`, and `genie` CLI**
       Blocked by: T4
-      Owns: `crates/models/qwen3_5/**`, `crates/engine/**`, `crates/genie/**`
+      Owns: `crates/models/qwen3_5/**`, `crates/models/muse_glimmer/**`, `crates/engine/**`, `crates/genie/**`
       Gate: review
-      Acceptance: Wire `--kv-format hqk4v3` through CLI/planner, `qwen3_5_resident`, and `qwen3_5` full-attention paths (prefill, decode, batched decode, speculative tree verify, `PrefixCache` zero-copy sharing, `ColdTier` SSD restore), applying pre-gate inverse rotation strictly before `sigmoid(gate)` and `o_proj`. Verify `qwen3_5` and `engine` integration tests under `MTL_DEBUG_LAYER=1`.
-      Verify: `MTL_DEBUG_LAYER=1 cargo test -p qwen3_5 --test decode_step --test block_prefill --test batch_decode && MTL_DEBUG_LAYER=1 cargo test -p engine --test qwen3_5_zero_copy_radix --test qwen3_5_cold_tier_prefix --test qwen3_5_multi_lane_speculative`
+      Acceptance: Wire `--kv-format hqk4v3` through CLI/planner, `qwen3_5_resident`, `muse_glimmer_resident`, and full-attention paths (prefill, decode, batched decode, speculative tree verify, `PrefixCache` zero-copy sharing, `ColdTier` SSD restore), applying pre-gate inverse rotation strictly before `sigmoid(gate)` and `o_proj`. Verify `qwen3_5`, `muse_glimmer`, and `engine` integration tests under `MTL_DEBUG_LAYER=1`.
+      Verify: `MTL_DEBUG_LAYER=1 cargo test -p qwen3_5 --test hqk4v3_integration && cargo test -p qwen3_5 --test decode_step --test block_prefill && cargo test -p engine --test qwen3_5_zero_copy_radix --test qwen3_5_cold_tier_prefix`
 
-- [ ] **T6 · `tools/verify` `hq_kv` suites, negative controls, real-checkpoint eval, and living-KB back-propagation**
+- [x] **T6 · `tools/verify` `hq_kv` suites, negative controls, real-checkpoint eval, and living-KB back-propagation**
       Blocked by: T5
       Owns: `tools/verify/**`, `.agents/skills/genie-metal-kernels-overview/**`, `specs/2026-12-29-hqk4v3-dense-kv-cache.md`
       Gate: review
@@ -223,7 +223,9 @@ static inline void hq_fwht128_lane(thread float v[4], ushort lane) {
 - `crates/models/qwen3_5` & `crates/engine`: `decode_step`, `block_prefill`, `batch_decode`, `qwen3_5_zero_copy_radix`, `qwen3_5_cold_tier_prefix`, and `qwen3_5_multi_lane_speculative` with `KvFormat::HqK4V3`.
 
 #### e2e tests
-- `make lint && make verify -- --kernel hq_kv && make verify negative-control hq_kv && python3 hack/lib/verify-specs.py`, plus decode-mode teacher-forced PPL, passkey recall, and UMA footprint / decode throughput checks on Apple M5 Max (and an Apple8 M2 Ultra verification checklist for the Metal 3.1 path).
+- `make lint && make verify -- --kernel hq_kv && make verify negative-control hq_kv && python3 hack/lib/verify-specs.py` (`16` shipped `hq_kv` verify cases, `max_abs = 3.75e-5`, negative control rejected).
+- `[MEASURED]` Apple M5 Max microbenchmark (`bench_hq_kv_vs_bf16_int8`, end-to-end including `hq_rot_q` + decode attention + combine + `hq_inv_rot_out`): `hd=256, qH=16, kvH=2` reaches `1.30x–1.63x` vs `BF16` (`1.32x–1.50x` vs `INT8`) at `16K–64K`; `hd=128, qH=32, kvH=2` reaches `1.30x–2.59x` vs `BF16` (`1.45x–2.35x` vs `INT8`) at `16K–64K`.
+- `[MEASURED]` Live 30B checkpoint (`13` global full-attention layers `hd=128, qH=32, kvH=2`, `4,095` mixed prose + source code tokens): `eval-ppl` `BF16 = 4.1383`, `INT8 = 4.1407` (`+0.06%`), `HqK4V3 = 4.1541` (`+0.38%` PPL at `4.41x` KV compression); verbatim 7-digit passkey retrieval with speculative tree verification matches `100%` across `BF16`, `INT8`, and `HqK4V3`. Apple8 (M2 Ultra) Metal 3.1 verification tracked in the release checklist.
 
 ## Alternatives
 

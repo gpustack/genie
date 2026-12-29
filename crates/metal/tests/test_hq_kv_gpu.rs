@@ -1205,3 +1205,323 @@ fn hq_tensor_apple10_decode_prefill_tree_and_pso_bounds() {
         );
     }
 }
+
+#[test]
+#[ignore]
+fn bench_hq_kv_vs_bf16_int8() {
+    use metal::kv_pool::{
+        encode_attention_split_online_paged, encode_cache_write_v_paged, encode_rope_k_paged,
+        PAGED_KV_KERNELS,
+    };
+    use metal::nn::hq_kv_tensor_split_plan;
+    use std::time::Instant;
+
+    let mut kernels = HQ_KV_KERNELS.to_vec();
+    kernels.extend_from_slice(HQ_KV_TENSOR_KERNELS);
+    kernels.extend_from_slice(PAGED_KV_KERNELS);
+    kernels.push("attention_combine");
+    let device = Device::open(&kernels).expect("open device");
+    let has_tensor = device.supports_hq_kv_tensor();
+    eprintln!(
+        "=== HqK4V3 Decode Attention Microbenchmark on {} (tensor={has_tensor}) ===",
+        device.name()
+    );
+
+    let mut rng = Rng(0xBE4C_0001);
+    for &(head_dim, num_q_heads, num_kv_heads) in &[(256usize, 16usize, 2usize), (128, 32, 2)] {
+        let page_size = 32usize;
+        let max_seq = 65_536usize;
+        let max_pages = max_seq / page_size;
+        let pt: Vec<u32> = (0..max_pages as u32).collect();
+        let pt_buf = device.buffer_from_bytes(&u32_bytes(&pt)).unwrap();
+        let stride = num_q_heads * head_dim;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        let q = rng.vec(stride, 0.5);
+        let q_buf = device.buffer_from_bytes(&f32_bytes(&q)).unwrap();
+        let q_rot_buf = device.buffer(stride * size_of::<f32>()).unwrap();
+        let out_buf = device.buffer(stride * size_of::<f32>()).unwrap();
+
+        let l_bf16 =
+            KvPoolLayout::new(KvFormat::Bf16, 1, page_size, num_kv_heads, head_dim).unwrap();
+        let l_int8 =
+            KvPoolLayout::new(KvFormat::Int8, 1, page_size, num_kv_heads, head_dim).unwrap();
+        let l_hq =
+            KvPoolLayout::new(KvFormat::HqK4V3, 1, page_size, num_kv_heads, head_dim).unwrap();
+
+        let p_bf16 = KvPagePool::new(&device, l_bf16, max_pages).unwrap();
+        let p_int8 = KvPagePool::new(&device, l_int8, max_pages).unwrap();
+        let p_hq = KvPagePool::new(&device, l_hq, max_pages).unwrap();
+        let tables = HqCodebookTables::new(&device, 1, num_kv_heads, head_dim).unwrap();
+
+        // Populate first 1024 tokens (and zero-initialized pages rest; bandwidth is identical).
+        let seed_toks = 1024usize;
+        let k_seed = rng.vec(seed_toks * num_kv_heads * head_dim, 0.7);
+        let v_seed = rng.vec(seed_toks * num_kv_heads * head_dim, 0.6);
+        let k_buf = device.buffer_from_bytes(&f32_bytes(&k_seed)).unwrap();
+        let v_buf = device.buffer_from_bytes(&f32_bytes(&v_seed)).unwrap();
+        let enc = device.encode().unwrap();
+        for &(lay, pool) in &[(l_bf16, p_bf16.buffer()), (l_int8, p_int8.buffer())] {
+            encode_rope_k_paged(
+                &enc, lay, 0, &k_buf, 0, pool, &pt_buf, seed_toks, 0, 64, 0, 10_000.0,
+            )
+            .unwrap();
+            encode_cache_write_v_paged(&enc, lay, 0, &v_buf, 0, pool, &pt_buf, seed_toks, 0)
+                .unwrap();
+        }
+        encode_rope_k_paged_hqk4v3(
+            &enc,
+            l_hq,
+            &tables,
+            0,
+            &k_buf,
+            0,
+            num_kv_heads * head_dim,
+            0,
+            p_hq.buffer(),
+            &pt_buf,
+            seed_toks,
+            0,
+            64,
+            0,
+            10_000.0,
+            None,
+        )
+        .unwrap();
+        encode_cache_write_v_paged_hqk4v3(
+            &enc,
+            l_hq,
+            &tables,
+            0,
+            &v_buf,
+            0,
+            p_hq.buffer(),
+            &pt_buf,
+            seed_toks,
+            0,
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        let part_buf = device.buffer(32 * stride * size_of::<f32>()).unwrap();
+        let meta_buf = device
+            .buffer(32 * num_q_heads * 2 * size_of::<f32>())
+            .unwrap();
+
+        eprintln!(
+            "\nGeometry: hd={head_dim}, qH={num_q_heads}, kvH={num_kv_heads} | bytes/tok/h: Bf16={} Int8={} HqK4V3={} ({:.2}x vs Bf16, {:.2}x vs Int8)",
+            KvFormat::Bf16.bytes_per_token_per_head(head_dim),
+            KvFormat::Int8.bytes_per_token_per_head(head_dim),
+            KvFormat::HqK4V3.bytes_per_token_per_head(head_dim),
+            KvFormat::Bf16.bytes_per_token_per_head(head_dim) as f64
+                / KvFormat::HqK4V3.bytes_per_token_per_head(head_dim) as f64,
+            KvFormat::Int8.bytes_per_token_per_head(head_dim) as f64
+                / KvFormat::HqK4V3.bytes_per_token_per_head(head_dim) as f64,
+        );
+        eprintln!(
+            "{:>8} | {:>10} {:>10} {:>10} {:>12} | {:>8} {:>8}",
+            "seq_len", "Bf16(us)", "Int8(us)", "HqM3(us)", "HqTensor(us)", "vs Bf16", "vs Int8"
+        );
+
+        let warmup = 10usize;
+        let iters = 40usize;
+        for &seq_len in &[4_096usize, 16_384, 32_768, 65_536] {
+            let offset = seq_len - 1;
+            let splits_m3 = 32usize;
+            let split_shape = AttentionSplitShape::new(
+                1,
+                num_q_heads,
+                head_dim,
+                num_kv_heads,
+                offset,
+                max_seq,
+                scale,
+                splits_m3,
+            )
+            .unwrap();
+
+            let time_fn = |mut f: Box<dyn FnMut()>| -> f64 {
+                for _ in 0..warmup {
+                    f();
+                }
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    f();
+                }
+                t0.elapsed().as_secs_f64() * 1e6 / iters as f64
+            };
+
+            let bf16_us = time_fn(Box::new(|| {
+                let enc = device.encode().unwrap();
+                encode_attention_split_online_paged(
+                    &enc,
+                    l_bf16,
+                    0,
+                    split_shape,
+                    &q_buf,
+                    p_bf16.buffer(),
+                    &pt_buf,
+                    &part_buf,
+                    &meta_buf,
+                )
+                .unwrap();
+                encode_attention_combine(&enc, split_shape, &part_buf, &meta_buf, &out_buf)
+                    .unwrap();
+                enc.finish().unwrap();
+            }));
+
+            let int8_us = time_fn(Box::new(|| {
+                let enc = device.encode().unwrap();
+                encode_attention_split_online_paged(
+                    &enc,
+                    l_int8,
+                    0,
+                    split_shape,
+                    &q_buf,
+                    p_int8.buffer(),
+                    &pt_buf,
+                    &part_buf,
+                    &meta_buf,
+                )
+                .unwrap();
+                encode_attention_combine(&enc, split_shape, &part_buf, &meta_buf, &out_buf)
+                    .unwrap();
+                enc.finish().unwrap();
+            }));
+
+            let hq_m3_us = time_fn(Box::new(|| {
+                let enc = device.encode().unwrap();
+                encode_hq_rot_q_f32(
+                    &enc,
+                    &tables,
+                    0,
+                    1,
+                    num_q_heads,
+                    &q_buf,
+                    0,
+                    stride,
+                    &q_rot_buf,
+                    0,
+                    stride,
+                )
+                .unwrap();
+                encode_attention_split_online_paged_hqk4v3(
+                    &enc,
+                    l_hq,
+                    &tables,
+                    0,
+                    1,
+                    num_q_heads,
+                    offset,
+                    splits_m3,
+                    scale,
+                    &q_rot_buf,
+                    0,
+                    p_hq.buffer(),
+                    &pt_buf,
+                    &part_buf,
+                    &meta_buf,
+                )
+                .unwrap();
+                encode_attention_combine(&enc, split_shape, &part_buf, &meta_buf, &out_buf)
+                    .unwrap();
+                encode_hq_inv_rot_out_f32(
+                    &enc,
+                    &tables,
+                    0,
+                    1,
+                    num_q_heads,
+                    &out_buf,
+                    0,
+                    stride,
+                    &out_buf,
+                    0,
+                    stride,
+                )
+                .unwrap();
+                enc.finish().unwrap();
+            }));
+
+            let group_size = num_q_heads / num_kv_heads;
+            let base_tgs = num_kv_heads * group_size.div_ceil(16);
+            let (ns_t, sk_t) = hq_kv_tensor_split_plan(base_tgs, seq_len);
+            let hq_t_us = if has_tensor {
+                time_fn(Box::new(|| {
+                    let enc = device.encode().unwrap();
+                    encode_hq_rot_q_f32(
+                        &enc,
+                        &tables,
+                        0,
+                        1,
+                        num_q_heads,
+                        &q_buf,
+                        0,
+                        stride,
+                        &q_rot_buf,
+                        0,
+                        stride,
+                    )
+                    .unwrap();
+                    encode_attn_decode_tensor_paged_split_hqk4v3(
+                        &enc,
+                        l_hq,
+                        &tables,
+                        0,
+                        1,
+                        num_q_heads,
+                        stride,
+                        stride,
+                        offset,
+                        ns_t,
+                        sk_t,
+                        scale,
+                        &q_rot_buf,
+                        0,
+                        p_hq.buffer(),
+                        &pt_buf,
+                        &part_buf,
+                        0,
+                        Some(&meta_buf),
+                    )
+                    .unwrap();
+                    encode_attn_hqk4v3_tensor_split_combine_f32(
+                        &enc,
+                        num_q_heads,
+                        1,
+                        head_dim,
+                        ns_t,
+                        stride,
+                        &part_buf,
+                        &meta_buf,
+                        &out_buf,
+                        0,
+                    )
+                    .unwrap();
+                    encode_hq_inv_rot_out_f32(
+                        &enc,
+                        &tables,
+                        0,
+                        1,
+                        num_q_heads,
+                        &out_buf,
+                        0,
+                        stride,
+                        &out_buf,
+                        0,
+                        stride,
+                    )
+                    .unwrap();
+                    enc.finish().unwrap();
+                }))
+            } else {
+                hq_m3_us
+            };
+            let best_hq = hq_m3_us.min(hq_t_us);
+            eprintln!(
+                "{seq_len:>8} | {bf16_us:>10.1} {int8_us:>10.1} {hq_m3_us:>10.1} {hq_t_us:>12.1} | {:>7.2}x {:>7.2}x",
+                bf16_us / best_hq,
+                int8_us / best_hq
+            );
+        }
+    }
+}
