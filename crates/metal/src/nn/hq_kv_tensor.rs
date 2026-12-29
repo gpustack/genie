@@ -142,20 +142,46 @@ const _: () = {
     assert!(size_of::<HqTensorCombineParams>() == size_of::<[u32; 6]>());
 };
 
+/// Base threadgroup count for Apple10+ Metal 4 `HqK4V3` decode (`_r1`,
+/// `BM = 16` Q-heads/TG, `grid = (kv_heads * (q_heads / kv_heads).div_ceil(16), tokens, num_splits)`).
+/// Returns `0` for invalid geometry or unsupported `head_dim` outside `{128, 256}`.
+pub const fn hq_kv_tensor_decode_base_tgs(
+    tokens: usize,
+    q_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+) -> usize {
+    if tokens == 0
+        || q_heads == 0
+        || kv_heads == 0
+        || !q_heads.is_multiple_of(kv_heads)
+        || (head_dim != 128 && head_dim != 256)
+    {
+        return 0;
+    }
+    let group_size = q_heads / kv_heads;
+    tokens * kv_heads * group_size.div_ceil(16)
+}
+
 /// Base threadgroup count for GQA-packed Apple10+ Metal 4 `HqK4V3` prefill and
 /// speculative tree verify (`grid = (q_blocks, kv_heads, num_splits)`, where
 /// `q_blocks = (tokens * (q_heads / kv_heads)).div_ceil(bm)`, `bm = 64` for
 /// `head_dim == 128`, and `bm = 32` for `head_dim == 256`).
+/// Returns `0` for invalid geometry or unsupported `head_dim` outside `{128, 256}`.
 pub const fn hq_kv_tensor_prefill_base_tgs(
     tokens: usize,
     q_heads: usize,
     kv_heads: usize,
     head_dim: usize,
 ) -> usize {
-    if tokens == 0 || q_heads == 0 || kv_heads == 0 {
+    if tokens == 0 || q_heads == 0 || kv_heads == 0 || !q_heads.is_multiple_of(kv_heads) {
         return 0;
     }
-    let bm = if head_dim == 128 { 64 } else { 32 };
+    let bm = match head_dim {
+        128 => 64,
+        256 => 32,
+        _ => return 0,
+    };
     let group_size = q_heads / kv_heads;
     let total_q_rows = tokens * group_size;
     total_q_rows.div_ceil(bm) * kv_heads
@@ -316,7 +342,8 @@ pub fn encode_attn_decode_tensor_paged_split_hqk4v3_stage_at(
     } else if let Some(buf) = partial_stats {
         (buf, partial_stats_offset)
     } else {
-        (out_or_partial, out_or_partial_offset)
+        // Unused when `num_splits == 1`; offset 0 satisfies Metal debug-layer alignment/length checks.
+        (out_or_partial, 0)
     };
     let params = HqTensorDecodeParams {
         slot_bytes: layout.slot_bytes() as u64,
@@ -554,7 +581,8 @@ pub fn encode_attn_prefill_tensor_paged_split_tree_hqk4v3_stage_at(
     } else if let Some(buf) = partial_stats {
         (buf, partial_stats_offset)
     } else {
-        (out_or_partial, out_or_partial_offset)
+        // Unused when `num_splits == 1`; offset 0 satisfies Metal debug-layer alignment/length checks.
+        (out_or_partial, 0)
     };
     let mut masks = [0u32; HQ_TREE_MAX_WIDTH];
     masks[..tokens].copy_from_slice(anc_masks);
@@ -738,10 +766,20 @@ mod tests {
         assert_eq!(hq_kv_tensor_prefill_base_tgs(8, 32, 2, 128), 4);
         assert_eq!(hq_kv_tensor_prefill_base_tgs(16, 32, 2, 128), 8);
         assert_eq!(hq_kv_tensor_prefill_base_tgs(512, 32, 2, 128), 256);
+        assert_eq!(hq_kv_tensor_decode_base_tgs(1, 32, 2, 128), 2);
+        assert_eq!(hq_kv_tensor_decode_base_tgs(2, 32, 2, 128), 4);
+        assert_eq!(hq_kv_tensor_decode_base_tgs(1, 36, 2, 128), 4);
+
+        // Unsupported head_dim and non-divisible q_heads return 0 instead of guessing.
+        assert_eq!(hq_kv_tensor_prefill_base_tgs(8, 32, 2, 64), 0);
+        assert_eq!(hq_kv_tensor_prefill_base_tgs(8, 30, 4, 128), 0);
+        assert_eq!(hq_kv_tensor_decode_base_tgs(0, 32, 2, 128), 0);
+        assert_eq!(hq_kv_tensor_decode_base_tgs(1, 32, 2, 64), 0);
+        assert_eq!(hq_kv_tensor_decode_base_tgs(1, 30, 4, 128), 0);
 
         for (w, expected_ns) in [(1usize, 32usize), (8, 32), (16, 20), (512, 1)] {
             let base = if w == 1 {
-                2 * (32usize / 2).div_ceil(16)
+                hq_kv_tensor_decode_base_tgs(1, 32, 2, 128)
             } else {
                 hq_kv_tensor_prefill_base_tgs(w, 32, 2, 128)
             };
@@ -763,10 +801,11 @@ mod tests {
         assert_eq!(hq_kv_tensor_prefill_base_tgs(8, 24, 4, 256), 8);
         assert_eq!(hq_kv_tensor_prefill_base_tgs(16, 24, 4, 256), 12);
         assert_eq!(hq_kv_tensor_prefill_base_tgs(512, 24, 4, 256), 384);
+        assert_eq!(hq_kv_tensor_decode_base_tgs(1, 24, 4, 256), 4);
 
         for (w, expected_ns) in [(1usize, 32usize), (8, 20), (16, 13), (512, 1)] {
             let base = if w == 1 {
-                4 * (24usize / 4).div_ceil(16)
+                hq_kv_tensor_decode_base_tgs(1, 24, 4, 256)
             } else {
                 hq_kv_tensor_prefill_base_tgs(w, 24, 4, 256)
             };

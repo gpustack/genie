@@ -228,7 +228,7 @@ pub(super) fn verify_hq_kv(inject_perturbation: bool) -> Result<SuiteOutcome, St
         let num_layers = 2usize;
         let attn_layer = 0usize;
         let prefix = 83usize; // 2 full pages + 19 partial tokens
-        let prefill_tokens = 39usize; // 1 full M32 tile + 7 tail rows
+        let prefill_tokens = 39usize; // GQA-packed tail across all geometries: e.g. hd=128 gqa=16 -> 624 Q-rows (9 full BM=64 blocks + 48 tail), hd=256 gqa=6 -> 234 Q-rows (7 full BM=32 blocks + 10 tail)
         let total_seq = prefix + prefill_tokens; // 122 = 3 * 32 + 26 -> 6 NaN tail slots on page_table[3] + 2 poisoned pages page_table[4..6]
         let layout = KvPoolLayout::new(
             KvFormat::HqK4V3,
