@@ -814,6 +814,19 @@ fn should_hold_prefill_for_decode(
         && (should_hold_prefill_for_short_tail(active, prefilling) || time_debt.owes_decode())
 }
 
+/// Whether tensor Split-KV attention pipelines are available for `kv_format`
+/// on `device` (`supports_hq_kv_tensor()` for `HqK4V3`, `supports_tensor_matmul()`
+/// for dense `Bf16`/`Fp16`/`Int8`).
+fn supports_tensor_kv_attention(
+    device: &metal::nn::Device,
+    kv_format: metal::kv_pool::KvFormat,
+) -> bool {
+    match kv_format {
+        metal::kv_pool::KvFormat::HqK4V3 => device.supports_hq_kv_tensor(),
+        _ => device.supports_tensor_matmul(),
+    }
+}
+
 /// Resolve the base candidate tree node budget (excluding root anchor) for
 /// single-lane verification before optional suffix-lookup widening.
 ///
@@ -8637,12 +8650,14 @@ impl QwenResident {
             explicit_tree_nodes,
         );
         let any_selected_stochastic = selected.iter().any(|&idx| !active[idx].sampler.is_greedy());
+        let supports_tensor_kv =
+            supports_tensor_kv_attention(self.model.device(), self.model.kv_format());
         let base_lane_tree_max = resolve_multi_lane_tree_base_cap(
             wide_lane_tree_max,
             selected.len(),
             max_lane_kv,
             self.model.kv_format(),
-            supports_tensor,
+            supports_tensor_kv,
             any_selected_stochastic,
             explicit_tree_nodes.is_some(),
         );
@@ -12502,24 +12517,25 @@ impl QwenResident {
         // row count, which is what bounds the run a match may offer.
         #[cfg(feature = "acceptance")]
         acceptance::note_lookup_window(config.lookup_window(), block_rows);
-        let kv_geometry = if self.model.device().supports_tensor_matmul() {
-            let cfg = self.model.config();
-            let gqa = cfg
-                .num_attention_heads
-                .checked_div(cfg.num_key_value_heads)
-                .unwrap_or(1)
-                .max(1);
-            spec::verify_budget::KvPassGeometry::TensorSplit {
-                gqa,
-                head_dim: cfg.head_dim,
-                is_int8: matches!(
-                    self.model.kv_format(),
-                    metal::kv_pool::KvFormat::Int8 | metal::kv_pool::KvFormat::HqK4V3
-                ),
-            }
-        } else {
-            spec::verify_budget::KvPassGeometry::RowBlock8
-        };
+        let kv_geometry =
+            if supports_tensor_kv_attention(self.model.device(), self.model.kv_format()) {
+                let cfg = self.model.config();
+                let gqa = cfg
+                    .num_attention_heads
+                    .checked_div(cfg.num_key_value_heads)
+                    .unwrap_or(1)
+                    .max(1);
+                spec::verify_budget::KvPassGeometry::TensorSplit {
+                    gqa,
+                    head_dim: cfg.head_dim,
+                    is_int8: matches!(
+                        self.model.kv_format(),
+                        metal::kv_pool::KvFormat::Int8 | metal::kv_pool::KvFormat::HqK4V3
+                    ),
+                }
+            } else {
+                spec::verify_budget::KvPassGeometry::RowBlock8
+            };
         let mut opened = opened;
         opened.set_kv_pass_geometry(kv_geometry);
         self.target_overhead = overhead;
@@ -15056,12 +15072,14 @@ impl QwenResident {
                 .num_attention_heads
                 .checked_div(self.model.config().num_key_value_heads)
                 .unwrap_or(0);
+            let supports_tensor_kv =
+                supports_tensor_kv_attention(self.model.device(), self.model.kv_format());
             let base_cap = resolve_single_lane_tree_base_cap(
                 wide_cap,
                 position,
                 gqa,
                 self.model.kv_format(),
-                supports_tensor,
+                supports_tensor_kv,
                 explicit_tree_nodes.is_some(),
             );
             let cap = if wide_cap > 0 {
@@ -28105,6 +28123,56 @@ mod vision_tests {
             ),
             7,
             "c=2 Bf16 long-KV keeps base cap 7 before suffix lookup"
+        );
+        assert_eq!(
+            resolve_single_lane_tree_base_cap(
+                15,
+                65_536,
+                8,
+                metal::kv_pool::KvFormat::HqK4V3,
+                false,
+                false,
+            ),
+            7,
+            "single-lane HqK4V3 without tensor KV pipelines clamps to W=8 base cap"
+        );
+        assert_eq!(
+            resolve_single_lane_tree_base_cap(
+                15,
+                65_536,
+                8,
+                metal::kv_pool::KvFormat::HqK4V3,
+                true,
+                false,
+            ),
+            15,
+            "single-lane HqK4V3 with tensor KV pipelines keeps W=16"
+        );
+        assert_eq!(
+            resolve_multi_lane_tree_base_cap(
+                15,
+                2,
+                65_536,
+                metal::kv_pool::KvFormat::HqK4V3,
+                false,
+                true,
+                false,
+            ),
+            7,
+            "c=2 stochastic HqK4V3 without tensor KV pipelines clamps to W=8 base cap"
+        );
+        assert_eq!(
+            resolve_multi_lane_tree_base_cap(
+                15,
+                2,
+                65_536,
+                metal::kv_pool::KvFormat::HqK4V3,
+                true,
+                true,
+                false,
+            ),
+            15,
+            "c=2 stochastic HqK4V3 with tensor KV pipelines keeps W=16"
         );
     }
 

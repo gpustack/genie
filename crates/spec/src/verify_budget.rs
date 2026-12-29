@@ -45,14 +45,16 @@ pub enum KvPassGeometry {
     RowBlock8,
     /// Paged tensor Split-KV attention geometry parameterized by GQA ratio
     /// (`num_q_heads / num_kv_heads`), `head_dim`, and whether KV pages use
-    /// `Int8` quantization (`Bq32` at `HD = 256`) vs `Bf16`/`Fp16` (`Bq32`
-    /// for `total_q_rows <= 64`, `Bq48` for `65..=96`, `Bq64` above `96`).
+    /// 32-query-row (`Bq32`) quantized KV formats (`Int8` and `HqK4V3` at
+    /// `HD = 256`) vs `Bf16`/`Fp16` (`Bq32` for `total_q_rows <= 64`, `Bq48`
+    /// for `65..=96`, `Bq64` above `96`).
     TensorSplit {
         /// Query heads per KV head (`num_q_heads / num_kv_heads`).
         gqa: usize,
         /// Attention head dimension (`128` or `256`).
         head_dim: usize,
-        /// True for `Int8` quantized KV pages, false for `Bf16`/`Fp16`.
+        /// True for 32-query-row (`Bq32`) quantized KV pages (`Int8` and `HqK4V3`),
+        /// false for `Bf16`/`Fp16`.
         is_int8: bool,
     },
 }

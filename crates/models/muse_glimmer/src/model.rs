@@ -4654,7 +4654,7 @@ impl MuseGlimmerModel {
                         lane.start_pos,
                         0,
                         lane.start_pos,
-                        10_000.0,
+                        0.0,
                         None,
                     )?;
                     metal::hq_kv::encode_cache_write_v_paged_strided_hqk4v3(
@@ -4749,7 +4749,7 @@ impl MuseGlimmerModel {
                         lane.start_pos,
                         0,
                         lane.start_pos,
-                        10_000.0,
+                        0.0,
                         None,
                     )?;
                     metal::hq_kv::encode_cache_write_v_paged_hqk4v3(

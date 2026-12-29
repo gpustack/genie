@@ -5567,6 +5567,29 @@ impl Model {
         let v_off = layout.v_offset(attn_layer) as usize;
         let ks_off = layout.k_scale_offset(attn_layer) as usize;
         let vs_off = layout.v_scale_offset(attn_layer) as usize;
+        let hq_ctx = if layout.format == KvFormat::HqK4V3 {
+            let per_head: Vec<_> = (0..layout.kv_heads)
+                .map(|h| {
+                    (
+                        metal::hq_kv::hq_sign_words_for_head(attn_layer, h, layout.head_dim),
+                        metal::hq_kv::hq_haar_pairs_for_head(attn_layer, h, layout.head_dim),
+                    )
+                })
+                .collect();
+            Some((
+                metal::hq_kv::HqHostCodec::shared(),
+                layout.format.k_row_bytes(layout.head_dim),
+                layout.format.v_row_bytes(layout.head_dim),
+                per_head,
+            ))
+        } else {
+            None
+        };
+        let mut hq_rot_buf = if layout.format == KvFormat::HqK4V3 {
+            vec![0.0f32; layout.head_dim]
+        } else {
+            Vec::new()
+        };
         for tok in 0..tokens {
             let page_idx = tok / layout.page_size;
             let in_page = tok % layout.page_size;
@@ -5623,15 +5646,9 @@ impl Model {
                     }
                 }
                 KvFormat::HqK4V3 => {
-                    let codec = metal::hq_kv::HqHostCodec::new();
-                    let k_head_bytes = layout.format.k_row_bytes(layout.head_dim);
-                    let v_head_bytes = layout.format.v_row_bytes(layout.head_dim);
-                    let mut rot_buf = vec![0.0f32; layout.head_dim];
-                    for h in 0..layout.kv_heads {
-                        let signs =
-                            metal::hq_kv::hq_sign_words_for_head(attn_layer, h, layout.head_dim);
-                        let haar =
-                            metal::hq_kv::hq_haar_pairs_for_head(attn_layer, h, layout.head_dim);
+                    let (codec, k_head_bytes, v_head_bytes, per_head) =
+                        hq_ctx.as_ref().expect("initialized for HqK4V3");
+                    for (h, (signs, haar)) in per_head.iter().enumerate() {
                         let s_idx = (in_page * layout.kv_heads + h) * 2;
                         let ks = u16::from_le_bytes(
                             bytes[ks_off + s_idx..ks_off + s_idx + 2]
@@ -5643,29 +5660,29 @@ impl Model {
                                 .try_into()
                                 .unwrap(),
                         );
-                        let kb_off = k_off + (in_page * layout.kv_heads + h) * k_head_bytes;
-                        let vb_off = v_off + (in_page * layout.kv_heads + h) * v_head_bytes;
+                        let kb_off = k_off + (in_page * layout.kv_heads + h) * *k_head_bytes;
+                        let vb_off = v_off + (in_page * layout.kv_heads + h) * *v_head_bytes;
                         let h_base = h * layout.head_dim;
                         codec.decode_k4_rotated(
-                            &bytes[kb_off..kb_off + k_head_bytes],
+                            &bytes[kb_off..kb_off + *k_head_bytes],
                             ks,
-                            &mut rot_buf,
+                            &mut hq_rot_buf,
                         );
                         metal::hq_kv::hq_rotate_inverse(
-                            &rot_buf,
-                            &signs,
-                            &haar,
+                            &hq_rot_buf,
+                            signs,
+                            haar,
                             &mut keys[dst_base + h_base..dst_base + h_base + layout.head_dim],
                         );
                         codec.decode_v3_rotated(
-                            &bytes[vb_off..vb_off + v_head_bytes],
+                            &bytes[vb_off..vb_off + *v_head_bytes],
                             vs,
-                            &mut rot_buf,
+                            &mut hq_rot_buf,
                         );
                         metal::hq_kv::hq_rotate_inverse(
-                            &rot_buf,
-                            &signs,
-                            &haar,
+                            &hq_rot_buf,
+                            signs,
+                            haar,
                             &mut values[dst_base + h_base..dst_base + h_base + layout.head_dim],
                         );
                     }
@@ -6949,27 +6966,28 @@ impl Model {
             need_meta = need_meta.max(plan.meta_bytes);
         }
         if (MULTIROW_MIN_Q_LEN..=MULTIROW_MAX_Q_LEN).contains(&rows)
-            && self.kv_pool.format() != KvFormat::HqK4V3
             && self.device.supports_multirow_attn()
             && supports_attention_multirow_paged(shape)
         {
             let ds = if shape.head_dim >= 256 { 2 } else { 1 };
             let kernel = match (self.kv_pool.format(), ds) {
-                (KvFormat::Fp32, 1) => "attention_multirow_paged_ds1_fp32",
-                (KvFormat::Bf16, 1) => "attention_multirow_paged_ds1_bf16",
-                (KvFormat::Int8, 1) => "attention_multirow_paged_ds1_int8",
-                (KvFormat::Fp32, _) => "attention_multirow_paged_ds2_fp32",
-                (KvFormat::Bf16, _) => "attention_multirow_paged_ds2_bf16",
-                (KvFormat::Int8, _) => "attention_multirow_paged_ds2_int8",
-                (KvFormat::HqK4V3, _) => unreachable!(),
+                (KvFormat::Fp32, 1) => Some("attention_multirow_paged_ds1_fp32"),
+                (KvFormat::Bf16, 1) => Some("attention_multirow_paged_ds1_bf16"),
+                (KvFormat::Int8, 1) => Some("attention_multirow_paged_ds1_int8"),
+                (KvFormat::Fp32, _) => Some("attention_multirow_paged_ds2_fp32"),
+                (KvFormat::Bf16, _) => Some("attention_multirow_paged_ds2_bf16"),
+                (KvFormat::Int8, _) => Some("attention_multirow_paged_ds2_int8"),
+                (KvFormat::HqK4V3, _) => None,
             };
-            let max_threads = self
-                .device
-                .max_threads_per_threadgroup(kernel)
-                .unwrap_or(512);
-            let plan = multirow_attn_plan(shape, max_threads)?;
-            need_partial = need_partial.max(plan.partial_floats() * 4);
-            need_meta = need_meta.max(plan.meta_floats() * 4);
+            if let Some(kernel) = kernel {
+                let max_threads = self
+                    .device
+                    .max_threads_per_threadgroup(kernel)
+                    .unwrap_or(512);
+                let plan = multirow_attn_plan(shape, max_threads)?;
+                need_partial = need_partial.max(plan.partial_floats() * 4);
+                need_meta = need_meta.max(plan.meta_floats() * 4);
+            }
         }
         if let Some(block) = self.block.as_mut() {
             if block.scratch.multirow_partial.len() < need_partial {

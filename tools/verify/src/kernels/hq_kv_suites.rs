@@ -13,7 +13,7 @@
 //! - Apple10+ Metal 4 `_r1` decode, `_m32` chunked prefill, `_tree_*_m32`
 //!   branching tree verify, Split-KV combine, and PSO occupancy bounds (`>= 256`)
 //! - `0x7E00` NaN sentinel padding in unused page slots
-//! - Negative-control sensitivity (perturbed `K4` codebook centroid must fail).
+//! - Negative-control sensitivity (perturbed `V3` codebook centroid must fail).
 
 use std::mem::size_of;
 
@@ -224,9 +224,9 @@ pub(super) fn verify_hq_kv(inject_perturbation: bool) -> Result<SuiteOutcome, St
         let page_size = 32usize;
         let num_layers = 2usize;
         let attn_layer = 0usize;
-        let prefix = 83usize; // 2 full pages + 19 partial tokens (13 NaN tail slots!)
+        let prefix = 83usize; // 2 full pages + 19 partial tokens
         let prefill_tokens = 39usize; // 1 full M32 tile + 7 tail rows
-        let total_seq = prefix + prefill_tokens; // 122 tokens -> 4 pages
+        let total_seq = prefix + prefill_tokens; // 122 = 3 * 32 + 26 -> 6 NaN tail slots on page_table[3] + 2 poisoned pages page_table[4..6]
         let layout = KvPoolLayout::new(
             KvFormat::HqK4V3,
             num_layers,
@@ -366,6 +366,65 @@ pub(super) fn verify_hq_kv(inject_perturbation: bool) -> Result<SuiteOutcome, St
         enc.finish().map_err(|e| gpu_err("hq write finish", e))?;
 
         let pool_bytes = pool.buffer().read_bytes();
+        let poison = F16_QNAN_POISON.to_le_bytes();
+        let kb = layout.format.k_row_bytes(head_dim);
+        let vb = layout.format.v_row_bytes(head_dim);
+        let tail_phys = page_table[total_seq / page_size] as usize;
+        let tail_slot_base = tail_phys * layout.slot_bytes();
+        for l in 0..num_layers {
+            for in_page in (total_seq % page_size)..page_size {
+                for kvh in 0..num_kv_heads {
+                    let head_slot = in_page * num_kv_heads + kvh;
+                    let ranges = [
+                        (
+                            "K data",
+                            tail_slot_base + layout.k_offset(l) as usize + head_slot * kb,
+                            kb,
+                        ),
+                        (
+                            "K scale",
+                            tail_slot_base + layout.k_scale_offset(l) as usize + head_slot * 2,
+                            2,
+                        ),
+                        (
+                            "V data",
+                            tail_slot_base + layout.v_offset(l) as usize + head_slot * vb,
+                            vb,
+                        ),
+                        (
+                            "V scale",
+                            tail_slot_base + layout.v_scale_offset(l) as usize + head_slot * 2,
+                            2,
+                        ),
+                    ];
+                    for (kind, off, len) in ranges {
+                        if pool_bytes[off..off + len]
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .any(|c| *c != poison)
+                        {
+                            return Err(format!(
+                                "hq_kv NaN sentinel clobbered in tail slot (hd={head_dim} layer={l} in_page={in_page} kvh={kvh} {kind})"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for &unused_phys in &page_table[4..6] {
+            let base = unused_phys as usize * layout.slot_bytes();
+            if pool_bytes[base..base + layout.slot_bytes()]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|c| *c != poison)
+            {
+                return Err(format!(
+                    "hq_kv NaN sentinel clobbered in untouched physical page {unused_phys} (hd={head_dim})"
+                ));
+            }
+        }
         let q_rot_host = q_rot_buf.read_f32().map_err(|e| gpu_err("read q_rot", e))?;
 
         // Exact FP64 reference over the decoded HqK4V3 pool for all `prefill_tokens`.
@@ -447,22 +506,22 @@ pub(super) fn verify_hq_kv(inject_perturbation: bool) -> Result<SuiteOutcome, St
                 .map_err(|e| gpu_err("perturb v3_centroids", e))?;
         }
 
-        // Universal Metal 3.1 dense + Split-KV (+ combine).
+        // Universal Metal 3.1 dense + Split-KV (+ combine) across all `prefill_tokens` rows.
         let out_m3_buf = device
             .buffer(prefill_tokens * stride * size_of::<f32>())
             .map_err(|e| gpu_err("out_m3", e))?;
         let out_m3_split_buf = device
-            .buffer(stride * size_of::<f32>())
+            .buffer(prefill_tokens * stride * size_of::<f32>())
             .map_err(|e| gpu_err("out_m3_split", e))?;
         let splits_m3 = 4usize;
         let part_m3 = device
-            .buffer(num_q_heads * splits_m3 * head_dim * size_of::<f32>())
+            .buffer(prefill_tokens * num_q_heads * splits_m3 * head_dim * size_of::<f32>())
             .map_err(|e| gpu_err("part_m3", e))?;
         let meta_m3 = device
-            .buffer(num_q_heads * splits_m3 * 2 * size_of::<f32>())
+            .buffer(prefill_tokens * num_q_heads * splits_m3 * 2 * size_of::<f32>())
             .map_err(|e| gpu_err("meta_m3", e))?;
         let split_shape = AttentionSplitShape::new(
-            1,
+            prefill_tokens,
             num_q_heads,
             head_dim,
             num_kv_heads,
@@ -496,7 +555,7 @@ pub(super) fn verify_hq_kv(inject_perturbation: bool) -> Result<SuiteOutcome, St
             layout,
             &tables,
             attn_layer,
-            1,
+            prefill_tokens,
             num_q_heads,
             prefix,
             splits_m3,
@@ -527,7 +586,7 @@ pub(super) fn verify_hq_kv(inject_perturbation: bool) -> Result<SuiteOutcome, St
         )?;
         let (a2, r2) = check_parity(
             &format!("attention_split_online_paged_hqk4v3(hd={head_dim})"),
-            &want_causal[..stride],
+            &want_causal,
             &mut got_m3_split,
             TOL_ABS,
             TOL_REL,
