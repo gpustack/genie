@@ -1659,13 +1659,29 @@ class _RUsageInfoV4(ctypes.Structure):
     ]
 
 
+def _verify_rusage_info_v4_layout() -> None:
+    """Enforce Darwin `<sys/resource.h>` `rusage_info_v4` ABI layout even under `python -O`."""
+
+    size = ctypes.sizeof(_RUsageInfoV4)
+    if size != 296:
+        raise RuntimeError(f"unexpected rusage_info_v4 size: {size} (expected 296)")
+    expected_offsets = (
+        ("ri_wired_size", 56),
+        ("ri_resident_size", 64),
+        ("ri_phys_footprint", 72),
+        ("ri_lifetime_max_phys_footprint", 240),
+        ("ri_interval_max_phys_footprint", 280),
+    )
+    for field_name, expected in expected_offsets:
+        actual = getattr(_RUsageInfoV4, field_name).offset
+        if actual != expected:
+            raise RuntimeError(
+                f"unexpected rusage_info_v4 offset for {field_name}: {actual} (expected {expected})"
+            )
+
+
 if sys.platform == "darwin":
-    assert ctypes.sizeof(_RUsageInfoV4) == 296, f"unexpected rusage_info_v4 size: {ctypes.sizeof(_RUsageInfoV4)}"
-    assert _RUsageInfoV4.ri_wired_size.offset == 56
-    assert _RUsageInfoV4.ri_resident_size.offset == 64
-    assert _RUsageInfoV4.ri_phys_footprint.offset == 72
-    assert _RUsageInfoV4.ri_lifetime_max_phys_footprint.offset == 240
-    assert _RUsageInfoV4.ri_interval_max_phys_footprint.offset == 280
+    _verify_rusage_info_v4_layout()
 
 
 @dataclass(frozen=True)
