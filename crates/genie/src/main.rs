@@ -784,7 +784,7 @@ fn parse_byte_size(raw: &str) -> Result<usize, String> {
 /// did not explicitly specify `--cached-state-format` / `GENIE_CACHED_STATE_FORMAT`.
 fn derive_cached_state_format(kv_format: KvFormat) -> engine::CachedStateFormat {
     match kv_format {
-        KvFormat::Int8 => engine::CachedStateFormat::Int8,
+        KvFormat::Int8 | KvFormat::HqK4V3 => engine::CachedStateFormat::Int8,
         KvFormat::Bf16 | KvFormat::Fp32 => engine::CachedStateFormat::Exact,
     }
 }

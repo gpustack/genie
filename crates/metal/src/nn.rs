@@ -11430,11 +11430,14 @@ metal_params! {
 
 const _: () = assert!(std::mem::size_of::<PrefillMmaPagedAttnParams>() == 64);
 
-fn prefill_attn_mma_kernel(format: crate::kv_pool::KvFormat) -> &'static str {
+fn prefill_attn_mma_kernel(format: crate::kv_pool::KvFormat) -> Result<&'static str, GpuError> {
     match format {
-        crate::kv_pool::KvFormat::Fp32 => "attention_prefill_mma_paged_fp32",
-        crate::kv_pool::KvFormat::Bf16 => "attention_prefill_mma_paged_bf16",
-        crate::kv_pool::KvFormat::Int8 => "attention_prefill_mma_paged_int8",
+        crate::kv_pool::KvFormat::Fp32 => Ok("attention_prefill_mma_paged_fp32"),
+        crate::kv_pool::KvFormat::Bf16 => Ok("attention_prefill_mma_paged_bf16"),
+        crate::kv_pool::KvFormat::Int8 => Ok("attention_prefill_mma_paged_int8"),
+        crate::kv_pool::KvFormat::HqK4V3 => Err(GpuError::Encode(
+            "attention_prefill_mma_paged does not support KvFormat::HqK4V3".into(),
+        )),
     }
 }
 
@@ -11461,7 +11464,7 @@ pub fn encode_attention_prefill_mma_paged(
     } else {
         PREFILL_ATTN_MMA_THREADS_HD128
     };
-    let kernel = prefill_attn_mma_kernel(layout.format);
+    let kernel = prefill_attn_mma_kernel(layout.format)?;
     let params = PrefillMmaPagedAttnParams {
         slot_bytes: layout.slot_bytes() as u64,
         k_offset: layout.k_offset(attn_layer),
@@ -11692,41 +11695,55 @@ metal_params! {
 
 const _: () = assert!(std::mem::size_of::<PagedTreeKvCompactParams>() == 88);
 
-const fn rope_k_paged_tree_kernel(format: crate::kv_pool::KvFormat) -> &'static str {
+fn rope_k_paged_tree_kernel(format: crate::kv_pool::KvFormat) -> Result<&'static str, GpuError> {
     match format {
-        crate::kv_pool::KvFormat::Fp32 => "rope_k_paged_tree_fp32",
-        crate::kv_pool::KvFormat::Bf16 => "rope_k_paged_tree_bf16",
-        crate::kv_pool::KvFormat::Int8 => "rope_k_paged_tree_int8",
+        crate::kv_pool::KvFormat::Fp32 => Ok("rope_k_paged_tree_fp32"),
+        crate::kv_pool::KvFormat::Bf16 => Ok("rope_k_paged_tree_bf16"),
+        crate::kv_pool::KvFormat::Int8 => Ok("rope_k_paged_tree_int8"),
+        crate::kv_pool::KvFormat::HqK4V3 => Err(GpuError::Encode(
+            "KvFormat::HqK4V3 requires encode_rope_k_paged_tree_hqk4v3".into(),
+        )),
     }
 }
 
-const fn attention_paged_tree_kernel(format: crate::kv_pool::KvFormat) -> &'static str {
+fn attention_paged_tree_kernel(format: crate::kv_pool::KvFormat) -> Result<&'static str, GpuError> {
     match format {
-        crate::kv_pool::KvFormat::Fp32 => "attention_paged_tree_fp32",
-        crate::kv_pool::KvFormat::Bf16 => "attention_paged_tree_bf16",
-        crate::kv_pool::KvFormat::Int8 => "attention_paged_tree_int8",
+        crate::kv_pool::KvFormat::Fp32 => Ok("attention_paged_tree_fp32"),
+        crate::kv_pool::KvFormat::Bf16 => Ok("attention_paged_tree_bf16"),
+        crate::kv_pool::KvFormat::Int8 => Ok("attention_paged_tree_int8"),
+        crate::kv_pool::KvFormat::HqK4V3 => Err(GpuError::Encode(
+            "KvFormat::HqK4V3 requires encode_attention_paged_tree_hqk4v3".into(),
+        )),
     }
 }
 
-const fn attention_multirow_paged_tree_kernel(
+fn attention_multirow_paged_tree_kernel(
     format: crate::kv_pool::KvFormat,
     ds: usize,
-) -> &'static str {
+) -> Result<&'static str, GpuError> {
     match (format, ds) {
-        (crate::kv_pool::KvFormat::Fp32, 1) => "attention_multirow_paged_tree_ds1_fp32",
-        (crate::kv_pool::KvFormat::Bf16, 1) => "attention_multirow_paged_tree_ds1_bf16",
-        (crate::kv_pool::KvFormat::Int8, 1) => "attention_multirow_paged_tree_ds1_int8",
-        (crate::kv_pool::KvFormat::Fp32, _) => "attention_multirow_paged_tree_ds2_fp32",
-        (crate::kv_pool::KvFormat::Bf16, _) => "attention_multirow_paged_tree_ds2_bf16",
-        (crate::kv_pool::KvFormat::Int8, _) => "attention_multirow_paged_tree_ds2_int8",
+        (crate::kv_pool::KvFormat::Fp32, 1) => Ok("attention_multirow_paged_tree_ds1_fp32"),
+        (crate::kv_pool::KvFormat::Bf16, 1) => Ok("attention_multirow_paged_tree_ds1_bf16"),
+        (crate::kv_pool::KvFormat::Int8, 1) => Ok("attention_multirow_paged_tree_ds1_int8"),
+        (crate::kv_pool::KvFormat::Fp32, _) => Ok("attention_multirow_paged_tree_ds2_fp32"),
+        (crate::kv_pool::KvFormat::Bf16, _) => Ok("attention_multirow_paged_tree_ds2_bf16"),
+        (crate::kv_pool::KvFormat::Int8, _) => Ok("attention_multirow_paged_tree_ds2_int8"),
+        (crate::kv_pool::KvFormat::HqK4V3, _) => Err(GpuError::Encode(
+            "KvFormat::HqK4V3 does not use Metal 3 multirow tree attention".into(),
+        )),
     }
 }
 
-const fn kv_compact_tree_paged_kernel(format: crate::kv_pool::KvFormat) -> &'static str {
+fn kv_compact_tree_paged_kernel(
+    format: crate::kv_pool::KvFormat,
+) -> Result<&'static str, GpuError> {
     match format {
-        crate::kv_pool::KvFormat::Fp32 => "kv_compact_tree_paged_fp32",
-        crate::kv_pool::KvFormat::Bf16 => "kv_compact_tree_paged_bf16",
-        crate::kv_pool::KvFormat::Int8 => "kv_compact_tree_paged_int8",
+        crate::kv_pool::KvFormat::Fp32 => Ok("kv_compact_tree_paged_fp32"),
+        crate::kv_pool::KvFormat::Bf16 => Ok("kv_compact_tree_paged_bf16"),
+        crate::kv_pool::KvFormat::Int8 => Ok("kv_compact_tree_paged_int8"),
+        crate::kv_pool::KvFormat::HqK4V3 => Err(GpuError::Encode(
+            "KvFormat::HqK4V3 requires encode_kv_compact_tree_paged_hqk4v3".into(),
+        )),
     }
 }
 
@@ -11826,7 +11843,7 @@ pub fn encode_rope_k_paged_tree(
     encoder.bind(2, page_table);
     encoder.set_bytes(3, params.as_bytes());
     encoder.dispatch_threadgroups(
-        rope_k_paged_tree_kernel(layout.format),
+        rope_k_paged_tree_kernel(layout.format)?,
         tokens,
         layout.kv_heads,
         SIMDGROUP_WIDTH,
@@ -11878,7 +11895,7 @@ pub fn encode_attention_paged_tree(
     encoder.bind(3, out);
     encoder.set_bytes(4, params.as_bytes());
     encoder.dispatch_threadgroups(
-        attention_paged_tree_kernel(layout.format),
+        attention_paged_tree_kernel(layout.format)?,
         shape.tokens,
         shape.qheads,
         SIMDGROUP_WIDTH,
@@ -11910,7 +11927,7 @@ pub fn encode_attention_multirow_paged_tree(
     }
     let masks_arr = pack_tree_u32_8(anc_masks, "attention_multirow_paged_tree anc_masks")?;
     let ds = if shape.head_dim >= 256 { 2 } else { 1 };
-    let kernel = attention_multirow_paged_tree_kernel(layout.format, ds);
+    let kernel = attention_multirow_paged_tree_kernel(layout.format, ds)?;
     let max_threads = encoder
         .device()
         .max_threads_per_threadgroup(kernel)
@@ -12044,7 +12061,7 @@ pub fn encode_kv_compact_tree_paged(
     encoder.bind(1, page_table);
     encoder.set_bytes(2, params.as_bytes());
     encoder.dispatch_threadgroups(
-        kv_compact_tree_paged_kernel(layout.format),
+        kv_compact_tree_paged_kernel(layout.format)?,
         layout.kv_heads,
         layout.num_attn_layers,
         SIMDGROUP_WIDTH,

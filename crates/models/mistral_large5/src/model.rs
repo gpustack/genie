@@ -14267,6 +14267,11 @@ fn read_paged_kv_f32(
                             dst_row[d] = (page_raw[off + d] as i8) as f32 * sc;
                         }
                     }
+                    KvFormat::HqK4V3 => {
+                        return Err(MistralLarge5ModelError::InvalidInput(
+                            "mistral_large5 does not support KvFormat::HqK4V3".into(),
+                        ));
+                    }
                 }
             }
         }

@@ -13109,7 +13109,7 @@ mod tests {
                 let tol = match format {
                     KvFormat::Bf16 => 2e-3,
                     KvFormat::Int8 => 4e-3,
-                    KvFormat::Fp32 => unreachable!(),
+                    KvFormat::Fp32 | KvFormat::HqK4V3 => unreachable!(),
                 };
                 let mut max_diff = 0.0f32;
                 for (i, (&w, &g)) in want.iter().zip(got.iter()).enumerate() {
@@ -19146,7 +19146,7 @@ mod tests {
             let tol = match fmt {
                 KvFormat::Bf16 => 6e-3,
                 KvFormat::Int8 => 2e-2,
-                KvFormat::Fp32 => unreachable!(),
+                KvFormat::Fp32 | KvFormat::HqK4V3 => unreachable!(),
             };
             assert!(
                 max_diff < tol,

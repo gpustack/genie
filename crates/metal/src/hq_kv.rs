@@ -164,10 +164,9 @@ pub enum HqKvError {
 impl fmt::Display for HqKvError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnsupportedHeadDim(d) => write!(
-                f,
-                "HqK4V3 requires head_dim in {{128, 256}}, got {d}"
-            ),
+            Self::UnsupportedHeadDim(d) => {
+                write!(f, "HqK4V3 requires head_dim in {{128, 256}}, got {d}")
+            }
             Self::InvalidDimensions { detail } => write!(f, "HqK4V3 invalid dimensions: {detail}"),
             Self::Gpu(msg) => write!(f, "HqK4V3 GPU error: {msg}"),
         }
@@ -289,7 +288,11 @@ pub fn f16_bits_to_f32(bits: u16) -> f32 {
         return f32::from_bits(sign | f_exp | (m << 13));
     }
     if exp == 0x1f {
-        let f_mant = if mant == 0 { 0 } else { (mant << 13) | 0x0040_0000 };
+        let f_mant = if mant == 0 {
+            0
+        } else {
+            (mant << 13) | 0x0040_0000
+        };
         return f32::from_bits(sign | 0x7f80_0000 | f_mant);
     }
     let f_exp = (exp + (127 - 15)) << 23;
@@ -383,11 +386,7 @@ pub fn hq_sign_words_for_head(attn_layer: usize, kv_head: usize, head_dim: usize
 }
 
 /// Deterministic per-pair `SO(2)` `2x2` Haar `(cos, sin)` pairs (`head_dim / 2` pairs) for one head.
-pub fn hq_haar_pairs_for_head(
-    attn_layer: usize,
-    kv_head: usize,
-    head_dim: usize,
-) -> Vec<[f32; 2]> {
+pub fn hq_haar_pairs_for_head(attn_layer: usize, kv_head: usize, head_dim: usize) -> Vec<[f32; 2]> {
     debug_assert!(is_supported_hq_head_dim(head_dim));
     let n_pairs = head_dim / 2;
     let base = hq_head_seed(attn_layer, kv_head) ^ 0x5a5a_5a5a_a5a5_a5a5;
@@ -471,12 +470,7 @@ pub fn fwht_full_inplace(v: &mut [f32]) {
 }
 
 /// Host reference forward rotation `y = bdiag(Q_m) H_d (sigma * x)`.
-pub fn hq_rotate_forward(
-    x: &[f32],
-    sign_words: &[u32],
-    haar_pairs: &[[f32; 2]],
-    out: &mut [f32],
-) {
+pub fn hq_rotate_forward(x: &[f32], sign_words: &[u32], haar_pairs: &[[f32; 2]], out: &mut [f32]) {
     let d = x.len();
     debug_assert_eq!(out.len(), d);
     debug_assert_eq!(sign_words.len(), d / 32);
@@ -496,12 +490,7 @@ pub fn hq_rotate_forward(
 }
 
 /// Host reference inverse rotation `x = sigma * (H_d (bdiag(Q_m^T) y))`.
-pub fn hq_rotate_inverse(
-    y: &[f32],
-    sign_words: &[u32],
-    haar_pairs: &[[f32; 2]],
-    out: &mut [f32],
-) {
+pub fn hq_rotate_inverse(y: &[f32], sign_words: &[u32], haar_pairs: &[[f32; 2]], out: &mut [f32]) {
     let d = y.len();
     debug_assert_eq!(out.len(), d);
     debug_assert_eq!(sign_words.len(), d / 32);
@@ -561,7 +550,7 @@ pub fn hq_assign_pair_shortlist(
 /// - bytes `8..12`: high 2-bit crumbs (`4` pairs per byte: `((c0>>4)&3) | (((c1>>4)&3)<<2) | ...`)
 pub fn pack_v3_split_plane(indices: &[u8], dst: &mut [u8]) {
     let n_pairs = indices.len();
-    debug_assert!(n_pairs % 16 == 0);
+    debug_assert!(n_pairs.is_multiple_of(16));
     let n_chunks = n_pairs / 16;
     debug_assert_eq!(dst.len(), n_chunks * HQ_V3_CHUNK32_BYTES);
 
@@ -586,7 +575,7 @@ pub fn pack_v3_split_plane(indices: &[u8], dst: &mut [u8]) {
 /// Unpack SIMD-coalesced split-plane `4+2` bytes back to `head_dim / 2` `V3` 6-bit indices.
 pub fn unpack_v3_split_plane(src: &[u8], indices_out: &mut [u8]) {
     let n_pairs = indices_out.len();
-    debug_assert!(n_pairs % 16 == 0);
+    debug_assert!(n_pairs.is_multiple_of(16));
     let n_chunks = n_pairs / 16;
     debug_assert_eq!(src.len(), n_chunks * HQ_V3_CHUNK32_BYTES);
 
@@ -787,11 +776,12 @@ impl HqCodebookTables {
 
         let sign_words_per_head = head_dim / 32;
         let haar_pairs_per_head = head_dim / 2;
-        let total_heads = num_attn_layers
-            .checked_mul(kv_heads)
-            .ok_or_else(|| HqKvError::InvalidDimensions {
-                detail: "num_attn_layers * kv_heads overflow".into(),
-            })?;
+        let total_heads =
+            num_attn_layers
+                .checked_mul(kv_heads)
+                .ok_or_else(|| HqKvError::InvalidDimensions {
+                    detail: "num_attn_layers * kv_heads overflow".into(),
+                })?;
 
         let mut sign_bytes =
             Vec::with_capacity(total_heads * sign_words_per_head * size_of::<u32>());
@@ -902,12 +892,12 @@ pub struct HqAttnPagedParams {
 }
 
 const _: () = {
-    assert!(size_of::<HqRotParams>() == 8 * size_of::<u32>());
+    assert!(size_of::<HqRotParams>() == size_of::<[u32; 8]>());
     assert!(align_of::<HqRotParams>() == align_of::<u32>());
-    assert!(size_of::<HqWriteKPagedParams>() == 12 * size_of::<u32>());
+    assert!(size_of::<HqWriteKPagedParams>() == size_of::<[u32; 12]>());
     assert!(align_of::<HqWriteKPagedParams>() == align_of::<u32>());
-    assert!(size_of::<HqWriteVPagedParams>() == 12 * size_of::<u32>());
+    assert!(size_of::<HqWriteVPagedParams>() == size_of::<[u32; 12]>());
     assert!(align_of::<HqWriteVPagedParams>() == align_of::<u32>());
-    assert!(size_of::<HqAttnPagedParams>() == 16 * size_of::<u32>());
+    assert!(size_of::<HqAttnPagedParams>() == size_of::<[u32; 16]>());
     assert!(align_of::<HqAttnPagedParams>() == align_of::<u32>());
 };

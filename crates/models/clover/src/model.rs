@@ -7619,14 +7619,12 @@ impl CloverModel {
         let hd = self.config.head_dim;
         let scale = (hd as f32).powf(-0.5);
         let ds = if hd >= 256 { 2 } else { 1 };
-        let kernel = self
+        let max_threads = self
             .kv_pool
             .layout()
             .format
-            .attention_multirow_batch_tree_kernel(ds);
-        let max_threads = self
-            .device
-            .max_threads_per_threadgroup(kernel)
+            .attention_multirow_batch_tree_kernel(ds)
+            .and_then(|kernel| self.device.max_threads_per_threadgroup(kernel))
             .unwrap_or(512);
 
         let mut pt_words = vec![0u32; num_lanes * page_table_stride];

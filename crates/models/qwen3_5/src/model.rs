@@ -5587,6 +5587,54 @@ impl Model {
                         }
                     }
                 }
+                KvFormat::HqK4V3 => {
+                    let codec = metal::hq_kv::HqHostCodec::new();
+                    let k_head_bytes = layout.format.k_row_bytes(layout.head_dim);
+                    let v_head_bytes = layout.format.v_row_bytes(layout.head_dim);
+                    let mut rot_buf = vec![0.0f32; layout.head_dim];
+                    for h in 0..layout.kv_heads {
+                        let signs =
+                            metal::hq_kv::hq_sign_words_for_head(attn_layer, h, layout.head_dim);
+                        let haar =
+                            metal::hq_kv::hq_haar_pairs_for_head(attn_layer, h, layout.head_dim);
+                        let s_idx = (in_page * layout.kv_heads + h) * 2;
+                        let ks = u16::from_le_bytes(
+                            bytes[ks_off + s_idx..ks_off + s_idx + 2]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        let vs = u16::from_le_bytes(
+                            bytes[vs_off + s_idx..vs_off + s_idx + 2]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        let kb_off = k_off + (in_page * layout.kv_heads + h) * k_head_bytes;
+                        let vb_off = v_off + (in_page * layout.kv_heads + h) * v_head_bytes;
+                        let h_base = h * layout.head_dim;
+                        codec.decode_k4_rotated(
+                            &bytes[kb_off..kb_off + k_head_bytes],
+                            ks,
+                            &mut rot_buf,
+                        );
+                        metal::hq_kv::hq_rotate_inverse(
+                            &rot_buf,
+                            &signs,
+                            &haar,
+                            &mut keys[dst_base + h_base..dst_base + h_base + layout.head_dim],
+                        );
+                        codec.decode_v3_rotated(
+                            &bytes[vb_off..vb_off + v_head_bytes],
+                            vs,
+                            &mut rot_buf,
+                        );
+                        metal::hq_kv::hq_rotate_inverse(
+                            &rot_buf,
+                            &signs,
+                            &haar,
+                            &mut values[dst_base + h_base..dst_base + h_base + layout.head_dim],
+                        );
+                    }
+                }
             }
         }
         Some((keys, values))
@@ -6866,6 +6914,7 @@ impl Model {
             need_meta = need_meta.max(plan.meta_bytes);
         }
         if (MULTIROW_MIN_Q_LEN..=MULTIROW_MAX_Q_LEN).contains(&rows)
+            && self.kv_pool.format() != KvFormat::HqK4V3
             && self.device.supports_multirow_attn()
             && supports_attention_multirow_paged(shape)
         {
@@ -6877,6 +6926,7 @@ impl Model {
                 (KvFormat::Fp32, _) => "attention_multirow_paged_ds2_fp32",
                 (KvFormat::Bf16, _) => "attention_multirow_paged_ds2_bf16",
                 (KvFormat::Int8, _) => "attention_multirow_paged_ds2_int8",
+                (KvFormat::HqK4V3, _) => unreachable!(),
             };
             let max_threads = self
                 .device
@@ -19757,13 +19807,11 @@ impl Model {
             )?;
             if supports_attention_multirow_paged(max_shape) {
                 let ds = if max_shape.head_dim >= 256 { 2 } else { 1 };
-                let batch_kernel = self
+                let max_threads = self
                     .kv_pool
                     .format()
-                    .attention_multirow_batch_tree_kernel(ds);
-                let max_threads = self
-                    .device
-                    .max_threads_per_threadgroup(batch_kernel)
+                    .attention_multirow_batch_tree_kernel(ds)
+                    .and_then(|k| self.device.max_threads_per_threadgroup(k))
                     .unwrap_or(512);
                 let max_plan = multirow_attn_plan(max_shape, max_threads)?;
                 let kv_page_size = self.kv_pool.layout().page_size;
@@ -20192,13 +20240,11 @@ impl Model {
                 scale,
             )?;
             let ds = if max_shape.head_dim >= 256 { 2 } else { 1 };
-            let batch_kernel = self
+            let max_threads = self
                 .kv_pool
                 .format()
-                .attention_multirow_batch_tree_kernel(ds);
-            let max_threads = self
-                .device
-                .max_threads_per_threadgroup(batch_kernel)
+                .attention_multirow_batch_tree_kernel(ds)
+                .and_then(|k| self.device.max_threads_per_threadgroup(k))
                 .unwrap_or(512);
             let max_plan = multirow_attn_plan(max_shape, max_threads)?;
             let kv_page_size = self.kv_pool.layout().page_size;

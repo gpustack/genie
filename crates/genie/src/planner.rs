@@ -954,21 +954,9 @@ impl ModelProfile {
         if let Some(fixed) = self.fixed_kv_bytes_per_token {
             return fixed;
         }
-        let elem = kv_format.element_bytes() as u64;
-        let base = (self.full_attention_layers as u64)
-            .saturating_mul(2)
+        let kv_with_scales = (self.full_attention_layers as u64)
             .saturating_mul(self.kv_heads as u64)
-            .saturating_mul(self.head_dim as u64)
-            .saturating_mul(elem);
-        let kv_with_scales = if kv_format == KvFormat::Int8 && self.full_attention_layers > 0 {
-            // Per-head (k_scale, v_scale) float2 pairs = 8 bytes per head per layer.
-            let scale_bytes = (self.full_attention_layers as u64)
-                .saturating_mul(self.kv_heads as u64)
-                .saturating_mul(8);
-            base.saturating_add(scale_bytes)
-        } else {
-            base
-        };
+            .saturating_mul(kv_format.bytes_per_token_per_head(self.head_dim) as u64);
         kv_with_scales.saturating_add(self.extra_kv_bytes_per_token)
     }
 
@@ -4211,16 +4199,8 @@ fn effective_kv_bytes_per_token(
     {
         // Account for active native MTP 9th MQA+DSA layer KV pool identically
         // to `MistralLarge5Resident` (`mtp_kv_pool` + `mtp.dsa_k_cache`).
-        let elem = kv_format.element_bytes() as u64;
-        let mtp_kv = 2u64
-            .saturating_mul(model.kv_heads as u64)
-            .saturating_mul(model.head_dim as u64)
-            .saturating_mul(elem)
-            .saturating_add(if kv_format == KvFormat::Int8 {
-                (model.kv_heads as u64).saturating_mul(8)
-            } else {
-                0
-            });
+        let mtp_kv = (model.kv_heads as u64)
+            .saturating_mul(kv_format.bytes_per_token_per_head(model.head_dim) as u64);
         let mtp_dsa = model
             .extra_kv_bytes_per_token
             .checked_div(model.full_attention_layers.max(1) as u64)

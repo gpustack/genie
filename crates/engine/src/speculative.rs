@@ -3772,7 +3772,7 @@ fn gpu_tree_step_cost_ms(
     let pass_slope_per_1k = if per_pass_ms_per_1k_kv.is_finite() && per_pass_ms_per_1k_kv > 0.0 {
         per_pass_ms_per_1k_kv
     } else {
-        0.048 * (kv_format.element_bytes() as f64)
+        0.048 * kv_format.effective_elem_bytes()
     };
     let total_rows: usize = widths.iter().sum();
     let compute_factor = if n == 1 {

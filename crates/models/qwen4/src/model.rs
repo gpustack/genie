@@ -3267,6 +3267,10 @@ fn kv_row_bytes(kv_format: KvFormat, kv_dim: usize) -> Result<usize, Qwen4ModelE
             }
             Ok(state_codec_i8_b32_layer_bytes(kv_dim).next_multiple_of(4))
         }
+        KvFormat::HqK4V3 => Err(Qwen4ModelError::InvalidShape {
+            context: "kv_row_bytes",
+            detail: "qwen4 planar QSA cache does not support KvFormat::HqK4V3".into(),
+        }),
     }
 }
 
@@ -3275,6 +3279,7 @@ fn kv_format_to_u8(fmt: KvFormat) -> u8 {
         KvFormat::Fp32 => 0,
         KvFormat::Bf16 => 1,
         KvFormat::Int8 => 2,
+        KvFormat::HqK4V3 => 3,
     }
 }
 
@@ -3283,6 +3288,7 @@ fn kv_format_from_u8(tag: u8) -> Result<KvFormat, Qwen4ModelError> {
         0 => Ok(KvFormat::Fp32),
         1 => Ok(KvFormat::Bf16),
         2 => Ok(KvFormat::Int8),
+        3 => Ok(KvFormat::HqK4V3),
         other => Err(Qwen4ModelError::InvalidSnapshot(format!(
             "unknown kv_format tag {other}"
         ))),
@@ -16144,7 +16150,7 @@ impl Qwen4Model {
             if all_lanes_ok {
                 let kv_scales_offset = match first_kv_fmt {
                     KvFormat::Int8 => state_codec_i8_b32_scales_offset(kv_dim),
-                    KvFormat::Fp32 | KvFormat::Bf16 => 0,
+                    KvFormat::Fp32 | KvFormat::Bf16 | KvFormat::HqK4V3 => 0,
                 };
                 let cfg = BlockSparseTreeBufR8Batched8Config {
                     num_q_heads: nq,
@@ -16669,6 +16675,11 @@ impl Qwen4Model {
                                 old_len * qsa_state.kv_row_bytes,
                             )?;
                         }
+                        KvFormat::HqK4V3 => {
+                            return Err(Qwen4ModelError::InvalidSession(
+                                "qwen4 planar QSA cache does not support KvFormat::HqK4V3".into(),
+                            ));
+                        }
                     }
                 }
 
@@ -16890,7 +16901,7 @@ impl Qwen4Model {
                 // selected `<= effective_topk * compress_ratio` KV tokens (zero O(KV) decode!).
                 let kv_scales_offset = match sess.kv_format {
                     KvFormat::Int8 => state_codec_i8_b32_scales_offset(kv_dim),
-                    KvFormat::Fp32 | KvFormat::Bf16 => 0,
+                    KvFormat::Fp32 | KvFormat::Bf16 | KvFormat::HqK4V3 => 0,
                 };
                 if let Some(ref tree_masks) = spec.tree_anc_masks {
                     let tree_blocks_buf = if active_blocks == 0 {

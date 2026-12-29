@@ -3607,8 +3607,8 @@ impl Inkling2GpuSession {
     pub fn full_snapshot(&self) -> Result<Inkling2FullSnapshot, ModelError> {
         let g_layout = self.global_kv.pool.layout();
         let l_layout = self.local_kv.pool.layout();
-        let g_row_bytes = self.kv_dim * g_layout.format.element_bytes();
-        let l_row_bytes = self.kv_dim * l_layout.format.element_bytes();
+        let g_row_bytes = g_layout.kv_heads * g_layout.format.k_row_bytes(g_layout.head_dim);
+        let l_row_bytes = l_layout.kv_heads * l_layout.format.k_row_bytes(l_layout.head_dim);
         let g_sc_bytes = if g_layout.format == KvFormat::Int8 {
             g_layout.kv_heads * 4
         } else {
@@ -3798,8 +3798,8 @@ impl Inkling2GpuSession {
 
         self.reset();
         let seq_len = snapshot.seq_len;
-        let g_row_bytes = self.kv_dim * g_layout.format.element_bytes();
-        let l_row_bytes = self.kv_dim * l_layout.format.element_bytes();
+        let g_row_bytes = g_layout.kv_heads * g_layout.format.k_row_bytes(g_layout.head_dim);
+        let l_row_bytes = l_layout.kv_heads * l_layout.format.k_row_bytes(l_layout.head_dim);
         let g_sc_bytes = if g_layout.format == KvFormat::Int8 {
             g_layout.kv_heads * 4
         } else {
@@ -8395,7 +8395,7 @@ impl Inkling2Model {
             let supports_tensor = match cfg.layout.format {
                 KvFormat::Bf16 => enc.supports_relpos_paged_attention_tensor_hd128(),
                 KvFormat::Int8 => enc.supports_relpos_paged_attention_tensor_int8_hd128(),
-                KvFormat::Fp32 => false,
+                KvFormat::Fp32 | KvFormat::HqK4V3 => false,
             };
             if supports_tensor {
                 encode_relpos_paged_attention_tensor_hd128_fmt_with_scratch(
@@ -9630,7 +9630,7 @@ impl Inkling2Model {
                 && match pool_layout.format {
                     KvFormat::Bf16 => enc.supports_relpos_paged_attention_tensor_gqa2_hd128(),
                     KvFormat::Int8 => enc.supports_relpos_paged_attention_tensor_gqa2_int8_hd128(),
-                    KvFormat::Fp32 => false,
+                    KvFormat::Fp32 | KvFormat::HqK4V3 => false,
                 };
             if prefer_single_bf16_tensor_split {
                 let pl = paged_lanes[0];
@@ -9762,7 +9762,7 @@ impl Inkling2Model {
                         KvFormat::Int8 => {
                             enc.supports_relpos_paged_attention_tensor_gqa_int8_hd128()
                         }
-                        KvFormat::Fp32 => false,
+                        KvFormat::Fp32 | KvFormat::HqK4V3 => false,
                     };
                 let launch = RelPosPagedAttentionLaunch {
                     num_queries: batch,

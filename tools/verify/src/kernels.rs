@@ -1189,6 +1189,7 @@ fn verify_attention_prefill_mma_paged(inject_perturbation: bool) -> Result<Suite
                     quantize_int8_per_token_head(&k_data, kv_len, kheads, head_dim),
                     quantize_int8_per_token_head(&v_data, kv_len, kheads, head_dim),
                 ),
+                KvFormat::HqK4V3 => unreachable!("prefill_mma suite covers Fp32/Bf16/Int8 only"),
             };
             let want = cpu_causal_gqa_attention(
                 &q_data, &k_ref, &v_ref, tokens, offset, qheads, kheads, head_dim, scale,

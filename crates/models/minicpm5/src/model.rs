@@ -291,21 +291,10 @@ pub enum MiniCpm5LogitMode {
 
 /// KV cache bytes per token across all layers of `config` for `format`.
 pub fn minicpm5_kv_bytes_per_token(config: &MiniCpm5Config, format: KvFormat) -> usize {
-    let data = config
+    config
         .num_hidden_layers
-        .saturating_mul(2)
         .saturating_mul(config.num_key_value_heads)
-        .saturating_mul(config.head_dim)
-        .saturating_mul(format.element_bytes());
-    let scales = match format {
-        KvFormat::Int8 => config
-            .num_hidden_layers
-            .saturating_mul(2)
-            .saturating_mul(config.num_key_value_heads)
-            .saturating_mul(4),
-        KvFormat::Bf16 | KvFormat::Fp32 => 0,
-    };
-    data.saturating_add(scales)
+        .saturating_mul(format.bytes_per_token_per_head(config.head_dim))
 }
 
 /// Collect every Metal kernel needed by [`MiniCpm5Model`] across all supported

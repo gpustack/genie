@@ -12196,7 +12196,7 @@ pub fn try_encode_shortconv_kv_pair_tree_kv_prep_paged_b4(
     let kernel = match layout.format {
         KvFormat::Int8 => SHORTCONV_KV_PAIR_TREE_KV_PREP_PAGED_B4_INT8_KERNEL,
         KvFormat::Bf16 => SHORTCONV_KV_PAIR_TREE_KV_PREP_PAGED_B4_BF16_KERNEL,
-        KvFormat::Fp32 => return Ok(false),
+        KvFormat::Fp32 | KvFormat::HqK4V3 => return Ok(false),
     };
     if !encoder.device.pipelines.contains_key(kernel) {
         return Ok(false);
@@ -12414,6 +12414,11 @@ pub fn encode_kv_prep_paged_batched_fmt(
         KvFormat::Fp32 => KV_PREP_PAGED_BATCHED_FP32_KERNEL,
         KvFormat::Int8 => KV_PREP_PAGED_BATCHED_INT8_KERNEL,
         KvFormat::Bf16 => unreachable!(),
+        KvFormat::HqK4V3 => {
+            return Err(GpuError::Encode(
+                "relpos kv_prep_paged_batched does not support KvFormat::HqK4V3".into(),
+            ));
+        }
     };
 
     for chunk in lanes.chunks(MAX_BATCHED_STATE_LANES) {
@@ -12511,6 +12516,11 @@ pub fn encode_relpos_paged_attention_fmt(
         KvFormat::Fp32 => ATTN_RELPOS_PAGED_FP32_KV_KERNEL,
         KvFormat::Int8 => ATTN_RELPOS_PAGED_INT8_KV_KERNEL,
         KvFormat::Bf16 => unreachable!(),
+        KvFormat::HqK4V3 => {
+            return Err(GpuError::Encode(
+                "relpos paged attention does not support KvFormat::HqK4V3".into(),
+            ));
+        }
     };
     encoder.bind(0, cfg.q);
     encoder.bind(1, cfg.pool);
@@ -12962,6 +12972,11 @@ pub fn encode_relpos_paged_attention_split_batched_fmt_t16_opt(
             KvFormat::Bf16 => ATTN_RELPOS_PAGED_TREE_BF16_KV_GQA_SPLIT_B8_KERNEL,
             KvFormat::Int8 => ATTN_RELPOS_PAGED_TREE_INT8_KV_GQA_SPLIT_B8_KERNEL,
             KvFormat::Fp32 => ATTN_RELPOS_PAGED_TREE_FP32_KV_GQA_SPLIT_B8_KERNEL,
+            KvFormat::HqK4V3 => {
+                return Err(GpuError::Encode(
+                    "relpos paged tree attention does not support KvFormat::HqK4V3".into(),
+                ));
+            }
         };
         encoder.bind(19, tree_meta.unwrap_or(fb_pt));
         encoder.set_bytes(20, bparams.as_bytes());
@@ -13042,6 +13057,11 @@ pub fn encode_relpos_paged_attention_mma_hd128_fmt(
         KvFormat::Int8 => ATTN_RELPOS_PAGED_MMA_INT8_HD128_KERNEL,
         KvFormat::Fp32 => ATTN_RELPOS_PAGED_MMA_FP32_HD128_KERNEL,
         KvFormat::Bf16 => unreachable!(),
+        KvFormat::HqK4V3 => {
+            return Err(GpuError::Encode(
+                "relpos paged MMA attention does not support KvFormat::HqK4V3".into(),
+            ));
+        }
     };
     encoder.bind(0, cfg.q);
     encoder.bind(1, cfg.pool);
@@ -13082,6 +13102,9 @@ pub fn encode_relpos_paged_attention_tensor_hd128_fmt_with_scratch(
             )
         }
         KvFormat::Fp32 => encode_relpos_paged_attention_mma_hd128_fmt(encoder, cfg),
+        KvFormat::HqK4V3 => Err(GpuError::Encode(
+            "relpos paged tensor attention does not support KvFormat::HqK4V3".into(),
+        )),
         KvFormat::Int8 => {
             if !encoder.supports_relpos_paged_attention_tensor_int8_hd128() {
                 return encode_relpos_paged_attention_mma_hd128_fmt(encoder, cfg);
@@ -13235,8 +13258,8 @@ pub fn encode_relpos_paged_attention_tensor_hd128_fmt_f16_out(
                 128,
             )
         }
-        KvFormat::Fp32 => Err(GpuError::Encode(
-            "f16_out paged tensor attention does not support Fp32 KV".into(),
+        KvFormat::Fp32 | KvFormat::HqK4V3 => Err(GpuError::Encode(
+            "f16_out paged tensor attention does not support Fp32 or HqK4V3 KV".into(),
         )),
     }
 }
@@ -13388,8 +13411,8 @@ pub fn encode_relpos_paged_attention_tensor_gqa64_hd128_fmt_f16_out(
                 128,
             )
         }
-        KvFormat::Fp32 => Err(GpuError::Encode(
-            "gqa64 f16_out paged tensor attention does not support Fp32 KV".into(),
+        KvFormat::Fp32 | KvFormat::HqK4V3 => Err(GpuError::Encode(
+            "gqa64 f16_out paged tensor attention does not support Fp32 or HqK4V3 KV".into(),
         )),
     }
 }
@@ -13532,6 +13555,9 @@ pub fn encode_relpos_paged_attention_mma_gqa_bq8_batched_fmt(
                 128,
             )
         }
+        KvFormat::HqK4V3 => Err(GpuError::Encode(
+            "relpos paged MMA batched attention does not support KvFormat::HqK4V3".into(),
+        )),
     }
 }
 

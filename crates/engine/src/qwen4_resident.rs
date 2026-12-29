@@ -233,17 +233,26 @@ pub(crate) fn qwen4_full_context_checkpoint_bytes(
         .count();
     let gdn_layers = text.num_hidden_layers.saturating_sub(qsa_layers);
     let kv_dim = text.num_key_value_heads.saturating_mul(text.head_dim);
-    let kv_row_bytes = match kv_format {
-        metal::kv_pool::KvFormat::Fp32 => kv_dim.saturating_mul(size_of::<f32>()),
-        metal::kv_pool::KvFormat::Bf16 => kv_dim.saturating_mul(size_of::<u16>()),
-        metal::kv_pool::KvFormat::Int8 => {
-            metal::nn::state_codec::state_codec_i8_b32_layer_bytes(kv_dim)
-        }
+    let qsa_kv_bytes = match kv_format {
+        metal::kv_pool::KvFormat::Fp32 => qsa_layers
+            .saturating_mul(2)
+            .saturating_mul(max_context)
+            .saturating_mul(kv_dim.saturating_mul(size_of::<f32>())),
+        metal::kv_pool::KvFormat::Bf16 => qsa_layers
+            .saturating_mul(2)
+            .saturating_mul(max_context)
+            .saturating_mul(kv_dim.saturating_mul(size_of::<u16>())),
+        metal::kv_pool::KvFormat::Int8 => qsa_layers
+            .saturating_mul(2)
+            .saturating_mul(max_context)
+            .saturating_mul(metal::nn::state_codec::state_codec_i8_b32_layer_bytes(
+                kv_dim,
+            )),
+        metal::kv_pool::KvFormat::HqK4V3 => qsa_layers
+            .saturating_mul(max_context)
+            .saturating_mul(text.num_key_value_heads)
+            .saturating_mul(kv_format.bytes_per_token_per_head(text.head_dim)),
     };
-    let qsa_kv_bytes = qsa_layers
-        .saturating_mul(2)
-        .saturating_mul(max_context)
-        .saturating_mul(kv_row_bytes);
     let compress = text.indexer_compress_ratio.max(1);
     let idx_tail_raw_bytes = qsa_layers
         .saturating_mul(compress.saturating_sub(1))
@@ -5789,15 +5798,15 @@ impl Qwen4Speculator {
             .filter(|t| matches!(t, Qwen4LayerType::LinearAttention))
             .count() as u64;
         let kv_dim = (tcfg.num_key_value_heads * tcfg.head_dim) as u64;
-        let kv_elem_bytes = model.kv_format().element_bytes() as u64;
-        let kv_scale_per_tok = if model.kv_format() == metal::kv_pool::KvFormat::Int8 {
-            (kv_dim / 32) * 2
+        let kv_row_per_tok = if model.kv_format() == metal::kv_pool::KvFormat::Int8 {
+            kv_dim * 2 + 2 * (kv_dim / 32) * 2
         } else {
-            0
+            (tcfg.num_key_value_heads as u64)
+                .saturating_mul(model.kv_format().bytes_per_token_per_head(tcfg.head_dim) as u64)
         };
         let qsa_kv_bytes = qsa_layers
             .saturating_mul(context_limit as u64)
-            .saturating_mul(kv_dim * 2 * kv_elem_bytes + 2 * kv_scale_per_tok);
+            .saturating_mul(kv_row_per_tok);
         let rec_elems = (tcfg.linear_num_value_heads
             * tcfg.linear_key_head_dim
             * tcfg.linear_value_head_dim) as u64;

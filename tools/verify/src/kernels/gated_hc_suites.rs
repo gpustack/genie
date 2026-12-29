@@ -3495,7 +3495,7 @@ pub(super) fn verify_gated_hc_block_sparse(
                     state_codec_i8_b32_layer_bytes(kv_dim),
                     state_codec_i8_b32_scales_offset(kv_dim),
                 ),
-                KvFormat::Fp32 => unreachable!(),
+                KvFormat::Fp32 | KvFormat::HqK4V3 => unreachable!(),
             };
             let mut k_caches = Vec::new();
             let mut v_caches = Vec::new();
@@ -3535,7 +3535,7 @@ pub(super) fn verify_gated_hc_block_sparse(
                         encode_state_codec_quantize_i8_b32(&enc, s, &vf_buf, 0, &vc, 0)
                             .map_err(|e| gpu_err("batched8.v_i8", e))?;
                     }
-                    KvFormat::Fp32 => unreachable!(),
+                    KvFormat::Fp32 | KvFormat::HqK4V3 => unreachable!(),
                 }
                 enc.finish().map_err(|e| gpu_err("batched8.kv_fin", e))?;
                 k_caches.push(kc);

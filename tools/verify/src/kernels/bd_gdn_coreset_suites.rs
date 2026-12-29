@@ -1327,6 +1327,7 @@ fn dequant_kv_slot(
                 .map(|d| f64::from(pool_bytes[off + d] as i8) * scale)
                 .collect()
         }
+        KvFormat::HqK4V3 => unreachable!("bd_gdn_coreset suite covers Fp32/Bf16/Int8 only"),
     }
 }
 
@@ -1412,6 +1413,7 @@ fn verify_paged_tree_bidirectional_subsuite(
             KvFormat::Fp32 => TOL_ATTN_FP32,
             KvFormat::Bf16 => TOL_ATTN_BF16,
             KvFormat::Int8 => TOL_ATTN_INT8,
+            KvFormat::HqK4V3 => unreachable!(),
         };
         let layout = KvPoolLayout::new(format, 1, page_size, kv_heads, head_dim)
             .map_err(|e| gpu_err("layout", e))?;
@@ -1621,10 +1623,10 @@ fn verify_paged_tree_bidirectional_subsuite(
             .map_err(|e| gpu_err("batch_out", e))?;
 
         let batch_ds = if head_dim >= 256 { 2 } else { 1 };
-        let batch_max_threads = device
-            .max_threads_per_threadgroup(
-                layout.format.attention_multirow_batch_tree_kernel(batch_ds),
-            )
+        let batch_max_threads = layout
+            .format
+            .attention_multirow_batch_tree_kernel(batch_ds)
+            .and_then(|k| device.max_threads_per_threadgroup(k))
             .unwrap_or(512);
         let plan = multirow_attn_plan(
             AttentionShape {

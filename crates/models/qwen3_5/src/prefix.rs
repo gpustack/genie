@@ -223,7 +223,7 @@ impl StateLayout {
             }
         }
 
-        let kv_row_bytes = text.num_key_value_heads * text.head_dim * kv_format.element_bytes();
+        let kv_row_bytes = text.num_key_value_heads * kv_format.k_row_bytes(text.head_dim);
         let page_bytes = KvPoolLayout::new(
             kv_format,
             attention_layers.len(),
@@ -357,7 +357,7 @@ impl StateLayout {
     pub fn identity(&self) -> String {
         format!(
             "genie.qwen3_5-layout/3 kv={} page={} page_bytes={} context={} kv_row={} conv={} recurrent={} recurrent_fmt={} delta={} layers={}",
-            self.kv_format.as_str(),
+            self.kv_format.cache_namespace_tag(),
             self.page_size,
             self.page_bytes,
             self.context,

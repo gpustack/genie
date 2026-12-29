@@ -301,6 +301,7 @@ fn kv_format_to_u8(fmt: KvFormat) -> u8 {
         KvFormat::Fp32 => 1,
         KvFormat::Bf16 => 2,
         KvFormat::Int8 => 3,
+        KvFormat::HqK4V3 => 4,
     }
 }
 
@@ -309,6 +310,7 @@ fn kv_format_from_u8(raw: u8) -> Result<KvFormat, String> {
         1 => Ok(KvFormat::Fp32),
         2 => Ok(KvFormat::Bf16),
         3 => Ok(KvFormat::Int8),
+        4 => Ok(KvFormat::HqK4V3),
         other => Err(format!("unknown kv_format code {other}")),
     }
 }
@@ -1440,20 +1442,9 @@ fn muse_glimmer_full_context_checkpoint_bytes(
 ) -> u64 {
     let tc = &cfg.text_config;
     let global_pages = context.div_ceil(page_size.max(1)) as u64;
-    let elem_kv_bytes: u64 = match kv_format {
-        KvFormat::Fp32 => 4,
-        KvFormat::Bf16 => 2,
-        KvFormat::Int8 => 1,
-    };
-    // K + V plus per-head scale overhead (~2 B/head for Int8) per global layer.
     let global_per_tok = (tc.global_layer_count() as u64)
         .saturating_mul(tc.num_key_value_heads as u64)
-        .saturating_mul(
-            (tc.head_dim as u64)
-                .saturating_mul(elem_kv_bytes)
-                .saturating_add(4),
-        )
-        .saturating_mul(2);
+        .saturating_mul(kv_format.bytes_per_token_per_head(tc.head_dim) as u64);
     let global_bytes = global_pages
         .saturating_mul(page_size.max(1) as u64)
         .saturating_mul(global_per_tok);

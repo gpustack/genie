@@ -307,7 +307,13 @@ fn hqk4v3_roundtrip_distortion_and_fp64_attention_parity() {
         let kl: f64 = pe
             .iter()
             .zip(ph.iter())
-            .map(|(&p, &q)| if p > 1e-30 { p * (p / q.max(1e-30)).ln() } else { 0.0 })
+            .map(|(&p, &q)| {
+                if p > 1e-30 {
+                    p * (p / q.max(1e-30)).ln()
+                } else {
+                    0.0
+                }
+            })
             .sum();
         assert!(kl <= 0.02, "hd={hd}: attention KL {kl:.5} > 0.02");
 

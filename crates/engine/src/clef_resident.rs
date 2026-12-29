@@ -1894,11 +1894,9 @@ fn resolve_qwen4_clef_ple_cache_rows(
         .iter()
         .filter(|&&t| t == Qwen4LayerType::QwenSparseAttention)
         .count() as u64;
-    let kv_dim = (cfg.text.num_key_value_heads as u64).saturating_mul(cfg.text.head_dim as u64);
     let kv_bytes_per_tok = qsa_layers
-        .saturating_mul(2)
-        .saturating_mul(kv_dim)
-        .saturating_mul(kv_format.element_bytes() as u64);
+        .saturating_mul(cfg.text.num_key_value_heads as u64)
+        .saturating_mul(kv_format.bytes_per_token_per_head(cfg.text.head_dim) as u64);
     let kv_bytes = kv_bytes_per_tok.saturating_mul(context as u64);
     let committed = gpu_weights
         .saturating_add(joint_head_bytes)
