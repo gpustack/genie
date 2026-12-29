@@ -505,10 +505,23 @@ pub fn pid_memory_footprint(pid: u32) -> Option<ProcessMemoryFootprint> {
     if rc == 0 {
         // SAFETY: `proc_pid_rusage` succeeded and populated `info`.
         let info = unsafe { info.assume_init() };
+        // XNU's `proc_pid_rusage` reads live footprint, interval peak, and
+        // lifetime peak from the task ledger without a cross-field lock, so a
+        // concurrent page fault on another thread can make `ri_phys_footprint`
+        // momentarily exceed a watermark by a few pages. Clamp the watermarks
+        // up to the observed live footprint so callers always observe a
+        // monotonic `phys <= interval_max <= lifetime_max` snapshot.
+        let phys_footprint_bytes = info.ri_phys_footprint;
+        let max_interval_phys_footprint_bytes = info
+            .ri_interval_max_phys_footprint
+            .max(phys_footprint_bytes);
+        let max_lifetime_phys_footprint_bytes = info
+            .ri_lifetime_max_phys_footprint
+            .max(max_interval_phys_footprint_bytes);
         Some(ProcessMemoryFootprint {
-            phys_footprint_bytes: info.ri_phys_footprint,
-            max_lifetime_phys_footprint_bytes: info.ri_lifetime_max_phys_footprint,
-            max_interval_phys_footprint_bytes: info.ri_interval_max_phys_footprint,
+            phys_footprint_bytes,
+            max_lifetime_phys_footprint_bytes,
+            max_interval_phys_footprint_bytes,
             resident_bytes: info.ri_resident_size,
             wired_bytes: info.ri_wired_size,
         })
@@ -1103,15 +1116,41 @@ mod tests {
         );
     }
 
+    /// Serialize tests that mutate or assert tightly on the current process's
+    /// XNU physical-footprint ledger. `proc_pid_rusage` samples live footprint
+    /// and lifetime/interval watermarks non-atomically, so concurrent 36 MiB
+    /// anonymous `mmap` faults or `proc_reset_footprint_interval` calls on the
+    /// same PID can cause `phys_footprint` to momentarily exceed sampled peaks
+    /// or diverge from `task_vm_info`.
+    #[cfg(target_os = "macos")]
+    static SELF_FOOTPRINT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[cfg(target_os = "macos")]
     #[test]
     fn pid_memory_footprint_matches_task_vm_info_for_self() {
+        let _guard = SELF_FOOTPRINT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let pid = std::process::id();
         let rusage = pid_memory_footprint(pid).expect("proc_pid_rusage must succeed for self");
         let task_vm = process_phys_footprint_bytes().expect("task_info must succeed for self");
         assert!(rusage.phys_footprint_bytes > 0);
-        assert!(rusage.max_lifetime_phys_footprint_bytes >= rusage.phys_footprint_bytes);
-        assert!(rusage.max_interval_phys_footprint_bytes >= rusage.phys_footprint_bytes);
+        assert!(
+            rusage.max_lifetime_phys_footprint_bytes >= rusage.phys_footprint_bytes,
+            "lifetime max ({}) < phys_footprint ({}) [interval_max={}, task_vm={}]",
+            rusage.max_lifetime_phys_footprint_bytes,
+            rusage.phys_footprint_bytes,
+            rusage.max_interval_phys_footprint_bytes,
+            task_vm
+        );
+        assert!(
+            rusage.max_interval_phys_footprint_bytes >= rusage.phys_footprint_bytes,
+            "interval max ({}) < phys_footprint ({}) [lifetime_max={}, task_vm={}]",
+            rusage.max_interval_phys_footprint_bytes,
+            rusage.phys_footprint_bytes,
+            rusage.max_lifetime_phys_footprint_bytes,
+            task_vm
+        );
         let diff = rusage.phys_footprint_bytes.abs_diff(task_vm);
         assert!(
             diff <= 4 * 1024 * 1024,
@@ -1168,6 +1207,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn pid_memory_footprint_tracks_and_resets_interval_peak_via_anonymous_mmap() {
+        let _guard = SELF_FOOTPRINT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         const EXPECTED_DELTA_BYTES: u64 = 32 * 1024 * 1024;
         // Reserve 36 MiB so concurrent test-thread stack/heap churn (~a few OS
         // pages) cannot pull the observed delta slightly below 32 MiB.
