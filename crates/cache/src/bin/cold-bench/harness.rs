@@ -41,7 +41,7 @@ use cache::restore::{GatedDelta, Snapshot};
 
 use crate::sys::{
     file_ubc_residency, reset_self_footprint_interval, self_memory_footprint, FileResidency,
-    NocacheMode,
+    NocacheMode, ProcessMemoryFootprint,
 };
 
 /// Maximum UBC page residency fraction (`5%`) allowed for a file to be
@@ -612,6 +612,48 @@ pub struct TierReport {
     pub tier_restore: TierRestore,
 }
 
+impl TierReport {
+    /// Whether every case and every present tier-restore measurement in this
+    /// tier achieved [`Verdict::Measured`].
+    pub fn is_measured(&self) -> bool {
+        let cases_ok = self
+            .cases
+            .iter()
+            .all(|case| case.verdict == Verdict::Measured);
+        let restores_ok = [
+            &self.tier_restore.cold,
+            &self.tier_restore.warm,
+            &self.tier_restore.aggregate_cold,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|restore| restore.verdict == Verdict::Measured);
+        cases_ok && restores_ok
+    }
+}
+
+/// Resolve peak `phys_footprint` for one timed run.
+///
+/// When Darwin's `proc_reset_footprint_interval` SPI succeeded
+/// (`interval_reset == true`), the kernel-tracked interval watermark is scoped
+/// to this run and captures sub-poll spikes. When the SPI fails or is
+/// unavailable (`interval_reset == false`), ignore stale
+/// `max_interval_phys_footprint_bytes` and fall back to polled live
+/// `phys_footprint_bytes`.
+fn resolve_phys_footprint_peak(
+    phys_before: u64,
+    sample: Option<ProcessMemoryFootprint>,
+    interval_reset: bool,
+) -> u64 {
+    match sample {
+        Some(foot) if interval_reset => phys_before
+            .max(foot.max_interval_phys_footprint_bytes)
+            .max(foot.phys_footprint_bytes),
+        Some(foot) => phys_before.max(foot.phys_footprint_bytes),
+        None => phys_before,
+    }
+}
+
 /// One method's report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
@@ -647,11 +689,7 @@ pub fn measure(reader: &mut dyn PayloadReader, options: &Options, specs: &[TierS
     for spec in specs {
         match measure_tier(reader, options, spec) {
             Ok(tier) => {
-                if tier
-                    .cases
-                    .iter()
-                    .any(|case| case.verdict != Verdict::Measured)
-                {
+                if !tier.is_measured() {
                     verdict = Verdict::Incomplete;
                 }
                 tiers.push(tier);
@@ -926,7 +964,7 @@ fn measure_case(
         if cold {
             last = prepare_cold_read(purge, &[path], bypass_ubc);
         }
-        let _ = reset_self_footprint_interval();
+        let interval_reset = reset_self_footprint_interval();
         let before = resident_bytes().unwrap_or(0);
         let phys_before = self_memory_footprint().map_or(0, |f| f.phys_footprint_bytes);
         let started = Instant::now();
@@ -937,10 +975,8 @@ fn measure_case(
         };
         let latency = started.elapsed();
         let peak = resident_bytes().unwrap_or(0);
-        let phys_peak = self_memory_footprint().map_or(phys_before, |f| {
-            f.max_interval_phys_footprint_bytes
-                .max(f.phys_footprint_bytes)
-        });
+        let phys_peak =
+            resolve_phys_footprint_peak(phys_before, self_memory_footprint(), interval_reset);
         drop(bytes);
         let released = resident_bytes().unwrap_or(0);
         let phys_released = self_memory_footprint().map_or(0, |f| f.phys_footprint_bytes);
@@ -986,7 +1022,7 @@ fn measure_small_random_read(
         last = prepare_cold_read(purge, &[path], bypass_ubc);
         let span = size.saturating_sub(SMALL_READ).max(1);
         let offset = span.saturating_mul(index as u64) / options.runs.max(1) as u64;
-        let _ = reset_self_footprint_interval();
+        let interval_reset = reset_self_footprint_interval();
         let before = resident_bytes().unwrap_or(0);
         let phys_before = self_memory_footprint().map_or(0, |f| f.phys_footprint_bytes);
         let started = Instant::now();
@@ -994,10 +1030,8 @@ fn measure_small_random_read(
         let latency = started.elapsed();
         let read = bytes_len(&bytes);
         let peak = resident_bytes().unwrap_or(0);
-        let phys_peak = self_memory_footprint().map_or(phys_before, |f| {
-            f.max_interval_phys_footprint_bytes
-                .max(f.phys_footprint_bytes)
-        });
+        let phys_peak =
+            resolve_phys_footprint_peak(phys_before, self_memory_footprint(), interval_reset);
         drop(bytes);
         let released = resident_bytes().unwrap_or(0);
         let phys_released = self_memory_footprint().map_or(0, |f| f.phys_footprint_bytes);
@@ -1100,7 +1134,7 @@ fn restore_all(
         entry_paths,
         options.nocache_mode.bypasses_page_cache(),
     );
-    let _ = reset_self_footprint_interval();
+    let interval_reset = reset_self_footprint_interval();
     let before = resident_bytes().unwrap_or(0);
     let phys_before = self_memory_footprint().map_or(0, |f| f.phys_footprint_bytes);
     let started = Instant::now();
@@ -1111,11 +1145,7 @@ fn restore_all(
         let restored = restore_payload(tier, namespace, tokens)?;
         bytes_read = bytes_read.saturating_add(restored);
         peak = peak.max(resident_bytes().unwrap_or(0));
-        if let Some(foot) = self_memory_footprint() {
-            phys_peak = phys_peak
-                .max(foot.max_interval_phys_footprint_bytes)
-                .max(foot.phys_footprint_bytes);
-        }
+        phys_peak = resolve_phys_footprint_peak(phys_peak, self_memory_footprint(), interval_reset);
     }
     let latency = started.elapsed();
     let released = resident_bytes().unwrap_or(0);
@@ -1162,17 +1192,15 @@ fn restore_once(
     } else {
         PurgeOutcome::not_attempted(purge.command().to_owned())
     };
-    let _ = reset_self_footprint_interval();
+    let interval_reset = reset_self_footprint_interval();
     let before = resident_bytes().unwrap_or(0);
     let phys_before = self_memory_footprint().map_or(0, |f| f.phys_footprint_bytes);
     let started = Instant::now();
     let bytes_read = restore_payload(tier, namespace, tokens)?;
     let latency = started.elapsed();
     let peak = resident_bytes().unwrap_or(0);
-    let phys_peak = self_memory_footprint().map_or(phys_before, |f| {
-        f.max_interval_phys_footprint_bytes
-            .max(f.phys_footprint_bytes)
-    });
+    let phys_peak =
+        resolve_phys_footprint_peak(phys_before, self_memory_footprint(), interval_reset);
     let released = resident_bytes().unwrap_or(0);
     let phys_released = self_memory_footprint().map_or(0, |f| f.phys_footprint_bytes);
     let note = outcome.note();
@@ -2185,6 +2213,101 @@ mod tests {
         );
         eprintln!(
             "[MEASURED] mincore UBC 64 MiB gate: F_NOCACHE write={pos_write_pct:.2}% read={pos_read_pct:.2}% | AllowPageCache write={neg_write_pct:.2}% read={neg_read_pct:.2}%"
+        );
+    }
+
+    #[test]
+    fn resolve_phys_footprint_peak_falls_back_to_polled_live_when_spi_reset_fails() {
+        use super::resolve_phys_footprint_peak;
+        use crate::sys::ProcessMemoryFootprint;
+
+        let sample = Some(ProcessMemoryFootprint {
+            phys_footprint_bytes: 24 << 20,
+            max_lifetime_phys_footprint_bytes: 512 << 20,
+            max_interval_phys_footprint_bytes: 256 << 20,
+            resident_bytes: 32 << 20,
+            wired_bytes: 0,
+        });
+
+        // When SPI interval reset succeeded, kernel interval peak captures transient spikes.
+        assert_eq!(
+            resolve_phys_footprint_peak(16 << 20, sample, true),
+            256 << 20
+        );
+
+        // When SPI interval reset failed, stale `max_interval_phys_footprint_bytes` is ignored
+        // and we fall back to `phys_before.max(phys_footprint_bytes)`.
+        assert_eq!(
+            resolve_phys_footprint_peak(16 << 20, sample, false),
+            24 << 20
+        );
+        assert_eq!(
+            resolve_phys_footprint_peak(40 << 20, sample, false),
+            40 << 20
+        );
+        assert_eq!(resolve_phys_footprint_peak(16 << 20, None, true), 16 << 20);
+        assert_eq!(resolve_phys_footprint_peak(16 << 20, None, false), 16 << 20);
+    }
+
+    #[test]
+    fn tier_report_is_incomplete_when_any_tier_restore_is_incomplete() {
+        use super::{CaseMeasurement, Restore, Run, TierReport, TierRestore};
+
+        let make_run = || Run {
+            latency_us: 100,
+            rss_before_bytes: 1024,
+            rss_peak_bytes: 2048,
+            rss_released_bytes: 1024,
+            phys_footprint_before_bytes: 1024,
+            phys_footprint_peak_bytes: 2048,
+            phys_footprint_released_bytes: 1024,
+            bytes_read: 4096,
+        };
+        let make_restore = |verdict: Verdict| Restore {
+            run: make_run(),
+            purge: PurgeOutcome::not_attempted("false"),
+            verdict,
+            note: String::new(),
+        };
+        let mut tier = TierReport {
+            label: "64KiB".to_owned(),
+            capacity_bytes: 64 << 10,
+            entry_count: 1,
+            entry_bytes: 4096,
+            entry_demand: 4096,
+            entry_file_bytes: 4096,
+            page_count: 1,
+            token_count: 32,
+            disk_bytes: 4096,
+            queue_bytes: 1 << 20,
+            fill_note: String::new(),
+            cases: vec![CaseMeasurement {
+                case: "cold_hit",
+                verdict: Verdict::Measured,
+                runs: vec![make_run()],
+                purge: PurgeOutcome::not_attempted("false"),
+                note: String::new(),
+            }],
+            tier_restore: TierRestore {
+                cold: Some(make_restore(Verdict::Measured)),
+                warm: Some(make_restore(Verdict::Measured)),
+                aggregate_cold: Some(make_restore(Verdict::Measured)),
+            },
+        };
+
+        assert!(tier.is_measured());
+
+        tier.tier_restore.aggregate_cold = Some(make_restore(Verdict::Incomplete));
+        assert!(
+            !tier.is_measured(),
+            "incomplete aggregate_cold must make tier incomplete even when all cases are Measured"
+        );
+
+        tier.tier_restore.aggregate_cold = Some(make_restore(Verdict::Measured));
+        tier.tier_restore.cold = Some(make_restore(Verdict::Incomplete));
+        assert!(
+            !tier.is_measured(),
+            "incomplete cold restore must make tier incomplete"
         );
     }
 }

@@ -63,12 +63,12 @@ impl NocacheMode {
     }
 }
 
-/// Apply Darwin `F_NOCACHE` (`fcntl(fd, 48, 1)`) fail-open on macOS.
+/// Apply a Darwin `fcntl` caching hint (`F_NOCACHE` or `F_NOCACHE_EXT`) fail-open.
 ///
 /// CRITICAL (Apple arm64 ABI): `fcntl` MUST be declared C-variadic (`...`) so
 /// the third argument is passed on the stack rather than in register `x2`.
 #[cfg(target_os = "macos")]
-pub fn configure_cold_file_nocache(file: &File) {
+fn apply_fcntl_nocache(file: &File, cmd: std::ffi::c_int) {
     use std::ffi::c_int;
     use std::os::fd::AsRawFd;
 
@@ -78,9 +78,15 @@ pub fn configure_cold_file_nocache(file: &File) {
 
     let fd = file.as_raw_fd();
     // SAFETY: `fd` is a valid open file descriptor owned by `file`. Darwin
-    // `fcntl` is C-variadic and accepts a single `c_int` flag for `F_NOCACHE`.
-    // Fail-open on filesystems that decline the hint.
-    let _ = unsafe { fcntl(fd, F_NOCACHE, 1 as c_int) };
+    // `fcntl` is C-variadic and accepts a single `c_int` flag for `F_NOCACHE`
+    // and `F_NOCACHE_EXT`. Fail-open on filesystems that decline the hint.
+    let _ = unsafe { fcntl(fd, cmd, 1 as c_int) };
+}
+
+/// Apply Darwin `F_NOCACHE` (`fcntl(fd, 48, 1)`) fail-open on macOS.
+#[cfg(target_os = "macos")]
+pub fn configure_cold_file_nocache(file: &File) {
+    apply_fcntl_nocache(file, F_NOCACHE);
 }
 
 /// Non-macOS no-op for [`configure_cold_file_nocache`].
@@ -90,17 +96,7 @@ pub fn configure_cold_file_nocache(_file: &File) {}
 /// Apply Darwin `F_NOCACHE_EXT` (`fcntl(fd, 112, 1)`) fail-open on macOS.
 #[cfg(target_os = "macos")]
 pub fn configure_cold_file_nocache_ext(file: &File) {
-    use std::ffi::c_int;
-    use std::os::fd::AsRawFd;
-
-    extern "C" {
-        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
-    }
-
-    let fd = file.as_raw_fd();
-    // SAFETY: `fd` is a valid open file descriptor owned by `file`. Darwin
-    // `fcntl` is C-variadic and accepts a single `c_int` flag for `F_NOCACHE_EXT`.
-    let _ = unsafe { fcntl(fd, F_NOCACHE_EXT, 1 as c_int) };
+    apply_fcntl_nocache(file, F_NOCACHE_EXT);
 }
 
 /// Non-macOS no-op for [`configure_cold_file_nocache_ext`].
