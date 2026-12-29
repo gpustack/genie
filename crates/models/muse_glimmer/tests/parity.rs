@@ -693,7 +693,9 @@ fn phase3_oracle_layer_tap_full_vocab_kl_parity_and_negative_controls() {
         );
     }
 
-    // 1b. Strict FP32-weights + FP32-KV exact reference parity (proves zero algorithmic error to < 1e-3!).
+    // 1b. Strict FP32-weights + FP32-KV exact reference parity (`round_qk_bf16: false`
+    //     proves zero algorithmic error to `KL < 1e-9`; `round_qk_bf16: true` exercises
+    //     BF16-rounded Q/K for both M=1 and batched prefill).
     {
         let f32_dir = tempfile::tempdir().expect("f32 tempdir");
         let f32_spec = MiniCheckpointSpec {
@@ -703,13 +705,58 @@ fn phase3_oracle_layer_tap_full_vocab_kl_parity_and_negative_controls() {
             ..Default::default()
         };
         build_mini_checkpoint(f32_dir.path(), &f32_spec);
+
+        // Strict FP32 zero-error pass (`round_qk_bf16: false`) avoids discontinuous
+        // BF16 rounding so pure FP32 SWA + linear + KvPagePool matches to `KL < 1e-9`.
+        let f32_exact_model = MuseGlimmerModel::open(
+            f32_dir.path(),
+            MuseGlimmerRuntimeOptions {
+                max_context: 128,
+                max_batch_tokens: 32,
+                kv_format: KvFormat::Fp32,
+                activation_format: ActivationFormat::Fp32,
+                swa_dtype: SwaRingDtype::F32,
+                page_size: 32,
+                round_qk_bf16: false,
+                load_vision: false,
+                ..Default::default()
+            },
+        )
+        .expect("open f32 exact model");
+        let mut f32_exact_cpu =
+            MuseGlimmerCpuModel::open(f32_dir.path()).expect("open f32 exact cpu oracle");
+        f32_exact_cpu.round_qk_bf16 = false;
+        let mut f32_exact_sess = f32_exact_model.new_session().expect("f32 exact session");
+        let mut f32_exact_cpu_cache = f32_exact_cpu.new_cache();
+        for (idx, &tok) in prompt.iter().enumerate() {
+            let gpu_m1 = f32_exact_model
+                .forward_chunk(
+                    &mut f32_exact_sess,
+                    &[tok],
+                    None,
+                    LogitMode::LastToken,
+                    None,
+                )
+                .expect("f32 exact m1 decode");
+            let cpu_m1 = f32_exact_cpu.forward(&mut f32_exact_cpu_cache, &[tok], None);
+            let cmp = compare_logits(&cpu_m1.logits, &gpu_m1);
+            assert!(
+                cmp.max_abs_diff < 1e-4 && cmp.kl_divergence < 1e-9 && cmp.greedy_match,
+                "FP32 M=1 strict parity (round_qk_bf16=false) failed at pos {idx}: {cmp:?}"
+            );
+        }
+
+        // With `round_qk_bf16: true`, a 1-ULP FP32 `rsqrt` difference across Apple GPU
+        // families (Apple8 vs Apple10) can flip a Q/K coordinate across a BF16 half-ULP
+        // midpoint, so allow `< 1e-6` KL here while the `round_qk_bf16: false` pass
+        // above enforces `< 1e-9` KL.
         let f32_model = MuseGlimmerModel::open(
             f32_dir.path(),
             MuseGlimmerRuntimeOptions {
                 max_context: 128,
                 max_batch_tokens: 32,
                 kv_format: KvFormat::Fp32,
-                activation_format: metal::nn::ActivationFormat::Fp32,
+                activation_format: ActivationFormat::Fp32,
                 swa_dtype: SwaRingDtype::F32,
                 page_size: 32,
                 round_qk_bf16: true,
@@ -717,10 +764,9 @@ fn phase3_oracle_layer_tap_full_vocab_kl_parity_and_negative_controls() {
                 ..Default::default()
             },
         )
-        .expect("open f32 exact model");
+        .expect("open f32 bf16-qk model");
         let f32_cpu = MuseGlimmerCpuModel::open(f32_dir.path()).expect("open f32 cpu oracle");
         let mut f32_cpu_cache = f32_cpu.new_cache();
-        // Step-by-step M=1 uses pure FP32 SWA + FP32 linear + FP32 KvPagePool -> exact to < 2e-3!
         let mut f32_m1_sess = f32_model.new_session().expect("f32 m1 session");
         let mut f32_m1_cpu_cache = f32_cpu.new_cache();
         for (idx, &tok) in prompt.iter().enumerate() {
@@ -730,8 +776,8 @@ fn phase3_oracle_layer_tap_full_vocab_kl_parity_and_negative_controls() {
             let cpu_m1 = f32_cpu.forward(&mut f32_m1_cpu_cache, &[tok], None);
             let cmp = compare_logits(&cpu_m1.logits, &gpu_m1);
             assert!(
-                cmp.max_abs_diff < 5e-3 && cmp.kl_divergence < 1e-7 && cmp.greedy_match,
-                "FP32 M=1 exact parity failed at pos {idx}: {cmp:?}"
+                cmp.max_abs_diff < 1e-2 && cmp.kl_divergence < 1e-6 && cmp.greedy_match,
+                "FP32 M=1 bf16-qk parity failed at pos {idx}: {cmp:?}"
             );
         }
 
