@@ -37,6 +37,21 @@ Compress paged full-attention KV residency by `4.41×` (`head_dim = 128`, `116 B
 | `hd=128, qH=32, kvH=2` | `32,768` | `462.1` | `520.3` | `544.6` | **`276.7`** | **`1.67×` / `1.88×`** |
 | `hd=128, qH=32, kvH=2` | `65,536` | `887.8` | `807.5` | `742.4` | **`343.3`** | **`2.59×` / `2.35×`** |
 
+- **`[MEASURED]` Apple8 Universal Metal 3.1 Decode Attention Microbenchmark** (`Apple M2 Ultra`, `apple8 / metal3.1`, `800 GB/s` UMA, `supports_hq_kv_tensor() == false`, same `bench_hq_kv_vs_bf16_int8` harness including `hq_rot_q_f32` + Split-KV combine + `hq_inv_rot_out_f32`):
+
+| Geometry (`hd, qH, kvH`) | `seq_len` | `BF16` (`µs`) | `INT8` (`µs`) | `HqK4V3` Metal 3.1 (`µs`) | `HqK4V3` vs `BF16` / `INT8` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `hd=256, qH=16, kvH=2` (`4.49×` / `2.28×` bytes) | `4,096` | `274.2` | `290.8` | `294.6` | `0.93×` / `0.99×` |
+| `hd=256, qH=16, kvH=2` | `16,384` | `411.6` | `488.0` | `467.5` | `0.88×` / `1.04×` |
+| `hd=256, qH=16, kvH=2` | `32,768` | `643.9` | `687.3` | **`594.8`** | **`1.08×` / `1.16×`** |
+| `hd=256, qH=16, kvH=2` | `65,536` | `951.9` | `1042.3` | `961.3` | `0.99×` / `1.08×` |
+| `hd=128, qH=32, kvH=2` (`4.41×` / `2.28×` bytes) | `4,096` | `251.4` | `279.2` | `281.9` | `0.89×` / `0.99×` |
+| `hd=128, qH=32, kvH=2` | `16,384` | `444.2` | `461.4` | **`440.7`** | **`1.01×` / `1.05×`** |
+| `hd=128, qH=32, kvH=2` | `32,768` | `672.1` | `684.2` | **`632.9`** | **`1.06×` / `1.08×`** |
+| `hd=128, qH=32, kvH=2` | `65,536` | `1223.5` | `1161.7` | **`1015.9`** | **`1.20×` / `1.14×`** |
+
+  - **Apple8 vs Apple10 architectural takeaway**: On Apple8's `800 GB/s` UMA without Metal 4 TensorOps, per-Q-head SIMT `attention_split_online_paged_hqk4v3` dequantizes `K4`/`V3` codebook LUTs per Q-head threadgroup without cross-Q-head GQA sharing (`0.88×–1.01×` vs `BF16` at `4K–16K`, crossing over to `1.06×–1.20×` vs `BF16` and `1.05×–1.16×` vs `INT8` at `32K–64K`), while delivering the full `4.41×–4.49×` KV memory reduction. On Apple10, Metal 4 `_r1` (`BM = 16` Q-heads/TG) amortizes LUT dequantization across GQA heads in hardware `matmul2d`, unlocking `1.30×–2.59×` vs `BF16` from `16K` onward.
+
 - **`[MEASURED]` Quality & Live End-to-End Parity** (`Apple M5 Max`):
   - Real-weights FP64 attention ablation (`8,192` tokens, `hd=256, rot=64`, `10` full-attention layers, mixed prose + source code + 8 planted 7-digit passkeys): mean KL **`0.00999`** (`p95 = 0.0170`), attention output `relL2 = 0.0662`, `top-1 / top-8` match `0.884 / 0.918`, verbatim needle attention mass retention **`99.65%`** (`4,820` needle-attending queries).
   - Live 30B dense checkpoint (`52L`, `13` global full-attention layers `hd=128, qH=32, kvH=2`, `4,095` mixed prose + source code tokens via `genie eval-ppl`): `BF16` PPL = `4.1383` (`mean_nll = 1.42030`), `INT8` PPL = `4.1407` (`+0.06%`), **`HqK4V3` PPL = `4.1541` (`+0.38%` PPL, `+0.0038` NLL)** at `4.41×` KV compression.
@@ -105,7 +120,7 @@ half2 val_pair = cb_v3[idx] * half(v_scale);
 - `make build metallib` (`xcrun metal -Wall`, both `-std=metal3.1` and `-std=metal4.0`): **0 warnings**.
 - `cargo test -p metal --test test_hq_kv_poc`: **`5/5 PASS`** (`Full-H_{128,256} + 2×2 Haar` orthogonality `<= 1e-5`, `128×128 tau=4` `100.000%` coverage, split-plane `4+2` round-trip, `K4`/`V3` cosine & FP64 attention parity).
 - `MTL_DEBUG_LAYER=1 cargo test -p metal --test test_hq_kv_gpu`: **`4/4 PASS`** (`< 1e-5` rotation, `< 1e-4` Metal 3.1 paged/split/tree attention, `<= 5e-5` Apple10 Metal 4 `_r1`/`_m32`/`tree` parity across `hd ∈ {128, 256}`, `0x7E00` NaN tail immunity, bit-exact multi-layer compaction, PSO `max_threads_per_threadgroup >= 256`).
-- `MTL_DEBUG_LAYER=1 make verify -- --kernel hq_kv`: **`16` cases PASS**, `max_abs = 0.0000375` (`3.75e-5`), `71.1 ms`.
-- `make verify negative-control hq_kv`: **`PASS`** (perturbed centroids, flipped signs, and mismatched seeds rejected).
-- `MTL_DEBUG_LAYER=1 cargo test -p qwen3_5 --test hqk4v3_integration`: **`2/2 PASS`** (`hd=32` rejection; `hd=128` 2-layer prefill logit cosine `0.999415` vs `BF16`, 8 decode steps `> 0.99`, bit-exact page restore, batch vs single-lane `max_diff = 1e-6`).
-- Hardware verified: `Apple M5 Max (40c, apple10 / metal4, macOS 26.6)` (Metal 3.1 reader verified independently alongside Metal 4 TensorOps; Apple8 `M2 Ultra` verification tracked in release checklist).
+- `MTL_DEBUG_LAYER=1 make verify -- --kernel hq_kv`: **`16` cases PASS** on `Apple M5 Max` (`max_abs = 0.0000375` / `3.75e-5`, `71.3 ms`) and **`10` cases PASS** on `Apple M2 Ultra` (`max_abs = 2.38e-7`, `max_rel = 1.09e-4`, `77.6 ms`, Apple10-only TensorOps cases skipped cleanly via `supports_hq_kv_tensor() == false`).
+- `make verify negative-control hq_kv`: **`PASS`** on both `Apple M5 Max` and `Apple M2 Ultra` (perturbed centroids, flipped signs, and mismatched seeds rejected).
+- `MTL_DEBUG_LAYER=1 cargo test -p qwen3_5 --test hqk4v3_integration`: **`2/2 PASS`** on both `Apple M5 Max` (`hd=128` prefill logit cosine `0.999415` vs `BF16`) and `Apple M2 Ultra` (`hd=128` prefill logit cosine `0.999533` vs `BF16`, prefix save/restore `max_diff = 0.001249`, batch vs single-lane `max_diff = 1e-6`, `hd=32` rejected cleanly).
+- Hardware verified: `Apple M5 Max (40c, apple10 / metal4, macOS 26.6)` and `Apple M2 Ultra (apple8 / metal3.1, macOS 27.2)`.

@@ -223,9 +223,10 @@ static inline void hq_fwht128_lane(thread float v[4], ushort lane) {
 - `crates/models/qwen3_5` & `crates/engine`: `decode_step`, `block_prefill`, `batch_decode`, `qwen3_5_zero_copy_radix`, `qwen3_5_cold_tier_prefix`, and `qwen3_5_multi_lane_speculative` with `KvFormat::HqK4V3`.
 
 #### e2e tests
-- `make lint && make verify -- --kernel hq_kv && make verify negative-control hq_kv && python3 hack/lib/verify-specs.py` (`16` shipped `hq_kv` verify cases, `max_abs = 3.75e-5`, negative control rejected).
+- `make lint && make verify -- --kernel hq_kv && make verify negative-control hq_kv && python3 hack/lib/verify-specs.py`: Apple M5 Max (`16` shipped `hq_kv` verify cases, `max_abs = 3.75e-5`, negative control rejected) and Apple M2 Ultra (`10` universal Metal 3.1 `hq_kv` verify cases, `max_abs = 2.38e-7`, Apple10-only cases skipped cleanly, negative control rejected; `qwen3_5 hqk4v3_integration` 2/2 passed with prefill logit cosine `0.999533`).
 - `[MEASURED]` Apple M5 Max microbenchmark (`bench_hq_kv_vs_bf16_int8`, end-to-end including `hq_rot_q` + decode attention + combine + `hq_inv_rot_out`): `hd=256, qH=16, kvH=2` reaches `1.30x–1.63x` vs `BF16` (`1.32x–1.50x` vs `INT8`) at `16K–64K`; `hd=128, qH=32, kvH=2` reaches `1.30x–2.59x` vs `BF16` (`1.45x–2.35x` vs `INT8`) at `16K–64K`.
-- `[MEASURED]` Live 30B checkpoint (`13` global full-attention layers `hd=128, qH=32, kvH=2`, `4,095` mixed prose + source code tokens): `eval-ppl` `BF16 = 4.1383`, `INT8 = 4.1407` (`+0.06%`), `HqK4V3 = 4.1541` (`+0.38%` PPL at `4.41x` KV compression); verbatim 7-digit passkey retrieval with speculative tree verification matches `100%` across `BF16`, `INT8`, and `HqK4V3`. Apple8 (M2 Ultra) Metal 3.1 verification tracked in the release checklist.
+- `[MEASURED]` Apple M2 Ultra microbenchmark (`apple8 / metal3.1`, `tensor=false`, universal Metal 3.1 Split-KV): `hd=256, qH=16, kvH=2` measures `0.88x–1.08x` vs `BF16` (`0.99x–1.16x` vs `INT8`) across `4K–64K`; `hd=128, qH=32, kvH=2` crosses over at `16K` (`1.01x` vs `BF16`) and reaches `1.20x` vs `BF16` (`1.14x` vs `INT8`) at `64K`, with full `4.41x–4.49x` KV compression.
+- `[MEASURED]` Live 30B checkpoint (`13` global full-attention layers `hd=128, qH=32, kvH=2`, `4,095` mixed prose + source code tokens on Apple M5 Max): `eval-ppl` `BF16 = 4.1383`, `INT8 = 4.1407` (`+0.06%`), `HqK4V3 = 4.1541` (`+0.38%` PPL at `4.41x` KV compression); verbatim 7-digit passkey retrieval with speculative tree verification matches `100%` across `BF16`, `INT8`, and `HqK4V3`.
 
 ## Alternatives
 
