@@ -19350,7 +19350,12 @@ impl Model {
             };
 
             if let Some(masks) = anc_masks {
-                let base_tgs = shape.tokens.div_ceil(32) * shape.qheads;
+                let base_tgs = nn::hq_kv_tensor_prefill_base_tgs(
+                    shape.tokens,
+                    shape.qheads,
+                    shape.kv_heads,
+                    shape.head_dim,
+                );
                 let (ns, sk) = choose_splits(base_tgs, visible);
                 if ns == 1 {
                     return nn::encode_attn_prefill_tensor_paged_split_tree_hqk4v3(
@@ -19410,8 +19415,13 @@ impl Model {
                 );
             }
 
-            if shape.tokens >= 16 {
-                let base_tgs = shape.tokens.div_ceil(32) * shape.qheads;
+            if shape.tokens >= 2 {
+                let base_tgs = nn::hq_kv_tensor_prefill_base_tgs(
+                    shape.tokens,
+                    shape.qheads,
+                    shape.kv_heads,
+                    shape.head_dim,
+                );
                 let (ns, sk) = choose_splits(base_tgs, visible);
                 if ns == 1 {
                     return nn::encode_attn_prefill_tensor_paged_split_hqk4v3(

@@ -2715,8 +2715,13 @@ impl MuseGlimmerModel {
             let use_hq_tensor = self.options.activation_format != ActivationFormat::Fp32
                 && enc.supports_hq_kv_tensor();
             if use_hq_tensor {
-                if rows >= 16 {
-                    let base_tgs = rows.div_ceil(32) * tc.num_attention_heads;
+                if rows >= 2 {
+                    let base_tgs = metal::nn::hq_kv_tensor_prefill_base_tgs(
+                        rows,
+                        tc.num_attention_heads,
+                        tc.num_key_value_heads,
+                        tc.head_dim,
+                    );
                     let (ns, sk) = metal::nn::hq_kv_tensor_split_plan(base_tgs, kv_len);
                     if ns == 1 {
                         metal::nn::encode_attn_prefill_tensor_paged_split_hqk4v3(
@@ -3083,7 +3088,12 @@ impl MuseGlimmerModel {
             if self.options.activation_format != ActivationFormat::Fp32
                 && enc.supports_hq_kv_tensor()
             {
-                let base_tgs = rows.div_ceil(32) * tc.num_attention_heads;
+                let base_tgs = metal::nn::hq_kv_tensor_prefill_base_tgs(
+                    rows,
+                    tc.num_attention_heads,
+                    tc.num_key_value_heads,
+                    tc.head_dim,
+                );
                 let (ns, sk) = metal::nn::hq_kv_tensor_split_plan(base_tgs, kv_len);
                 if ns == 1 {
                     metal::nn::encode_attn_prefill_tensor_paged_split_tree_hqk4v3(
@@ -4927,7 +4937,12 @@ impl MuseGlimmerModel {
             let base_tgs = if w == 1 {
                 decode_base_tgs
             } else {
-                w.div_ceil(32) * tc.num_attention_heads
+                metal::nn::hq_kv_tensor_prefill_base_tgs(
+                    w,
+                    tc.num_attention_heads,
+                    tc.num_key_value_heads,
+                    tc.head_dim,
+                )
             };
             let (ns, sk) = metal::nn::hq_kv_tensor_split_plan(base_tgs, attend_cap);
             let (p_off, s_off) = if ns > 1 {
