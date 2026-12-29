@@ -212,6 +212,7 @@ impl Purge {
                     exit_status,
                     stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
                     mincore_resident_pct_tenths: None,
+                    mincore_probe_error: None,
                 }
             }
             Err(error) => PurgeOutcome {
@@ -221,6 +222,7 @@ impl Purge {
                 exit_status: None,
                 stderr: error.to_string(),
                 mincore_resident_pct_tenths: None,
+                mincore_probe_error: None,
             },
         }
     }
@@ -258,6 +260,8 @@ pub struct PurgeOutcome {
     /// Optional `mincore` UBC residency percentage in tenths of a percent
     /// (e.g. `12` = `1.2%`) when verified under `F_NOCACHE`.
     pub mincore_resident_pct_tenths: Option<u64>,
+    /// Optional error message if the post-read `mincore` probe failed.
+    pub mincore_probe_error: Option<String>,
 }
 
 impl PurgeOutcome {
@@ -270,6 +274,7 @@ impl PurgeOutcome {
             exit_status: None,
             stderr: String::new(),
             mincore_resident_pct_tenths: None,
+            mincore_probe_error: None,
         }
     }
 
@@ -288,6 +293,7 @@ impl PurgeOutcome {
             exit_status: failed_purge.exit_status,
             stderr: failed_purge.stderr.clone(),
             mincore_resident_pct_tenths: Some(pct_tenths),
+            mincore_probe_error: None,
         }
     }
 
@@ -341,16 +347,17 @@ impl PurgeOutcome {
                 self.command, self.stderr
             ),
             PurgeStatus::Failed => {
-                let mincore_suffix = self
-                    .mincore_resident_pct_tenths
-                    .map(|tenths| {
-                        format!(
-                            "; mincore measured {:.1}% resident in UBC (threshold < {:.1}%)",
-                            tenths as f64 / 10.0,
-                            MAX_COLD_MINCORE_RESIDENCY * 100.0
-                        )
-                    })
-                    .unwrap_or_default();
+                let mincore_suffix = if let Some(err) = self.mincore_probe_error.as_deref() {
+                    format!("; mincore post-read probe failed: {err}")
+                } else if let Some(tenths) = self.mincore_resident_pct_tenths {
+                    format!(
+                        "; mincore measured {:.1}% resident in UBC (threshold < {:.1}%)",
+                        tenths as f64 / 10.0,
+                        MAX_COLD_MINCORE_RESIDENCY * 100.0
+                    )
+                } else {
+                    String::new()
+                };
                 format!(
                     "the page cache was not dropped, so this number is a warm number: \
                      the command {} failed with status {}: {}{mincore_suffix}",
@@ -412,15 +419,29 @@ fn apply_post_read_residency(outcome: &mut PurgeOutcome, residency: FileResidenc
     }
 }
 
+/// Apply the result of a post-read `mincore` probe to a `NoCacheAssumedCold`
+/// outcome, failing closed to [`PurgeStatus::Failed`] if the probe errors so
+/// a failed check never silently passes as cold.
+fn apply_post_read_probe_result(outcome: &mut PurgeOutcome, result: io::Result<FileResidency>) {
+    if outcome.status != PurgeStatus::NoCacheAssumedCold {
+        return;
+    }
+    match result {
+        Ok(residency) => apply_post_read_residency(outcome, residency),
+        Err(err) => {
+            outcome.status = PurgeStatus::Failed;
+            outcome.mincore_probe_error = Some(err.to_string());
+        }
+    }
+}
+
 /// Probe `mmap + mincore` after a timed read (outside the latency window) when
 /// coldness relied on [`PurgeStatus::NoCacheAssumedCold`].
 fn verify_post_read_cold(outcome: &mut PurgeOutcome, paths: &[&Path]) {
     if outcome.status != PurgeStatus::NoCacheAssumedCold {
         return;
     }
-    if let Ok(residency) = aggregate_ubc_residency(paths) {
-        apply_post_read_residency(outcome, residency);
-    }
+    apply_post_read_probe_result(outcome, aggregate_ubc_residency(paths));
 }
 
 /// This process's resident set size, in bytes.
@@ -870,8 +891,11 @@ fn measure_tier(
     let entry_paths: Vec<PathBuf> = entries
         .iter()
         .map(|(namespace, _)| {
-            tier.payload_path(namespace, entry_tokens)
-                .ok_or_else(|| io::Error::other("persisted entry missing payload path"))
+            tier.payload_path(namespace, entry_tokens).ok_or_else(|| {
+                io::Error::other(format!(
+                    "persisted entry missing payload path (namespace {namespace:?}, depth {entry_tokens})"
+                ))
+            })
         })
         .collect::<io::Result<Vec<PathBuf>>>()?;
     let path = entry_paths
@@ -2358,7 +2382,7 @@ mod tests {
 
     #[test]
     fn post_read_mincore_demotes_nocache_assumed_cold_and_preserves_purge_stderr() {
-        use super::{apply_post_read_residency, PurgeStatus};
+        use super::{apply_post_read_probe_result, apply_post_read_residency, PurgeStatus};
         use crate::sys::FileResidency;
 
         let failed_purge = PurgeOutcome {
@@ -2368,6 +2392,7 @@ mod tests {
             exit_status: Some(1),
             stderr: "sudo: a password is required".to_owned(),
             mincore_resident_pct_tenths: None,
+            mincore_probe_error: None,
         };
         let pre_cold = FileResidency {
             resident_pages: 1,
@@ -2411,6 +2436,29 @@ mod tests {
         assert!(
             note.contains("sudo: a password is required"),
             "note: {note}"
+        );
+
+        // 3. Post-read probe error -> fails closed to Failed, keeps stderr pure, notes error.
+        let mut probe_err =
+            PurgeOutcome::nocache_assumed_cold(&failed_purge.command, pre_cold, &failed_purge);
+        apply_post_read_probe_result(
+            &mut probe_err,
+            Err(std::io::Error::other("mincore syscall failed")),
+        );
+        assert_eq!(probe_err.status, PurgeStatus::Failed);
+        assert!(!probe_err.is_cold());
+        assert_eq!(
+            probe_err.mincore_probe_error.as_deref(),
+            Some("mincore syscall failed")
+        );
+        assert_eq!(
+            probe_err.stderr, "sudo: a password is required",
+            "stderr must remain strictly the purge command stderr"
+        );
+        let err_note = probe_err.note();
+        assert!(
+            err_note.contains("mincore post-read probe failed: mincore syscall failed"),
+            "err_note: {err_note}"
         );
     }
 
