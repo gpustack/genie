@@ -16913,7 +16913,12 @@ impl Qwen4Model {
                 // selected `<= effective_topk * compress_ratio` KV tokens (zero O(KV) decode!).
                 let kv_scales_offset = match sess.kv_format {
                     KvFormat::Int8 => state_codec_i8_b32_scales_offset(kv_dim),
-                    KvFormat::Fp32 | KvFormat::Bf16 | KvFormat::HqK4V3 => 0,
+                    KvFormat::Fp32 | KvFormat::Bf16 => 0,
+                    KvFormat::HqK4V3 => {
+                        return Err(Qwen4ModelError::InvalidSession(
+                            "qwen4 planar QSA cache does not support KvFormat::HqK4V3".to_owned(),
+                        ));
+                    }
                 };
                 if let Some(ref tree_masks) = spec.tree_anc_masks {
                     let tree_blocks_buf = if active_blocks == 0 {
