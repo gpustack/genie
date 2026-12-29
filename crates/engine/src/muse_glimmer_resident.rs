@@ -263,7 +263,7 @@ fn muse_glimmer_layout_tag(
         tc.num_hidden_layers,
         tc.global_layer_count(),
         tc.local_layer_count(),
-        kv_format.as_str(),
+        kv_format.cache_namespace_tag(),
         swa_dtype_tag(swa_dtype),
         tc.sliding_window,
         swa_ring_capacity,

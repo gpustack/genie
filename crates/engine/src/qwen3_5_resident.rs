@@ -832,7 +832,11 @@ fn resolve_single_lane_tree_base_cap(
     if !explicit_override
         && position >= crate::scheduler_policy::LONG_KV_BALANCED_THRESHOLD_TOKENS
         && gqa >= 8
-        && !(supports_tensor && kv_format == metal::kv_pool::KvFormat::Int8)
+        && !(supports_tensor
+            && matches!(
+                kv_format,
+                metal::kv_pool::KvFormat::Int8 | metal::kv_pool::KvFormat::HqK4V3
+            ))
     {
         wide_cap.min(7)
     } else {
@@ -860,7 +864,10 @@ fn resolve_multi_lane_tree_base_cap(
         && max_lane_kv >= crate::scheduler_policy::LONG_KV_BALANCED_THRESHOLD_TOKENS
         && !(num_lanes == 2
             && supports_tensor
-            && kv_format == metal::kv_pool::KvFormat::Int8
+            && matches!(
+                kv_format,
+                metal::kv_pool::KvFormat::Int8 | metal::kv_pool::KvFormat::HqK4V3
+            )
             && any_stochastic)
     {
         wide_cap.min(7)
@@ -12505,7 +12512,10 @@ impl QwenResident {
             spec::verify_budget::KvPassGeometry::TensorSplit {
                 gqa,
                 head_dim: cfg.head_dim,
-                is_int8: matches!(self.model.kv_format(), metal::kv_pool::KvFormat::Int8),
+                is_int8: matches!(
+                    self.model.kv_format(),
+                    metal::kv_pool::KvFormat::Int8 | metal::kv_pool::KvFormat::HqK4V3
+                ),
             }
         } else {
             spec::verify_budget::KvPassGeometry::RowBlock8

@@ -62,6 +62,7 @@ mod cross_attn_suites;
 mod gated_hc_suites;
 mod ggml_suites;
 mod hc_bf16_suites;
+mod hq_kv_suites;
 mod metal4_tree_suites;
 mod mla_moe_suites;
 mod mtp_draft_suites;
@@ -118,6 +119,7 @@ pub const KERNEL_SUITES: &[&str] = &[
     "gdp_wide_residual_dsa_mqa",
     "mtp_draft_remap_q2_q6_skinny",
     "q3_g64_moe",
+    "hq_kv",
 ];
 
 /// Full JSON report emitted by `genie-verify kernels`.
@@ -313,6 +315,7 @@ fn run_one_suite(name: &str, inject_perturbation: bool) -> SuiteResult {
             mtp_draft_suites::verify_mtp_draft_remap_q2_q6_skinny(inject_perturbation)
         }
         "q3_g64_moe" => q3_moe_suites::verify_q3_g64_moe(inject_perturbation),
+        "hq_kv" => hq_kv_suites::verify_hq_kv(inject_perturbation),
         other => Err(format!("unknown suite '{other}'")),
     };
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
