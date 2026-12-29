@@ -1271,8 +1271,9 @@ pub use crate::nn::dsa::{
     PAGED_GQA_SPARSE_TENSOR_KERNELS, PAGED_GQA_SPARSE_TENSOR_KERNEL_STEM,
 };
 
-/// Re-exported `nn_hq_kv` stem and universal Metal 3.1+ `HqK4V3` kernel manifests.
+/// Re-exported `nn_hq_kv` and `nn_hq_kv_tensor` stems and kernel manifests.
 pub use crate::hq_kv::{HQ_KV_KERNELS, HQ_KV_KERNEL_STEM};
+pub use crate::nn::hq_kv_tensor::{HQ_KV_TENSOR_KERNELS, HQ_KV_TENSOR_KERNEL_STEM};
 
 /// Re-exported `nn_moe_q3` and `nn_moe_q3_tensor` stems and kernel manifests.
 pub use crate::nn::q3_moe::{
@@ -2098,6 +2099,7 @@ mod tests {
             ("GGML_DEQUANT_KERNELS", super::GGML_DEQUANT_KERNELS),
             ("GGML_LINEAR_KERNELS", super::GGML_LINEAR_KERNELS),
             ("HQ_KV_KERNELS", super::HQ_KV_KERNELS),
+            ("HQ_KV_TENSOR_KERNELS", super::HQ_KV_TENSOR_KERNELS),
             (
                 "GGML_LINEAR_TENSOR_KERNELS",
                 super::GGML_LINEAR_TENSOR_KERNELS,
@@ -2900,6 +2902,7 @@ mod tests {
             MXFP4_TENSOR_KERNEL_STEM,
             super::MOE_Q3_SINGLE_TENSOR_KERNEL_STEM,
             super::PAGED_GQA_SPARSE_TENSOR_KERNEL_STEM,
+            super::HQ_KV_TENSOR_KERNEL_STEM,
         ] {
             assert!(kernel_serves_family(stem, "apple10"));
             assert!(kernel_serves_family(stem, "apple11"));
@@ -2917,6 +2920,7 @@ mod tests {
             .iter()
             .chain(super::MOE_Q3_SINGLE_TENSOR_KERNELS.iter())
             .chain(super::PAGED_GQA_SPARSE_TENSOR_KERNELS.iter())
+            .chain(super::HQ_KV_TENSOR_KERNELS.iter())
         {
             assert!(
                 is_tensor_kernel_name(k),
@@ -2930,6 +2934,7 @@ mod tests {
             .chain(WIDE_RESIDUAL_KERNELS.iter())
             .chain(DSA_INDEXER_KERNELS.iter())
             .chain(DSA_MQA_PAGED_KERNELS.iter())
+            .chain(super::HQ_KV_KERNELS.iter())
         {
             assert!(
                 !is_tensor_kernel_name(k),

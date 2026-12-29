@@ -15,7 +15,12 @@ use metal::hq_kv::{
     HqCodebookTables, HqHostCodec, HQ_KV_KERNELS,
 };
 use metal::kv_pool::{KvFormat, KvPagePool, KvPoolLayout};
-use metal::nn::{encode_attention_combine, AttentionSplitShape, Device};
+use metal::nn::{
+    encode_attention_combine, encode_attn_decode_tensor_paged_split_hqk4v3,
+    encode_attn_hqk4v3_tensor_split_combine_f32, encode_attn_prefill_tensor_paged_split_hqk4v3,
+    encode_attn_prefill_tensor_paged_split_tree_hqk4v3, hq_kv_tensor_split_scratch_bytes,
+    AttentionSplitShape, Device, HQ_KV_TENSOR_KERNELS,
+};
 
 struct Rng(u64);
 impl Rng {
@@ -830,5 +835,373 @@ fn hq_tree_attention_mrope_and_compaction_gpu_parity() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn hq_tensor_apple10_decode_prefill_tree_and_pso_bounds() {
+    let mut kernels = HQ_KV_KERNELS.to_vec();
+    kernels.extend_from_slice(HQ_KV_TENSOR_KERNELS);
+    let Ok(device) = Device::open(&kernels) else {
+        return;
+    };
+    if !device.supports_hq_kv_tensor() {
+        return;
+    }
+
+    for &k in HQ_KV_TENSOR_KERNELS {
+        let max_t = device
+            .max_threads_per_threadgroup(k)
+            .expect("PSO must exist for HQ_KV_TENSOR_KERNELS");
+        assert!(
+            max_t >= 256,
+            "Apple10 HqK4V3 kernel {k} max_threads_per_threadgroup={max_t} < 256"
+        );
+    }
+
+    let mut rng = Rng(0x1010_BEEF_CAFE);
+    for &(head_dim, rotary_dim, num_q_heads, num_kv_heads) in &[
+        (128usize, 128usize, 16usize, 2usize),
+        (256, 64, 16, 2),
+        (256, 64, 8, 8),
+    ] {
+        let page_size = 32usize;
+        let num_layers = 1usize;
+        let prefix = 149usize;
+        let prefill_tokens = 53usize;
+        let total_seq = prefix + prefill_tokens;
+        let layout = KvPoolLayout::new(
+            KvFormat::HqK4V3,
+            num_layers,
+            page_size,
+            num_kv_heads,
+            head_dim,
+        )
+        .unwrap();
+        let pool = KvPagePool::new(&device, layout, 8).unwrap();
+        fill_pool_with_nan_sentinel(&pool);
+        let page_table = [6u32, 2, 7, 0, 4, 1, 5, 3];
+        let pt_buf = device.buffer_from_bytes(&u32_bytes(&page_table)).unwrap();
+        let tables = HqCodebookTables::new(&device, num_layers, num_kv_heads, head_dim).unwrap();
+
+        let k_raw = rng.vec(total_seq * num_kv_heads * head_dim, 0.7);
+        let v_raw = rng.vec(total_seq * num_kv_heads * head_dim, 0.6);
+        let q_all = rng.vec(prefill_tokens * num_q_heads * head_dim, 0.5);
+        let k_buf = device.buffer_from_bytes(&f32_bytes(&k_raw)).unwrap();
+        let v_buf = device.buffer_from_bytes(&f32_bytes(&v_raw)).unwrap();
+        let q_buf = device.buffer_from_bytes(&f32_bytes(&q_all)).unwrap();
+        let q_rot_buf = device
+            .buffer(prefill_tokens * num_q_heads * head_dim * size_of::<f32>())
+            .unwrap();
+        let stride = num_q_heads * head_dim;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        let enc = device.encode().unwrap();
+        assert!(enc.supports_hq_kv_tensor());
+        encode_rope_k_paged_hqk4v3(
+            &enc,
+            layout,
+            &tables,
+            0,
+            &k_buf,
+            0,
+            num_kv_heads * head_dim,
+            0,
+            pool.buffer(),
+            &pt_buf,
+            total_seq,
+            0,
+            rotary_dim,
+            0,
+            10_000.0,
+            None,
+        )
+        .unwrap();
+        encode_cache_write_v_paged_hqk4v3(
+            &enc,
+            layout,
+            &tables,
+            0,
+            &v_buf,
+            0,
+            pool.buffer(),
+            &pt_buf,
+            total_seq,
+            0,
+        )
+        .unwrap();
+        encode_hq_rot_q_f32(
+            &enc,
+            &tables,
+            0,
+            prefill_tokens,
+            num_q_heads,
+            &q_buf,
+            0,
+            stride,
+            &q_rot_buf,
+            0,
+            stride,
+        )
+        .unwrap();
+
+        let ref_out_buf = device
+            .buffer(prefill_tokens * stride * size_of::<f32>())
+            .unwrap();
+        encode_attention_paged_hqk4v3(
+            &enc,
+            layout,
+            &tables,
+            0,
+            prefill_tokens,
+            num_q_heads,
+            prefix,
+            scale,
+            &q_rot_buf,
+            0,
+            pool.buffer(),
+            &pt_buf,
+            &ref_out_buf,
+            0,
+        )
+        .unwrap();
+
+        let dec_tokens = 3usize;
+        let dec_direct_buf = device
+            .buffer(dec_tokens * stride * size_of::<f32>())
+            .unwrap();
+        let dec_split_buf = device
+            .buffer(dec_tokens * stride * size_of::<f32>())
+            .unwrap();
+        let (p_bytes, s_bytes) =
+            hq_kv_tensor_split_scratch_bytes(dec_tokens, num_q_heads, head_dim, 3).unwrap();
+        let dec_part = device.buffer(p_bytes).unwrap();
+        let dec_stats = device.buffer(s_bytes).unwrap();
+        encode_attn_decode_tensor_paged_split_hqk4v3(
+            &enc,
+            layout,
+            &tables,
+            0,
+            dec_tokens,
+            num_q_heads,
+            stride,
+            stride,
+            prefix,
+            1,
+            256,
+            scale,
+            &q_rot_buf,
+            0,
+            pool.buffer(),
+            &pt_buf,
+            &dec_direct_buf,
+            0,
+            None,
+        )
+        .unwrap();
+        encode_attn_decode_tensor_paged_split_hqk4v3(
+            &enc,
+            layout,
+            &tables,
+            0,
+            dec_tokens,
+            num_q_heads,
+            stride,
+            stride,
+            prefix,
+            3,
+            64,
+            scale,
+            &q_rot_buf,
+            0,
+            pool.buffer(),
+            &pt_buf,
+            &dec_part,
+            0,
+            Some(&dec_stats),
+        )
+        .unwrap();
+        encode_attn_hqk4v3_tensor_split_combine_f32(
+            &enc,
+            num_q_heads,
+            dec_tokens,
+            head_dim,
+            3,
+            stride,
+            &dec_part,
+            &dec_stats,
+            &dec_split_buf,
+            0,
+        )
+        .unwrap();
+
+        let pre_direct_buf = device
+            .buffer(prefill_tokens * stride * size_of::<f32>())
+            .unwrap();
+        let pre_split_buf = device
+            .buffer(prefill_tokens * stride * size_of::<f32>())
+            .unwrap();
+        let (pp_bytes, ps_bytes) =
+            hq_kv_tensor_split_scratch_bytes(prefill_tokens, num_q_heads, head_dim, 4).unwrap();
+        let pre_part = device.buffer(pp_bytes).unwrap();
+        let pre_stats = device.buffer(ps_bytes).unwrap();
+        encode_attn_prefill_tensor_paged_split_hqk4v3(
+            &enc,
+            layout,
+            &tables,
+            0,
+            prefill_tokens,
+            num_q_heads,
+            stride,
+            stride,
+            prefix,
+            1,
+            256,
+            scale,
+            &q_rot_buf,
+            0,
+            pool.buffer(),
+            &pt_buf,
+            &pre_direct_buf,
+            0,
+            None,
+        )
+        .unwrap();
+        encode_attn_prefill_tensor_paged_split_hqk4v3(
+            &enc,
+            layout,
+            &tables,
+            0,
+            prefill_tokens,
+            num_q_heads,
+            stride,
+            stride,
+            prefix,
+            4,
+            64,
+            scale,
+            &q_rot_buf,
+            0,
+            pool.buffer(),
+            &pt_buf,
+            &pre_part,
+            0,
+            Some(&pre_stats),
+        )
+        .unwrap();
+        encode_attn_hqk4v3_tensor_split_combine_f32(
+            &enc,
+            num_q_heads,
+            prefill_tokens,
+            head_dim,
+            4,
+            stride,
+            &pre_part,
+            &pre_stats,
+            &pre_split_buf,
+            0,
+        )
+        .unwrap();
+
+        let anc_masks = [
+            0b0_0000_0001u32,
+            0b0_0000_0011,
+            0b0_0000_0101,
+            0b0_0000_1011,
+            0b0_0001_0101,
+            0b0_0010_1011,
+            0b0_0101_0101,
+            0b0_1000_1011,
+            0b1_0001_0101,
+        ];
+        let tw = anc_masks.len();
+        let tree_ref_buf = device.buffer(tw * stride * size_of::<f32>()).unwrap();
+        let tree_tensor_buf = device.buffer(tw * stride * size_of::<f32>()).unwrap();
+        let (tp_bytes, ts_bytes) =
+            hq_kv_tensor_split_scratch_bytes(tw, num_q_heads, head_dim, 3).unwrap();
+        let tree_part = device.buffer(tp_bytes).unwrap();
+        let tree_stats = device.buffer(ts_bytes).unwrap();
+        encode_attention_paged_tree_hqk4v3(
+            &enc,
+            layout,
+            &tables,
+            0,
+            num_q_heads,
+            prefix,
+            scale,
+            &anc_masks,
+            &q_rot_buf,
+            0,
+            pool.buffer(),
+            &pt_buf,
+            &tree_ref_buf,
+            0,
+        )
+        .unwrap();
+        encode_attn_prefill_tensor_paged_split_tree_hqk4v3(
+            &enc,
+            layout,
+            &tables,
+            0,
+            num_q_heads,
+            stride,
+            stride,
+            prefix,
+            3,
+            64,
+            scale,
+            &anc_masks,
+            &q_rot_buf,
+            0,
+            pool.buffer(),
+            &pt_buf,
+            &tree_part,
+            0,
+            Some(&tree_stats),
+        )
+        .unwrap();
+        encode_attn_hqk4v3_tensor_split_combine_f32(
+            &enc,
+            num_q_heads,
+            tw,
+            head_dim,
+            3,
+            stride,
+            &tree_part,
+            &tree_stats,
+            &tree_tensor_buf,
+            0,
+        )
+        .unwrap();
+
+        enc.finish().unwrap();
+
+        let ref_out = ref_out_buf.read_f32().unwrap();
+        let dec_direct = dec_direct_buf.read_f32().unwrap();
+        let dec_split = dec_split_buf.read_f32().unwrap();
+        let pre_direct = pre_direct_buf.read_f32().unwrap();
+        let pre_split = pre_split_buf.read_f32().unwrap();
+        let tree_ref = tree_ref_buf.read_f32().unwrap();
+        let tree_tensor = tree_tensor_buf.read_f32().unwrap();
+
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter().zip(b.iter()).fold(0.0f32, |m, (&x, &y)| {
+                assert!(x.is_finite() && y.is_finite());
+                m.max((x - y).abs())
+            })
+        };
+        let d_dec1 = max_diff(&dec_direct, &ref_out[..dec_tokens * stride]);
+        let d_decs = max_diff(&dec_split, &ref_out[..dec_tokens * stride]);
+        let d_pre1 = max_diff(&pre_direct, &ref_out);
+        let d_pres = max_diff(&pre_split, &ref_out);
+        let d_tree = max_diff(&tree_tensor, &tree_ref);
+        eprintln!(
+            "Apple10 HqK4V3 parity (hd={head_dim}, qH={num_q_heads}, kvH={num_kv_heads}): \
+             dec1={d_dec1:.5}, decs={d_decs:.5}, pre1={d_pre1:.5}, pres={d_pres:.5}, tree={d_tree:.5}"
+        );
+        assert!(
+            d_dec1 < 5e-3 && d_decs < 5e-3 && d_pre1 < 5e-3 && d_pres < 5e-3 && d_tree < 5e-3,
+            "Apple10 HqK4V3 parity failed: dec1={d_dec1}, decs={d_decs}, pre1={d_pre1}, pres={d_pres}, tree={d_tree}"
+        );
     }
 }

@@ -1120,6 +1120,13 @@ impl KernelFamily {
             | "attention_paged_hqk4v3"
             | "attention_split_online_paged_hqk4v3"
             | "attention_paged_tree_hqk4v3"
+            | "attn_decode_tensor_paged_split_hqk4v3_hd128_r1"
+            | "attn_decode_tensor_paged_split_hqk4v3_hd256_r1"
+            | "attn_prefill_tensor_paged_split_hqk4v3_hd128_m32"
+            | "attn_prefill_tensor_paged_split_hqk4v3_hd256_m32"
+            | "attn_prefill_tensor_paged_split_tree_hqk4v3_hd128_m32"
+            | "attn_prefill_tensor_paged_split_tree_hqk4v3_hd256_m32"
+            | "attn_hqk4v3_tensor_split_combine_f32"
             | "mrope_trailing_interleaved_f32"
             | "mrope_trailing_interleaved_f16"
             | "split_qgate"
@@ -3021,7 +3028,10 @@ mod tests {
                 "{kernel} must classify as KernelFamily::Matmul"
             );
         }
-        for &kernel in crate::hq_kv::HQ_KV_KERNELS {
+        for &kernel in crate::hq_kv::HQ_KV_KERNELS
+            .iter()
+            .chain(crate::nn::hq_kv_tensor::HQ_KV_TENSOR_KERNELS.iter())
+        {
             assert_eq!(
                 KernelFamily::classify(kernel),
                 KernelFamily::Attention,

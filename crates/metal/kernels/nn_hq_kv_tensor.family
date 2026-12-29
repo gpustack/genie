@@ -1,0 +1,8 @@
+# Supported GPU families for kernel nn_hq_kv_tensor.
+#
+# Apple10+ Metal 4 `mpp::tensor_ops::matmul2d` dense paged `HqK4V3` decode
+# (`_r1`), chunked prefill (`_m32`), speculative tree verify (`_tree_*_m32`),
+# and Split-KV combine kernels.
+apple10
+apple11
+metal4

@@ -39,6 +39,7 @@ pub mod gdp;
 pub mod ggml_linear;
 pub mod hc_bf16;
 pub mod host_step;
+pub mod hq_kv_tensor;
 pub mod ihc_engram;
 mod keepalive;
 pub mod linear_dispatch;
@@ -359,6 +360,19 @@ pub use hc_bf16::{
 pub use host_step::{
     HostBufferMutView, HostBufferView, HostStepError, HostStepMode, HostStepRunner, HostStepTicket,
     SharedEventHandle, DEFAULT_HOST_STEP_TIMEOUT_MS,
+};
+pub use hq_kv_tensor::{
+    encode_attn_decode_tensor_paged_split_hqk4v3, encode_attn_hqk4v3_tensor_split_combine_f32,
+    encode_attn_prefill_tensor_paged_split_hqk4v3,
+    encode_attn_prefill_tensor_paged_split_tree_hqk4v3, hq_kv_tensor_split_plan,
+    hq_kv_tensor_split_scratch_bytes, ATTN_DECODE_TENSOR_PAGED_SPLIT_HQK4V3_HD128_R1_KERNEL,
+    ATTN_DECODE_TENSOR_PAGED_SPLIT_HQK4V3_HD256_R1_KERNEL,
+    ATTN_HQK4V3_TENSOR_SPLIT_COMBINE_F32_KERNEL,
+    ATTN_PREFILL_TENSOR_PAGED_SPLIT_HQK4V3_HD128_M32_KERNEL,
+    ATTN_PREFILL_TENSOR_PAGED_SPLIT_HQK4V3_HD256_M32_KERNEL,
+    ATTN_PREFILL_TENSOR_PAGED_SPLIT_TREE_HQK4V3_HD128_M32_KERNEL,
+    ATTN_PREFILL_TENSOR_PAGED_SPLIT_TREE_HQK4V3_HD256_M32_KERNEL, HQ_KV_TENSOR_KERNELS,
+    HQ_KV_TENSOR_KERNEL_STEM, MAX_HQ_KV_TENSOR_SPLITS,
 };
 pub use ihc_engram::{
     encode_ihc_expand_4stream, encode_ihc_head_reduce, encode_ihc_post_scatter,
@@ -1826,6 +1840,16 @@ impl Device {
                 }
             }
         }
+        if kernels
+            .iter()
+            .any(|k| crate::hq_kv::HQ_KV_KERNELS.contains(k) || HQ_KV_TENSOR_KERNELS.contains(k))
+        {
+            for &name in HQ_KV_TENSOR_KERNELS {
+                if !kernels.contains(&name) && !wrapper_fallbacks.contains(&name) {
+                    wrapper_fallbacks.push(name);
+                }
+            }
+        }
         if kernels.iter().any(|k| {
             DSA_MQA_PAGED_KERNELS.contains(k) || PAGED_GQA_SPARSE_TENSOR_KERNELS.contains(k)
         }) {
@@ -2322,6 +2346,15 @@ impl Device {
     pub fn supports_block_sparse_tensor(&self) -> bool {
         self.routing.runs(TENSOR_KERNEL_STEM)
             && BLOCK_SPARSE_TENSOR_KERNELS
+                .iter()
+                .all(|kernel| self.pipelines.contains_key(kernel))
+    }
+
+    /// Whether this device compiled the Apple10+ Metal 4 `nn_hq_kv_tensor` pipelines.
+    pub fn supports_hq_kv_tensor(&self) -> bool {
+        !self.overrides.disable_prefill_attn_mma
+            && self.routing.runs(TENSOR_KERNEL_STEM)
+            && HQ_KV_TENSOR_KERNELS
                 .iter()
                 .all(|kernel| self.pipelines.contains_key(kernel))
     }
@@ -3589,6 +3622,7 @@ pub fn is_tensor_kernel_name(name: &str) -> bool {
         || MLA_TENSOR_KERNELS.contains(&name)
         || BLOCK_SPARSE_TENSOR_KERNELS.contains(&name)
         || PAGED_GQA_SPARSE_TENSOR_KERNELS.contains(&name)
+        || HQ_KV_TENSOR_KERNELS.contains(&name)
         || RELPOS_ATTENTION_SPLIT_TENSOR_KERNELS.contains(&name)
         || BIDIR_ATTN_TENSOR_KERNELS.contains(&name)
         || SWA_ATTN_TENSOR_KERNELS.contains(&name)
@@ -4051,6 +4085,11 @@ impl Encoder<'_> {
     /// Whether this device runs the Apple10+ Metal 4 `nn_block_sparse_tensor` pipelines.
     pub fn supports_block_sparse_tensor(&self) -> bool {
         self.device.supports_block_sparse_tensor()
+    }
+
+    /// Whether this device runs the Apple10+ Metal 4 `nn_hq_kv_tensor` pipelines.
+    pub fn supports_hq_kv_tensor(&self) -> bool {
+        self.device.supports_hq_kv_tensor()
     }
 
     /// Whether this device runs the Apple10+ Metal 4 `nn_paged_gqa_sparse_tensor` pipelines.
