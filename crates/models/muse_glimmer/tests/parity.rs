@@ -1585,10 +1585,11 @@ fn bidirectional_profile_genie_and_splash_parity_and_multilane_batch_parity() {
                 let mut sorted = c1_decode_logits[l].clone();
                 sorted.sort_by(|a, b| b.total_cmp(a));
                 let top2_margin = sorted[0] - sorted[1];
+                let allow_margin = name == "hqk4v3";
                 assert!(
                     cmp.kl_divergence < 1e-3
                         && cmp.max_abs_diff < 5e-2
-                        && (cmp.greedy_match || top2_margin < 5e-2),
+                        && (cmp.greedy_match || (allow_margin && top2_margin < 5e-2)),
                     "profile {name} decode_batch c={batch_c} lane {l} drifted vs c=1 (margin={top2_margin:.5}): {cmp:?}"
                 );
             }

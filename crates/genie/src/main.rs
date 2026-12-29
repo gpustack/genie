@@ -2267,6 +2267,16 @@ fn resolve_generate_plan(
             disable_vision: options.disable_vision,
         },
     )?;
+    if options.kv_format_explicit
+        && options.kv_format == KvFormat::HqK4V3
+        && !profile.supports_hqk4v3_kv()
+    {
+        return Err(format!(
+            "Requested --kv-format hqk4v3 is unsupported for {} (head_dim={}); HqK4V3 requires Qwen3.5 or MuseGlimmer dense paged KV with head_dim in {{128, 256}}.",
+            profile.architecture.as_str(),
+            profile.head_dim,
+        ));
+    }
     let host = planner::HostProfile::probe_current();
     let mut constraints = build_generate_planner_constraints(
         model_dir,
@@ -5238,6 +5248,14 @@ fn plan_command(arguments: &[String]) -> Result<(), String> {
             )?
         }
     };
+
+    if options.kv_format == Some(KvFormat::HqK4V3) && !profile.supports_hqk4v3_kv() {
+        return Err(format!(
+            "Requested --kv-format hqk4v3 is unsupported for {} (head_dim={}); HqK4V3 requires Qwen3.5 or MuseGlimmer dense paged KV with head_dim in {{128, 256}}.",
+            profile.architecture.as_str(),
+            profile.head_dim,
+        ));
+    }
 
     let drafter_context_hint = options
         .context

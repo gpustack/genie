@@ -960,13 +960,24 @@ impl ModelProfile {
     }
 
     /// Exact full-attention KV bytes per token for a given `kv_format`.
+    ///
+    /// When `kv_format == KvFormat::HqK4V3` is queried on an unsupported
+    /// `head_dim` (outside `{128, 256}`), falls back to `KvFormat::Int8` byte
+    /// accounting so planner sizing never relies on truncated `hq_v3_row_bytes`.
     pub fn kv_bytes_per_token(&self, kv_format: KvFormat) -> u64 {
         if let Some(fixed) = self.fixed_kv_bytes_per_token {
             return fixed;
         }
+        let effective_format = if kv_format == KvFormat::HqK4V3
+            && !metal::hq_kv::is_supported_hq_head_dim(self.head_dim)
+        {
+            KvFormat::Int8
+        } else {
+            kv_format
+        };
         let kv_with_scales = (self.full_attention_layers as u64)
             .saturating_mul(self.kv_heads as u64)
-            .saturating_mul(kv_format.bytes_per_token_per_head(self.head_dim) as u64);
+            .saturating_mul(effective_format.bytes_per_token_per_head(self.head_dim) as u64);
         kv_with_scales.saturating_add(self.extra_kv_bytes_per_token)
     }
 
@@ -2733,6 +2744,8 @@ pub fn plan_runtime(
         }
     }
 
+    let explicit_hqk4v3_unsupported =
+        constraints.kv_format == Some(KvFormat::HqK4V3) && !model.supports_hqk4v3_kv();
     let kv_candidates: Vec<KvFormat> = match constraints.kv_format {
         Some(explicit) => vec![explicit],
         None if model.supports_hqk4v3_kv() => {
@@ -3008,7 +3021,8 @@ pub fn plan_runtime(
         effective_lookup_window,
     );
     let effective_peak_budget = base_budget.saturating_add(SCRATCH_RESERVE_BYTES);
-    let fits_safe_budget = !cap_below_moe_min
+    let fits_safe_budget = !explicit_hqk4v3_unsupported
+        && !cap_below_moe_min
         && !auto_pool_underflow
         && estimated_peak_uma_bytes <= effective_peak_budget
         && weights_total <= phase1_budget;
@@ -3018,7 +3032,13 @@ pub fn plan_runtime(
         .saturating_sub(estimated_peak_uma_bytes);
 
     let mut rationale = Vec::new();
-    if hits_target_context {
+    if explicit_hqk4v3_unsupported {
+        rationale.push(format!(
+            "Requested --kv-format hqk4v3 is unsupported for {} (head_dim={}); HqK4V3 requires Qwen3.5 or MuseGlimmer dense paged KV with head_dim in {{128, 256}}.",
+            model.architecture.as_str(),
+            model.head_dim,
+        ));
+    } else if hits_target_context {
         if kv_format == KvFormat::Bf16 {
             rationale.push(format!(
                 "BF16 KV fits target context {} while reserving {} for macOS & other apps",
@@ -3154,7 +3174,13 @@ pub fn plan_runtime(
         }
     }
 
-    let warning = if cap_below_moe_min {
+    let warning = if explicit_hqk4v3_unsupported {
+        Some(format!(
+            "Requested --kv-format hqk4v3 is unsupported for {} (head_dim={}); HqK4V3 requires Qwen3.5 or MuseGlimmer dense paged KV with head_dim in {{128, 256}}.",
+            model.architecture.as_str(),
+            model.head_dim,
+        ))
+    } else if cap_below_moe_min {
         let req = moe_bounds.as_ref().map_or(0, |b| b.moe_min_bytes);
         Some(format!(
             "Expert cache cap cannot fit the single-wave MoE floor ({}); raise GENIE_EXPERT_CACHE_BYTES or lower context/concurrency.",
@@ -12828,5 +12854,51 @@ pub(crate) mod tests {
             .context_matrix
             .iter()
             .any(|r| r.kv_format == KvFormat::HqK4V3));
+
+        // 5. Explicit --kv-format hqk4v3 on unsupported head_dim or architecture fails budget
+        //    and emits a clear diagnostic warning and rationale.
+        let explicit_hq = PlannerConstraints {
+            kv_format: Some(KvFormat::HqK4V3),
+            ..tight_constraints
+        };
+        let plan_bad_hd_hq = plan_runtime(&host_128, &bad_hd, &explicit_hq);
+        assert!(!plan_bad_hd_hq.fits_safe_budget);
+        assert!(!plan_bad_hd_hq.hits_target_context);
+        assert!(
+            plan_bad_hd_hq
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("hqk4v3") && w.contains("head_dim=64")),
+            "expected hqk4v3 unsupported warning for head_dim=64, got: {:?}",
+            plan_bad_hd_hq.warning
+        );
+        assert!(
+            plan_bad_hd_hq
+                .rationale
+                .iter()
+                .any(|line| line.contains("hqk4v3")),
+            "expected hqk4v3 diagnostic in rationale: {:?}",
+            plan_bad_hd_hq.rationale
+        );
+
+        let plan_q4_hq = plan_runtime(&host_128, &q4, &explicit_hq);
+        assert!(!plan_q4_hq.fits_safe_budget);
+        assert!(!plan_q4_hq.hits_target_context);
+        assert!(
+            plan_q4_hq
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("hqk4v3") && w.contains("qwen4_moe")),
+            "expected hqk4v3 unsupported warning for qwen4_moe, got: {:?}",
+            plan_q4_hq.warning
+        );
+        assert!(
+            plan_q4_hq
+                .rationale
+                .iter()
+                .any(|line| line.contains("hqk4v3")),
+            "expected hqk4v3 diagnostic in rationale: {:?}",
+            plan_q4_hq.rationale
+        );
     }
 }
