@@ -10,8 +10,9 @@
 //! - Universal Metal 3.1 `attention_paged_hqk4v3`,
 //!   `attention_split_online_paged_hqk4v3` (+ `attention_combine`),
 //!   `attention_paged_tree_hqk4v3`, and multi-layer `kv_compact_tree_paged_hqk4v3`
-//! - Apple10+ Metal 4 `_r1` decode, `_m32` chunked prefill, `_tree_*_m32`
-//!   branching tree verify, Split-KV combine, and PSO occupancy bounds (`>= 256`)
+//! - Apple10+ Metal 4 `_r1` decode, GQA-packed chunked prefill (`_m64` for `HD=128`,
+//!   `_m32` for `HD=256`), GQA-packed branching tree verify, Split-KV combine,
+//!   and PSO occupancy bounds (`>= 256`)
 //! - `0x7E00` NaN sentinel padding in unused page slots
 //! - Negative-control sensitivity (perturbed `V3` codebook centroid must fail).
 
@@ -217,10 +218,12 @@ pub(super) fn verify_hq_kv(inject_perturbation: bool) -> Result<SuiteOutcome, St
         cases += 2;
     }
 
-    // 2. End-to-end paged write + Metal 3.1 dense/split/tree/compaction + Apple10 Metal 4 _r1/_m32/_tree.
-    for &(head_dim, rotary_dim, num_q_heads, num_kv_heads) in
-        &[(128usize, 128usize, 16usize, 2usize), (256, 64, 16, 2)]
-    {
+    // 2. End-to-end paged write + Metal 3.1 dense/split/tree/compaction + Apple10 Metal 4 _r1/_m64/_m32/_tree.
+    for &(head_dim, rotary_dim, num_q_heads, num_kv_heads) in &[
+        (128usize, 128usize, 32usize, 2usize),
+        (256, 64, 12, 2),
+        (256, 64, 16, 2),
+    ] {
         let page_size = 32usize;
         let num_layers = 2usize;
         let attn_layer = 0usize;
@@ -596,39 +599,18 @@ pub(super) fn verify_hq_kv(inject_perturbation: bool) -> Result<SuiteOutcome, St
         worst_rel = worst_rel.max(r1).max(r2);
         cases += 2;
 
-        // Apple10+ Metal 4 TensorOps (`_r1`, `_m32`, `_tree_*_m32` + Split-KV combine).
+        // Apple10+ Metal 4 TensorOps (`_r1`, GQA-packed `_m64`/`_m32`, `_tree`, both ns=1 and ns>1).
         if has_tensor {
             let dec_rows = 2usize;
             let dec_out = device
                 .buffer(dec_rows * stride * size_of::<f32>())
                 .map_err(|e| gpu_err("dec_out", e))?;
-            let pre_out = device
-                .buffer(prefill_tokens * stride * size_of::<f32>())
-                .map_err(|e| gpu_err("pre_out", e))?;
             let (dp_b, ds_b) = hq_kv_tensor_split_scratch_bytes(dec_rows, num_q_heads, head_dim, 2)
                 .map_err(|e| gpu_err("dec scratch", e))?;
             let dec_part = device.buffer(dp_b).map_err(|e| gpu_err("dec_part", e))?;
             let dec_stats = device.buffer(ds_b).map_err(|e| gpu_err("dec_stats", e))?;
-            let (pp_b, ps_b) =
-                hq_kv_tensor_split_scratch_bytes(prefill_tokens, num_q_heads, head_dim, 2)
-                    .map_err(|e| gpu_err("pre scratch", e))?;
-            let pre_part = device.buffer(pp_b).map_err(|e| gpu_err("pre_part", e))?;
-            let pre_stats = device.buffer(ps_b).map_err(|e| gpu_err("pre_stats", e))?;
 
-            let anc_masks = [0b00001u32, 0b00011, 0b00101, 0b01011, 0b10101];
-            let tw = anc_masks.len();
-            let tree_m3 = device
-                .buffer(tw * stride * size_of::<f32>())
-                .map_err(|e| gpu_err("tree_m3", e))?;
-            let tree_t = device
-                .buffer(tw * stride * size_of::<f32>())
-                .map_err(|e| gpu_err("tree_t", e))?;
-            let (tp_b, ts_b) = hq_kv_tensor_split_scratch_bytes(tw, num_q_heads, head_dim, 2)
-                .map_err(|e| gpu_err("tree scratch", e))?;
-            let tree_part = device.buffer(tp_b).map_err(|e| gpu_err("tree_part", e))?;
-            let tree_stats = device.buffer(ts_b).map_err(|e| gpu_err("tree_stats", e))?;
-
-            let enc = device.encode().map_err(|e| gpu_err("tensor enc", e))?;
+            let enc = device.encode().map_err(|e| gpu_err("tensor dec enc", e))?;
             encode_attn_decode_tensor_paged_split_hqk4v3(
                 &enc,
                 layout,
@@ -664,129 +646,250 @@ pub(super) fn verify_hq_kv(inject_perturbation: bool) -> Result<SuiteOutcome, St
                 0,
             )
             .map_err(|e| gpu_err("tensor_decode_combine", e))?;
-
-            encode_attn_prefill_tensor_paged_split_hqk4v3(
-                &enc,
-                layout,
-                &tables,
-                attn_layer,
-                prefill_tokens,
-                num_q_heads,
-                stride,
-                stride,
-                prefix,
-                2,
-                64,
-                scale,
-                &q_rot_buf,
-                0,
-                pool.buffer(),
-                &pt_buf,
-                &pre_part,
-                0,
-                Some(&pre_stats),
-            )
-            .map_err(|e| gpu_err("tensor_prefill_m32", e))?;
-            encode_attn_hqk4v3_tensor_split_combine_f32(
-                &enc,
-                num_q_heads,
-                prefill_tokens,
-                head_dim,
-                2,
-                stride,
-                &pre_part,
-                &pre_stats,
-                &pre_out,
-                0,
-            )
-            .map_err(|e| gpu_err("tensor_prefill_combine", e))?;
-
-            encode_attention_paged_tree_hqk4v3(
-                &enc,
-                layout,
-                &tables,
-                attn_layer,
-                num_q_heads,
-                prefix,
-                scale,
-                &anc_masks,
-                &q_rot_buf,
-                0,
-                pool.buffer(),
-                &pt_buf,
-                &tree_m3,
-                0,
-            )
-            .map_err(|e| gpu_err("tree_m3", e))?;
-            encode_attn_prefill_tensor_paged_split_tree_hqk4v3(
-                &enc,
-                layout,
-                &tables,
-                attn_layer,
-                num_q_heads,
-                stride,
-                stride,
-                prefix,
-                2,
-                64,
-                scale,
-                &anc_masks,
-                &q_rot_buf,
-                0,
-                pool.buffer(),
-                &pt_buf,
-                &tree_part,
-                0,
-                Some(&tree_stats),
-            )
-            .map_err(|e| gpu_err("tensor_tree_m32", e))?;
-            encode_attn_hqk4v3_tensor_split_combine_f32(
-                &enc,
-                num_q_heads,
-                tw,
-                head_dim,
-                2,
-                stride,
-                &tree_part,
-                &tree_stats,
-                &tree_t,
-                0,
-            )
-            .map_err(|e| gpu_err("tensor_tree_combine", e))?;
-            enc.finish().map_err(|e| gpu_err("tensor finish", e))?;
+            enc.finish().map_err(|e| gpu_err("tensor dec finish", e))?;
 
             let mut got_dec = dec_out.read_f32().map_err(|e| gpu_err("read dec", e))?;
-            let mut got_pre = pre_out.read_f32().map_err(|e| gpu_err("read pre", e))?;
-            let want_tree = tree_m3.read_f32().map_err(|e| gpu_err("read tree_m3", e))?;
-            let mut got_tree = tree_t.read_f32().map_err(|e| gpu_err("read tree_t", e))?;
-
             let (ad, rd) = check_parity(
-                &format!("attn_decode_tensor_hqk4v3_r1(hd={head_dim})"),
+                &format!("attn_decode_tensor_hqk4v3_r1(hd={head_dim},gqa={repeat})"),
                 &want_causal[..dec_rows * stride],
                 &mut got_dec,
                 TOL_ABS,
                 TOL_REL,
                 false,
             )?;
-            let (ap, rp) = check_parity(
-                &format!("attn_prefill_tensor_hqk4v3_m32(hd={head_dim})"),
-                &want_causal,
-                &mut got_pre,
-                TOL_ABS,
-                TOL_REL,
-                false,
-            )?;
-            let (at, rt) = check_parity(
-                &format!("attn_prefill_tensor_tree_hqk4v3_m32(hd={head_dim})"),
-                &want_tree,
-                &mut got_tree,
-                TOL_ABS,
-                TOL_REL,
-                false,
-            )?;
-            worst_abs = worst_abs.max(ad).max(ap).max(at);
-            worst_rel = worst_rel.max(rd).max(rp).max(rt);
-            cases += 3;
+            worst_abs = worst_abs.max(ad);
+            worst_rel = worst_rel.max(rd);
+            cases += 1;
+
+            // GQA-packed causal prefill across non-power-of-two & tail token counts (ns=1 and ns=2).
+            let pre_tag = if head_dim == 128 { "m64" } else { "m32" };
+            for &tok_n in &[7usize, 16, 37] {
+                let pre_out1 = device
+                    .buffer(tok_n * stride * size_of::<f32>())
+                    .map_err(|e| gpu_err("pre_out1", e))?;
+                let pre_out2 = device
+                    .buffer(tok_n * stride * size_of::<f32>())
+                    .map_err(|e| gpu_err("pre_out2", e))?;
+                let (pp_b, ps_b) =
+                    hq_kv_tensor_split_scratch_bytes(tok_n, num_q_heads, head_dim, 2)
+                        .map_err(|e| gpu_err("pre scratch", e))?;
+                let pre_part = device.buffer(pp_b).map_err(|e| gpu_err("pre_part", e))?;
+                let pre_stats = device.buffer(ps_b).map_err(|e| gpu_err("pre_stats", e))?;
+
+                let enc = device.encode().map_err(|e| gpu_err("tensor pre enc", e))?;
+                encode_attn_prefill_tensor_paged_split_hqk4v3(
+                    &enc,
+                    layout,
+                    &tables,
+                    attn_layer,
+                    tok_n,
+                    num_q_heads,
+                    stride,
+                    stride,
+                    prefix,
+                    1,
+                    256,
+                    scale,
+                    &q_rot_buf,
+                    0,
+                    pool.buffer(),
+                    &pt_buf,
+                    &pre_out1,
+                    0,
+                    None,
+                )
+                .map_err(|e| gpu_err("tensor_prefill_ns1", e))?;
+                encode_attn_prefill_tensor_paged_split_hqk4v3(
+                    &enc,
+                    layout,
+                    &tables,
+                    attn_layer,
+                    tok_n,
+                    num_q_heads,
+                    stride,
+                    stride,
+                    prefix,
+                    2,
+                    64,
+                    scale,
+                    &q_rot_buf,
+                    0,
+                    pool.buffer(),
+                    &pt_buf,
+                    &pre_part,
+                    0,
+                    Some(&pre_stats),
+                )
+                .map_err(|e| gpu_err("tensor_prefill_ns2", e))?;
+                encode_attn_hqk4v3_tensor_split_combine_f32(
+                    &enc,
+                    num_q_heads,
+                    tok_n,
+                    head_dim,
+                    2,
+                    stride,
+                    &pre_part,
+                    &pre_stats,
+                    &pre_out2,
+                    0,
+                )
+                .map_err(|e| gpu_err("tensor_prefill_combine", e))?;
+                enc.finish().map_err(|e| gpu_err("tensor pre finish", e))?;
+
+                let mut got_pre1 = pre_out1.read_f32().map_err(|e| gpu_err("read pre1", e))?;
+                let mut got_pre2 = pre_out2.read_f32().map_err(|e| gpu_err("read pre2", e))?;
+                let (ap1, rp1) = check_parity(
+                    &format!("attn_prefill_tensor_hqk4v3_{pre_tag}(hd={head_dim},gqa={repeat},t={tok_n},ns=1)"),
+                    &want_causal[..tok_n * stride],
+                    &mut got_pre1,
+                    TOL_ABS,
+                    TOL_REL,
+                    false,
+                )?;
+                let (ap2, rp2) = check_parity(
+                    &format!("attn_prefill_tensor_hqk4v3_{pre_tag}(hd={head_dim},gqa={repeat},t={tok_n},ns=2)"),
+                    &want_causal[..tok_n * stride],
+                    &mut got_pre2,
+                    TOL_ABS,
+                    TOL_REL,
+                    false,
+                )?;
+                worst_abs = worst_abs.max(ap1).max(ap2);
+                worst_rel = worst_rel.max(rp1).max(rp2);
+                cases += 2;
+            }
+
+            // GQA-packed tree verify across non-power-of-two and full-width trees (ns=1 and ns=2).
+            let make_tree_masks = |w: usize| -> Vec<u32> {
+                let mut masks = vec![0u32; w];
+                masks[0] = 1u32;
+                for i in 1..w {
+                    let parent = if i == 1 || i == (w / 2).max(2) {
+                        0
+                    } else {
+                        i - 1
+                    };
+                    masks[i] = masks[parent] | (1u32 << i);
+                }
+                masks
+            };
+            for &tw in &[7usize, 16] {
+                let anc_masks = make_tree_masks(tw);
+                let tree_m3 = device
+                    .buffer(tw * stride * size_of::<f32>())
+                    .map_err(|e| gpu_err("tree_m3", e))?;
+                let tree_t1 = device
+                    .buffer(tw * stride * size_of::<f32>())
+                    .map_err(|e| gpu_err("tree_t1", e))?;
+                let tree_t2 = device
+                    .buffer(tw * stride * size_of::<f32>())
+                    .map_err(|e| gpu_err("tree_t2", e))?;
+                let (tp_b, ts_b) = hq_kv_tensor_split_scratch_bytes(tw, num_q_heads, head_dim, 2)
+                    .map_err(|e| gpu_err("tree scratch", e))?;
+                let tree_part = device.buffer(tp_b).map_err(|e| gpu_err("tree_part", e))?;
+                let tree_stats = device.buffer(ts_b).map_err(|e| gpu_err("tree_stats", e))?;
+
+                let enc = device.encode().map_err(|e| gpu_err("tensor tree enc", e))?;
+                encode_attention_paged_tree_hqk4v3(
+                    &enc,
+                    layout,
+                    &tables,
+                    attn_layer,
+                    num_q_heads,
+                    prefix,
+                    scale,
+                    &anc_masks,
+                    &q_rot_buf,
+                    0,
+                    pool.buffer(),
+                    &pt_buf,
+                    &tree_m3,
+                    0,
+                )
+                .map_err(|e| gpu_err("tree_m3", e))?;
+                encode_attn_prefill_tensor_paged_split_tree_hqk4v3(
+                    &enc,
+                    layout,
+                    &tables,
+                    attn_layer,
+                    num_q_heads,
+                    stride,
+                    stride,
+                    prefix,
+                    1,
+                    256,
+                    scale,
+                    &anc_masks,
+                    &q_rot_buf,
+                    0,
+                    pool.buffer(),
+                    &pt_buf,
+                    &tree_t1,
+                    0,
+                    None,
+                )
+                .map_err(|e| gpu_err("tensor_tree_ns1", e))?;
+                encode_attn_prefill_tensor_paged_split_tree_hqk4v3(
+                    &enc,
+                    layout,
+                    &tables,
+                    attn_layer,
+                    num_q_heads,
+                    stride,
+                    stride,
+                    prefix,
+                    2,
+                    64,
+                    scale,
+                    &anc_masks,
+                    &q_rot_buf,
+                    0,
+                    pool.buffer(),
+                    &pt_buf,
+                    &tree_part,
+                    0,
+                    Some(&tree_stats),
+                )
+                .map_err(|e| gpu_err("tensor_tree_ns2", e))?;
+                encode_attn_hqk4v3_tensor_split_combine_f32(
+                    &enc,
+                    num_q_heads,
+                    tw,
+                    head_dim,
+                    2,
+                    stride,
+                    &tree_part,
+                    &tree_stats,
+                    &tree_t2,
+                    0,
+                )
+                .map_err(|e| gpu_err("tensor_tree_combine", e))?;
+                enc.finish().map_err(|e| gpu_err("tensor tree finish", e))?;
+
+                let want_tree = tree_m3.read_f32().map_err(|e| gpu_err("read tree_m3", e))?;
+                let mut got_tree1 = tree_t1.read_f32().map_err(|e| gpu_err("read tree_t1", e))?;
+                let mut got_tree2 = tree_t2.read_f32().map_err(|e| gpu_err("read tree_t2", e))?;
+
+                let (at1, rt1) = check_parity(
+                    &format!("attn_prefill_tensor_tree_hqk4v3_{pre_tag}(hd={head_dim},gqa={repeat},w={tw},ns=1)"),
+                    &want_tree,
+                    &mut got_tree1,
+                    TOL_ABS,
+                    TOL_REL,
+                    false,
+                )?;
+                let (at2, rt2) = check_parity(
+                    &format!("attn_prefill_tensor_tree_hqk4v3_{pre_tag}(hd={head_dim},gqa={repeat},w={tw},ns=2)"),
+                    &want_tree,
+                    &mut got_tree2,
+                    TOL_ABS,
+                    TOL_REL,
+                    false,
+                )?;
+                worst_abs = worst_abs.max(at1).max(at2);
+                worst_rel = worst_rel.max(rt1).max(rt2);
+                cases += 2;
+            }
         }
 
         // Tree write + multi-layer compaction bit-exact check.

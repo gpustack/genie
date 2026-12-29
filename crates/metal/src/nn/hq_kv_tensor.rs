@@ -3,8 +3,9 @@
 //!
 //! Strictly model-agnostic and geometry-parameterized (`head_dim in {128, 256}`):
 //! - Decode (`_r1`, `BM = 16` Q-heads/TG, `128` threads, `<= 10.00 KiB` TG SRAM)
-//! - Chunked prefill (`_m32`, `BM = 32` Q-tokens/TG, `256` threads)
-//! - Speculative tree verify (`_tree_*_m32`, `BM = 32`, `anc_masks[32]`)
+//! - GQA-packed chunked prefill (`HD=128`: `_m64`, `BM = 64`, `BK = 32`, `128` threads;
+//!   `HD=256`: `_m32`, `BM = 32`, `BK = 16`, `128` threads)
+//! - GQA-packed speculative tree verify (`_tree_*_{m64,m32}`, `anc_masks[32]`, `128` threads)
 //! - Warp-reduced base-2 `(m, l)` Split-KV combine (`<= 64` splits)
 
 use std::mem::size_of;
@@ -20,12 +21,12 @@ pub const ATTN_DECODE_TENSOR_PAGED_SPLIT_HQK4V3_HD128_R1_KERNEL: &str =
     "attn_decode_tensor_paged_split_hqk4v3_hd128_r1";
 pub const ATTN_DECODE_TENSOR_PAGED_SPLIT_HQK4V3_HD256_R1_KERNEL: &str =
     "attn_decode_tensor_paged_split_hqk4v3_hd256_r1";
-pub const ATTN_PREFILL_TENSOR_PAGED_SPLIT_HQK4V3_HD128_M32_KERNEL: &str =
-    "attn_prefill_tensor_paged_split_hqk4v3_hd128_m32";
+pub const ATTN_PREFILL_TENSOR_PAGED_SPLIT_HQK4V3_HD128_M64_KERNEL: &str =
+    "attn_prefill_tensor_paged_split_hqk4v3_hd128_m64";
 pub const ATTN_PREFILL_TENSOR_PAGED_SPLIT_HQK4V3_HD256_M32_KERNEL: &str =
     "attn_prefill_tensor_paged_split_hqk4v3_hd256_m32";
-pub const ATTN_PREFILL_TENSOR_PAGED_SPLIT_TREE_HQK4V3_HD128_M32_KERNEL: &str =
-    "attn_prefill_tensor_paged_split_tree_hqk4v3_hd128_m32";
+pub const ATTN_PREFILL_TENSOR_PAGED_SPLIT_TREE_HQK4V3_HD128_M64_KERNEL: &str =
+    "attn_prefill_tensor_paged_split_tree_hqk4v3_hd128_m64";
 pub const ATTN_PREFILL_TENSOR_PAGED_SPLIT_TREE_HQK4V3_HD256_M32_KERNEL: &str =
     "attn_prefill_tensor_paged_split_tree_hqk4v3_hd256_m32";
 pub const ATTN_HQK4V3_TENSOR_SPLIT_COMBINE_F32_KERNEL: &str =
@@ -35,9 +36,9 @@ pub const ATTN_HQK4V3_TENSOR_SPLIT_COMBINE_F32_KERNEL: &str =
 pub const HQ_KV_TENSOR_KERNELS: &[&str] = &[
     ATTN_DECODE_TENSOR_PAGED_SPLIT_HQK4V3_HD128_R1_KERNEL,
     ATTN_DECODE_TENSOR_PAGED_SPLIT_HQK4V3_HD256_R1_KERNEL,
-    ATTN_PREFILL_TENSOR_PAGED_SPLIT_HQK4V3_HD128_M32_KERNEL,
+    ATTN_PREFILL_TENSOR_PAGED_SPLIT_HQK4V3_HD128_M64_KERNEL,
     ATTN_PREFILL_TENSOR_PAGED_SPLIT_HQK4V3_HD256_M32_KERNEL,
-    ATTN_PREFILL_TENSOR_PAGED_SPLIT_TREE_HQK4V3_HD128_M32_KERNEL,
+    ATTN_PREFILL_TENSOR_PAGED_SPLIT_TREE_HQK4V3_HD128_M64_KERNEL,
     ATTN_PREFILL_TENSOR_PAGED_SPLIT_TREE_HQK4V3_HD256_M32_KERNEL,
     ATTN_HQK4V3_TENSOR_SPLIT_COMBINE_F32_KERNEL,
 ];
@@ -67,7 +68,7 @@ fn validate_split_offset(name: &str, offset: usize) -> Result<(), GpuError> {
 }
 
 const HQ_TENSOR_DECODE_THREADS: usize = 128;
-const HQ_TENSOR_PREFILL_THREADS: usize = 256;
+const HQ_TENSOR_PREFILL_THREADS: usize = 128;
 const HQ_TENSOR_COMBINE_THREADS: usize = 128;
 
 metal_params! {
@@ -141,17 +142,36 @@ const _: () = {
     assert!(size_of::<HqTensorCombineParams>() == size_of::<[u32; 6]>());
 };
 
-/// Compute geometry-derived `(num_splits, split_keys)` targeting `120` TGs/wave
-/// (`40` Apple10 cores x `3` TGs/core at `<= 10.00 KiB` TG SRAM).
+/// Base threadgroup count for GQA-packed Apple10+ Metal 4 `HqK4V3` prefill and
+/// speculative tree verify (`grid = (q_blocks, kv_heads, num_splits)`, where
+/// `q_blocks = (tokens * (q_heads / kv_heads)).div_ceil(bm)`, `bm = 64` for
+/// `head_dim == 128`, and `bm = 32` for `head_dim == 256`).
+pub const fn hq_kv_tensor_prefill_base_tgs(
+    tokens: usize,
+    q_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+) -> usize {
+    if tokens == 0 || q_heads == 0 || kv_heads == 0 {
+        return 0;
+    }
+    let bm = if head_dim == 128 { 64 } else { 32 };
+    let group_size = q_heads / kv_heads;
+    let total_q_rows = tokens * group_size;
+    total_q_rows.div_ceil(bm) * kv_heads
+}
+
+/// Compute wave-aligned `(num_splits, split_keys)` targeting `160` TGs/wave
+/// (`40` Apple10 cores x `4` TGs/core for `128`-thread `<= 12.63 KiB` / `<= 9.31 KiB`
+/// kernels). Uses floor division (`WAVE_TGS / base_tgs`) so Split-KV never rounds
+/// up into a sparse second wave.
 pub fn hq_kv_tensor_split_plan(base_tgs: usize, attend_cap: usize) -> (usize, usize) {
-    const WAVE_TGS: usize = 120;
-    const SPLIT_BASE_TG_CUTOFF: usize = 64;
+    const WAVE_TGS: usize = 160;
     const SPLIT_KEY_ALIGN: usize = 64;
 
-    if base_tgs > 0 && base_tgs < SPLIT_BASE_TG_CUTOFF && attend_cap > SPLIT_KEY_ALIGN {
+    if base_tgs > 0 && base_tgs < WAVE_TGS && attend_cap > SPLIT_KEY_ALIGN {
         let max_useful = attend_cap.div_ceil(SPLIT_KEY_ALIGN);
-        let want_splits = WAVE_TGS
-            .div_ceil(base_tgs)
+        let want_splits = (WAVE_TGS / base_tgs)
             .min(MAX_HQ_KV_TENSOR_SPLITS)
             .min(max_useful)
             .max(1);
@@ -385,7 +405,8 @@ pub fn encode_attn_decode_tensor_paged_split_hqk4v3(
     )
 }
 
-/// Encode Apple10+ Metal 4 chunked causal prefill (`_m32`, `BM = 32` Q-tokens/TG, `256` threads).
+/// Encode Apple10+ Metal 4 GQA-packed chunked causal prefill (`HD=128`: `_m64`, `BM = 64`;
+/// `HD=256`: `_m32`, `BM = 32`; `128` threads).
 #[allow(clippy::too_many_arguments)]
 pub fn encode_attn_prefill_tensor_paged_split_hqk4v3(
     encoder: &Encoder<'_>,
@@ -414,15 +435,17 @@ pub fn encode_attn_prefill_tensor_paged_split_hqk4v3(
     validate_tensor_launch(
         encoder, layout, tables, attn_layer, q_heads, num_splits, split_keys,
     )?;
-    let kernel = match layout.head_dim {
-        128 => ATTN_PREFILL_TENSOR_PAGED_SPLIT_HQK4V3_HD128_M32_KERNEL,
-        256 => ATTN_PREFILL_TENSOR_PAGED_SPLIT_HQK4V3_HD256_M32_KERNEL,
+    let (kernel, bm) = match layout.head_dim {
+        128 => (ATTN_PREFILL_TENSOR_PAGED_SPLIT_HQK4V3_HD128_M64_KERNEL, 64),
+        256 => (ATTN_PREFILL_TENSOR_PAGED_SPLIT_HQK4V3_HD256_M32_KERNEL, 32),
         other => {
             return Err(GpuError::Encode(format!(
                 "nn_hq_kv_tensor prefill supports head_dim in {{128, 256}}, got {other}"
             )));
         }
     };
+    let group_size = q_heads / layout.kv_heads;
+    let q_blocks = (tokens * group_size).div_ceil(bm);
     let stats_buf = if num_splits > 1 {
         partial_stats.ok_or_else(|| {
             GpuError::Encode("nn_hq_kv_tensor split prefill requires partial_stats buffer".into())
@@ -457,15 +480,16 @@ pub fn encode_attn_prefill_tensor_paged_split_hqk4v3(
     encoder.set_bytes(7, params.as_bytes());
     encoder.dispatch_threadgroups_3d(
         kernel,
-        tokens.div_ceil(32),
-        q_heads,
+        q_blocks,
+        layout.kv_heads,
         num_splits,
         HQ_TENSOR_PREFILL_THREADS,
     )
 }
 
-/// Encode Apple10+ Metal 4 speculative tree verify (`_tree_*_m32`, `W <= 32`, `256` threads)
-/// with explicit sub-slice offsets for overlapped multi-lane Split-KV scratch buffers.
+/// Encode Apple10+ Metal 4 GQA-packed speculative tree verify (`HD=128`: `_m64`, `BM = 64`;
+/// `HD=256`: `_m32`, `BM = 32`; `W <= 32`, `128` threads) with explicit sub-slice offsets
+/// for overlapped multi-lane Split-KV scratch buffers.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_attn_prefill_tensor_paged_split_tree_hqk4v3_stage_at(
     encoder: &Encoder<'_>,
@@ -505,15 +529,23 @@ pub fn encode_attn_prefill_tensor_paged_split_tree_hqk4v3_stage_at(
         validate_split_offset("partial_out_offset", out_or_partial_offset)?;
     }
     validate_split_offset("partial_stats_offset", partial_stats_offset)?;
-    let kernel = match layout.head_dim {
-        128 => ATTN_PREFILL_TENSOR_PAGED_SPLIT_TREE_HQK4V3_HD128_M32_KERNEL,
-        256 => ATTN_PREFILL_TENSOR_PAGED_SPLIT_TREE_HQK4V3_HD256_M32_KERNEL,
+    let (kernel, bm) = match layout.head_dim {
+        128 => (
+            ATTN_PREFILL_TENSOR_PAGED_SPLIT_TREE_HQK4V3_HD128_M64_KERNEL,
+            64,
+        ),
+        256 => (
+            ATTN_PREFILL_TENSOR_PAGED_SPLIT_TREE_HQK4V3_HD256_M32_KERNEL,
+            32,
+        ),
         other => {
             return Err(GpuError::Encode(format!(
                 "nn_hq_kv_tensor tree prefill supports head_dim in {{128, 256}}, got {other}"
             )));
         }
     };
+    let group_size = q_heads / layout.kv_heads;
+    let q_blocks = (tokens * group_size).div_ceil(bm);
     let (stats_buf, stats_offset) = if num_splits > 1 {
         let buf = partial_stats.ok_or_else(|| {
             GpuError::Encode("nn_hq_kv_tensor split tree requires partial_stats buffer".into())
@@ -556,14 +588,14 @@ pub fn encode_attn_prefill_tensor_paged_split_tree_hqk4v3_stage_at(
     encoder.set_inline_bytes(7, params.as_bytes());
     encoder.dispatch_threadgroups_3d(
         kernel,
-        tokens.div_ceil(32),
-        q_heads,
+        q_blocks,
+        layout.kv_heads,
         num_splits,
         HQ_TENSOR_PREFILL_THREADS,
     )
 }
 
-/// Encode Apple10+ Metal 4 speculative tree verify (`_tree_*_m32`, `W <= 32`, `256` threads).
+/// Encode Apple10+ Metal 4 GQA-packed speculative tree verify (`W <= 32`, `128` threads).
 #[allow(clippy::too_many_arguments)]
 pub fn encode_attn_prefill_tensor_paged_split_tree_hqk4v3(
     encoder: &Encoder<'_>,
@@ -690,4 +722,81 @@ pub fn encode_attn_hqk4v3_tensor_split_combine_f32(
         out,
         out_offset,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gqa_prefill_base_tgs_and_wave_aligned_split_plan_never_spill_stragglers() {
+        const WAVE_TGS: usize = 160;
+
+        // Geometry A: qH=32, kvH=2, gqa=16, hd=128 (BM=64)
+        assert_eq!(hq_kv_tensor_prefill_base_tgs(0, 32, 2, 128), 0);
+        assert_eq!(hq_kv_tensor_prefill_base_tgs(1, 32, 2, 128), 2);
+        assert_eq!(hq_kv_tensor_prefill_base_tgs(8, 32, 2, 128), 4);
+        assert_eq!(hq_kv_tensor_prefill_base_tgs(16, 32, 2, 128), 8);
+        assert_eq!(hq_kv_tensor_prefill_base_tgs(512, 32, 2, 128), 256);
+
+        for (w, expected_ns) in [(1usize, 32usize), (8, 32), (16, 20), (512, 1)] {
+            let base = if w == 1 {
+                2 * (32usize / 2).div_ceil(16)
+            } else {
+                hq_kv_tensor_prefill_base_tgs(w, 32, 2, 128)
+            };
+            let (ns, sk) = hq_kv_tensor_split_plan(base, 16_384);
+            assert_eq!(ns, expected_ns, "gqa16 hd128 w={w} base={base}");
+            assert!(ns * sk >= 16_384);
+            if base < WAVE_TGS {
+                assert!(
+                    base * ns <= WAVE_TGS,
+                    "gqa16 hd128 w={w} spilled wave: {base} * {ns} > {WAVE_TGS}"
+                );
+            } else {
+                assert_eq!(ns, 1);
+            }
+        }
+
+        // Geometry B: qH=24, kvH=4, gqa=6, hd=256 (BM=32)
+        assert_eq!(hq_kv_tensor_prefill_base_tgs(1, 24, 4, 256), 4);
+        assert_eq!(hq_kv_tensor_prefill_base_tgs(8, 24, 4, 256), 8);
+        assert_eq!(hq_kv_tensor_prefill_base_tgs(16, 24, 4, 256), 12);
+        assert_eq!(hq_kv_tensor_prefill_base_tgs(512, 24, 4, 256), 384);
+
+        for (w, expected_ns) in [(1usize, 32usize), (8, 20), (16, 13), (512, 1)] {
+            let base = if w == 1 {
+                4 * (24usize / 4).div_ceil(16)
+            } else {
+                hq_kv_tensor_prefill_base_tgs(w, 24, 4, 256)
+            };
+            let (ns, sk) = hq_kv_tensor_split_plan(base, 16_384);
+            assert_eq!(ns, expected_ns, "gqa6 hd256 w={w} base={base}");
+            assert!(ns * sk >= 16_384);
+            if base < WAVE_TGS {
+                assert!(
+                    base * ns <= WAVE_TGS,
+                    "gqa6 hd256 w={w} spilled wave: {base} * {ns} > {WAVE_TGS}"
+                );
+            } else {
+                assert_eq!(ns, 1);
+            }
+        }
+
+        // Exhaustive check: for every base_tgs in 1..=256, Split-KV never spills past WAVE_TGS.
+        for base in 1..=256 {
+            let (ns, sk) = hq_kv_tensor_split_plan(base, 65_536);
+            assert!((1..=MAX_HQ_KV_TENSOR_SPLITS).contains(&ns));
+            assert!(ns * sk >= 65_536);
+            assert_eq!(sk % 64, 0);
+            if base < WAVE_TGS {
+                assert!(
+                    base * ns <= WAVE_TGS,
+                    "base={base} spilled wave: {base} * {ns} > {WAVE_TGS}"
+                );
+            } else {
+                assert_eq!(ns, 1);
+            }
+        }
+    }
 }
