@@ -959,6 +959,16 @@ impl ModelProfile {
             && metal::hq_kv::is_supported_hq_head_dim(self.head_dim)
     }
 
+    /// User-facing diagnostic explaining why `--kv-format hqk4v3` is unsupported
+    /// for this model profile.
+    pub fn hqk4v3_unsupported_message(&self) -> String {
+        format!(
+            "Requested --kv-format hqk4v3 is unsupported for {} (head_dim={}); HqK4V3 requires Qwen3.5 or MuseGlimmer dense paged KV with head_dim in {{128, 256}}.",
+            self.architecture.as_str(),
+            self.head_dim,
+        )
+    }
+
     /// Exact full-attention KV bytes per token for a given `kv_format`.
     ///
     /// When `kv_format == KvFormat::HqK4V3` is queried on an unsupported
@@ -3033,11 +3043,7 @@ pub fn plan_runtime(
 
     let mut rationale = Vec::new();
     if explicit_hqk4v3_unsupported {
-        rationale.push(format!(
-            "Requested --kv-format hqk4v3 is unsupported for {} (head_dim={}); HqK4V3 requires Qwen3.5 or MuseGlimmer dense paged KV with head_dim in {{128, 256}}.",
-            model.architecture.as_str(),
-            model.head_dim,
-        ));
+        rationale.push(model.hqk4v3_unsupported_message());
     } else if hits_target_context {
         if kv_format == KvFormat::Bf16 {
             rationale.push(format!(
@@ -3175,11 +3181,7 @@ pub fn plan_runtime(
     }
 
     let warning = if explicit_hqk4v3_unsupported {
-        Some(format!(
-            "Requested --kv-format hqk4v3 is unsupported for {} (head_dim={}); HqK4V3 requires Qwen3.5 or MuseGlimmer dense paged KV with head_dim in {{128, 256}}.",
-            model.architecture.as_str(),
-            model.head_dim,
-        ))
+        Some(model.hqk4v3_unsupported_message())
     } else if cap_below_moe_min {
         let req = moe_bounds.as_ref().map_or(0, |b| b.moe_min_bytes);
         Some(format!(
