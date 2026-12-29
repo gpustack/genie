@@ -340,13 +340,25 @@ impl PurgeOutcome {
                  the command {} did not run: {}",
                 self.command, self.stderr
             ),
-            PurgeStatus::Failed => format!(
-                "the page cache was not dropped, so this number is a warm number: \
-                 the command {} failed with status {}: {}",
-                self.command,
-                self.exit_status.unwrap_or_default(),
-                self.stderr
-            ),
+            PurgeStatus::Failed => {
+                let mincore_suffix = self
+                    .mincore_resident_pct_tenths
+                    .map(|tenths| {
+                        format!(
+                            "; mincore measured {:.1}% resident in UBC (threshold < {:.1}%)",
+                            tenths as f64 / 10.0,
+                            MAX_COLD_MINCORE_RESIDENCY * 100.0
+                        )
+                    })
+                    .unwrap_or_default();
+                format!(
+                    "the page cache was not dropped, so this number is a warm number: \
+                     the command {} failed with status {}: {}{mincore_suffix}",
+                    self.command,
+                    self.exit_status.unwrap_or_default(),
+                    self.stderr
+                )
+            }
         }
     }
 }
@@ -377,16 +389,38 @@ fn prepare_cold_read(purge: &Purge, paths: &[&Path], bypass_ubc: bool) -> PurgeO
             return PurgeOutcome::nocache_assumed_cold(purge.command(), residency, &outcome);
         }
         outcome.mincore_resident_pct_tenths = Some(pct_tenths);
-        if !outcome.stderr.is_empty() {
-            outcome.stderr.push_str("; ");
-        }
-        outcome.stderr.push_str(&format!(
-            "mincore measured {:.1}% resident in UBC (threshold < {:.1}%)",
-            residency.percent(),
-            MAX_COLD_MINCORE_RESIDENCY * 100.0
-        ));
     }
     outcome
+}
+
+/// Apply a post-read `mincore` residency observation to a `NoCacheAssumedCold`
+/// outcome, demoting it to [`PurgeStatus::Failed`] if the timed read
+/// repopulated UBC (for example on a filesystem that declined fail-open
+/// `F_NOCACHE`).
+fn apply_post_read_residency(outcome: &mut PurgeOutcome, residency: FileResidency) {
+    if outcome.status != PurgeStatus::NoCacheAssumedCold {
+        return;
+    }
+    let pct_tenths = (residency.percent() * 10.0).round() as u64;
+    outcome.mincore_resident_pct_tenths = Some(
+        outcome
+            .mincore_resident_pct_tenths
+            .map_or(pct_tenths, |prev| prev.max(pct_tenths)),
+    );
+    if residency.total_pages > 0 && residency.fraction() >= MAX_COLD_MINCORE_RESIDENCY {
+        outcome.status = PurgeStatus::Failed;
+    }
+}
+
+/// Probe `mmap + mincore` after a timed read (outside the latency window) when
+/// coldness relied on [`PurgeStatus::NoCacheAssumedCold`].
+fn verify_post_read_cold(outcome: &mut PurgeOutcome, paths: &[&Path]) {
+    if outcome.status != PurgeStatus::NoCacheAssumedCold {
+        return;
+    }
+    if let Ok(residency) = aggregate_ubc_residency(paths) {
+        apply_post_read_residency(outcome, residency);
+    }
 }
 
 /// This process's resident set size, in bytes.
@@ -835,8 +869,11 @@ fn measure_tier(
     let disk_bytes = tier.disk_bytes();
     let entry_paths: Vec<PathBuf> = entries
         .iter()
-        .filter_map(|(namespace, _)| tier.payload_path(namespace, entry_tokens))
-        .collect();
+        .map(|(namespace, _)| {
+            tier.payload_path(namespace, entry_tokens)
+                .ok_or_else(|| io::Error::other("persisted entry missing payload path"))
+        })
+        .collect::<io::Result<Vec<PathBuf>>>()?;
     let path = entry_paths
         .first()
         .cloned()
@@ -974,6 +1011,9 @@ fn measure_case(
             reader.read_all_warm(path)?
         };
         let latency = started.elapsed();
+        if cold {
+            verify_post_read_cold(&mut last, &[path]);
+        }
         let peak = resident_bytes().unwrap_or(0);
         let phys_peak =
             resolve_phys_footprint_peak(phys_before, self_memory_footprint(), interval_reset);
@@ -1028,6 +1068,7 @@ fn measure_small_random_read(
         let started = Instant::now();
         let bytes = reader.read_at(path, offset, SMALL_READ)?;
         let latency = started.elapsed();
+        verify_post_read_cold(&mut last, &[path]);
         let read = bytes_len(&bytes);
         let peak = resident_bytes().unwrap_or(0);
         let phys_peak =
@@ -1129,7 +1170,7 @@ fn restore_all(
     options: &Options,
 ) -> io::Result<Option<Restore>> {
     let purge = Purge::new(options.purge.clone());
-    let outcome = prepare_cold_read(
+    let mut outcome = prepare_cold_read(
         &purge,
         entry_paths,
         options.nocache_mode.bypasses_page_cache(),
@@ -1148,6 +1189,7 @@ fn restore_all(
         phys_peak = resolve_phys_footprint_peak(phys_peak, self_memory_footprint(), interval_reset);
     }
     let latency = started.elapsed();
+    verify_post_read_cold(&mut outcome, entry_paths);
     let released = resident_bytes().unwrap_or(0);
     let phys_released = self_memory_footprint().map_or(0, |f| f.phys_footprint_bytes);
     let verdict = if outcome.is_cold() {
@@ -1183,7 +1225,7 @@ fn restore_once(
     cold: bool,
 ) -> io::Result<Option<Restore>> {
     let purge = Purge::new(options.purge.clone());
-    let outcome = if cold {
+    let mut outcome = if cold {
         prepare_cold_read(
             &purge,
             entry_paths,
@@ -1198,6 +1240,9 @@ fn restore_once(
     let started = Instant::now();
     let bytes_read = restore_payload(tier, namespace, tokens)?;
     let latency = started.elapsed();
+    if cold {
+        verify_post_read_cold(&mut outcome, entry_paths);
+    }
     let peak = resident_bytes().unwrap_or(0);
     let phys_peak =
         resolve_phys_footprint_peak(phys_before, self_memory_footprint(), interval_reset);
@@ -1379,14 +1424,14 @@ impl Report {
     /// The report says so rather than staying silent, because a reader of the
     /// directory has to be able to tell "the mapped read was measured" from
     /// "the mapped read was never possible here".
-    pub fn unavailable(method: &str, reason: &str) -> Self {
+    pub fn unavailable(method: &str, reason: &str, nocache_mode: NocacheMode) -> Self {
         Report {
             method: method.to_owned(),
             verdict: Verdict::Unavailable,
             reason: reason.to_owned(),
             runs: 0,
             purge_command: String::new(),
-            nocache_mode: NocacheMode::NoCache.name().to_owned(),
+            nocache_mode: nocache_mode.name().to_owned(),
             root: String::new(),
             tiers: Vec::new(),
         }
@@ -2309,5 +2354,75 @@ mod tests {
             !tier.is_measured(),
             "incomplete cold restore must make tier incomplete"
         );
+    }
+
+    #[test]
+    fn post_read_mincore_demotes_nocache_assumed_cold_and_preserves_purge_stderr() {
+        use super::{apply_post_read_residency, PurgeStatus};
+        use crate::sys::FileResidency;
+
+        let failed_purge = PurgeOutcome {
+            command: "sudo -n /usr/sbin/purge".to_owned(),
+            status: PurgeStatus::Failed,
+            attempted: true,
+            exit_status: Some(1),
+            stderr: "sudo: a password is required".to_owned(),
+            mincore_resident_pct_tenths: None,
+        };
+        let pre_cold = FileResidency {
+            resident_pages: 1,
+            total_pages: 1000,
+        };
+
+        // 1. Post-read residency stays < 5% -> remains NoCacheAssumedCold with max(pre, post).
+        let mut stayed_cold =
+            PurgeOutcome::nocache_assumed_cold(&failed_purge.command, pre_cold, &failed_purge);
+        apply_post_read_residency(
+            &mut stayed_cold,
+            FileResidency {
+                resident_pages: 20,
+                total_pages: 1000,
+            },
+        );
+        assert_eq!(stayed_cold.status, PurgeStatus::NoCacheAssumedCold);
+        assert!(stayed_cold.is_cold());
+        assert_eq!(stayed_cold.mincore_resident_pct_tenths, Some(20));
+        assert_eq!(stayed_cold.stderr, "sudo: a password is required");
+
+        // 2. Post-read residency >= 5% -> demotes to Failed, keeps stderr pure, notes residency.
+        let mut repopulated =
+            PurgeOutcome::nocache_assumed_cold(&failed_purge.command, pre_cold, &failed_purge);
+        apply_post_read_residency(
+            &mut repopulated,
+            FileResidency {
+                resident_pages: 850,
+                total_pages: 1000,
+            },
+        );
+        assert_eq!(repopulated.status, PurgeStatus::Failed);
+        assert!(!repopulated.is_cold());
+        assert_eq!(repopulated.mincore_resident_pct_tenths, Some(850));
+        assert_eq!(
+            repopulated.stderr, "sudo: a password is required",
+            "stderr must remain strictly the purge command stderr"
+        );
+        let note = repopulated.note();
+        assert!(note.contains("85.0% resident in UBC"), "note: {note}");
+        assert!(
+            note.contains("sudo: a password is required"),
+            "note: {note}"
+        );
+    }
+
+    #[test]
+    fn unavailable_report_records_actual_nocache_mode() {
+        use super::Report;
+
+        let allow = Report::unavailable("mapped", "no feature", NocacheMode::AllowPageCache);
+        assert_eq!(allow.nocache_mode, "allow_page_cache");
+        assert_eq!(allow.verdict, Verdict::Unavailable);
+
+        let ext = Report::unavailable("mapped", "no feature", NocacheMode::NoCacheExt);
+        assert_eq!(ext.nocache_mode, "f_nocache_ext");
     }
 }

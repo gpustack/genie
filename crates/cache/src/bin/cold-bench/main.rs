@@ -259,7 +259,7 @@ fn run() -> Result<ExitCode, String> {
     let mut exit = ExitCode::SUCCESS;
     for (name, build, reason) in methods(options.nocache_mode) {
         let report = match build {
-            None => Report::unavailable(name, reason),
+            None => Report::unavailable(name, reason, options.nocache_mode),
             Some(build) => {
                 let mut reader = build();
                 // Each method measures a tier of its own. A tier at capacity

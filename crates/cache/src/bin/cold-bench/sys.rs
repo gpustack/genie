@@ -166,7 +166,12 @@ const _: () = {
 };
 
 /// Query this process's physical memory footprint via Darwin
-/// `proc_pid_rusage(pid, RUSAGE_INFO_V4)`.
+/// `proc_pid_rusage(pid, RUSAGE_INFO_V4)` without elevated privileges or Mach
+/// task ports.
+///
+/// Mirrors `crates/metal/src/os.rs::pid_memory_footprint` for the current
+/// same-UID process. Returns `None` if the kernel query fails or on non-macOS
+/// targets.
 #[cfg(target_os = "macos")]
 pub fn self_memory_footprint() -> Option<ProcessMemoryFootprint> {
     const RUSAGE_INFO_V4: std::ffi::c_int = 4;
@@ -204,10 +209,14 @@ pub fn self_memory_footprint() -> Option<ProcessMemoryFootprint> {
     None
 }
 
-/// Reset this process's kernel-tracked `ri_interval_max_phys_footprint` watermark.
+/// Reset this process's kernel-tracked `ri_interval_max_phys_footprint`
+/// watermark back to its live `ri_phys_footprint`.
 ///
-/// Uses Darwin's undocumented `proc_reset_footprint_interval(pid)` SPI exported
-/// by `libsystem_kernel.tbd`; returns `false` gracefully if it fails.
+/// Uses Darwin's undocumented `proc_reset_footprint_interval(pid)` SPI
+/// exported by `libsystem_kernel.tbd` (absent from public `<libproc.h>`).
+/// Returns `false` gracefully when `rc != 0` (for example on permission
+/// errors, invalid PIDs, or if a future OS release restricts the SPI), in
+/// which case callers fall back to polled live `phys_footprint_bytes`.
 #[cfg(target_os = "macos")]
 pub fn reset_self_footprint_interval() -> bool {
     extern "C" {
@@ -250,9 +259,13 @@ impl FileResidency {
     }
 }
 
-/// Inspect how many OS pages of `path` are currently resident in the macOS
-/// Unified Buffer Cache using read-only `mmap` + `mincore` without faulting
-/// uncached pages into memory.
+/// Inspect how many OS pages of `path` are resident in the macOS Unified
+/// Buffer Cache at call time using read-only `mmap` + `mincore` without
+/// faulting uncached pages into memory.
+///
+/// `harness.rs` probes residency both before and after each timed
+/// `NoCacheAssumedCold` read so filesystems that decline fail-open `F_NOCACHE`
+/// cannot silently repopulate UBC during a timed pass.
 #[cfg(target_os = "macos")]
 pub fn file_ubc_residency(path: &Path) -> io::Result<FileResidency> {
     use std::ffi::{c_char, c_int, c_long, c_void};
