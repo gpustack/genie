@@ -1623,11 +1623,18 @@ fn verify_paged_tree_bidirectional_subsuite(
             .map_err(|e| gpu_err("batch_out", e))?;
 
         let batch_ds = if head_dim >= 256 { 2 } else { 1 };
-        let batch_max_threads = layout
+        let batch_kernel = layout
             .format
             .attention_multirow_batch_tree_kernel(batch_ds)
-            .and_then(|k| device.max_threads_per_threadgroup(k))
-            .unwrap_or(512);
+            .ok_or_else(|| {
+                format!(
+                    "no attention_multirow_batch_tree kernel for format={} ds={batch_ds}",
+                    layout.format
+                )
+            })?;
+        let batch_max_threads = device
+            .max_threads_per_threadgroup(batch_kernel)
+            .ok_or_else(|| format!("missing PSO for {batch_kernel}"))?;
         let plan = multirow_attn_plan(
             AttentionShape {
                 tokens: max_rows,

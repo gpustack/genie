@@ -3839,7 +3839,10 @@ pub fn plan_gpu_tree_widths(
     let default_geometry = spec::verify_budget::KvPassGeometry::TensorSplit {
         gqa: 6,
         head_dim: 256,
-        is_int8: matches!(kv_format, metal::kv_pool::KvFormat::Int8),
+        is_int8: matches!(
+            kv_format,
+            metal::kv_pool::KvFormat::Int8 | metal::kv_pool::KvFormat::HqK4V3
+        ),
     };
     plan_gpu_tree_widths_with_geometry(
         lanes,

@@ -87,7 +87,10 @@ fn shuffled_page_table(num_pages: usize, seed: u64) -> Vec<u32> {
 fn tolerance_for(fmt: KvFormat) -> f32 {
     match fmt {
         KvFormat::Fp32 | KvFormat::Bf16 => 1e-3,
-        KvFormat::Int8 | KvFormat::HqK4V3 => 2e-3,
+        KvFormat::Int8 => 2e-3,
+        // Not exercised by this test's format matrix; add a measured tolerance
+        // when HqK4V3 prefill-MMA parity coverage lands.
+        KvFormat::HqK4V3 => unreachable!(),
     }
 }
 
