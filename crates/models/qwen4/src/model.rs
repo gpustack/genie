@@ -3274,6 +3274,16 @@ fn kv_row_bytes(kv_format: KvFormat, kv_dim: usize) -> Result<usize, Qwen4ModelE
     }
 }
 
+fn planar_qsa_scales_offset(kv_format: KvFormat, kv_dim: usize) -> Result<usize, Qwen4ModelError> {
+    match kv_format {
+        KvFormat::Int8 => Ok(state_codec_i8_b32_scales_offset(kv_dim)),
+        KvFormat::Fp32 | KvFormat::Bf16 => Ok(0),
+        KvFormat::HqK4V3 => Err(Qwen4ModelError::InvalidSession(
+            "qwen4 planar QSA cache does not support KvFormat::HqK4V3".to_owned(),
+        )),
+    }
+}
+
 fn kv_format_to_u8(fmt: KvFormat) -> u8 {
     match fmt {
         KvFormat::Fp32 => 0,
@@ -16160,10 +16170,7 @@ impl Qwen4Model {
             }
 
             if all_lanes_ok {
-                let kv_scales_offset = match first_kv_fmt {
-                    KvFormat::Int8 => state_codec_i8_b32_scales_offset(kv_dim),
-                    KvFormat::Fp32 | KvFormat::Bf16 | KvFormat::HqK4V3 => 0,
-                };
+                let kv_scales_offset = planar_qsa_scales_offset(first_kv_fmt, kv_dim)?;
                 let cfg = BlockSparseTreeBufR8Batched8Config {
                     num_q_heads: nq,
                     num_kv_heads: nkv,
@@ -16911,15 +16918,7 @@ impl Qwen4Model {
 
                 // Direct-KV (`Fp32` / `Bf16` / `Int8`) block-sparse GQA — reads only the
                 // selected `<= effective_topk * compress_ratio` KV tokens (zero O(KV) decode!).
-                let kv_scales_offset = match sess.kv_format {
-                    KvFormat::Int8 => state_codec_i8_b32_scales_offset(kv_dim),
-                    KvFormat::Fp32 | KvFormat::Bf16 => 0,
-                    KvFormat::HqK4V3 => {
-                        return Err(Qwen4ModelError::InvalidSession(
-                            "qwen4 planar QSA cache does not support KvFormat::HqK4V3".to_owned(),
-                        ));
-                    }
-                };
+                let kv_scales_offset = planar_qsa_scales_offset(sess.kv_format, kv_dim)?;
                 if let Some(ref tree_masks) = spec.tree_anc_masks {
                     let tree_blocks_buf = if active_blocks == 0 {
                         &self.scratch.qsa_tree_empty_blocks
