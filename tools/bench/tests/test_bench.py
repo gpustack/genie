@@ -4134,6 +4134,211 @@ class BenchSuiteTests(unittest.TestCase):
             self.assertEqual(len(js["eval_cross_model_paired_comparisons"]), 1)
             self.assertEqual(js["eval_cross_model_paired_comparisons"][0]["ref_model"], "qwen4-35b-a3b")
 
+    def test_rusage_info_v4_layout_and_memory_tracker_lifecycle(self) -> None:
+        import ctypes
+        import sys
+        from bench.runner import (
+            MemoryTracker,
+            ProcessFootprint,
+            _RUsageInfoV4,
+            sample_pid_footprint,
+        )
+
+        # 1. Exact Darwin struct layout (296 bytes) and live self-PID query on macOS.
+        self.assertEqual(ctypes.sizeof(_RUsageInfoV4), 296)
+        self.assertEqual(_RUsageInfoV4.ri_wired_size.offset, 56)
+        self.assertEqual(_RUsageInfoV4.ri_resident_size.offset, 64)
+        self.assertEqual(_RUsageInfoV4.ri_phys_footprint.offset, 72)
+        self.assertEqual(_RUsageInfoV4.ri_lifetime_max_phys_footprint.offset, 240)
+        self.assertEqual(_RUsageInfoV4.ri_interval_max_phys_footprint.offset, 280)
+        if sys.platform == "darwin":
+            self_fp = sample_pid_footprint(os.getpid())
+            self.assertIsNotNone(self_fp)
+            assert self_fp is not None
+            self.assertGreater(self_fp.phys_footprint_bytes, 0)
+            self.assertGreaterEqual(
+                self_fp.max_lifetime_phys_footprint_bytes, self_fp.phys_footprint_bytes
+            )
+            self.assertIsNone(sample_pid_footprint(0))
+
+        GIB = 1024 ** 3
+
+        # 2. Load peak capture before reset + multi-child + exited-descendant watermark retention.
+        step = {"phase": 0}
+        reset_calls: list[int] = []
+
+        def discover(_root: int) -> tuple[list[int], int]:
+            if step["phase"] == 0:
+                return ([100, 101], 12 * 1024 * 1024)  # 12 GiB RSS at load
+            if step["phase"] == 1:
+                return ([100, 101], 16 * 1024 * 1024)  # 16 GiB RSS during suite 1 (worker alive)
+            # Phase 2: worker 101 exited mid-suite!
+            return ([100], 10 * 1024 * 1024)
+
+        def query(pid: int) -> ProcessFootprint | None:
+            if step["phase"] == 0:
+                # Load spike: parent 2 GiB (lifetime 4 GiB), worker 6 GiB (lifetime 10 GiB) -> load_peak = 14 GiB.
+                if pid == 100:
+                    return ProcessFootprint(2 * GIB, 4 * GIB, 4 * GIB, 3 * GIB, 0)
+                if pid == 101:
+                    return ProcessFootprint(6 * GIB, 10 * GIB, 10 * GIB, 6 * GIB, 0)
+            elif step["phase"] == 1:
+                # Suite 1: parent spikes to 3 GiB, worker spikes to 15 GiB -> conservative sum = 18 GiB.
+                if pid == 100:
+                    return ProcessFootprint(2 * GIB, 4 * GIB, 3 * GIB, 3 * GIB, 0)
+                if pid == 101:
+                    return ProcessFootprint(12 * GIB, 15 * GIB, 15 * GIB, 12 * GIB, 0)
+            else:
+                # Worker 101 exited; parent steady at 2 GiB (interval 2 GiB).
+                if pid == 100:
+                    return ProcessFootprint(2 * GIB, 4 * GIB, 2 * GIB, 3 * GIB, 0)
+            return None
+
+        def reset_ok(pid: int) -> bool:
+            reset_calls.append(pid)
+            return True
+
+        tracker = MemoryTracker(
+            100,
+            query_footprint_fn=query,
+            reset_interval_fn=reset_ok,
+            discover_tree_fn=discover,
+            interval_reset_available=True,
+        )
+        load_gib = tracker.capture_load_peak_and_reset()
+        self.assertEqual(load_gib, 14.0)
+        self.assertTrue(tracker.interval_reset_supported)
+        self.assertEqual(reset_calls, [100, 101])
+
+        step["phase"] = 1
+        tracker.poll()
+        step["phase"] = 2
+        # Worker 101 exited before suite end; its 15 GiB interval watermark must be retained.
+        self.assertEqual(tracker.current_suite_peak_phys_footprint_gib(), 18.0)
+        # Overall peak = max(load=14.0, steady=18.0) = 18.0 GiB.
+        self.assertEqual(tracker.overall_peak_phys_footprint_gib(), 18.0)
+        self.assertEqual(tracker.load_peak_phys_footprint_gib(), 14.0)
+        self.assertEqual(tracker.peak_rss_kib, 16 * 1024 * 1024)
+
+        # 3. SPI failure fallback: reset returns False -> degrades to pure polling peak.
+        spi_tracker = MemoryTracker(
+            200,
+            query_footprint_fn=lambda _pid: ProcessFootprint(5 * GIB, 20 * GIB, 20 * GIB, 6 * GIB, 0),
+            reset_interval_fn=lambda _pid: False,
+            discover_tree_fn=lambda _root: ([200], 6 * 1024 * 1024),
+            interval_reset_available=True,
+        )
+        self.assertEqual(spi_tracker.capture_load_peak_and_reset(), 20.0)
+        self.assertFalse(spi_tracker.interval_reset_supported)
+        spi_tracker.begin_sub_suite()
+        # With interval reset unsupported, current suite peak uses polled live footprint (5 GiB),
+        # not stale un-reset interval max (20 GiB).
+        self.assertEqual(spi_tracker.current_suite_peak_phys_footprint_gib(), 5.0)
+        self.assertEqual(spi_tracker.overall_peak_phys_footprint_gib(), 20.0)
+
+        # 4. Non-Darwin / unavailable RUSAGE_INFO_V4 fallback -> None footprint, RSS still intact.
+        non_darwin = MemoryTracker(
+            300,
+            query_footprint_fn=lambda _pid: None,
+            discover_tree_fn=lambda _root: ([300], 8 * 1024 * 1024),
+            interval_reset_available=False,
+        )
+        self.assertIsNone(non_darwin.capture_load_peak_and_reset())
+        self.assertEqual(non_darwin.poll(), 8 * 1024 * 1024)
+        self.assertIsNone(non_darwin.overall_peak_phys_footprint_gib())
+        self.assertEqual(non_darwin.peak_rss_kib, 8 * 1024 * 1024)
+
+    def test_report_renders_dual_metric_peak_footprint_and_rss_across_tables(self) -> None:
+        from bench.report import (
+            _render_asr_perf_table,
+            _render_model_table,
+            _render_multiturn_table,
+            _render_systemone_perf_table,
+            _render_vision_table,
+        )
+
+        # Dual-metric row (new JSON schema) + legacy RSS-only row (backward compatibility).
+        dual_row = {
+            "model": "qwen4-35b-a3b",
+            "engine": "genie",
+            "display_name": "genie",
+            "variant": "baseline",
+            "status": "ok",
+            "git_sha": "abc1234",
+            "metrics": {
+                "prefill_512_tok_s": 1000.0,
+                "prefill_512_ttft_ms": 500.0,
+                "decode_tok_s": 90.0,
+                "cached_ttft_ms": 50.0,
+                "concurrent_4_agg_tok_s": 220.0,
+                "multiturn_0_1x_tok_s": 200.0,
+                "multiturn_0_8x_tok_s": 400.0,
+                "multiturn_80_8x_wall_s": 12.0,
+                "vision_size": "512x512",
+                "vision_cold_ttft_ms": 120.0,
+                "vision_decode_tok_s": 70.0,
+                "vision_conc_4_ttft_p50_ms": 200.0,
+                "vision_conc_4_agg_tok_s": 140.0,
+                "vision_conc_4_wall_s": 3.0,
+                "asr_perf_short_json_rtfx": 120.0,
+                "asr_perf_peak_phys_footprint_gib": 1.45,
+                "asr_perf_peak_rss_gib": 1.80,
+                "systemone_cold_p50_ms": 10.0,
+                "systemone_cold_p95_ms": 12.0,
+                "systemone_cold_mean_ms": 10.5,
+                "peak_phys_footprint_gib": 18.25,
+                "peak_rss_gib": 24.50,
+            },
+        }
+        legacy_row = {
+            "model": "qwen4-35b-a3b",
+            "engine": "mlx-lm",
+            "display_name": "mlx-lm",
+            "variant": "baseline",
+            "status": "ok",
+            "git_sha": "def5678",
+            "metrics": {
+                "prefill_512_tok_s": 900.0,
+                "prefill_512_ttft_ms": 550.0,
+                "decode_tok_s": 85.0,
+                "multiturn_0_1x_tok_s": 180.0,
+                "vision_size": "512x512",
+                "vision_cold_ttft_ms": 150.0,
+                "asr_perf_short_json_rtfx": 100.0,
+                "asr_perf_peak_rss_gib": 2.10,
+                "systemone_cold_p50_ms": 15.0,
+                "systemone_cold_p95_ms": 18.0,
+                "systemone_cold_mean_ms": 16.0,
+                "peak_rss_gib": 20.90,
+            },
+        }
+        rows = [dual_row, legacy_row]
+
+        summary_md = "\n".join(_render_model_table(rows, (512,), (4,)))
+        self.assertIn("Peak Footprint / RSS", summary_md)
+        self.assertIn("18.25 / 24.50 GiB", summary_md)
+        self.assertIn("20.90 GiB", summary_md)
+
+        vision_md = "\n".join(_render_vision_table(rows, (4,)))
+        self.assertIn("Peak Footprint / RSS", vision_md)
+        self.assertIn("18.25 / 24.50 GiB", vision_md)
+        self.assertIn("20.90 GiB", vision_md)
+
+        mt_md = "\n".join(_render_multiturn_table(rows))
+        self.assertIn("Peak Footprint / RSS", mt_md)
+        self.assertIn("18.25 / 24.50 GiB", mt_md)
+        self.assertIn("20.90 GiB", mt_md)
+
+        asr_md = "\n".join(_render_asr_perf_table(rows))
+        self.assertIn("Peak Footprint / RSS", asr_md)
+        self.assertIn("1.45 / 1.80 GiB", asr_md)
+        self.assertIn("2.10 GiB", asr_md)
+
+        s1_md = "\n".join(_render_systemone_perf_table(rows))
+        self.assertIn("Peak Footprint / RSS", s1_md)
+        self.assertIn("18.25 / 24.50 GiB", s1_md)
+        self.assertIn("20.90 GiB", s1_md)
+
 
 if __name__ == "__main__":
     unittest.main()

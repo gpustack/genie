@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import ctypes
 from dataclasses import asdict, dataclass
 import fcntl
 import http.client
@@ -18,7 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Iterator
+from typing import Callable, Iterator
 import uuid
 
 from .agentx import (
@@ -1612,15 +1613,139 @@ def wait_server_ready(port: int, proc: subprocess.Popen, timeout_s: float) -> st
     raise TimeoutError(f"server on 127.0.0.1:{port} did not become ready within {timeout_s:.0f}s")
 
 
-def sample_rss_kib(pid: int) -> int:
-    """Return total RSS in KiB for `pid` plus all descendant processes (0 if exited)."""
+_RUSAGE_INFO_V4 = 4
+
+
+class _RUsageInfoV4(ctypes.Structure):
+    """Exact 1:1 mirror of Darwin `<sys/resource.h>` `struct rusage_info_v4` (296 bytes)."""
+
+    _fields_ = [
+        ("ri_uuid", ctypes.c_uint8 * 16),
+        ("ri_user_time", ctypes.c_uint64),
+        ("ri_system_time", ctypes.c_uint64),
+        ("ri_pkg_idle_wkups", ctypes.c_uint64),
+        ("ri_interrupt_wkups", ctypes.c_uint64),
+        ("ri_pageins", ctypes.c_uint64),
+        ("ri_wired_size", ctypes.c_uint64),
+        ("ri_resident_size", ctypes.c_uint64),
+        ("ri_phys_footprint", ctypes.c_uint64),
+        ("ri_proc_start_abstime", ctypes.c_uint64),
+        ("ri_proc_exit_abstime", ctypes.c_uint64),
+        ("ri_child_user_time", ctypes.c_uint64),
+        ("ri_child_system_time", ctypes.c_uint64),
+        ("ri_child_pkg_idle_wkups", ctypes.c_uint64),
+        ("ri_child_interrupt_wkups", ctypes.c_uint64),
+        ("ri_child_pageins", ctypes.c_uint64),
+        ("ri_child_elapsed_abstime", ctypes.c_uint64),
+        ("ri_diskio_bytesread", ctypes.c_uint64),
+        ("ri_diskio_byteswritten", ctypes.c_uint64),
+        ("ri_cpu_time_qos_default", ctypes.c_uint64),
+        ("ri_cpu_time_qos_maintenance", ctypes.c_uint64),
+        ("ri_cpu_time_qos_background", ctypes.c_uint64),
+        ("ri_cpu_time_qos_utility", ctypes.c_uint64),
+        ("ri_cpu_time_qos_legacy", ctypes.c_uint64),
+        ("ri_cpu_time_qos_user_initiated", ctypes.c_uint64),
+        ("ri_cpu_time_qos_user_interactive", ctypes.c_uint64),
+        ("ri_billed_system_time", ctypes.c_uint64),
+        ("ri_serviced_system_time", ctypes.c_uint64),
+        ("ri_logical_writes", ctypes.c_uint64),
+        ("ri_lifetime_max_phys_footprint", ctypes.c_uint64),
+        ("ri_instructions", ctypes.c_uint64),
+        ("ri_cycles", ctypes.c_uint64),
+        ("ri_billed_energy", ctypes.c_uint64),
+        ("ri_serviced_energy", ctypes.c_uint64),
+        ("ri_interval_max_phys_footprint", ctypes.c_uint64),
+        ("ri_runnable_time", ctypes.c_uint64),
+    ]
+
+
+if sys.platform == "darwin":
+    assert ctypes.sizeof(_RUsageInfoV4) == 296, f"unexpected rusage_info_v4 size: {ctypes.sizeof(_RUsageInfoV4)}"
+    assert _RUsageInfoV4.ri_wired_size.offset == 56
+    assert _RUsageInfoV4.ri_resident_size.offset == 64
+    assert _RUsageInfoV4.ri_phys_footprint.offset == 72
+    assert _RUsageInfoV4.ri_lifetime_max_phys_footprint.offset == 240
+    assert _RUsageInfoV4.ri_interval_max_phys_footprint.offset == 280
+
+
+@dataclass(frozen=True)
+class ProcessFootprint:
+    """Snapshot of one process's physical memory footprint from XNU `RUSAGE_INFO_V4`."""
+
+    phys_footprint_bytes: int
+    max_lifetime_phys_footprint_bytes: int
+    max_interval_phys_footprint_bytes: int
+    resident_bytes: int
+    wired_bytes: int
+
+
+def _load_darwin_libsystem() -> tuple[ctypes.CDLL | None, object | None, object | None]:
+    if sys.platform != "darwin":
+        return None, None, None
+    try:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    except OSError:
+        return None, None, None
+
+    proc_pid_rusage_fn = getattr(lib, "proc_pid_rusage", None)
+    if proc_pid_rusage_fn is not None:
+        proc_pid_rusage_fn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        proc_pid_rusage_fn.restype = ctypes.c_int
+
+    # Undocumented Darwin SPI exported by `libsystem_kernel.tbd` (not in public
+    # `<libproc.h>`). Probe dynamically and fall back to polling if absent.
+    reset_interval_fn = getattr(lib, "proc_reset_footprint_interval", None)
+    if reset_interval_fn is not None:
+        reset_interval_fn.argtypes = [ctypes.c_int]
+        reset_interval_fn.restype = ctypes.c_int
+
+    return lib, proc_pid_rusage_fn, reset_interval_fn
+
+
+_DARWIN_LIBSYSTEM, _PROC_PID_RUSAGE, _PROC_RESET_FOOTPRINT_INTERVAL = _load_darwin_libsystem()
+
+
+def darwin_interval_reset_available() -> bool:
+    """Return True if Darwin's `proc_reset_footprint_interval` SPI symbol is present."""
+
+    return _PROC_RESET_FOOTPRINT_INTERVAL is not None
+
+
+def sample_pid_footprint(pid: int) -> ProcessFootprint | None:
+    """Query `proc_pid_rusage(pid, RUSAGE_INFO_V4)` for a same-UID process on macOS."""
+
+    if pid <= 0 or _PROC_PID_RUSAGE is None:
+        return None
+    info = _RUsageInfoV4()
+    rc = _PROC_PID_RUSAGE(int(pid), _RUSAGE_INFO_V4, ctypes.byref(info))
+    if rc != 0:
+        return None
+    return ProcessFootprint(
+        phys_footprint_bytes=int(info.ri_phys_footprint),
+        max_lifetime_phys_footprint_bytes=int(info.ri_lifetime_max_phys_footprint),
+        max_interval_phys_footprint_bytes=int(info.ri_interval_max_phys_footprint),
+        resident_bytes=int(info.ri_resident_size),
+        wired_bytes=int(info.ri_wired_size),
+    )
+
+
+def reset_pid_footprint_interval(pid: int) -> bool:
+    """Reset XNU `ri_interval_max_phys_footprint` for `pid` via Darwin SPI (False if unsupported/failed)."""
+
+    if pid <= 0 or _PROC_RESET_FOOTPRINT_INTERVAL is None:
+        return False
+    return int(_PROC_RESET_FOOTPRINT_INTERVAL(int(pid))) == 0
+
+
+def _sample_tree_rss_and_pids(pid: int) -> tuple[list[int], int]:
+    """Return `(tree_pids, total_rss_kib)` for `pid` plus all live descendants."""
 
     try:
         out = subprocess.check_output(
             ["ps", "-eo", "pid=,ppid=,rss="], text=True, stderr=subprocess.DEVNULL
         )
-    except (OSError, subprocess.CalledProcessError):
-        return 0
+    except (OSError, subprocess.CalledProcessError, TypeError):
+        return ([], 0)
 
     rss_by_pid: dict[int, int] = {}
     children: dict[int, list[int]] = {}
@@ -1638,8 +1763,9 @@ def sample_rss_kib(pid: int) -> int:
         children.setdefault(parent_pid, []).append(proc_pid)
 
     if pid not in rss_by_pid:
-        return 0
+        return ([], 0)
 
+    tree_pids: list[int] = []
     total_kib = 0
     stack = [pid]
     visited: set[int] = set()
@@ -1648,9 +1774,205 @@ def sample_rss_kib(pid: int) -> int:
         if curr in visited:
             continue
         visited.add(curr)
+        tree_pids.append(curr)
         total_kib += rss_by_pid.get(curr, 0)
         stack.extend(children.get(curr, ()))
+    return (tree_pids, total_kib)
+
+
+def sample_rss_kib(pid: int) -> int:
+    """Return total RSS in KiB for `pid` plus all descendant processes (0 if exited)."""
+
+    _, total_kib = _sample_tree_rss_and_pids(pid)
     return total_kib
+
+
+_DEFAULT_SAMPLE_RSS_KIB = sample_rss_kib
+
+
+class MemoryTracker:
+    """Process-tree RSS and XNU `RUSAGE_INFO_V4` `phys_footprint` tracker.
+
+    Tracks both `ps` RSS (which captures clean file-backed `mmap` weight pages
+    excluded from XNU `phys_footprint`) and `RUSAGE_INFO_V4` `phys_footprint`
+    (which captures wired Metal/IOGPU UMA buffers omitted from `ps` RSS).
+
+    Multi-worker interval watermark note: XNU tracks
+    `ri_interval_max_phys_footprint` per process rather than across a process
+    group. For single-process servers (`genie`, `llama.cpp`, `mlx-lm`), the
+    interval peak is exact. For multi-worker process trees, summing per-PID
+    interval maxima across live and exited descendants is a **conservative upper
+    bound** on simultaneous peak footprint because workers may peak at slightly
+    different instants.
+    """
+
+    def __init__(
+        self,
+        root_pid: int,
+        *,
+        query_footprint_fn: Callable[[int], ProcessFootprint | None] | None = None,
+        reset_interval_fn: Callable[[int], bool] | None = None,
+        discover_tree_fn: Callable[[int], tuple[list[int], int]] | None = None,
+        interval_reset_available: bool | None = None,
+    ) -> None:
+        self.root_pid = int(root_pid)
+        self._query_footprint = query_footprint_fn or sample_pid_footprint
+        if reset_interval_fn is not None:
+            self._reset_interval: Callable[[int], bool] | None = reset_interval_fn
+            self.interval_reset_supported = (
+                True if interval_reset_available is None else bool(interval_reset_available)
+            )
+        else:
+            if interval_reset_available is False or not darwin_interval_reset_available():
+                self._reset_interval = None
+                self.interval_reset_supported = False
+            else:
+                self._reset_interval = reset_pid_footprint_interval
+                self.interval_reset_supported = True
+        self._discover_tree = discover_tree_fn
+
+        self.peak_rss_kib: int = 0
+        self.load_peak_phys_footprint_bytes: int | None = None
+        self._ever_sampled_footprint: bool = False
+        self._overall_steady_peak_bytes: int = 0
+        self._suite_polled_peak_bytes: int = 0
+        self._suite_pid_interval_max: dict[int, int] = {}
+        self._load_pid_lifetime_max: dict[int, int] = {}
+
+    def _discover(self) -> tuple[list[int], int]:
+        if self._discover_tree is not None:
+            return self._discover_tree(self.root_pid)
+        if sample_rss_kib is not _DEFAULT_SAMPLE_RSS_KIB:
+            # Preserve unit tests that monkey-patch `bench.runner.sample_rss_kib`
+            # (and often also patch `subprocess.Popen`) without shelling out to `ps`.
+            rss_kib = sample_rss_kib(self.root_pid)
+            return ([self.root_pid] if self.root_pid > 0 else [], rss_kib)
+        return _sample_tree_rss_and_pids(self.root_pid)
+
+    def poll(self) -> int:
+        """Sample live tree RSS (KiB) and `RUSAGE_INFO_V4` footprint watermarks."""
+
+        pids, rss_kib = self._discover()
+        self.peak_rss_kib = max(self.peak_rss_kib, rss_kib)
+
+        live_footprint_sum = 0
+        sampled_any = False
+        for pid in pids:
+            fp = self._query_footprint(pid)
+            if fp is None:
+                continue
+            sampled_any = True
+            self._ever_sampled_footprint = True
+            live_footprint_sum += fp.phys_footprint_bytes
+            prev_interval = self._suite_pid_interval_max.get(pid, 0)
+            self._suite_pid_interval_max[pid] = max(
+                prev_interval, fp.max_interval_phys_footprint_bytes, fp.phys_footprint_bytes
+            )
+            prev_life = self._load_pid_lifetime_max.get(pid, 0)
+            self._load_pid_lifetime_max[pid] = max(
+                prev_life, fp.max_lifetime_phys_footprint_bytes, fp.phys_footprint_bytes
+            )
+
+        if sampled_any:
+            self._suite_polled_peak_bytes = max(
+                self._suite_polled_peak_bytes, live_footprint_sum
+            )
+        return rss_kib
+
+    def sample_rss_kib(self) -> int:
+        """Callback-compatible wrapper for `sample_rss_fn` that also updates footprint."""
+
+        return self.poll()
+
+    def _reset_live_intervals(self, pids: list[int]) -> None:
+        if not self.interval_reset_supported or self._reset_interval is None:
+            return
+        if not pids:
+            return
+        any_succeeded = False
+        any_failed = False
+        for pid in pids:
+            if self._reset_interval(pid):
+                any_succeeded = True
+            else:
+                any_failed = True
+        if any_failed and not any_succeeded:
+            # SPI failed across all live processes; degrade cleanly to polling peak.
+            self.interval_reset_supported = False
+
+    def capture_load_peak_and_reset(self) -> float | None:
+        """Capture `load_peak_phys_footprint_bytes` from `ri_lifetime_max_phys_footprint`
+        right after server readiness, then reset per-PID interval watermarks."""
+
+        pids, rss_kib = self._discover()
+        self.peak_rss_kib = max(self.peak_rss_kib, rss_kib)
+
+        sampled_any = False
+        for pid in pids:
+            fp = self._query_footprint(pid)
+            if fp is None:
+                continue
+            sampled_any = True
+            self._ever_sampled_footprint = True
+            prev_life = self._load_pid_lifetime_max.get(pid, 0)
+            self._load_pid_lifetime_max[pid] = max(
+                prev_life, fp.max_lifetime_phys_footprint_bytes, fp.phys_footprint_bytes
+            )
+
+        if sampled_any or self._load_pid_lifetime_max:
+            self.load_peak_phys_footprint_bytes = sum(self._load_pid_lifetime_max.values())
+
+        self._reset_live_intervals(pids)
+        self._suite_polled_peak_bytes = 0
+        self._suite_pid_interval_max.clear()
+        return self.load_peak_phys_footprint_gib()
+
+    def current_suite_peak_phys_footprint_bytes(self) -> int | None:
+        """Return peak physical footprint (bytes) observed during the current sub-suite."""
+
+        self.poll()
+        if not self._ever_sampled_footprint:
+            return None
+        if self.interval_reset_supported and self._suite_pid_interval_max:
+            # Conservative upper bound across multi-worker trees; exact for single-PID servers.
+            interval_sum = sum(self._suite_pid_interval_max.values())
+            return max(self._suite_polled_peak_bytes, interval_sum)
+        return self._suite_polled_peak_bytes
+
+    def current_suite_peak_phys_footprint_gib(self) -> float | None:
+        peak = self.current_suite_peak_phys_footprint_bytes()
+        if peak is None:
+            return None
+        return round(peak / (1024 ** 3), 2)
+
+    def begin_sub_suite(self) -> None:
+        """Fold the previous sub-suite's peak into overall steady peak and reset interval."""
+
+        prev_peak = self.current_suite_peak_phys_footprint_bytes()
+        if prev_peak is not None:
+            self._overall_steady_peak_bytes = max(self._overall_steady_peak_bytes, prev_peak)
+        pids, _ = self._discover()
+        self._reset_live_intervals(pids)
+        self._suite_polled_peak_bytes = 0
+        self._suite_pid_interval_max.clear()
+
+    def load_peak_phys_footprint_gib(self) -> float | None:
+        if self.load_peak_phys_footprint_bytes is None:
+            return None
+        return round(self.load_peak_phys_footprint_bytes / (1024 ** 3), 2)
+
+    def overall_peak_phys_footprint_gib(self) -> float | None:
+        """Return `max(load_peak, steady_peak)` across the entire server run in GiB."""
+
+        current = self.current_suite_peak_phys_footprint_bytes()
+        if not self._ever_sampled_footprint:
+            return None
+        peak_bytes = max(
+            self._overall_steady_peak_bytes,
+            current or 0,
+            self.load_peak_phys_footprint_bytes or 0,
+        )
+        return round(peak_bytes / (1024 ** 3), 2)
 
 
 def send_chat_stream(
@@ -2088,7 +2410,7 @@ def benchmark_engine(
     proc_env = {**os.environ, **env_overrides} if env_overrides else None
 
     samples: list[RequestSample] = []
-    metrics: dict[str, float | int | str] = {}
+    metrics: dict[str, float | int | str | bool] = {}
     eval_items: dict[str, list[dict]] = {}
     peak_rss_kib = 0
 
@@ -2098,6 +2420,10 @@ def benchmark_engine(
         try:
             advertised = wait_server_ready(port, proc, config.ready_timeout_s)
             model_id = advertised or default_model_id
+
+            memory_tracker = MemoryTracker(proc.pid)
+            memory_tracker.capture_load_peak_and_reset()
+            peak_rss_kib = max(peak_rss_kib, memory_tracker.peak_rss_kib)
 
             include_usage = engine.name in ("mlx-lm", "mlx-vlm", "mlx-dspark", "splash", "omlx", "kapitsa", "inferrax")
             use_cache_salt = (engine.name == "splash") and (not need_prefix_cache)
@@ -2122,9 +2448,10 @@ def benchmark_engine(
                     include_usage=include_usage,
                     cache_salt=_next_salt(),
                 )
-            peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+            peak_rss_kib = max(peak_rss_kib, memory_tracker.poll())
 
             if "prefill" in allowed_suites:
+                memory_tracker.begin_sub_suite()
                 for length in config.prefill_lengths:
                     ttfts: list[float] = []
                     rates: list[float] = []
@@ -2145,11 +2472,12 @@ def benchmark_engine(
                         samples.append(sample)
                         ttfts.append(sample.ttft_ms)
                         rates.append(sample.prefill_tok_s)
-                        peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                        peak_rss_kib = max(peak_rss_kib, memory_tracker.poll())
                     metrics[f"prefill_{length}_ttft_ms"] = round(statistics.median(ttfts), 2)
                     metrics[f"prefill_{length}_tok_s"] = round(statistics.median(rates), 2)
 
             if "decode" in allowed_suites:
+                memory_tracker.begin_sub_suite()
                 dec_rates: list[float] = []
                 dec_ttfts: list[float] = []
                 prompt = (
@@ -2171,12 +2499,13 @@ def benchmark_engine(
                     samples.append(sample)
                     dec_rates.append(sample.decode_tok_s)
                     dec_ttfts.append(sample.ttft_ms)
-                    peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                    peak_rss_kib = max(peak_rss_kib, memory_tracker.poll())
                 metrics["decode_tok_s"] = round(statistics.median(dec_rates), 2)
                 metrics["decode_ttft_ms"] = round(statistics.median(dec_ttfts), 2)
                 metrics["decode_greedy_prefix"] = samples[-1].text_prefix if samples else ""
 
             if "cached" in allowed_suites:
+                memory_tracker.begin_sub_suite()
                 prompt = make_prompt(config.cached_prompt_tokens, salt="cached_replay")
                 # Prime cache once, then measure replay TTFT.
                 send_chat_stream(
@@ -2203,10 +2532,11 @@ def benchmark_engine(
                     )
                     samples.append(sample)
                     cached_ttfts.append(sample.ttft_ms)
-                    peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                    peak_rss_kib = max(peak_rss_kib, memory_tracker.poll())
                 metrics["cached_ttft_ms"] = round(statistics.median(cached_ttfts), 2)
 
             if "concurrent" in allowed_suites:
+                memory_tracker.begin_sub_suite()
                 for n in config.concurrencies:
                     prompts = [
                         f"Write a short explanation of algorithm #{i} for scheduling parallel tasks."
@@ -2237,9 +2567,10 @@ def benchmark_engine(
                     metrics[f"concurrent_{n}_p50_ms"] = round(
                         statistics.median(s.eof_ms for s in conc_samples), 2
                     )
-                    peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                    peak_rss_kib = max(peak_rss_kib, memory_tracker.poll())
 
             if "multiturn" in allowed_suites:
+                memory_tracker.begin_sub_suite()
                 mt_conc = 8
                 for pct in MULTITURN_SIMILARITIES:
                     rates_1x: list[float] = []
@@ -2268,7 +2599,7 @@ def benchmark_engine(
                         )
                         samples.append(sample)
                         rates_1x.append(sample.prefill_tok_s)
-                        peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                        peak_rss_kib = max(peak_rss_kib, memory_tracker.poll())
                     metrics[f"multiturn_{pct}_1x_tok_s"] = round(statistics.median(rates_1x), 2)
 
                     rates_8x: list[float] = []
@@ -2314,12 +2645,13 @@ def benchmark_engine(
                         total_prompt_tok = sum(s.prompt_tokens for s in mt_samples)
                         rates_8x.append(total_prompt_tok / wall)
                         walls_8x.append(wall)
-                        peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                        peak_rss_kib = max(peak_rss_kib, memory_tracker.poll())
                     metrics[f"multiturn_{pct}_8x_tok_s"] = round(statistics.median(rates_8x), 2)
                     metrics[f"multiturn_{pct}_8x_wall_s"] = round(statistics.median(walls_8x), 2)
 
             vision_skipped_reason: str | None = None
             if "vision" in allowed_suites or "vision_concurrent" in allowed_suites:
+                memory_tracker.begin_sub_suite()
                 w, h = config.vision_size
                 metrics["vision_size"] = f"{w}x{h}"
                 metrics["vision_prefix_cache"] = "on" if need_prefix_cache else "off"
@@ -2358,7 +2690,7 @@ def benchmark_engine(
                             cold_dec_rates.append(sample.decode_tok_s)
                             cold_prompt_toks.append(sample.prompt_tokens)
                             last_cold_prefix = sample.text_prefix
-                            peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                            peak_rss_kib = max(peak_rss_kib, memory_tracker.poll())
                         metrics["vision_prompt_tokens"] = int(statistics.median(cold_prompt_toks))
                         metrics["vision_cold_ttft_ms"] = round(statistics.median(cold_ttfts), 2)
                         metrics["vision_cold_eof_ms"] = round(statistics.median(cold_eofs), 2)
@@ -2408,7 +2740,7 @@ def benchmark_engine(
                             samples.append(t2_sample)
                             t2_ttfts.append(t2_sample.ttft_ms)
                             t2_dec_rates.append(t2_sample.decode_tok_s)
-                            peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                            peak_rss_kib = max(peak_rss_kib, memory_tracker.poll())
                         med_t1 = statistics.median(t1_ttfts)
                         med_t2 = statistics.median(t2_ttfts)
                         metrics["vision_reuse_t1_ttft_ms"] = round(med_t1, 2)
@@ -2467,7 +2799,7 @@ def benchmark_engine(
                                 walls.append(wall)
                                 agg_rates.append(total_out / wall)
                                 last_prefix = vc_samples[0].text_prefix if vc_samples else ""
-                                peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                                peak_rss_kib = max(peak_rss_kib, memory_tracker.poll())
                             metrics[f"vision_conc_{n}_ttft_p50_ms"] = round(
                                 statistics.median(p50_ttfts), 2
                             )
@@ -2546,7 +2878,7 @@ def benchmark_engine(
                                     rmaxs.append(max(s.ttft_ms for s in vr_samples))
                                     rwalls.append(wall)
                                     raggs.append(total_out / wall)
-                                    peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                                    peak_rss_kib = max(peak_rss_kib, memory_tracker.poll())
                                 metrics[f"vision_reuse_conc_{n}_ttft_p50_ms"] = round(
                                     statistics.median(rp50s), 2
                                 )
@@ -2568,6 +2900,7 @@ def benchmark_engine(
                     )
 
             if "agentx" in allowed_suites:
+                memory_tracker.begin_sub_suite()
                 agentx_dir = (
                     log_dir
                     / f"agentx-{_safe_log_slug(active_model.key)}-{_safe_log_slug(active_arm.display_name)}"
@@ -2583,21 +2916,23 @@ def benchmark_engine(
                     concurrency=config.agentx_concurrency,
                     max_context_length=config.context_length,
                     explicit_bin=config.agentx_bin,
-                    sample_rss_fn=lambda: sample_rss_kib(proc.pid),
+                    sample_rss_fn=memory_tracker.sample_rss_kib,
                     temperature=config.agentx_temperature,
                     top_p=config.agentx_top_p,
                     top_k=config.agentx_top_k,
                     seed=config.agentx_seed,
                 )
                 metrics.update(agentx_metrics)
-                peak_rss_kib = max(peak_rss_kib, agentx_peak_rss)
+                peak_rss_kib = max(peak_rss_kib, agentx_peak_rss, memory_tracker.poll())
 
             for eval_suite in allowed_suites:
                 if eval_suite not in EVAL_SUITES:
                     continue
+                memory_tracker.begin_sub_suite()
+
                 def _sample_eval_rss() -> int:
                     nonlocal peak_rss_kib
-                    rss_val = sample_rss_kib(proc.pid)
+                    rss_val = memory_tracker.poll()
                     peak_rss_kib = max(peak_rss_kib, rss_val)
                     return rss_val
 
@@ -2612,7 +2947,7 @@ def benchmark_engine(
                 )
                 metrics.update(eval_metrics)
                 eval_items[eval_suite] = suite_records
-                peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                peak_rss_kib = max(peak_rss_kib, memory_tracker.poll())
 
             if "ppl" in allowed_suites and engine.name == "genie" and config.eval_ppl_corpus is None:
                 raise RuntimeError("--suites ppl requires --eval-ppl-corpus <path>")
@@ -2632,11 +2967,12 @@ def benchmark_engine(
             if active_model.is_decision_model:
                 def _sample_decision_rss() -> int:
                     nonlocal peak_rss_kib
-                    rss_val = sample_rss_kib(proc.pid)
+                    rss_val = memory_tracker.poll()
                     peak_rss_kib = max(peak_rss_kib, rss_val)
                     return rss_val
 
                 if "typed-decisions" in allowed_suites:
+                    memory_tracker.begin_sub_suite()
                     td_metrics, td_records = run_typed_decisions_suite(
                         port=port,
                         model_id=model_id,
@@ -2645,9 +2981,10 @@ def benchmark_engine(
                     )
                     metrics.update(td_metrics)
                     eval_items["typed-decisions"] = td_records
-                    peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                    peak_rss_kib = max(peak_rss_kib, memory_tracker.poll())
 
                 if "safeagents-judge" in allowed_suites:
+                    memory_tracker.begin_sub_suite()
                     sj_metrics, sj_records = run_safeagents_judge_suite(
                         port=port,
                         model_id=model_id,
@@ -2656,9 +2993,10 @@ def benchmark_engine(
                     )
                     metrics.update(sj_metrics)
                     eval_items["safeagents-judge"] = sj_records
-                    peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                    peak_rss_kib = max(peak_rss_kib, memory_tracker.poll())
 
                 if "workflow-evals" in allowed_suites:
+                    memory_tracker.begin_sub_suite()
                     wf_metrics, wf_records = run_workflow_evals_suite(
                         port=port,
                         model_id=model_id,
@@ -2667,9 +3005,10 @@ def benchmark_engine(
                     )
                     metrics.update(wf_metrics)
                     eval_items["workflow-evals"] = wf_records
-                    peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                    peak_rss_kib = max(peak_rss_kib, memory_tracker.poll())
 
                 if "systemone" in allowed_suites:
+                    memory_tracker.begin_sub_suite()
                     so_metrics = run_systemone_perf_suite(
                         port=port,
                         model_id=model_id,
@@ -2677,16 +3016,17 @@ def benchmark_engine(
                         sample_rss_fn=_sample_decision_rss,
                     )
                     metrics.update(so_metrics)
-                    peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                    peak_rss_kib = max(peak_rss_kib, memory_tracker.poll())
 
             if active_model.is_asr_model:
                 def _sample_asr_rss() -> int:
                     nonlocal peak_rss_kib
-                    rss_val = sample_rss_kib(proc.pid)
+                    rss_val = memory_tracker.poll()
                     peak_rss_kib = max(peak_rss_kib, rss_val)
                     return rss_val
 
                 if "asr-samples" in allowed_suites:
+                    memory_tracker.begin_sub_suite()
                     sm_metrics, sm_records = run_asr_samples_suite(
                         port=port,
                         model_id=model_id,
@@ -2695,9 +3035,10 @@ def benchmark_engine(
                     )
                     metrics.update(sm_metrics)
                     eval_items["asr-samples"] = sm_records
-                    peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                    peak_rss_kib = max(peak_rss_kib, memory_tracker.poll())
 
                 if "open-asr" in allowed_suites:
+                    memory_tracker.begin_sub_suite()
                     oa_metrics, oa_records = run_open_asr_suite(
                         port=port,
                         model_id=model_id,
@@ -2706,9 +3047,10 @@ def benchmark_engine(
                     )
                     metrics.update(oa_metrics)
                     eval_items["open-asr"] = oa_records
-                    peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                    peak_rss_kib = max(peak_rss_kib, memory_tracker.poll())
 
                 if "fleurs" in allowed_suites:
+                    memory_tracker.begin_sub_suite()
                     fl_metrics, fl_records = run_fleurs_suite(
                         port=port,
                         model_id=model_id,
@@ -2717,9 +3059,10 @@ def benchmark_engine(
                     )
                     metrics.update(fl_metrics)
                     eval_items["fleurs"] = fl_records
-                    peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                    peak_rss_kib = max(peak_rss_kib, memory_tracker.poll())
 
                 if "asr-silence" in allowed_suites:
+                    memory_tracker.begin_sub_suite()
                     si_metrics, si_records = run_asr_silence_suite(
                         port=port,
                         model_id=model_id,
@@ -2728,19 +3071,29 @@ def benchmark_engine(
                     )
                     metrics.update(si_metrics)
                     eval_items["asr-silence"] = si_records
-                    peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                    peak_rss_kib = max(peak_rss_kib, memory_tracker.poll())
 
                 if "asr-perf" in allowed_suites:
+                    memory_tracker.begin_sub_suite()
                     ap_metrics = run_asr_perf_suite(
                         port=port,
                         model_id=model_id,
                         config=config,
                         sample_rss_fn=_sample_asr_rss,
+                        sample_footprint_gib_fn=memory_tracker.current_suite_peak_phys_footprint_gib,
                     )
                     metrics.update(ap_metrics)
-                    peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                    peak_rss_kib = max(peak_rss_kib, memory_tracker.poll())
 
+            peak_rss_kib = max(peak_rss_kib, memory_tracker.peak_rss_kib)
             metrics["peak_rss_gib"] = round(peak_rss_kib / (1024 * 1024), 2)
+            overall_fp_gib = memory_tracker.overall_peak_phys_footprint_gib()
+            if overall_fp_gib is not None:
+                metrics["peak_phys_footprint_gib"] = overall_fp_gib
+                metrics["interval_reset_supported"] = memory_tracker.interval_reset_supported
+                load_fp_gib = memory_tracker.load_peak_phys_footprint_gib()
+                if load_fp_gib is not None:
+                    metrics["load_peak_phys_footprint_gib"] = load_fp_gib
             if vision_only and vision_skipped_reason is not None:
                 status = "skipped"
                 error_reason = vision_skipped_reason
