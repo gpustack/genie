@@ -777,7 +777,12 @@ fn is_genie_serve_command(command: &str) -> bool {
 
 /// Aggregate live and lifetime-peak `phys_footprint` across a deduplicated list
 /// of PIDs (e.g. both supervisor and worker PIDs, matching how `rss_bytes` sums
-/// both). Returns `(None, None)` if no PID query succeeds.
+/// both).
+///
+/// All-or-nothing: returns `(None, None)` if `pids` contains no non-zero PIDs
+/// or if **any** deduplicated non-zero PID fails to query, preventing a partial
+/// sum (such as supervisor-only memory) from silently hiding a worker's
+/// multi-GiB footprint.
 fn aggregate_process_footprint_with(
     pids: &[u32],
     query: impl Fn(u32) -> Option<metal::os::ProcessMemoryFootprint>,
@@ -785,23 +790,58 @@ fn aggregate_process_footprint_with(
     let mut seen = Vec::with_capacity(pids.len());
     let mut total_foot = 0u64;
     let mut total_peak = 0u64;
-    let mut any = false;
     for &pid in pids {
-        if seen.contains(&pid) {
+        if pid == 0 || seen.contains(&pid) {
             continue;
         }
         seen.push(pid);
-        if let Some(fp) = query(pid) {
-            total_foot = total_foot.saturating_add(fp.phys_footprint_bytes);
-            total_peak = total_peak.saturating_add(fp.max_lifetime_phys_footprint_bytes);
-            any = true;
+        let Some(fp) = query(pid) else {
+            return (None, None);
+        };
+        total_foot = total_foot.saturating_add(fp.phys_footprint_bytes);
+        total_peak = total_peak.saturating_add(fp.max_lifetime_phys_footprint_bytes);
+    }
+    if seen.is_empty() {
+        (None, None)
+    } else {
+        (Some(total_foot), Some(total_peak))
+    }
+}
+
+/// Aggregate total live and lifetime-peak `phys_footprint` across all running
+/// services (`row.pid.is_some()`).
+///
+/// Stopped placeholder rows (`row.pid.is_none()`) do not disqualify totals,
+/// whereas any running service missing footprint data returns `None` so the
+/// `MEM` meter honestly falls back to `RSS` instead of silently omitting an
+/// unqueried running process.
+fn aggregate_total_footprints(rows: &[ServiceProcessRow]) -> (Option<u64>, Option<u64>) {
+    let mut running_count = 0usize;
+    let mut total_foot = 0u64;
+    let mut all_foot = true;
+    let mut total_peak = 0u64;
+    let mut all_peak = true;
+    for row in rows {
+        if row.pid.is_none() {
+            continue;
+        }
+        running_count += 1;
+        match row.phys_footprint_bytes {
+            Some(bytes) => total_foot = total_foot.saturating_add(bytes),
+            None => all_foot = false,
+        }
+        match row.max_lifetime_phys_footprint_bytes {
+            Some(bytes) => total_peak = total_peak.saturating_add(bytes),
+            None => all_peak = false,
         }
     }
-    if any {
-        (Some(total_foot), Some(total_peak))
-    } else {
-        (None, None)
+    if running_count == 0 {
+        return (None, None);
     }
+    (
+        all_foot.then_some(total_foot),
+        all_peak.then_some(total_peak),
+    )
 }
 
 fn aggregate_process_footprint(pids: &[u32]) -> (Option<u64>, Option<u64>) {
@@ -1017,22 +1057,8 @@ pub fn collect_status_with(control_socket: Option<&Path>) -> Result<GenieStatusS
     }
 
     let total_rss_bytes: u64 = rows.iter().map(|r| r.rss_bytes).sum();
-    let total_phys_footprint_bytes =
-        rows.iter()
-            .any(|r| r.phys_footprint_bytes.is_some())
-            .then(|| {
-                rows.iter()
-                    .filter_map(|r| r.phys_footprint_bytes)
-                    .fold(0u64, u64::saturating_add)
-            });
-    let total_max_lifetime_phys_footprint_bytes = rows
-        .iter()
-        .any(|r| r.max_lifetime_phys_footprint_bytes.is_some())
-        .then(|| {
-            rows.iter()
-                .filter_map(|r| r.max_lifetime_phys_footprint_bytes)
-                .fold(0u64, u64::saturating_add)
-        });
+    let (total_phys_footprint_bytes, total_max_lifetime_phys_footprint_bytes) =
+        aggregate_total_footprints(&rows);
     let total_cpu_percent: f64 = rows.iter().map(|r| r.cpu_percent).sum::<f64>().max(0.0) + 0.0;
     let cold_dir = active_cold_dir.unwrap_or_else(default_cold_cache_dir);
     let quota_bytes = active_quota.unwrap_or(DEFAULT_COLD_QUOTA_BYTES);
@@ -1172,8 +1198,22 @@ struct StatusTableLayout {
     show_endpoint: bool,
 }
 
-fn rows_have_footprint(rows: &[ServiceProcessRow]) -> bool {
-    rows.iter().any(|r| r.phys_footprint_bytes.is_some())
+fn mem_column_header(rows: &[ServiceProcessRow]) -> &'static str {
+    if rows.iter().any(|r| r.phys_footprint_bytes.is_some()) {
+        "FOOT"
+    } else {
+        "RSS"
+    }
+}
+
+fn format_row_mem_cell(row: &ServiceProcessRow, mem_header: &str) -> String {
+    if mem_header == "FOOT" {
+        row.phys_footprint_bytes
+            .map(format_bytes_compact)
+            .unwrap_or_else(|| "-".to_string())
+    } else {
+        format_bytes_compact(row.rss_bytes)
+    }
 }
 
 fn short_endpoint(endpoint: &str) -> &str {
@@ -1182,6 +1222,7 @@ fn short_endpoint(endpoint: &str) -> &str {
 
 fn status_column_natural_widths(
     rows: &[ServiceProcessRow],
+    mem_header: &str,
 ) -> (
     usize,
     usize,
@@ -1193,11 +1234,6 @@ fn status_column_natural_widths(
     usize,
     usize,
 ) {
-    let mem_header = if rows_have_footprint(rows) {
-        "FOOT"
-    } else {
-        "RSS"
-    };
     let pid_w = rows
         .iter()
         .map(|r| r.pid.map_or(1, |p| p.to_string().len()))
@@ -1225,7 +1261,7 @@ fn status_column_natural_widths(
         .max("CPU%".len());
     let mem_w = rows
         .iter()
-        .map(|r| format_bytes_compact(r.phys_footprint_bytes.unwrap_or(r.rss_bytes)).len())
+        .map(|r| format_row_mem_cell(r, mem_header).len())
         .max()
         .unwrap_or(5)
         .max(mem_header.len());
@@ -1255,8 +1291,9 @@ fn status_column_natural_widths(
 
 /// Full natural table width when stdout is piped (all columns + full model name).
 fn natural_status_table_width(rows: &[ServiceProcessRow]) -> usize {
-    let (pid_w, mode_w, auto_w, state_w, cpu_w, rss_w, time_w, ep_w, model_w) =
-        status_column_natural_widths(rows);
+    let mem_header = mem_column_header(rows);
+    let (pid_w, mode_w, auto_w, state_w, cpu_w, mem_w, time_w, ep_w, model_w) =
+        status_column_natural_widths(rows, mem_header);
     2 + pid_w
         + 2
         + mode_w
@@ -1267,7 +1304,7 @@ fn natural_status_table_width(rows: &[ServiceProcessRow]) -> usize {
         + 2
         + cpu_w
         + 2
-        + rss_w
+        + mem_w
         + 2
         + time_w
         + 2
@@ -1355,13 +1392,9 @@ fn natural_attached_table_width(models: &[ManagedModelInfo]) -> usize {
 /// Plan `genie ps` process-table columns for `cols`, keeping `MODEL` untruncated first
 /// and progressively including `ENDPOINT`, `MODE`, `TIME+`, and `AUTO` as width permits.
 fn plan_status_table_layout(rows: &[ServiceProcessRow], cols: usize) -> StatusTableLayout {
+    let mem_header = mem_column_header(rows);
     let (pid_w, mode_w, auto_w, state_w, cpu_w, mem_w, time_w, ep_w, nat_model_w) =
-        status_column_natural_widths(rows);
-    let mem_header = if rows_have_footprint(rows) {
-        "FOOT"
-    } else {
-        "RSS"
-    };
+        status_column_natural_widths(rows, mem_header);
     let sep = if cols >= 92 { "  " } else { " " };
     let gap = sep.len();
 
@@ -1444,7 +1477,7 @@ fn render_status_row(
 ) -> String {
     let pid_str = row.pid.map_or_else(|| "-".to_string(), |p| p.to_string());
     let auto_str = if row.autostart { "yes" } else { "no" };
-    let mem_str = format_bytes_compact(row.phys_footprint_bytes.unwrap_or(row.rss_bytes));
+    let mem_str = format_row_mem_cell(row, layout.mem_header);
     let cpu_str = format!("{:.1}%", row.cpu_percent);
     let state_plain = format!(
         "{:<w$}",
@@ -2848,6 +2881,93 @@ mod tests {
         // All queries failing -> (None, None) for clean RSS fallback.
         assert_eq!(
             aggregate_process_footprint_with(&[999], query),
+            (None, None)
+        );
+        // Empty PID list -> (None, None).
+        assert_eq!(aggregate_process_footprint_with(&[], query), (None, None));
+        // Partial failure (supervisor succeeds, worker returns None) -> (None, None)
+        // so a missing worker's multi-GiB footprint is never silently omitted.
+        assert_eq!(
+            aggregate_process_footprint_with(&[100, 999], query),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn aggregate_total_footprints_and_foot_column_avoid_mixing_metrics() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let running_with_foot = ServiceProcessRow {
+            pid: Some(1001),
+            mode: "launchd".to_string(),
+            autostart: true,
+            state: "running".to_string(),
+            cpu_percent: 10.0,
+            rss_bytes: 2 * GIB,
+            phys_footprint_bytes: Some(18 * GIB),
+            max_lifetime_phys_footprint_bytes: Some(20 * GIB),
+            uptime: "01:00".to_string(),
+            endpoint: "http://0.0.0.0:8000".to_string(),
+            model: "model-a".to_string(),
+        };
+        let stopped_placeholder = ServiceProcessRow {
+            pid: None,
+            mode: "launchd".to_string(),
+            autostart: false,
+            state: "stopped".to_string(),
+            cpu_percent: 0.0,
+            rss_bytes: 0,
+            phys_footprint_bytes: None,
+            max_lifetime_phys_footprint_bytes: None,
+            uptime: "-".to_string(),
+            endpoint: "http://0.0.0.0:8001".to_string(),
+            model: "model-stopped".to_string(),
+        };
+        let running_without_foot = ServiceProcessRow {
+            pid: Some(2002),
+            mode: "foreground".to_string(),
+            autostart: false,
+            state: "running".to_string(),
+            cpu_percent: 5.0,
+            rss_bytes: 7 * GIB,
+            phys_footprint_bytes: None,
+            max_lifetime_phys_footprint_bytes: None,
+            uptime: "00:30".to_string(),
+            endpoint: "http://0.0.0.0:8002".to_string(),
+            model: "model-no-foot".to_string(),
+        };
+
+        // (a) Running row with footprint + stopped placeholder row:
+        // stopped row does not disqualify totals, and renders "-" under FOOT.
+        let rows_with_stopped = vec![running_with_foot.clone(), stopped_placeholder];
+        let (tot_foot, tot_peak) = aggregate_total_footprints(&rows_with_stopped);
+        assert_eq!(tot_foot, Some(18 * GIB));
+        assert_eq!(tot_peak, Some(20 * GIB));
+        let layout_a = plan_status_table_layout(&rows_with_stopped, 120);
+        assert_eq!(layout_a.mem_header, "FOOT");
+        let stopped_line = render_status_row(&rows_with_stopped[1], &layout_a, false);
+        assert!(
+            !stopped_line.contains("0B"),
+            "stopped row under FOOT must render '-', not 0B: {stopped_line}"
+        );
+        assert!(stopped_line.contains(" - "), "stopped_line: {stopped_line}");
+
+        // (b) Two running rows where one lacks footprint:
+        // total falls back to None (MEM meter uses RSS), and FOOT column renders "-"
+        // rather than silently showing 7.00G RSS under a FOOT header.
+        let rows_partial = vec![running_with_foot, running_without_foot];
+        assert_eq!(aggregate_total_footprints(&rows_partial), (None, None));
+        let layout_b = plan_status_table_layout(&rows_partial, 120);
+        assert_eq!(layout_b.mem_header, "FOOT");
+        let missing_line = render_status_row(&rows_partial[1], &layout_b, false);
+        assert!(
+            !missing_line.contains("7.00G"),
+            "missing footprint row under FOOT must not print RSS bytes: {missing_line}"
+        );
+        assert!(missing_line.contains(" - "), "missing_line: {missing_line}");
+
+        // (c) Stopped-only rows -> (None, None).
+        assert_eq!(
+            aggregate_total_footprints(&rows_with_stopped[1..]),
             (None, None)
         );
     }
