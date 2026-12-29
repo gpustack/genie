@@ -1180,6 +1180,39 @@ pub(crate) fn current_hms_local() -> String {
         .unwrap_or_else(|| "--:--:--".to_string())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemColumn {
+    Foot,
+    Rss,
+}
+
+impl MemColumn {
+    fn select(rows: &[ServiceProcessRow]) -> Self {
+        if rows.iter().any(|r| r.phys_footprint_bytes.is_some()) {
+            Self::Foot
+        } else {
+            Self::Rss
+        }
+    }
+
+    fn header(self) -> &'static str {
+        match self {
+            Self::Foot => "FOOT",
+            Self::Rss => "RSS",
+        }
+    }
+
+    fn format_row(self, row: &ServiceProcessRow) -> String {
+        match self {
+            Self::Foot => row
+                .phys_footprint_bytes
+                .map(format_bytes_compact)
+                .unwrap_or_else(|| "-".to_string()),
+            Self::Rss => format_bytes_compact(row.rss_bytes),
+        }
+    }
+}
+
 struct StatusTableLayout {
     sep: &'static str,
     pid_w: usize,
@@ -1188,7 +1221,7 @@ struct StatusTableLayout {
     state_w: usize,
     cpu_w: usize,
     mem_w: usize,
-    mem_header: &'static str,
+    mem_col: MemColumn,
     time_w: usize,
     ep_w: usize,
     model_w: usize,
@@ -1198,31 +1231,13 @@ struct StatusTableLayout {
     show_endpoint: bool,
 }
 
-fn mem_column_header(rows: &[ServiceProcessRow]) -> &'static str {
-    if rows.iter().any(|r| r.phys_footprint_bytes.is_some()) {
-        "FOOT"
-    } else {
-        "RSS"
-    }
-}
-
-fn format_row_mem_cell(row: &ServiceProcessRow, mem_header: &str) -> String {
-    if mem_header == "FOOT" {
-        row.phys_footprint_bytes
-            .map(format_bytes_compact)
-            .unwrap_or_else(|| "-".to_string())
-    } else {
-        format_bytes_compact(row.rss_bytes)
-    }
-}
-
 fn short_endpoint(endpoint: &str) -> &str {
     endpoint.strip_prefix("http://").unwrap_or(endpoint)
 }
 
 fn status_column_natural_widths(
     rows: &[ServiceProcessRow],
-    mem_header: &str,
+    mem_col: MemColumn,
 ) -> (
     usize,
     usize,
@@ -1261,10 +1276,10 @@ fn status_column_natural_widths(
         .max("CPU%".len());
     let mem_w = rows
         .iter()
-        .map(|r| format_row_mem_cell(r, mem_header).len())
+        .map(|r| mem_col.format_row(r).len())
         .max()
         .unwrap_or(5)
-        .max(mem_header.len());
+        .max(mem_col.header().len());
     let time_w = rows
         .iter()
         .map(|r| r.uptime.chars().count())
@@ -1291,9 +1306,9 @@ fn status_column_natural_widths(
 
 /// Full natural table width when stdout is piped (all columns + full model name).
 fn natural_status_table_width(rows: &[ServiceProcessRow]) -> usize {
-    let mem_header = mem_column_header(rows);
+    let mem_col = MemColumn::select(rows);
     let (pid_w, mode_w, auto_w, state_w, cpu_w, mem_w, time_w, ep_w, model_w) =
-        status_column_natural_widths(rows, mem_header);
+        status_column_natural_widths(rows, mem_col);
     2 + pid_w
         + 2
         + mode_w
@@ -1392,9 +1407,9 @@ fn natural_attached_table_width(models: &[ManagedModelInfo]) -> usize {
 /// Plan `genie ps` process-table columns for `cols`, keeping `MODEL` untruncated first
 /// and progressively including `ENDPOINT`, `MODE`, `TIME+`, and `AUTO` as width permits.
 fn plan_status_table_layout(rows: &[ServiceProcessRow], cols: usize) -> StatusTableLayout {
-    let mem_header = mem_column_header(rows);
+    let mem_col = MemColumn::select(rows);
     let (pid_w, mode_w, auto_w, state_w, cpu_w, mem_w, time_w, ep_w, nat_model_w) =
-        status_column_natural_widths(rows, mem_header);
+        status_column_natural_widths(rows, mem_col);
     let sep = if cols >= 92 { "  " } else { " " };
     let gap = sep.len();
 
@@ -1437,7 +1452,7 @@ fn plan_status_table_layout(rows: &[ServiceProcessRow], cols: usize) -> StatusTa
         state_w,
         cpu_w,
         mem_w,
-        mem_header,
+        mem_col,
         time_w,
         ep_w,
         model_w,
@@ -1459,7 +1474,7 @@ fn render_status_header(layout: &StatusTableLayout) -> String {
     }
     parts.push(format!("{:<w$}", "STATE", w = layout.state_w));
     parts.push(format!("{:>w$}", "CPU%", w = layout.cpu_w));
-    parts.push(format!("{:>w$}", layout.mem_header, w = layout.mem_w));
+    parts.push(format!("{:>w$}", layout.mem_col.header(), w = layout.mem_w));
     if layout.show_time {
         parts.push(format!("{:>w$}", "TIME+", w = layout.time_w));
     }
@@ -1477,7 +1492,7 @@ fn render_status_row(
 ) -> String {
     let pid_str = row.pid.map_or_else(|| "-".to_string(), |p| p.to_string());
     let auto_str = if row.autostart { "yes" } else { "no" };
-    let mem_str = format_row_mem_cell(row, layout.mem_header);
+    let mem_str = layout.mem_col.format_row(row);
     let cpu_str = format!("{:.1}%", row.cpu_percent);
     let state_plain = format!(
         "{:<w$}",
@@ -2943,7 +2958,7 @@ mod tests {
         assert_eq!(tot_foot, Some(18 * GIB));
         assert_eq!(tot_peak, Some(20 * GIB));
         let layout_a = plan_status_table_layout(&rows_with_stopped, 120);
-        assert_eq!(layout_a.mem_header, "FOOT");
+        assert_eq!(layout_a.mem_col, MemColumn::Foot);
         let stopped_line = render_status_row(&rows_with_stopped[1], &layout_a, false);
         assert!(
             !stopped_line.contains("0B"),
@@ -2957,7 +2972,7 @@ mod tests {
         let rows_partial = vec![running_with_foot, running_without_foot];
         assert_eq!(aggregate_total_footprints(&rows_partial), (None, None));
         let layout_b = plan_status_table_layout(&rows_partial, 120);
-        assert_eq!(layout_b.mem_header, "FOOT");
+        assert_eq!(layout_b.mem_col, MemColumn::Foot);
         let missing_line = render_status_row(&rows_partial[1], &layout_b, false);
         assert!(
             !missing_line.contains("7.00G"),
