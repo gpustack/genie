@@ -414,12 +414,25 @@ pub fn process_phys_footprint_bytes() -> Option<u64> {
 
 /// Per-process physical memory footprint snapshot queried via Darwin
 /// `proc_pid_rusage(pid, RUSAGE_INFO_V4)`.
+///
+/// Snapshots returned by [`pid_memory_footprint`] uphold the monotonic
+/// invariant `phys_footprint_bytes <= max_interval_phys_footprint_bytes <=
+/// max_lifetime_phys_footprint_bytes` by clamping watermarks up to the
+/// observed live footprint when XNU's lock-free ledger reads race with
+/// concurrent page faults.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProcessMemoryFootprint {
+    /// Current physical memory footprint (`ri_phys_footprint`) in bytes.
     pub phys_footprint_bytes: u64,
+    /// Lifetime peak physical memory footprint (`ri_lifetime_max_phys_footprint`)
+    /// in bytes, clamped to at least `max_interval_phys_footprint_bytes`.
     pub max_lifetime_phys_footprint_bytes: u64,
+    /// Interval peak physical memory footprint (`ri_interval_max_phys_footprint`)
+    /// in bytes, clamped to at least `phys_footprint_bytes`.
     pub max_interval_phys_footprint_bytes: u64,
+    /// Current resident set size (`ri_resident_size`) in bytes.
     pub resident_bytes: u64,
+    /// Current wired memory size (`ri_wired_size`) in bytes.
     pub wired_bytes: u64,
 }
 
