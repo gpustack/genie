@@ -54,8 +54,12 @@ Compress paged full-attention KV residency by `4.41×` (`head_dim = 128`, `116 B
 
 - **`[MEASURED]` Quality & Live End-to-End Parity** (`Apple M5 Max`):
   - Real-weights FP64 attention ablation (`8,192` tokens, `hd=256, rot=64`, `10` full-attention layers, mixed prose + source code + 8 planted 7-digit passkeys): mean KL **`0.00999`** (`p95 = 0.0170`), attention output `relL2 = 0.0662`, `top-1 / top-8` match `0.884 / 0.918`, verbatim needle attention mass retention **`99.65%`** (`4,820` needle-attending queries).
-  - Live 30B dense checkpoint (`52L`, `13` global full-attention layers `hd=128, qH=32, kvH=2`, `4,095` mixed prose + source code tokens via `genie eval-ppl`): `BF16` PPL = `4.1383` (`mean_nll = 1.42030`), `INT8` PPL = `4.1407` (`+0.06%`), **`HqK4V3` PPL = `4.1541` (`+0.38%` PPL, `+0.0038` NLL)** at `4.41×` KV compression.
-  - Live 30B verbatim 7-digit passkey retrieval (~`5K` haystack, passkey planted at `15%` depth beyond local SWA window, DFlash2 speculative tree verify active): **`100%` exact 7-digit recall** across `BF16` (`13.64 s`), `INT8` (`12.14 s`), and `HqK4V3` (`13.04 s`).
+  - Live 30B dense checkpoint (`52L`, `13` global full-attention layers `hd=128, qH=32, kvH=2`, mixed Rust/Metal source + docs corpus via `genie eval-ppl` at `4K / 16K / 32K`):
+    - `4K`: `BF16 = 5.0293`, `INT8 = 5.0293` (`0.00%`), **`HqK4V3 = 5.0499`** (`+0.41%` PPL, `+0.00408` NLL)
+    - `16K`: `BF16 = 3.4984`, `INT8 = 3.4979` (`-0.01%`), **`HqK4V3 = 3.5127`** (`+0.41%` PPL, `+0.00411` NLL, `29.4 s` vs `30.6 s` `BF16`)
+    - `32K`: `BF16 = 2.8398`, `INT8 = 2.8390` (`-0.03%`), **`HqK4V3 = 2.8499`** (`+0.36%` PPL, `+0.00357` NLL) — zero long-context perplexity drift across an `8×` context expansion.
+  - Live 30B `16K` 4-depth needle-in-a-haystack (`10% / 35% / 65% / 90%`, `~16.7K` tokens beyond local SWA window, DFlash2 active) + coding/strict-JSON sanity (`T = 0.0`): **`4/4` (`100%`) exact 7-digit recall** across all four depths for both `BF16` and `HqK4V3`; strict JSON tool-call valid (`unique_4gram_ratio = 1.0`, zero repetition collapse).
+  - Live 30B `AgentX` long-horizon coding replay (`semianalysis_cc_traces_weka_062126`, `128K` context, `c = 2`, `180 s` probe, DFlash2 active, `T = 0.6, top_p = 0.95, top_k = 20, seed = 42`): **`10/10` profiled turns (`68.8K–85.5K` prompt tokens) completed with `0` errors, `0` overflows, `97.6%` PrefixCache hit rate, and identical `3,764` total output tokens** (`[103, 278, 159, 145, 553, 522, 580, 606, 251, 567]`, `output_tok/s = 17.92` vs `17.92`, TTFT p50 `3,425 ms` vs `3,488 ms`, ITL p50 `17.63 ms` vs `15.90 ms`, runtime planned `peak_uma = 24.48 GiB` vs `28.25 GiB`).
 
 ## When Needed (Trigger)
 - Long-context (`16K–256K+`) full-attention decode or high-concurrency serving where paged KV residency (`BF16`/`INT8`) limits UMA capacity, `ColdTier` SSD prefix footprint, or long-context attention bandwidth (`>= 8K–16K` crossover where `HqK4V3` Metal 4 `_r1` overtakes `BF16` on Apple10).
