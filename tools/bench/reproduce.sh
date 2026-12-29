@@ -335,5 +335,15 @@ if [[ "${RUN_SPLASH}" == "1" ]]; then
       --profile genie "${MUSE_AGENTX_FLAGS[@]}"
     ${BENCH} --model muse-glimmer-1.5-30b --engines splash --splash-model-format mlx \
       --speculative-mode on --profile genie "${MUSE_AGENTX_FLAGS[@]}"
+    # Folded-Hadamard HqK4V3 global KV arms (factory W4A16 & splash-aligned W4A8 + masked EOS)
+    ${BENCH} --model muse-glimmer-1.5-30b --engines genie --speculative-mode on \
+      --genie-kv-format hqk4v3 --genie-activation-format bf16 \
+      --genie-prefix-cache-cold --genie-prefix-cache-disk-quota 8g \
+      "${MUSE_AGENTX_FLAGS[@]}"
+    ${BENCH} --model muse-glimmer-1.5-30b --engines genie --speculative-mode on \
+      --genie-kv-format hqk4v3 --genie-activation-format auto \
+      --genie-mask-eos-on-ignore-eos \
+      --genie-prefix-cache-cold --genie-prefix-cache-disk-quota 8g \
+      "${MUSE_AGENTX_FLAGS[@]}"
   fi
 fi
