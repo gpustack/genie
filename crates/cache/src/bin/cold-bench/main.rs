@@ -19,10 +19,12 @@
 //!            --page-size <n> --page-bytes <n> \
 //!            --snapshot-convolution-bytes <n> --snapshot-recurrent-bytes <n> \
 //!            [--tier <label>:<bytes>]... [--runs <n>] [--min-tokens <n>] \
-//!            [--entry-tokens <n>] [--purge <command>]
+//!            [--entry-tokens <n>] [--purge <command>] \
+//!            [--allow-page-cache | --nocache-ext]
 //! ```
 
 mod harness;
+mod sys;
 
 #[cfg(feature = "cold-bench")]
 mod mapped;
@@ -33,25 +35,29 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use harness::{measure, DirectReader, Options, PayloadReader, Report, TierSpec, Verdict};
+use sys::NocacheMode;
 
 #[cfg(feature = "cold-bench")]
 use mapped::MappedReader;
 
 /// How a reader is built, when this build has one.
-type ReaderBuilder = fn() -> Box<dyn PayloadReader>;
+type ReaderBuilder = Box<dyn FnOnce() -> Box<dyn PayloadReader>>;
 
 /// The methods this build can measure.
 ///
-/// The mapped read is the one the specification leaves open. It needs a
-/// reader that may map a file, and the library may not have one, so the
-/// reader lives in this bin target behind the `cold-bench` feature. A build
-/// without the feature reports the mapped method as unavailable rather than
-/// measuring the direct method twice and calling it a comparison.
-fn methods() -> Vec<(&'static str, Option<ReaderBuilder>, &'static str)> {
-    let mut methods: Vec<(&'static str, Option<ReaderBuilder>, &'static str)> =
-        vec![("direct", Some(|| Box::new(DirectReader)), "")];
+/// `direct` runs first and `mapped` runs last, each on its own per-method
+/// directory (`root/<method>`), so `mmap` page faults never warm UBC for
+/// `DirectReader`.
+fn methods(nocache_mode: NocacheMode) -> Vec<(&'static str, Option<ReaderBuilder>, &'static str)> {
+    let mut methods: Vec<(&'static str, Option<ReaderBuilder>, &'static str)> = vec![(
+        "direct",
+        Some(Box::new(move || {
+            Box::new(DirectReader::with_nocache_mode(nocache_mode))
+        })),
+        "",
+    )];
     #[cfg(feature = "cold-bench")]
-    methods.push(("mapped", Some(|| Box::new(MappedReader)), ""));
+    methods.push(("mapped", Some(Box::new(|| Box::new(MappedReader))), ""));
     #[cfg(not(feature = "cold-bench"))]
     methods.push((
         "mapped",
@@ -63,25 +69,20 @@ fn methods() -> Vec<(&'static str, Option<ReaderBuilder>, &'static str)> {
 }
 
 /// The tiers the harness measures when the caller names none.
-///
-/// The specification's own sizes: one gibibyte, eight and thirty-two. A
-/// measurement at one size says nothing about the others, because a read that
-/// fits in the page cache and a read that does not are different problems.
-///
-/// Each of these is a disk capacity, and the harness fills it with as many
-/// entries as it holds. A tier holding one entry is a tier whose whole
-/// contents fit in the page cache, and a cold measurement of that is not
-/// cold.
 const DEFAULT_TIERS: &[(&str, u64)] = &[("1GiB", 1 << 30), ("8GiB", 8 << 30), ("32GiB", 32 << 30)];
 
 /// The command that drops the page cache, when the caller names none.
-///
-/// macOS ships `purge` at `/usr/sbin/purge`. The path is spelled out because
-/// a name the shell has to resolve depends on the search path, and a purge
-/// that quietly resolves to nothing leaves every number beside it warm. The
-/// `-n` makes sudo fail at once instead of waiting for a password, so an
-/// unattended run reports the failure rather than hanging on a prompt.
 const DEFAULT_PURGE: &str = "sudo -n /usr/sbin/purge";
+
+#[derive(Debug)]
+enum CliAction {
+    Help,
+    Run {
+        output: PathBuf,
+        options: Options,
+        tiers: Vec<TierSpec>,
+    },
+}
 
 fn main() -> ExitCode {
     match run() {
@@ -93,22 +94,35 @@ fn main() -> ExitCode {
     }
 }
 
-/// Run the harness.
-fn run() -> Result<ExitCode, String> {
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
+/// Parse CLI arguments into an action.
+fn parse_cli_args(arguments: &[String]) -> Result<CliAction, String> {
     if arguments
         .iter()
         .any(|argument| argument == "--help" || argument == "-h")
     {
-        print_help();
-        return Ok(ExitCode::SUCCESS);
+        return Ok(CliAction::Help);
     }
 
     let mut named: BTreeMap<String, String> = BTreeMap::new();
     let mut tiers: Vec<TierSpec> = Vec::new();
+    let mut allow_page_cache = false;
+    let mut nocache_ext = false;
     let mut index = 0usize;
     while index < arguments.len() {
         let flag = arguments[index].as_str();
+        match flag {
+            "--allow-page-cache" => {
+                allow_page_cache = true;
+                index += 1;
+                continue;
+            }
+            "--nocache-ext" => {
+                nocache_ext = true;
+                index += 1;
+                continue;
+            }
+            _ => {}
+        }
         let value = arguments
             .get(index + 1)
             .ok_or_else(|| format!("{flag} needs a value"))?;
@@ -157,6 +171,17 @@ fn run() -> Result<ExitCode, String> {
         index += 2;
     }
 
+    if allow_page_cache && nocache_ext {
+        return Err("--allow-page-cache and --nocache-ext cannot be combined".to_owned());
+    }
+    let nocache_mode = if allow_page_cache {
+        NocacheMode::AllowPageCache
+    } else if nocache_ext {
+        NocacheMode::NoCacheExt
+    } else {
+        NocacheMode::NoCache
+    };
+
     let root = PathBuf::from(required(&named, "root")?);
     let output = PathBuf::from(required(&named, "output")?);
     let min_tokens = named
@@ -166,7 +191,7 @@ fn run() -> Result<ExitCode, String> {
         .map_err(|_| "--min-tokens wants a number".to_string())?
         .unwrap_or(cache::cold::MIN_RESTORE_TOKENS);
     let options = Options {
-        root: root.clone(),
+        root,
         runs: named
             .get("runs")
             .map(|value| value.parse::<usize>())
@@ -183,9 +208,6 @@ fn run() -> Result<ExitCode, String> {
             .map(|value| value.parse::<usize>())
             .transpose()
             .map_err(|_| "--entry-tokens wants a number".to_string())?
-            // The tier's own minimum restore depth is the smallest entry the
-            // product stores, so it is the smallest realistic one. An entry
-            // below the tier's floor would be refused.
             .unwrap_or(min_tokens),
         snapshot_convolution_bytes: parse_bytes(&required(&named, "snapshot-convolution-bytes")?)?
             as usize,
@@ -196,6 +218,7 @@ fn run() -> Result<ExitCode, String> {
             .get("purge")
             .cloned()
             .unwrap_or_else(|| DEFAULT_PURGE.to_owned()),
+        nocache_mode,
     };
 
     if tiers.is_empty() {
@@ -208,11 +231,33 @@ fn run() -> Result<ExitCode, String> {
             .collect();
     }
 
+    Ok(CliAction::Run {
+        output,
+        options,
+        tiers,
+    })
+}
+
+/// Run the harness.
+fn run() -> Result<ExitCode, String> {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let (output, options, tiers) = match parse_cli_args(&arguments)? {
+        CliAction::Help => {
+            print_help();
+            return Ok(ExitCode::SUCCESS);
+        }
+        CliAction::Run {
+            output,
+            options,
+            tiers,
+        } => (output, options, tiers),
+    };
+
     fs::create_dir_all(&output).map_err(|error| format!("the output directory: {error}"))?;
-    fs::create_dir_all(&root).map_err(|error| format!("the tier's root: {error}"))?;
+    fs::create_dir_all(&options.root).map_err(|error| format!("the tier's root: {error}"))?;
 
     let mut exit = ExitCode::SUCCESS;
-    for (name, build, reason) in methods() {
+    for (name, build, reason) in methods(options.nocache_mode) {
         let report = match build {
             None => Report::unavailable(name, reason),
             Some(build) => {
@@ -254,8 +299,6 @@ fn run() -> Result<ExitCode, String> {
         }
     }
 
-    // The exit status is the verdict, so a script that runs the harness knows
-    // whether it got a measurement without reading the report.
     Ok(exit)
 }
 
@@ -304,11 +347,69 @@ fn print_help() {
   --min-tokens <n>                    the fewest tokens a restore point may have
   --purge <command>                   the command that drops the page cache
                                       (default: sudo -n /usr/sbin/purge)
+  --allow-page-cache                  disable macOS F_NOCACHE on ColdTier and
+                                      DirectReader (for warm-UBC A/B runs)
+  --nocache-ext                       use macOS F_NOCACHE_EXT (112) instead
+                                      of F_NOCACHE (48)
 
   Sizes accept K, M, G and T suffixes. The exit status is the verdict.
-  macOS ships purge at /usr/sbin/purge. The default names that path so the
-  command does not depend on a search path, and -n so a run without
-  passwordless sudo fails at once instead of waiting for a password. A purge
-  that did not work leaves the numbers beside it warm, and the report says so."
+  By default on macOS, ColdTier and DirectReader apply F_NOCACHE so unprivileged
+  runs stay cold in UBC (verified via mmap + mincore); pass --allow-page-cache
+  to compare against standard OS page caching."
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_cli_args, CliAction};
+    use crate::sys::NocacheMode;
+
+    fn base_args() -> Vec<String> {
+        [
+            "--root",
+            "/tmp/cold-bench-root",
+            "--output",
+            "/tmp/cold-bench-out",
+            "--page-size",
+            "32",
+            "--page-bytes",
+            "4096",
+            "--snapshot-convolution-bytes",
+            "512",
+            "--snapshot-recurrent-bytes",
+            "1024",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    }
+
+    #[test]
+    fn cli_defaults_to_nocache_and_parses_opt_out_flags() {
+        let CliAction::Run { options, .. } = parse_cli_args(&base_args()).expect("default args")
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(options.nocache_mode, NocacheMode::NoCache);
+
+        let mut allow = base_args();
+        allow.push("--allow-page-cache".to_owned());
+        let CliAction::Run { options, .. } = parse_cli_args(&allow).expect("allow-page-cache")
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(options.nocache_mode, NocacheMode::AllowPageCache);
+
+        let mut ext = base_args();
+        ext.push("--nocache-ext".to_owned());
+        let CliAction::Run { options, .. } = parse_cli_args(&ext).expect("nocache-ext") else {
+            panic!("expected Run");
+        };
+        assert_eq!(options.nocache_mode, NocacheMode::NoCacheExt);
+
+        let mut conflict = base_args();
+        conflict.push("--allow-page-cache".to_owned());
+        conflict.push("--nocache-ext".to_owned());
+        assert!(parse_cli_args(&conflict).is_err());
+    }
 }
