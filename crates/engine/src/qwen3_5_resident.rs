@@ -12528,7 +12528,7 @@ impl QwenResident {
                 spec::verify_budget::KvPassGeometry::TensorSplit {
                     gqa,
                     head_dim: cfg.head_dim,
-                    is_int8: matches!(
+                    is_bq32_quant: matches!(
                         self.model.kv_format(),
                         metal::kv_pool::KvFormat::Int8 | metal::kv_pool::KvFormat::HqK4V3
                     ),
@@ -27914,7 +27914,7 @@ mod vision_tests {
         let bf16_hd256 = spec::verify_budget::KvPassGeometry::TensorSplit {
             gqa: 6,
             head_dim: 256,
-            is_int8: false,
+            is_bq32_quant: false,
         };
         let mut live_tracker = spec::KvPassCostTracker::with_geometry(bf16_hd256);
         let mut rounds_observed = 0u64;
@@ -28014,7 +28014,7 @@ mod vision_tests {
         let int8_hd256 = spec::verify_budget::KvPassGeometry::TensorSplit {
             gqa: 6,
             head_dim: 256,
-            is_int8: true,
+            is_bq32_quant: true,
         };
         let mut int8_tracker = spec::KvPassCostTracker::with_geometry(int8_hd256);
         let mut int8_rounds = 0u64;

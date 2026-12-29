@@ -3839,7 +3839,7 @@ pub fn plan_gpu_tree_widths(
     let default_geometry = spec::verify_budget::KvPassGeometry::TensorSplit {
         gqa: 6,
         head_dim: 256,
-        is_int8: matches!(
+        is_bq32_quant: matches!(
             kv_format,
             metal::kv_pool::KvFormat::Int8 | metal::kv_pool::KvFormat::HqK4V3
         ),
@@ -5028,7 +5028,7 @@ mod tests {
         let bf16_hd256 = spec::verify_budget::KvPassGeometry::TensorSplit {
             gqa: 6,
             head_dim: 256,
-            is_int8: false,
+            is_bq32_quant: false,
         };
         let base_ms = 39.5f64;
         let per_pass_ms = 0.145f64;
