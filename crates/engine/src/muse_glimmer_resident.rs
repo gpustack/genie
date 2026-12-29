@@ -336,9 +336,9 @@ struct SplitKvGeometry {
 
 impl SplitKvGeometry {
     /// Exact byte size of one physical global-KV page slot in `KvPagePool`.
-    fn global_slot_bytes(&self) -> usize {
+    fn global_slot_bytes(&self) -> Result<usize, EngineError> {
         if self.global_layers == 0 {
-            return 0;
+            return Ok(0);
         }
         metal::kv_pool::KvPoolLayout::new(
             self.kv_format,
@@ -347,7 +347,12 @@ impl SplitKvGeometry {
             self.kv_heads,
             self.head_dim,
         )
-        .map_or(0, |layout| layout.slot_bytes())
+        .map(|layout| layout.slot_bytes())
+        .map_err(|err| {
+            EngineError::Model(format!(
+                "invalid MuseGlimmer prefix-cache global KV geometry: {err}"
+            ))
+        })
     }
 }
 
@@ -762,7 +767,16 @@ struct MuseGlimmerPrefixCache {
 impl MuseGlimmerPrefixCache {
     fn disabled(geometry: SplitKvGeometry) -> Self {
         let page_size = geometry.page_size.max(1);
-        let slot_bytes = geometry.global_slot_bytes();
+        let slot_bytes = match geometry.global_slot_bytes() {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                debug_assert!(
+                    false,
+                    "disabled prefix cache received invalid geometry: {err}"
+                );
+                0
+            }
+        };
         let ns = Namespace::new(MODEL_TYPE, "disabled", "disabled");
         Self {
             enabled: false,
@@ -800,14 +814,12 @@ impl MuseGlimmerPrefixCache {
         let hot_budget_bytes = usize::try_from(hot_bytes).unwrap_or(usize::MAX);
         let session_admission_bytes =
             usize::try_from(cfg.admission_session_bytes).unwrap_or(usize::MAX);
-        let slot_bytes = geometry.global_slot_bytes();
-        let cpu_snapshot_budget_bytes = (hot_budget_bytes / MUSE_GLIMMER_SNAPSHOT_BUDGET_DIVISOR)
-            .max(
-                max_concurrency
-                    .max(1)
-                    .saturating_mul(single_cpu_snapshot_bytes),
-            )
-            .min(hot_budget_bytes);
+        let slot_bytes = geometry.global_slot_bytes()?;
+        let cpu_snapshot_budget_bytes = muse_glimmer_cpu_snapshot_budget_bytes(
+            hot_budget_bytes,
+            max_concurrency,
+            single_cpu_snapshot_bytes,
+        );
 
         let namespace = Namespace::new(model_key, weights_key, layout_key).with_salt(&cfg.salt);
         let namespace_hash = stable_hash64(&cfg.salt, model_key, weights_key, layout_key);
@@ -855,13 +867,27 @@ impl MuseGlimmerPrefixCache {
     }
 
     fn remove_entry_accounting(&mut self, ckpt: &MuseGlimmerCachedCheckpoint) {
+        let _ = self.remove_entry_accounting_tracking(ckpt, None);
+    }
+
+    /// Decrement GPU page refcounts and CPU snapshot bytes for `ckpt`.
+    /// When `tracked_slots` is provided, returns how many unique slot IDs in
+    /// `tracked_slots` dropped from refcount `1 -> 0` (removed from `page_refs`).
+    fn remove_entry_accounting_tracking(
+        &mut self,
+        ckpt: &MuseGlimmerCachedCheckpoint,
+        tracked_slots: Option<&HashSet<u32>>,
+    ) -> usize {
+        let mut freed_tracked = 0usize;
         for page in &ckpt.session.global_pages {
-            if let std::collections::hash_map::Entry::Occupied(mut e) =
-                self.page_refs.entry(page.slot_id())
-            {
+            let sid = page.slot_id();
+            if let std::collections::hash_map::Entry::Occupied(mut e) = self.page_refs.entry(sid) {
                 let next = e.get().saturating_sub(1);
                 if next == 0 {
                     e.remove();
+                    if tracked_slots.is_some_and(|set| set.contains(&sid)) {
+                        freed_tracked += 1;
+                    }
                 } else {
                     *e.get_mut() = next;
                 }
@@ -871,17 +897,7 @@ impl MuseGlimmerPrefixCache {
         self.live_cpu_bytes = self
             .live_cpu_bytes
             .saturating_sub(ckpt.cpu_snapshot_bytes());
-    }
-
-    fn delta_gpu_bytes_for(&self, ckpt: &MuseGlimmerCachedCheckpoint) -> usize {
-        let mut unseen = HashSet::new();
-        for page in &ckpt.session.global_pages {
-            let sid = page.slot_id();
-            if !self.page_refs.contains_key(&sid) {
-                unseen.insert(sid);
-            }
-        }
-        unseen.len().saturating_mul(self.slot_bytes)
+        freed_tracked
     }
 
     fn open_cold_state(
@@ -976,16 +992,16 @@ impl MuseGlimmerPrefixCache {
 
     fn purge_expired(&mut self, now: Instant) {
         let ttl = self.ttl;
-        let mut idx = 0;
-        while idx < self.entries.len() {
-            if now.saturating_duration_since(self.entries[idx].last_used_at) > ttl {
-                if let Some(evicted) = self.entries.remove(idx) {
-                    self.remove_entry_accounting(&evicted.checkpoint);
-                }
+        let old_entries = std::mem::take(&mut self.entries);
+        let mut kept = VecDeque::with_capacity(old_entries.len());
+        for entry in old_entries {
+            if now.saturating_duration_since(entry.last_used_at) > ttl {
+                self.remove_entry_accounting(&entry.checkpoint);
             } else {
-                idx += 1;
+                kept.push_back(entry);
             }
         }
+        self.entries = kept;
     }
 
     fn poll_cold(&mut self, now_ms: u64) {
@@ -1328,10 +1344,12 @@ impl MuseGlimmerPrefixCache {
             return false;
         }
         let bytes = checkpoint.byte_len();
+        let new_cpu_bytes = checkpoint.cpu_snapshot_bytes();
         if prefix_tokens.is_empty()
             || bytes == 0
             || bytes > self.hot_budget_bytes
             || bytes > self.session_admission_bytes
+            || new_cpu_bytes > self.cpu_snapshot_budget_bytes
         {
             return false;
         }
@@ -1340,19 +1358,28 @@ impl MuseGlimmerPrefixCache {
         // Replace only exact token-sequence duplicates; keep earlier periodic /
         // turn-boundary ancestors so branching older than 2048 tokens hits them!
         let ns = self.namespace_hash;
-        let mut idx = 0;
-        while idx < self.entries.len() {
-            if self.entries[idx].namespace_hash == ns && self.entries[idx].tokens == prefix_tokens {
-                if let Some(replaced) = self.entries.remove(idx) {
-                    self.remove_entry_accounting(&replaced.checkpoint);
-                }
+        let old_entries = std::mem::take(&mut self.entries);
+        let mut kept = VecDeque::with_capacity(old_entries.len());
+        for entry in old_entries {
+            if entry.namespace_hash == ns && entry.tokens == prefix_tokens {
+                self.remove_entry_accounting(&entry.checkpoint);
             } else {
-                idx += 1;
+                kept.push_back(entry);
             }
         }
+        self.entries = kept;
 
-        let new_cpu_bytes = checkpoint.cpu_snapshot_bytes();
-        let mut delta_gpu_bytes = self.delta_gpu_bytes_for(&checkpoint);
+        let new_slots: HashSet<u32> = checkpoint
+            .session
+            .global_pages
+            .iter()
+            .map(|p| p.slot_id())
+            .collect();
+        let mut delta_gpu_bytes = new_slots
+            .iter()
+            .filter(|sid| !self.page_refs.contains_key(sid))
+            .count()
+            .saturating_mul(self.slot_bytes);
         while !self.entries.is_empty()
             && (self
                 .live_bytes()
@@ -1371,8 +1398,10 @@ impl MuseGlimmerPrefixCache {
             let Some(evicted) = self.entries.remove(victim_idx) else {
                 break;
             };
-            self.remove_entry_accounting(&evicted.checkpoint);
-            delta_gpu_bytes = self.delta_gpu_bytes_for(&checkpoint);
+            let freed_shared =
+                self.remove_entry_accounting_tracking(&evicted.checkpoint, Some(&new_slots));
+            delta_gpu_bytes =
+                delta_gpu_bytes.saturating_add(freed_shared.saturating_mul(self.slot_bytes));
         }
 
         self.add_entry_accounting(&checkpoint);
@@ -1534,6 +1563,22 @@ fn parse_disable_draft_ahead_env(raw: Option<&str>) -> bool {
 
 fn draft_ahead_enabled() -> bool {
     !parse_disable_draft_ahead_env(std::env::var(DISABLE_DRAFT_AHEAD_ENV).ok().as_deref())
+}
+
+/// Compute the CPU snapshot heap budget for `MuseGlimmerPrefixCache`, keeping
+/// `kv_pool_pages` sizing and `MuseGlimmerPrefixCache::open` strictly in sync.
+fn muse_glimmer_cpu_snapshot_budget_bytes(
+    hot_bytes: usize,
+    max_concurrency: usize,
+    single_cpu_snapshot_bytes: usize,
+) -> usize {
+    (hot_bytes / MUSE_GLIMMER_SNAPSHOT_BUDGET_DIVISOR)
+        .max(
+            max_concurrency
+                .max(1)
+                .saturating_mul(single_cpu_snapshot_bytes),
+        )
+        .min(hot_bytes)
 }
 
 /// Compute unshared CPU snapshot bytes (SWA rings + optional drafter context) for one checkpoint.
@@ -2021,15 +2066,19 @@ fn try_open_muse_glimmer_speculator(
     spec_cfg: &SpeculativeConfig,
     max_concurrency: usize,
     max_proposals_override: Option<usize>,
+    preopened_drafter: Option<Drafter>,
 ) -> Result<(Option<MuseGlimmerSpeculator>, SpeculativeSummary), EngineError> {
-    let mut drafter = match Drafter::open(&spec_cfg.drafter) {
-        Ok(d) => d,
-        Err(err) => {
-            return Err(EngineError::Model(format!(
-                "cannot open DFlash-2 drafter '{}': {err}",
-                spec_cfg.drafter.display()
-            )));
-        }
+    let mut drafter = match preopened_drafter {
+        Some(d) => d,
+        None => match Drafter::open(&spec_cfg.drafter) {
+            Ok(d) => d,
+            Err(err) => {
+                return Err(EngineError::Model(format!(
+                    "cannot open DFlash-2 drafter '{}': {err}",
+                    spec_cfg.drafter.display()
+                )));
+            }
+        },
     };
     let dcfg = drafter.config().clone();
     let tc = &model.config().text_config;
@@ -2664,9 +2713,13 @@ impl MuseGlimmerResident {
 
         // Size global KvPagePool for concurrent active lanes + hot prefix-cache pages
         // (honoring explicit `--kv-pool-bytes` when configured; clamped to UMA headroom in model).
-        let max_concurrency = engine_config.max_concurrency.max(1);
+        let max_concurrency = engine_config.max_concurrency.clamp(1, crate::GROUP_LIMIT);
         let swa_dtype = SwaRingDtype::Bf16;
         let swa_ring_capacity = tc.sliding_window + max_batch_tokens;
+        // Header-only drafter open (no payload read / GPU allocation) so `kv_pool_pages`
+        // sizing uses the exact same `DrafterGeometry` as `MuseGlimmerPrefixCache::open`.
+        let preopened_drafter = spec_cfg.and_then(|sc| Drafter::open(&sc.drafter).ok());
+        let preopened_drafter_geom = preopened_drafter.as_ref().map(Drafter::geometry);
         let global_layout = metal::kv_pool::KvPoolLayout::new(
             engine_config.kv_format,
             tc.global_layer_count(),
@@ -2680,20 +2733,23 @@ impl MuseGlimmerResident {
             Some(usize::try_from(pool_bytes).unwrap_or(usize::MAX) / slot_bytes)
         } else {
             let active_pages = context.saturating_mul(max_concurrency).div_ceil(page_size);
-            let single_swa_bytes = usize::try_from(muse_glimmer_single_cpu_snapshot_bytes(
-                &cfg,
-                swa_dtype,
-                swa_ring_capacity,
-                None,
-            ))
-            .unwrap_or(usize::MAX);
+            let single_cpu_snapshot_bytes =
+                usize::try_from(muse_glimmer_single_cpu_snapshot_bytes(
+                    &cfg,
+                    swa_dtype,
+                    swa_ring_capacity,
+                    preopened_drafter_geom.as_ref(),
+                ))
+                .unwrap_or(usize::MAX);
             let cache_pages = engine_config.prefix_cache.as_ref().map_or(0, |pc| {
                 let hot_bytes = usize::try_from(pc.hot_bytes).unwrap_or(usize::MAX);
                 let configured = hot_bytes / slot_bytes;
-                let cpu_budget = (hot_bytes / MUSE_GLIMMER_SNAPSHOT_BUDGET_DIVISOR)
-                    .max(max_concurrency.saturating_mul(single_swa_bytes))
-                    .min(hot_bytes);
-                let max_distinct_chains = (cpu_budget / single_swa_bytes.max(1)).max(4);
+                let cpu_budget = muse_glimmer_cpu_snapshot_budget_bytes(
+                    hot_bytes,
+                    max_concurrency,
+                    single_cpu_snapshot_bytes,
+                );
+                let max_distinct_chains = (cpu_budget / single_cpu_snapshot_bytes.max(1)).max(4);
                 let chain_cap_pages =
                     max_distinct_chains.saturating_mul(context.div_ceil(page_size));
                 configured
@@ -2748,13 +2804,13 @@ impl MuseGlimmerResident {
         };
 
         // Optional DFlash-2 speculative drafter with UMA MemoryGate check.
-        let max_concurrency = engine_config.max_concurrency.clamp(1, crate::GROUP_LIMIT);
         let (speculator, spec_summary) = match spec_cfg {
             Some(sc) => try_open_muse_glimmer_speculator(
                 &model,
                 sc,
                 max_concurrency,
                 open_options.speculative_max_proposals,
+                preopened_drafter,
             )?,
             None => (
                 None,
@@ -7421,6 +7477,277 @@ mod tests {
             // Displaced PhysicalPages (5 evicted entries * 2 pages = 10 pages) returned immediately.
             assert_eq!(cache.page_refs.len(), 8);
             assert_eq!(kv_pool.free_pages(), capacity_pages - 8);
+        }
+
+        #[test]
+        fn muse_glimmer_prefix_cache_rejects_oversized_cpu_snapshot_without_evicting_existing() {
+            use metal::kv_pool::KvPoolLayout;
+            use metal::nn::Device;
+
+            let device = Device::open(&[]).expect("Metal GPU device");
+            let page_size = 32usize;
+            let layout = KvPoolLayout::new(KvFormat::HqK4V3, 2, page_size, 2, 128)
+                .expect("valid HqK4V3 KvPoolLayout");
+            let kv_pool = KvPagePool::new(&device, layout, 8).expect("allocate KvPagePool");
+
+            let geometry = SplitKvGeometry {
+                global_layers: 2,
+                local_layers: 2,
+                page_size,
+                kv_format: KvFormat::HqK4V3,
+                swa_dtype: SwaRingDtype::Bf16,
+                swa_ring_capacity: 64,
+                kv_heads: 2,
+                head_dim: 128,
+                sliding_window: 64,
+                drafter_tag: None,
+            };
+
+            let single_cpu = 16 * 1024usize;
+            // hot_bytes = 24 * single_cpu -> cpu_snapshot_budget = 4 * single_cpu = 64 KiB.
+            let hot_bytes = (24 * single_cpu) as u64;
+            let mut pcfg = test_prefix_cache_config(page_size, "oversized-cpu-reject", None);
+            pcfg.ttl_ms = 60_000;
+            pcfg.hot_bytes = hot_bytes;
+            pcfg.admission_session_bytes = hot_bytes;
+
+            let mut cache = MuseGlimmerPrefixCache::open(
+                &pcfg,
+                None,
+                true,
+                "muse_glimmer",
+                "w",
+                "l",
+                geometry,
+                1,
+                single_cpu,
+            )
+            .expect("open prefix cache");
+            assert_eq!(cache.cpu_snapshot_budget_bytes, 4 * single_cpu);
+
+            let t0 = Instant::now();
+            let existing_tokens: Vec<u32> = (10..74).collect();
+            let existing_ckpt = Arc::new(MuseGlimmerCachedCheckpoint {
+                tokens: existing_tokens.clone(),
+                session: MuseGlimmerSessionSnapshot {
+                    seq_len: existing_tokens.len(),
+                    global_pages: vec![Arc::new(kv_pool.allocate().expect("alloc existing page"))],
+                    swa_ring_capacity: 64,
+                    swa_dtype: SwaRingDtype::Bf16,
+                    swa_k_bytes: vec![vec![0u8; single_cpu / 4]; 2],
+                    swa_v_bytes: vec![vec![0u8; single_cpu / 4]; 2],
+                },
+                drafter: None,
+                drafter_tag: None,
+            });
+            assert!(cache.insert_hot_only(existing_tokens.clone(), existing_ckpt, true, t0));
+            assert_eq!(cache.entries.len(), 1);
+            assert_eq!(cache.live_cpu_bytes, single_cpu);
+
+            // Oversized CPU snapshot: 5 * single_cpu > cpu_snapshot_budget (4 * single_cpu),
+            // yet well within hot_budget_bytes (24 * single_cpu) and session_admission_bytes.
+            let oversized_pad = (5 * single_cpu) / 4;
+            let oversized_tokens: Vec<u32> = (100..164).collect();
+            let oversized_ckpt = Arc::new(MuseGlimmerCachedCheckpoint {
+                tokens: oversized_tokens.clone(),
+                session: MuseGlimmerSessionSnapshot {
+                    seq_len: oversized_tokens.len(),
+                    global_pages: vec![Arc::new(kv_pool.allocate().expect("alloc oversized page"))],
+                    swa_ring_capacity: 64,
+                    swa_dtype: SwaRingDtype::Bf16,
+                    swa_k_bytes: vec![vec![0u8; oversized_pad]; 2],
+                    swa_v_bytes: vec![vec![0u8; oversized_pad]; 2],
+                },
+                drafter: None,
+                drafter_tag: None,
+            });
+            assert!(oversized_ckpt.byte_len() <= cache.hot_budget_bytes);
+            assert!(oversized_ckpt.cpu_snapshot_bytes() > cache.cpu_snapshot_budget_bytes);
+            assert!(
+                !cache.insert_hot_only(
+                    oversized_tokens,
+                    oversized_ckpt,
+                    false,
+                    t0 + Duration::from_millis(1),
+                ),
+                "checkpoint exceeding cpu_snapshot_budget_bytes must be rejected upfront"
+            );
+
+            // Existing turn-boundary entry must remain completely intact and accounting invariant held.
+            assert_eq!(cache.entries.len(), 1);
+            assert_eq!(cache.entries[0].tokens, existing_tokens);
+            assert_eq!(cache.page_refs.len(), 1);
+            assert_eq!(cache.live_cpu_bytes, single_cpu);
+            assert!(cache.live_cpu_bytes <= cache.cpu_snapshot_budget_bytes);
+        }
+
+        #[test]
+        fn muse_glimmer_prefix_cache_incremental_delta_gpu_accounting_with_shared_victim() {
+            use metal::kv_pool::KvPoolLayout;
+            use metal::nn::Device;
+
+            let device = Device::open(&[]).expect("Metal GPU device");
+            let page_size = 32usize;
+            let layout = KvPoolLayout::new(KvFormat::HqK4V3, 2, page_size, 2, 128)
+                .expect("valid HqK4V3 KvPoolLayout");
+            let slot_bytes = layout.slot_bytes();
+            let kv_pool = KvPagePool::new(&device, layout, 8).expect("allocate KvPagePool");
+
+            let geometry = SplitKvGeometry {
+                global_layers: 2,
+                local_layers: 2,
+                page_size,
+                kv_format: KvFormat::HqK4V3,
+                swa_dtype: SwaRingDtype::Bf16,
+                swa_ring_capacity: 64,
+                kv_heads: 2,
+                head_dim: 128,
+                sliding_window: 64,
+                drafter_tag: None,
+            };
+
+            let p0 = Arc::new(kv_pool.allocate().expect("p0"));
+            let p1 = Arc::new(kv_pool.allocate().expect("p1"));
+            let p2 = Arc::new(kv_pool.allocate().expect("p2"));
+            let p3 = Arc::new(kv_pool.allocate().expect("p3"));
+            let swa_pad = 64usize;
+            let cpu_per_ckpt = 4 * swa_pad;
+
+            let make_ckpt = |toks: Vec<u32>, pages: Vec<Arc<metal::kv_pool::PhysicalPage>>| {
+                Arc::new(MuseGlimmerCachedCheckpoint {
+                    tokens: toks.clone(),
+                    session: MuseGlimmerSessionSnapshot {
+                        seq_len: toks.len(),
+                        global_pages: pages,
+                        swa_ring_capacity: 64,
+                        swa_dtype: SwaRingDtype::Bf16,
+                        swa_k_bytes: vec![vec![0u8; swa_pad]; 2],
+                        swa_v_bytes: vec![vec![0u8; swa_pad]; 2],
+                    },
+                    drafter: None,
+                    drafter_tag: None,
+                })
+            };
+
+            // Capacity for 3 unique GPU pages + 3 tiny CPU snapshots (cannot fit 4 unique GPU pages).
+            let hot_bytes = (3 * slot_bytes + 3 * cpu_per_ckpt) as u64;
+            let mut pcfg = test_prefix_cache_config(page_size, "shared-victim-delta", None);
+            pcfg.ttl_ms = 60_000;
+            pcfg.hot_bytes = hot_bytes;
+            pcfg.admission_session_bytes = hot_bytes;
+
+            let mut cache = MuseGlimmerPrefixCache::open(
+                &pcfg,
+                None,
+                true,
+                "muse_glimmer",
+                "w",
+                "l",
+                geometry,
+                1,
+                cpu_per_ckpt,
+            )
+            .expect("open shared-victim cache");
+
+            let t0 = Instant::now();
+            // Victim V holds [P0, P1]; victim W holds [P0, P2] -> 3 unique pages {P0, P1, P2}.
+            let v_toks: Vec<u32> = (1..=64).collect();
+            let w_toks: Vec<u32> = (101..=164).collect();
+            assert!(cache.insert_hot_only(
+                v_toks,
+                make_ckpt((1..=64).collect(), vec![Arc::clone(&p0), Arc::clone(&p1)]),
+                false,
+                t0,
+            ));
+            assert!(cache.insert_hot_only(
+                w_toks,
+                make_ckpt(
+                    (101..=164).collect(),
+                    vec![Arc::clone(&p0), Arc::clone(&p2)]
+                ),
+                false,
+                t0 + Duration::from_millis(1),
+            ));
+            assert_eq!(cache.page_refs.len(), 3);
+            assert_eq!(cache.live_gpu_bytes, 3 * slot_bytes);
+
+            // New checkpoint C holds [P0, P1, P3]: evicting V drops P1 from refcount 1 -> 0,
+            // which increases delta_gpu_bytes by slot_bytes (net live + delta still 4 * slot_bytes),
+            // so W must also be evicted to free P2 and keep live_bytes <= hot_budget_bytes!
+            let c_toks: Vec<u32> = (201..=296).collect();
+            assert!(cache.insert_hot_only(
+                c_toks.clone(),
+                make_ckpt(
+                    c_toks,
+                    vec![Arc::clone(&p0), Arc::clone(&p1), Arc::clone(&p3)]
+                ),
+                true,
+                t0 + Duration::from_millis(2),
+            ));
+            assert_eq!(cache.entries.len(), 1);
+            assert_eq!(cache.page_refs.len(), 3);
+            assert_eq!(cache.live_gpu_bytes, 3 * slot_bytes);
+            assert!(cache.page_refs.contains_key(&p0.slot_id()));
+            assert!(cache.page_refs.contains_key(&p1.slot_id()));
+            assert!(cache.page_refs.contains_key(&p3.slot_id()));
+            assert!(!cache.page_refs.contains_key(&p2.slot_id()));
+            assert!(cache.live_bytes() <= cache.hot_budget_bytes);
+        }
+
+        #[test]
+        fn muse_glimmer_prefix_cache_open_rejects_invalid_global_geometry() {
+            let invalid_geometry = SplitKvGeometry {
+                global_layers: 2,
+                local_layers: 2,
+                page_size: 32,
+                kv_format: KvFormat::HqK4V3,
+                swa_dtype: SwaRingDtype::Bf16,
+                swa_ring_capacity: 64,
+                kv_heads: 0,
+                head_dim: 128,
+                sliding_window: 64,
+                drafter_tag: None,
+            };
+            let pcfg = test_prefix_cache_config(32, "invalid-geom", None);
+            let res = MuseGlimmerPrefixCache::open(
+                &pcfg,
+                None,
+                true,
+                "muse_glimmer",
+                "w",
+                "l",
+                invalid_geometry,
+                1,
+                1024,
+            );
+            assert!(
+                res.is_err(),
+                "invalid global KV geometry must fail MuseGlimmerPrefixCache::open instead of zeroing slot_bytes"
+            );
+        }
+
+        #[test]
+        fn muse_glimmer_cpu_snapshot_budget_bytes_respects_divisor_floor_and_hot_cap() {
+            // Divisor regime: hot / 6 > max_concurrency * single
+            assert_eq!(
+                muse_glimmer_cpu_snapshot_budget_bytes(600_000, 2, 10_000),
+                100_000
+            );
+            // Concurrency floor regime: max_concurrency * single > hot / 6, below hot
+            assert_eq!(
+                muse_glimmer_cpu_snapshot_budget_bytes(600_000, 4, 50_000),
+                200_000
+            );
+            // Hot-budget ceiling regime: max_concurrency * single > hot -> clamped to hot
+            assert_eq!(
+                muse_glimmer_cpu_snapshot_budget_bytes(100_000, 4, 50_000),
+                100_000
+            );
+            // Zero concurrency treated as 1
+            assert_eq!(
+                muse_glimmer_cpu_snapshot_budget_bytes(600_000, 0, 150_000),
+                150_000
+            );
         }
 
         #[test]
