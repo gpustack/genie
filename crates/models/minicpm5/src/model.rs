@@ -1256,6 +1256,11 @@ impl MiniCpm5Model {
         residency: MiniCpm5ResidencyOptions,
         extra_kernels: &[&'static str],
     ) -> Result<Self, MiniCpm5ModelError> {
+        if options.kv.format == KvFormat::HqK4V3 {
+            return Err(MiniCpm5ModelError::InvalidInput(
+                "minicpm5 does not support KvFormat::HqK4V3; use bf16, int8, or fp32".into(),
+            ));
+        }
         let config = MiniCpm5Config::load(dir)?;
         let weights = MiniCpm5Weights::open(dir, config)?;
         Self::from_weights_with_residency(&weights, options, residency, extra_kernels)
@@ -1311,6 +1316,11 @@ impl MiniCpm5Model {
         extra_kernels: &[&'static str],
         force_pread: bool,
     ) -> Result<Self, MiniCpm5ModelError> {
+        if options.kv.format == KvFormat::HqK4V3 {
+            return Err(MiniCpm5ModelError::InvalidInput(
+                "minicpm5 does not support KvFormat::HqK4V3; use bf16, int8, or fp32".into(),
+            ));
+        }
         if weights.config.topk_group < weights.config.n_group {
             return Err(MiniCpm5ModelError::InvalidInput(format!(
                 "GPU MoE router currently supports ungrouped routing (topk_group == n_group); got topk_group={}, n_group={}",

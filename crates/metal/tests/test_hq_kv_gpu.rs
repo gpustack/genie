@@ -1203,6 +1203,67 @@ fn hq_tensor_apple10_decode_prefill_tree_and_pso_bounds() {
             d_dec1 < 5e-3 && d_decs < 5e-3 && d_pre1 < 5e-3 && d_pres < 5e-3 && d_tree < 5e-3,
             "Apple10 HqK4V3 parity failed: dec1={d_dec1}, decs={d_decs}, pre1={d_pre1}, pres={d_pres}, tree={d_tree}"
         );
+
+        // Negative controls: reject num_splits > 64 and split_keys == 0 rather than clamping.
+        let enc_err = device.encode().unwrap();
+        assert!(encode_attn_decode_tensor_paged_split_hqk4v3(
+            &enc_err,
+            layout,
+            &tables,
+            0,
+            1,
+            num_q_heads,
+            stride,
+            stride,
+            prefix,
+            65,
+            64,
+            scale,
+            &q_rot_buf,
+            0,
+            pool.buffer(),
+            &pt_buf,
+            &dec_part,
+            0,
+            Some(&dec_stats),
+        )
+        .is_err());
+        assert!(encode_attn_decode_tensor_paged_split_hqk4v3(
+            &enc_err,
+            layout,
+            &tables,
+            0,
+            1,
+            num_q_heads,
+            stride,
+            stride,
+            prefix,
+            2,
+            0,
+            scale,
+            &q_rot_buf,
+            0,
+            pool.buffer(),
+            &pt_buf,
+            &dec_part,
+            0,
+            Some(&dec_stats),
+        )
+        .is_err());
+        assert!(encode_attn_hqk4v3_tensor_split_combine_f32(
+            &enc_err,
+            num_q_heads,
+            1,
+            head_dim,
+            65,
+            stride,
+            &dec_part,
+            &dec_stats,
+            &dec_split_buf,
+            0,
+        )
+        .is_err());
+        let _ = enc_err.finish();
     }
 }
 

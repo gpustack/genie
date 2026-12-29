@@ -45,6 +45,9 @@ pub const HQ_KV_TENSOR_KERNELS: &[&str] = &[
 /// Maximum Split-KV partitions emitted by [`hq_kv_tensor_split_plan`].
 pub const MAX_HQ_KV_TENSOR_SPLITS: usize = 32;
 
+/// Hard upper bound on Split-KV partitions supported by `attn_hqk4v3_tensor_split_combine_f32`.
+pub const MAX_HQ_KV_TENSOR_COMBINE_SPLITS: usize = 64;
+
 const HQ_TENSOR_DECODE_THREADS: usize = 128;
 const HQ_TENSOR_PREFILL_THREADS: usize = 256;
 const HQ_TENSOR_COMBINE_THREADS: usize = 128;
@@ -172,6 +175,8 @@ fn validate_tensor_launch(
     tables: &HqCodebookTables,
     attn_layer: usize,
     q_heads: usize,
+    num_splits: usize,
+    split_keys: usize,
 ) -> Result<(), GpuError> {
     if !encoder.supports_hq_kv_tensor() {
         return Err(GpuError::Encode(
@@ -200,6 +205,16 @@ fn validate_tensor_launch(
             "nn_hq_kv_tensor requires q_heads ({q_heads}) divisible by kv_heads ({})",
             layout.kv_heads
         )));
+    }
+    if num_splits > MAX_HQ_KV_TENSOR_COMBINE_SPLITS {
+        return Err(GpuError::Encode(format!(
+            "nn_hq_kv_tensor num_splits ({num_splits}) exceeds {MAX_HQ_KV_TENSOR_COMBINE_SPLITS}"
+        )));
+    }
+    if split_keys == 0 {
+        return Err(GpuError::Encode(
+            "nn_hq_kv_tensor requires non-zero split_keys".into(),
+        ));
     }
     Ok(())
 }
@@ -234,7 +249,9 @@ pub fn encode_attn_decode_tensor_paged_split_hqk4v3(
     if tokens == 0 || num_splits == 0 {
         return Ok(());
     }
-    validate_tensor_launch(encoder, layout, tables, attn_layer, q_heads)?;
+    validate_tensor_launch(
+        encoder, layout, tables, attn_layer, q_heads, num_splits, split_keys,
+    )?;
     let kernel = match layout.head_dim {
         128 => ATTN_DECODE_TENSOR_PAGED_SPLIT_HQK4V3_HD128_R1_KERNEL,
         256 => ATTN_DECODE_TENSOR_PAGED_SPLIT_HQK4V3_HD256_R1_KERNEL,
@@ -315,7 +332,9 @@ pub fn encode_attn_prefill_tensor_paged_split_hqk4v3(
     if tokens == 0 || num_splits == 0 {
         return Ok(());
     }
-    validate_tensor_launch(encoder, layout, tables, attn_layer, q_heads)?;
+    validate_tensor_launch(
+        encoder, layout, tables, attn_layer, q_heads, num_splits, split_keys,
+    )?;
     let kernel = match layout.head_dim {
         128 => ATTN_PREFILL_TENSOR_PAGED_SPLIT_HQK4V3_HD128_M32_KERNEL,
         256 => ATTN_PREFILL_TENSOR_PAGED_SPLIT_HQK4V3_HD256_M32_KERNEL,
@@ -398,7 +417,9 @@ pub fn encode_attn_prefill_tensor_paged_split_tree_hqk4v3(
             "nn_hq_kv_tensor tree width {tokens} exceeds {HQ_TREE_MAX_WIDTH}"
         )));
     }
-    validate_tensor_launch(encoder, layout, tables, attn_layer, q_heads)?;
+    validate_tensor_launch(
+        encoder, layout, tables, attn_layer, q_heads, num_splits, split_keys,
+    )?;
     let kernel = match layout.head_dim {
         128 => ATTN_PREFILL_TENSOR_PAGED_SPLIT_TREE_HQK4V3_HD128_M32_KERNEL,
         256 => ATTN_PREFILL_TENSOR_PAGED_SPLIT_TREE_HQK4V3_HD256_M32_KERNEL,
@@ -470,6 +491,11 @@ pub fn encode_attn_hqk4v3_tensor_split_combine_f32(
 ) -> Result<(), GpuError> {
     if tokens == 0 || num_splits == 0 {
         return Ok(());
+    }
+    if num_splits > MAX_HQ_KV_TENSOR_COMBINE_SPLITS {
+        return Err(GpuError::Encode(format!(
+            "attn_hqk4v3_tensor_split_combine_f32 num_splits ({num_splits}) exceeds {MAX_HQ_KV_TENSOR_COMBINE_SPLITS}"
+        )));
     }
     if head_dim != 128 && head_dim != 256 {
         return Err(GpuError::Encode(format!(

@@ -5611,6 +5611,12 @@ impl Qwen4Model {
         extra_kernels: &[&'static str],
         hotset_profile: Option<&ExpertHotsetProfile>,
     ) -> Result<Self, Qwen4ModelError> {
+        if options.kv_format == KvFormat::HqK4V3 {
+            return Err(Qwen4ModelError::InvalidShape {
+                context: "Qwen4Model::open",
+                detail: "qwen4 planar QSA cache does not support KvFormat::HqK4V3; use bf16, int8, or fp32".into(),
+            });
+        }
         let weights = Qwen4Weights::open(dir)?;
         Self::from_weights_with_kernels_and_hotset(&weights, options, extra_kernels, hotset_profile)
     }
@@ -5641,6 +5647,12 @@ impl Qwen4Model {
         extra_kernels: &[&'static str],
         hotset_profile: Option<&ExpertHotsetProfile>,
     ) -> Result<Self, Qwen4ModelError> {
+        if options.kv_format == KvFormat::HqK4V3 {
+            return Err(Qwen4ModelError::InvalidShape {
+                context: "Qwen4Model::from_weights",
+                detail: "qwen4 planar QSA cache does not support KvFormat::HqK4V3; use bf16, int8, or fp32".into(),
+            });
+        }
         let config = weights.config().clone();
         let text = &config.text;
         if let Some(warn) = weights.norm_weight_centering_warning() {

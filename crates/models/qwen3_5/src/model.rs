@@ -20340,6 +20340,7 @@ impl Model {
         // `5 * num_lanes` dispatches into 2–3 batched kernels across all lanes.
         let batch_attn_meta = if num_lanes >= 2
             && path != Projection::Apple8ExactBlock
+            && self.kv_pool.format() != KvFormat::HqK4V3
             && self.device.supports_multirow_attn()
             && self.config.full_attention_count() > 0
             && lanes
@@ -20590,6 +20591,7 @@ impl Model {
             || !self.device.supports_draft_select_tree()
             || !self.device.supports_multirow_attn()
             || self.block_projection() == Projection::Apple8ExactBlock
+            || self.kv_pool.format() == KvFormat::HqK4V3
         {
             return false;
         }
@@ -21155,14 +21157,25 @@ impl Model {
                 if has_full_attn {
                     retained_pages.extend(states[idx].kv.pages_in_token_range(base_pos, staged));
                     let page_table = states[idx].kv.page_table_buffer();
-                    metal::nn::encode_kv_compact_tree_paged(
-                        encoder,
-                        kv_layout,
-                        kv_pool_buf,
-                        &page_table,
-                        base_pos,
-                        accepted,
-                    )?;
+                    if kv_layout.format == KvFormat::HqK4V3 {
+                        metal::hq_kv::encode_kv_compact_tree_paged_hqk4v3(
+                            encoder,
+                            kv_layout,
+                            kv_pool_buf,
+                            &page_table,
+                            base_pos,
+                            accepted,
+                        )?;
+                    } else {
+                        metal::nn::encode_kv_compact_tree_paged(
+                            encoder,
+                            kv_layout,
+                            kv_pool_buf,
+                            &page_table,
+                            base_pos,
+                            accepted,
+                        )?;
+                    }
                 }
                 for layer_state in &states[idx].layers {
                     if let LayerState::Delta {

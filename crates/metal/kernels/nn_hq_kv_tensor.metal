@@ -455,7 +455,8 @@ kernel void attn_decode_tensor_paged_split_hqk4v3_r1_impl(
                         const uint kk = sm_sub + uint(J) * 8u; \
                         const float pr = ((SVAR) == -INFINITY) ? 0.0f : exp2((SVAR) - m_new); \
                         psum += pr; \
-                        smem_p[sm_row * uint(BK) + kk] = half(pr * stage.sm.v_scale[kk]); \
+                        smem_p[sm_row * uint(BK) + kk] = \
+                            ((SVAR) == -INFINITY) ? half(0.0f) : half(pr * stage.sm.v_scale[kk]); \
                     }
 
                 NN_HQ_EMIT_P(0, s0)
@@ -806,7 +807,8 @@ static inline void attn_prefill_tensor_paged_split_hqk4v3_m32_core(
                         const uint kk = sm_sub + uint(J) * 8u; \
                         const float pr = ((SVAR) == -INFINITY) ? 0.0f : exp2((SVAR) - m_new); \
                         psum += pr; \
-                        smem_p[sm_row * uint(BK) + kk] = half(pr * stage.sm.v_scale[kk]); \
+                        smem_p[sm_row * uint(BK) + kk] = \
+                            ((SVAR) == -INFINITY) ? half(0.0f) : half(pr * stage.sm.v_scale[kk]); \
                     }
 
                 NN_HQ_PRE_EMIT_P(0, s0)

@@ -1988,6 +1988,12 @@ impl CloverModel {
         auto_expert_pool_cap_bytes: Option<usize>,
         hotset_profile: Option<&ExpertHotsetProfile>,
     ) -> Result<Self, CloverModelError> {
+        if options.kv_format == KvFormat::HqK4V3 {
+            return Err(CloverModelError::InvalidShape {
+                context: "CloverModel::open",
+                detail: "clover does not support KvFormat::HqK4V3; use bf16, int8, or fp32".into(),
+            });
+        }
         let streaming_hint = !matches!(
             options.expert_residency,
             ExpertResidencyPolicy::ForceResident
@@ -2033,6 +2039,12 @@ impl CloverModel {
         auto_expert_pool_cap_bytes: Option<usize>,
         hotset_profile: Option<&ExpertHotsetProfile>,
     ) -> Result<Self, CloverModelError> {
+        if options.kv_format == KvFormat::HqK4V3 {
+            return Err(CloverModelError::InvalidShape {
+                context: "CloverModel::from_weights",
+                detail: "clover does not support KvFormat::HqK4V3; use bf16, int8, or fp32".into(),
+            });
+        }
         let config = weights.config().clone();
         let page_size = if options.page_size == 0 {
             DEFAULT_KV_PAGE_SIZE

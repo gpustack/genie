@@ -5605,6 +5605,11 @@ impl Inkling2Model {
         directory: impl AsRef<Path>,
         options: Inkling2OpenOptions<'_>,
     ) -> Result<(Self, Option<String>), ModelError> {
+        if options.kv_config.kv_format == KvFormat::HqK4V3 {
+            return Err(ModelError::Gpu(GpuError::Encode(
+                "inkling2 does not support KvFormat::HqK4V3; use bf16, int8, or fp32".into(),
+            )));
+        }
         let dir = directory.as_ref();
         let config = Inkling2Config::from_path(&dir.join("config.json"))?;
         let weights = Inkling2Weights::open(dir)?;
