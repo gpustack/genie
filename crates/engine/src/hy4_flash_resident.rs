@@ -4239,6 +4239,7 @@ mod tests {
                 .page_size(16)
                 .grid(16)
                 .write_delay_ms(0)
+                .file_prepare(metal::io::configure_cold_file_nocache)
                 .build()
                 .unwrap();
             let mut tier = ColdTier::open(cold_cfg).unwrap();

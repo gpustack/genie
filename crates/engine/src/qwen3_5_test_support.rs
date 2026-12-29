@@ -166,6 +166,7 @@ pub fn leave_a_prefix_on_disk(root: &Root, namespace: &Namespace, tokens: &[u32]
             .grid(32)
             .min_tokens(32)
             .write_delay_ms(0)
+            .file_prepare(metal::io::configure_cold_file_nocache)
             .build()
             .expect("a legal configuration"),
     )
