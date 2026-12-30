@@ -507,6 +507,49 @@ impl std::fmt::Debug for EngineInner {
 /// `mtp-NemoChonk-*.gguf`, or drafter-architecture GGUF headers) passed as the
 /// primary `--model` path with a clear, actionable error instead of misrouting.
 pub(crate) fn reject_standalone_drafter_gguf_path(path: &Path) -> Result<(), EngineError> {
+    if path.is_dir() {
+        // If a directory contains only GGUF drafter files (no `config.json` and no
+        // non-drafter GGUF backbone shards), surface the drafter error directly.
+        if !path.join("config.json").is_file() {
+            let Ok(entries) = std::fs::read_dir(path) else {
+                return Ok(());
+            };
+            let mut gguf_files: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+                })
+                .collect();
+            gguf_files.sort();
+            if !gguf_files.is_empty() {
+                let mut first_drafter_err: Option<EngineError> = None;
+                let mut has_non_drafter = false;
+                for file in &gguf_files {
+                    match reject_standalone_drafter_gguf_path(file) {
+                        Ok(()) => {
+                            has_non_drafter = true;
+                            break;
+                        }
+                        Err(err) => {
+                            if first_drafter_err.is_none() {
+                                first_drafter_err = Some(err);
+                            }
+                        }
+                    }
+                }
+                if !has_non_drafter {
+                    if let Some(err) = first_drafter_err {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
     let is_gguf_ext = path.is_file()
         && path
             .extension()
@@ -515,16 +558,18 @@ pub(crate) fn reject_standalone_drafter_gguf_path(path: &Path) -> Result<(), Eng
     if !is_gguf_ext {
         return Ok(());
     }
+    // Only classify readable GGUF files; let corrupt/truncated files fall through
+    // to the primary loader so the real parse error is reported instead of a
+    // filename-based drafter guess.
+    let Ok(parsed) = blocks::gguf::GgufFile::open(path) else {
+        return Ok(());
+    };
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default();
     let lower_name = file_name.to_ascii_lowercase();
-
-    let parsed = blocks::gguf::GgufFile::open(path).ok();
-    let arch = parsed
-        .as_ref()
-        .and_then(|f| f.metadata_str("general.architecture"));
+    let arch = parsed.metadata_str("general.architecture");
 
     if blocks::gguf::is_dfly_filename_hint(file_name)
         || arch == Some(hy4_flash::HY4_DFLY_GGUF_ARCHITECTURE)
@@ -534,11 +579,7 @@ pub(crate) fn reject_standalone_drafter_gguf_path(path: &Path) -> Result<(), Eng
             path.display()
         )));
     }
-    if parsed
-        .as_ref()
-        .is_some_and(mistral_large5::is_nemochonk_mtp_only_gguf)
-        || (parsed.is_none() && (lower_name.starts_with("mtp-") || lower_name.contains("-mtp-")))
-    {
+    if mistral_large5::is_nemochonk_mtp_only_gguf(&parsed) {
         return Err(EngineError::Model(format!(
             "'{}' is a standalone MTP speculative drafter GGUF (not a runnable backbone model); pass the backbone GGUF checkpoint as --model",
             path.display()
@@ -554,9 +595,7 @@ pub(crate) fn reject_standalone_drafter_gguf_path(path: &Path) -> Result<(), Eng
         )));
     }
     if blocks::gguf::is_dspark_filename_hint(file_name)
-        || parsed
-            .as_ref()
-            .is_some_and(|f| f.is_speculator_draft() && !f.is_mmproj())
+        || (parsed.is_speculator_draft() && !parsed.is_mmproj())
     {
         return Err(EngineError::Model(format!(
             "'{}' is a standalone speculative drafter GGUF (not a runnable backbone model); pass the backbone GGUF as --model and supply this drafter via --speculative",

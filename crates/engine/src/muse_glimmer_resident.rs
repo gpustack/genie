@@ -1736,9 +1736,11 @@ impl Drop for MuseGlimmerSpeculator {
 /// Borrow raw un-normed token embeddings and un-softcapped `lm_head` from either
 /// SafeTensors (`try_vocab_parts`) or GGUF (`ggml_vocabulary_descriptor`, preserving
 /// `draftEmbeddingNorm = false`, `draftSoftcap = false`).
-fn borrow_muse_glimmer_vocabulary(model: &MuseGlimmerModel) -> TargetVocabulary<'_> {
+fn borrow_muse_glimmer_vocabulary(
+    model: &MuseGlimmerModel,
+) -> Result<TargetVocabulary<'_>, EngineError> {
     if let Some(parts) = model.try_vocab_parts() {
-        return TargetVocabulary::from_metal(MetalVocabularyRef {
+        return Ok(TargetVocabulary::from_metal(MetalVocabularyRef {
             device: parts.device,
             vocab_size: parts.vocab_size,
             head_vocab_size: parts.head_vocab_size,
@@ -1746,11 +1748,14 @@ fn borrow_muse_glimmer_vocabulary(model: &MuseGlimmerModel) -> TargetVocabulary<
             embed: parts.embed,
             head: MetalVocabHead::Linear(parts.head),
             linear_scratch: parts.linear_scratch,
-        });
+        }));
     }
-    let desc = model
-        .ggml_vocabulary_descriptor()
-        .expect("GGUF muse-glimmer model exposes GGML vocabulary descriptor");
+    let desc = model.ggml_vocabulary_descriptor().ok_or_else(|| {
+        EngineError::Model(
+            "muse-glimmer model exposes neither SafeTensors vocab parts nor GGML vocabulary descriptor"
+                .to_string(),
+        )
+    })?;
     let embed = match desc.embed {
         MuseGlimmerGgmlVocabWeight::Ggml {
             format,
@@ -1783,7 +1788,7 @@ fn borrow_muse_glimmer_vocabulary(model: &MuseGlimmerModel) -> TargetVocabulary<
             MetalVocabHead::Linear(LinearWeight::F32 { weight })
         }
     };
-    TargetVocabulary::from_metal(MetalVocabularyRef {
+    Ok(TargetVocabulary::from_metal(MetalVocabularyRef {
         device: desc.device,
         vocab_size: desc.vocab_size,
         head_vocab_size: desc.head_vocab_size,
@@ -1791,11 +1796,14 @@ fn borrow_muse_glimmer_vocabulary(model: &MuseGlimmerModel) -> TargetVocabulary<
         embed,
         head,
         linear_scratch: desc.linear_scratch,
-    })
+    }))
 }
 
 impl MuseGlimmerSpeculator {
-    fn borrow_vocabulary<'a>(&self, model: &'a MuseGlimmerModel) -> TargetVocabulary<'a> {
+    fn borrow_vocabulary<'a>(
+        &self,
+        model: &'a MuseGlimmerModel,
+    ) -> Result<TargetVocabulary<'a>, EngineError> {
         borrow_muse_glimmer_vocabulary(model)
     }
 
@@ -4924,7 +4932,9 @@ impl MuseGlimmerResident {
                 })
                 .collect();
 
-            let vocab = spec.borrow_vocabulary(&self.model);
+            let vocab = spec
+                .borrow_vocabulary(&self.model)
+                .map_err(|e| GenerationError::Device(e.to_string()))?;
             if let Some(da_state) = continued_da {
                 // Stage 2 of `draft_ahead`: skip KV commit + all 5 drafter layers!
                 let bs = spec.batch_scratch.as_ref().expect("checked bs_ready");
@@ -5358,7 +5368,8 @@ impl MuseGlimmerResident {
                 if !launch_draft_ahead {
                     return Ok(None);
                 }
-                let vocab = borrow_muse_glimmer_vocabulary(model);
+                let vocab = borrow_muse_glimmer_vocabulary(model)
+                    .map_err(|e| GpuError::Encode(e.to_string()))?;
                 let bs = batch_scratch.as_mut().expect("allocated before CB1");
                 let da_lanes: Vec<DraftAheadLaneInput<'_>> = (0..lane_count)
                     .map(|i| DraftAheadLaneInput {
