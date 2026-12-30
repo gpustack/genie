@@ -3003,16 +3003,20 @@ impl Hy4Config {
         let rms_norm_eps = gguf_req_f32(file, "hy_v4_flash.attention.layer_norm_rms_epsilon")?;
         let sliding_window = gguf_req_usize(file, "hy_v4_flash.attention.sliding_window")?;
 
-        let index_head_dim = gguf_opt_usize(file, "hy_v4_flash.attention.indexer.head_size")?;
-        let index_n_heads = gguf_opt_usize(file, "hy_v4_flash.attention.indexer.n_head")?;
+        let index_head_dim = gguf_opt_usize(file, "hy_v4_flash.attention.indexer.key_length")?.or(
+            gguf_opt_usize(file, "hy_v4_flash.attention.indexer.head_size")?,
+        );
+        let index_n_heads = gguf_opt_usize(file, "hy_v4_flash.attention.indexer.head_count")?.or(
+            gguf_opt_usize(file, "hy_v4_flash.attention.indexer.n_head")?,
+        );
         let index_topk = gguf_opt_usize(file, "hy_v4_flash.attention.indexer.top_k")?;
         let index_kpool = gguf_opt_usize(file, "hy_v4_flash.attention.indexer.kpool")?;
         if has_dsa_layers {
             let hd = index_head_dim.ok_or_else(|| Hy4ConfigError::MissingField {
-                field: "hy_v4_flash.attention.indexer.head_size".to_string(),
+                field: "hy_v4_flash.attention.indexer.key_length".to_string(),
             })?;
             let nh = index_n_heads.ok_or_else(|| Hy4ConfigError::MissingField {
-                field: "hy_v4_flash.attention.indexer.n_head".to_string(),
+                field: "hy_v4_flash.attention.indexer.head_count".to_string(),
             })?;
             let topk = index_topk.ok_or_else(|| Hy4ConfigError::MissingField {
                 field: "hy_v4_flash.attention.indexer.top_k".to_string(),
@@ -3082,8 +3086,17 @@ impl Hy4Config {
             },
         );
 
-        let hc_mult = gguf_req_usize(file, "hy_v4_flash.hyper_connection.n_streams")?;
-        let hc_eps = gguf_opt_f32(file, "hy_v4_flash.hyper_connection.eps")?.unwrap_or(1e-20);
+        let hc_mult = gguf_opt_usize(file, "hy_v4_flash.hyper_connection.count")?
+            .or(gguf_opt_usize(
+                file,
+                "hy_v4_flash.hyper_connection.n_streams",
+            )?)
+            .ok_or_else(|| Hy4ConfigError::MissingField {
+                field: "hy_v4_flash.hyper_connection.count".to_string(),
+            })?;
+        let hc_eps = gguf_opt_f32(file, "hy_v4_flash.hyper_connection.epsilon")?
+            .or(gguf_opt_f32(file, "hy_v4_flash.hyper_connection.eps")?)
+            .unwrap_or(1e-20);
         let hc_magnitude =
             gguf_opt_f32(file, "hy_v4_flash.hyper_connection.magnitude")?.unwrap_or(2.0);
 
