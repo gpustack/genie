@@ -20,6 +20,8 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
+use blocks::gguf::{GgufError, GgufFile, GgufMetadataValue, GgufShardSet};
+use blocks::gguf_tokenizer::{EncodeOptions, GgufTokenType, GgufTokenizer, GgufTokenizerError};
 use fancy_regex::Regex;
 use minijinja::value::Kwargs;
 use minijinja::{
@@ -327,6 +329,8 @@ pub enum ChatError {
         path: String,
         source: std::io::Error,
     },
+    Gguf(GgufError),
+    GgufTokenizer(GgufTokenizerError),
     Template(String),
     TokenizerFormat(String),
     Regex(String),
@@ -341,6 +345,8 @@ impl fmt::Display for ChatError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io { path, source } => write!(f, "chat I/O error on '{path}': {source}"),
+            Self::Gguf(err) => write!(f, "GGUF chat/tokenizer error: {err}"),
+            Self::GgufTokenizer(err) => write!(f, "GGUF tokenizer error: {err}"),
             Self::Template(msg) => write!(f, "chat template error: {msg}"),
             Self::TokenizerFormat(msg) => write!(f, "tokenizer format error: {msg}"),
             Self::Regex(msg) => write!(f, "tokenizer regex error: {msg}"),
@@ -360,8 +366,22 @@ impl std::error::Error for ChatError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
+            Self::Gguf(err) => Some(err),
+            Self::GgufTokenizer(err) => Some(err),
             _ => None,
         }
+    }
+}
+
+impl From<GgufError> for ChatError {
+    fn from(err: GgufError) -> Self {
+        Self::Gguf(err)
+    }
+}
+
+impl From<GgufTokenizerError> for ChatError {
+    fn from(err: GgufTokenizerError) -> Self {
+        Self::GgufTokenizer(err)
     }
 }
 
@@ -699,6 +719,33 @@ impl MuseGlimmerChatTemplate {
         Ok(Self::default_template())
     }
 
+    /// Load `tokenizer.chat_template` from an already-parsed [`GgufFile`],
+    /// falling back to [`Self::default_template`] when absent.
+    pub fn from_gguf(gguf: &GgufFile) -> Result<Self, ChatError> {
+        if let Some(raw) = gguf.metadata_str("tokenizer.chat_template") {
+            if !raw.trim().is_empty() {
+                return Self::from_source(raw);
+            }
+        }
+        Ok(Self::default_template())
+    }
+
+    /// Open a `.gguf` file header and load its embedded `tokenizer.chat_template`
+    /// (falling back to [`Self::default_template`] when absent).
+    pub fn from_gguf_file(path: &Path) -> Result<Self, ChatError> {
+        let gguf = GgufFile::open(path)?;
+        Self::from_gguf(&gguf)
+    }
+
+    /// Load a chat template from either a Hugging Face checkpoint directory or a `.gguf` file.
+    pub fn from_auto_path(path: &Path) -> Result<Self, ChatError> {
+        if path.is_dir() {
+            Self::open_dir(path)
+        } else {
+            Self::from_gguf_file(path)
+        }
+    }
+
     /// Render `messages` using `options`.
     pub fn render(
         &self,
@@ -931,21 +978,30 @@ enum NormalizerKind {
     Nfc,
 }
 
-/// Byte-level BPE tokenizer loaded from `tokenizer.json`.
-pub struct MuseGlimmerTokenizer {
+struct HfTokenizer {
     normalizer: NormalizerKind,
     ignore_merges: bool,
     vocab: HashMap<String, u32>,
     id_to_token: HashMap<u32, String>,
     ranks: HashMap<(String, String), usize>,
     split: Regex,
-    special_to_id: HashMap<String, u32>,
     id_to_special: HashMap<u32, String>,
     special_scan: Vec<(String, u32)>,
     special_starts: [bool; 256],
-    eos_token_ids: Vec<u32>,
     byte_to_char: [char; 256],
     char_to_byte: HashMap<char, u8>,
+}
+
+enum TokenizerBackend {
+    Hf(Box<HfTokenizer>),
+    Gguf(Box<GgufTokenizer>),
+}
+
+/// Byte-level BPE tokenizer loaded from either `tokenizer.json` or GGUF v3 metadata.
+pub struct MuseGlimmerTokenizer {
+    backend: TokenizerBackend,
+    special_to_id: HashMap<String, u32>,
+    eos_token_ids: Vec<u32>,
 }
 
 impl fmt::Debug for MuseGlimmerTokenizer {
@@ -967,6 +1023,96 @@ impl MuseGlimmerTokenizer {
             source,
         })?;
         Self::from_tokenizer_json(&raw)
+    }
+
+    /// Open a `.gguf` file (or split shard set / directory) and construct a GGUF-native tokenizer.
+    pub fn from_gguf_file(path: &Path) -> Result<Self, ChatError> {
+        let discovered = blocks::gguf::discover_gguf_shards(path)?;
+        let shards = GgufShardSet::open_explicit(&discovered.backbone_shards, &[])?;
+        Self::from_gguf_shard_set(&shards)
+    }
+
+    /// Construct a GGUF-native tokenizer from an already-indexed [`GgufShardSet`].
+    pub fn from_gguf_shard_set(shards: &GgufShardSet) -> Result<Self, ChatError> {
+        Self::from_gguf(shards.primary())
+    }
+
+    /// Construct a GGUF-native tokenizer from an already-parsed [`GgufFile`].
+    pub fn from_gguf(gguf: &GgufFile) -> Result<Self, ChatError> {
+        let gguf_tok = GgufTokenizer::from_gguf(gguf)?;
+        let mut special_to_id = HashMap::new();
+        for id in 0..gguf_tok.vocab_size() {
+            let id_u32 = id as u32;
+            if gguf_tok
+                .token_type(id_u32)
+                .is_some_and(GgufTokenType::is_special)
+            {
+                if let Some(tok) = gguf_tok.token_text(id_u32) {
+                    special_to_id.insert(tok.to_string(), id_u32);
+                }
+            }
+        }
+        // Also populate canonical Muse Glimmer special token strings if present in vocab.
+        for tok in [
+            BOS_TOKEN,
+            EOTEXT_TOKEN,
+            START_TOKEN,
+            MESSAGE_TOKEN,
+            EOM_TOKEN,
+            EOT_TOKEN,
+            IMAGE_PLACEHOLDER_TOKEN,
+            IMAGE_START_TOKEN,
+            IMAGE_END_TOKEN,
+            VIDEO_PLACEHOLDER_TOKEN,
+            VIDEO_START_TOKEN,
+            VIDEO_END_TOKEN,
+            VIDEO_FRAME_SEP_TOKEN,
+            "<|header_start|>",
+            "<|header_end|>",
+            "<|reasoning_start|>",
+            "<|reasoning_end|>",
+            "<|FunctionCallBegin|>",
+            "<|FunctionCallEnd|>",
+            "<|video_start|>",
+            "<|video_end|>",
+        ] {
+            if let Some(id) = gguf_tok.token_id(tok) {
+                special_to_id.entry(tok.to_string()).or_insert(id);
+            }
+        }
+
+        let mut eos_token_ids = Vec::new();
+        for key in ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"] {
+            if let Some(id) = gguf
+                .metadata(key)
+                .and_then(GgufMetadataValue::as_u64_lossless)
+                .and_then(|v| u32::try_from(v).ok())
+            {
+                if id != EOM_TOKEN_ID && !eos_token_ids.contains(&id) {
+                    eos_token_ids.push(id);
+                }
+            }
+        }
+        if eos_token_ids.is_empty() {
+            eos_token_ids.extend_from_slice(&DEFAULT_EOS_TOKEN_IDS);
+        }
+        eos_token_ids.sort_unstable();
+        eos_token_ids.dedup();
+
+        Ok(Self {
+            backend: TokenizerBackend::Gguf(Box::new(gguf_tok)),
+            special_to_id,
+            eos_token_ids,
+        })
+    }
+
+    /// Open a tokenizer from either a Hugging Face checkpoint directory or a `.gguf` file.
+    pub fn from_auto_path(path: &Path) -> Result<Self, ChatError> {
+        if path.is_dir() {
+            Self::open_dir(path)
+        } else {
+            Self::from_gguf_file(path)
+        }
     }
 
     /// Parse a Hugging Face byte-level BPE `tokenizer.json` document.
@@ -1078,19 +1224,21 @@ impl MuseGlimmerTokenizer {
         let (byte_to_char, char_to_byte) = gpt2_byte_tables();
 
         Ok(Self {
-            normalizer,
-            ignore_merges: parsed.model.ignore_merges,
-            vocab: parsed.model.vocab,
-            id_to_token,
-            ranks,
-            split,
+            backend: TokenizerBackend::Hf(Box::new(HfTokenizer {
+                normalizer,
+                ignore_merges: parsed.model.ignore_merges,
+                vocab: parsed.model.vocab,
+                id_to_token,
+                ranks,
+                split,
+                id_to_special,
+                special_scan,
+                special_starts,
+                byte_to_char,
+                char_to_byte,
+            })),
             special_to_id,
-            id_to_special,
-            special_scan,
-            special_starts,
             eos_token_ids: DEFAULT_EOS_TOKEN_IDS.to_vec(),
-            byte_to_char,
-            char_to_byte,
         })
     }
 
@@ -1107,13 +1255,18 @@ impl MuseGlimmerTokenizer {
 
     /// Total vocabulary size (base vocab + added special tokens).
     pub fn vocab_size(&self) -> usize {
-        let max_id = self
-            .id_to_token
-            .keys()
-            .chain(self.id_to_special.keys())
-            .copied()
-            .max();
-        max_id.map_or(0, |m| m as usize + 1)
+        match &self.backend {
+            TokenizerBackend::Hf(hf) => {
+                let max_id = hf
+                    .id_to_token
+                    .keys()
+                    .chain(hf.id_to_special.keys())
+                    .copied()
+                    .max();
+                max_id.map_or(0, |m| m as usize + 1)
+            }
+            TokenizerBackend::Gguf(gguf) => gguf.vocab_size(),
+        }
     }
 
     /// Return `true` when `token_id` is an EOS token (`[200001, 200008]`, never `200007`).
@@ -1126,8 +1279,67 @@ impl MuseGlimmerTokenizer {
         self.special_to_id.get(token).copied()
     }
 
-    /// Encode text recognizing special tokens verbatim.
+    /// Encode text recognizing special tokens verbatim (with zero double-BOS).
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, ChatError> {
+        match &self.backend {
+            TokenizerBackend::Hf(hf) => hf.encode(text),
+            TokenizerBackend::Gguf(gguf) => gguf
+                .encode_with_options(
+                    text,
+                    EncodeOptions {
+                        add_bos: false,
+                        add_eos: false,
+                        parse_special: true,
+                    },
+                )
+                .map_err(ChatError::from),
+        }
+    }
+
+    /// Encode plain text without recognizing special tokens.
+    pub fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>, ChatError> {
+        match &self.backend {
+            TokenizerBackend::Hf(hf) => hf.encode_ordinary(text),
+            TokenizerBackend::Gguf(gguf) => gguf
+                .encode_with_options(
+                    text,
+                    EncodeOptions {
+                        add_bos: false,
+                        add_eos: false,
+                        parse_special: false,
+                    },
+                )
+                .map_err(ChatError::from),
+        }
+    }
+
+    /// Decode token ids to UTF-8 bytes (preserving special tokens).
+    pub fn decode_bytes(&self, tokens: &[u32]) -> Vec<u8> {
+        match &self.backend {
+            TokenizerBackend::Hf(hf) => hf.decode_bytes(tokens, false),
+            TokenizerBackend::Gguf(gguf) => gguf.decode_bytes(tokens, true).unwrap_or_default(),
+        }
+    }
+
+    /// Decode token ids to lossy UTF-8 string (preserving special tokens).
+    pub fn decode(&self, tokens: &[u32]) -> String {
+        String::from_utf8_lossy(&self.decode_bytes(tokens)).into_owned()
+    }
+
+    /// Decode token ids to lossy UTF-8 string, optionally suppressing special/control tokens.
+    pub fn decode_skip_special(&self, tokens: &[u32], skip_special_tokens: bool) -> String {
+        let bytes = match &self.backend {
+            TokenizerBackend::Hf(hf) => hf.decode_bytes(tokens, skip_special_tokens),
+            TokenizerBackend::Gguf(gguf) => gguf
+                .decode_bytes(tokens, !skip_special_tokens)
+                .unwrap_or_default(),
+        };
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+impl HfTokenizer {
+    fn encode(&self, text: &str) -> Result<Vec<u32>, ChatError> {
         let mut out = Vec::new();
         let bytes = text.as_bytes();
         let mut cursor = 0usize;
@@ -1157,8 +1369,7 @@ impl MuseGlimmerTokenizer {
         Ok(out)
     }
 
-    /// Encode plain text without recognizing special tokens.
-    pub fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>, ChatError> {
+    fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>, ChatError> {
         let mut out = Vec::new();
         self.encode_ordinary_into(text, &mut out)?;
         Ok(out)
@@ -1245,12 +1456,13 @@ impl MuseGlimmerTokenizer {
         word
     }
 
-    /// Decode token ids to UTF-8 bytes.
-    pub fn decode_bytes(&self, tokens: &[u32]) -> Vec<u8> {
+    fn decode_bytes(&self, tokens: &[u32], skip_special: bool) -> Vec<u8> {
         let mut bytes = Vec::new();
         for &id in tokens {
             if let Some(special) = self.id_to_special.get(&id) {
-                bytes.extend_from_slice(special.as_bytes());
+                if !skip_special {
+                    bytes.extend_from_slice(special.as_bytes());
+                }
             } else if let Some(tok) = self.id_to_token.get(&id) {
                 for ch in tok.chars() {
                     if let Some(&b) = self.char_to_byte.get(&ch) {
@@ -1260,11 +1472,6 @@ impl MuseGlimmerTokenizer {
             }
         }
         bytes
-    }
-
-    /// Decode token ids to lossy UTF-8 string.
-    pub fn decode(&self, tokens: &[u32]) -> String {
-        String::from_utf8_lossy(&self.decode_bytes(tokens)).into_owned()
     }
 }
 

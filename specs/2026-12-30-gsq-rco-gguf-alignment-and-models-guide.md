@@ -293,7 +293,7 @@ Tasks are ordered as vertical tracer bullets with disjoint `Owns:` globs so inde
       Acceptance: `mistral_large5` parses `nemochonk.*` GGUF metadata, loads zero-copy `IQ3_S`/`IQ3_XXS`/`IQ2_S` backbones (`FullResident` + 2-matrix `RawSplit` streaming, load-time norm mean check, RoPE probe), wires `tekken-num3` GGUF tokenizer, lazy-loads `pixtral` `mmproj` (`BF16`/`Q8_0`, `0 B` UMA for text-only runs), and exports `block_readout` capture + GGML vocabulary descriptors; synthetic and live parity passes (`cos_sim >= 0.9999`, teacher-forced top-1 agreement on text, `> 2048` DSA, prefix replay, and image).
       Verify: `cargo test -p mistral_large5`
 
-- [ ] **T8 · `Muse-Glimmer-1.5-30B` (`muse-glimmer`) GGUF Backbone & `mmproj` Vision/Video**
+- [x] **T8 · `Muse-Glimmer-1.5-30B` (`muse-glimmer`) GGUF Backbone & `mmproj` Vision/Video**
       Blocked by: T1, T2, T5
       Owns: `crates/models/muse_glimmer/**`
       Acceptance: `muse_glimmer` parses `muse-glimmer.*` GGUF metadata (52L split SWA-2048/NoPE, gated attention, `logit_scale`, `final_logit_softcapping = 20.0`), loads zero-copy `IQ3_S`/`IQ3_XXS`/`IQ2_S`/`IQ2_XS` backbones (with load-time norm mean check and RoPE probe), loads `muse-glimmer-1.5` `mmproj` (`BF16`/`Q8_0`, supporting `image_url`, `frame_sequence`, and `video_url`), and exports GGML vocabulary descriptors preserving raw `token_embd` (`draftEmbeddingNorm = false`, `draftSoftcap = false`); synthetic and live parity passes (`cos_sim >= 0.9999`, teacher-forced top-1 agreement across short, `> 2048` SWA, multi-turn, and multimodal prompts).

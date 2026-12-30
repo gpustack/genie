@@ -14,6 +14,7 @@ default = ["device-tests"]
 [dependencies]
 blocks = { path = "../blocks" }
 fancy-regex = "0.14.0"
+memmap2 = "0.9.11"
 metal = { path = "../../metal", default-features = false }
 minijinja = { version = "2.24.0", features = ["preserve_order", "serde"] }
 minijinja-contrib = { version = "2.24.0", features = ["pycompat"] }
@@ -26,5 +27,6 @@ vision = { path = "../../vision" }
 [dev-dependencies]
 tempfile = "3.23.0"
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
