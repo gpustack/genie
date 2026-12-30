@@ -134,7 +134,7 @@ As a Genie user choosing a model for my Mac, I want [docs/serve.md](../docs/serv
 
 ### Boundaries
 
-- **Always:** Keep `crates/metal` and `crates/models/blocks` strictly model-agnostic (zero model brand names in Metal files/kernels/dispatch tables). Follow `_r<rows>` / `_m<tile >= 16>` kernel naming grammar. Enforce `#![forbid(unsafe_code)]` outside vetted Metal/FFI modules. Run `make build metallib`, `make lint`, `make test`, `make verify`, and `make verify negative-control` before merging. Back-propagate new verified Metal findings into [genie-metal-kernels-overview](../.agents/skills/genie-metal-kernels-overview/SKILL.md).
+- **Always:** Keep `crates/metal` and `crates/models/blocks` operator primitives strictly model-agnostic (zero model brand names in Metal files/kernels/dispatch tables; GGUF header metadata inspectors in `crates/models/blocks/src/gguf.rs`, such as `inspect_mmproj_gguf`, `inspect_dspark_gguf`, and `inspect_dfly_gguf`, are the sole metadata-parsing exception). Follow `_r<rows>` / `_m<tile >= 16>` kernel naming grammar. Enforce `#![forbid(unsafe_code)]` outside vetted Metal/FFI modules. Run `make build metallib`, `make lint`, `make test`, `make verify`, and `make verify negative-control` before merging. Back-propagate new verified Metal findings into [genie-metal-kernels-overview](../.agents/skills/genie-metal-kernels-overview/SKILL.md).
 - **Ask first:** Changing shared workspace dependencies, adding new external Rust crates, altering `crates/engine`'s public API signatures, or expanding scope to `Qwen3.8-27B` GGUF / MoE K-quant kernels / GGUF `dflash` or `mtp` loaders.
 - **Never:** Mutate tuned SafeTensors/MLX kernels or dispatch cutoffs in place, link `libggml` via FFI, map `38–118 GiB` PLE/Engram tables resident into GPU UMA, or commit local host paths, credentials, timestamps, or local benchmark reports into repository files.
 
@@ -331,7 +331,7 @@ Tasks are ordered as vertical tracer bullets with disjoint `Owns:` globs so inde
 
 ### Test Plan
 
-[ ] I/we understand the owners of the involved components may require updates to existing tests to make this code solid enough prior to committing the changes necessary to implement this enhancement.
+[x] I/we understand the owners of the involved components may require updates to existing tests to make this code solid enough prior to committing the changes necessary to implement this enhancement.
 
 #### Prerequisite testing updates
 

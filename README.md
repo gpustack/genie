@@ -145,7 +145,7 @@ Served on `POST /v1/systemone`:
 
 | Model | Type | Checkpoints | 4-bit Size | Min / Rec UMA | Best For & Capabilities |
 | --- | --- | --- | --- | --- | --- |
-| [**Clef-2**](https://huggingface.co/Cloudflare/clef-2) | `qwen4_moe` Decision | [4bit](https://huggingface.co/gpustack/Clef-2-MLX-4bit-dynamic) / [5bit](https://huggingface.co/gpustack/Clef-2-MLX-5bit-dynamic) / [8bit](https://huggingface.co/gpustack/Clef-2-MLX-8bit-dynamic) | ~31 GiB | 24 / 32–48 GiB+ | Single-pass calibrated `choice`/`score`/`noul`/`box` routing & diff linting (`4-track` prefix cache) · Text, Vision |
+| [**Clef-2**](https://huggingface.co/Cloudflare/clef-2) | `qwen4_moe` Decision | [4bit](https://huggingface.co/gpustack/Clef-2-MLX-4bit-dynamic) / [5bit](https://huggingface.co/gpustack/Clef-2-MLX-5bit-dynamic) / [8bit](https://huggingface.co/gpustack/Clef-2-MLX-8bit-dynamic) | ~31 GiB | 24 / 32–48 GiB+ | Single-pass calibrated `choice`/`score`/`noul` routing & diff linting (`4-track` prefix cache) · Text, Vision |
 | [**Clef-Flash**](https://huggingface.co/Cloudflare/clef-flash) | `qwen3_5` Decision | [4bit](https://huggingface.co/gpustack/Clef-Flash-MLX-4bit-dynamic) / [5bit](https://huggingface.co/gpustack/Clef-Flash-MLX-5bit-dynamic) / [8bit](https://huggingface.co/gpustack/Clef-Flash-MLX-8bit-dynamic) | ~7.0 GiB | 16 GiB min | Fast low-UMA SystemOne decision routing & bulk classification · Text, Vision |
 
 ### Speech Recognition (ASR)

@@ -978,12 +978,39 @@ fn is_gguf_path(path: &str) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
 }
 
+fn is_gguf_or_ngram_aux_path(path: &str) -> bool {
+    if is_gguf_path(path) {
+        return true;
+    }
+    if let Some((folder, rest)) = path.split_once('/') {
+        if folder.eq_ignore_ascii_case("ngram") && !rest.is_empty() && !rest.contains('/') {
+            return Path::new(rest)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf_file"));
+        }
+    }
+    false
+}
+
 fn strip_gguf_suffix(name: &str) -> Option<&str> {
     let bytes = name.as_bytes();
     if bytes.len() >= 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b".gguf") {
         // The 5 trailing bytes are verified ASCII (`.gguf`), so `name.len() - 5`
         // is guaranteed to be a UTF-8 character boundary.
         Some(&name[..name.len() - 5])
+    } else {
+        None
+    }
+}
+
+fn strip_gguf_or_aux_suffix(name: &str) -> Option<&str> {
+    if let Some(stem) = strip_gguf_suffix(name) {
+        return Some(stem);
+    }
+    let bytes = name.as_bytes();
+    if bytes.len() >= 10 && bytes[bytes.len() - 10..].eq_ignore_ascii_case(b".gguf_file") {
+        Some(&name[..name.len() - 10])
     } else {
         None
     }
@@ -1013,14 +1040,6 @@ fn parse_gguf_split_suffix(name: &str) -> Option<(&str, u16, u16)> {
     let part_no = suffix[1..6].parse::<u16>().ok()?;
     let split_count = suffix[10..15].parse::<u16>().ok()?;
     Some((&stem[..suffix_start], part_no, split_count))
-}
-
-fn is_dspark_only_filename_hint(file_name: &str) -> bool {
-    let lower = file_name.to_ascii_lowercase();
-    lower.starts_with("dspark")
-        || lower
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|tok| tok == "dspark")
 }
 
 fn is_drafter_or_aux_gguf_filename(file_name: &str) -> bool {
@@ -1085,21 +1104,6 @@ fn pick_preferred_drafter(candidates: &[&str]) -> Option<String> {
             })
             .map(str::to_string);
     }
-
-    let dspark_candidates: Vec<&str> = candidates
-        .iter()
-        .copied()
-        .filter(|path| {
-            let file_name = Path::new(path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(path);
-            is_dspark_only_filename_hint(file_name)
-        })
-        .collect();
-    if dspark_candidates.len() == 1 {
-        return Some(dspark_candidates[0].to_string());
-    }
     None
 }
 
@@ -1121,7 +1125,7 @@ fn mmproj_precision_rank(file_name: &str) -> usize {
 }
 
 fn ple_precision_rank(file_name: &str) -> usize {
-    let stem = strip_gguf_suffix(file_name).unwrap_or(file_name);
+    let stem = strip_gguf_or_aux_suffix(file_name).unwrap_or(file_name);
     let lower = stem.to_ascii_lowercase();
     let mut rank = 5usize;
     for tok in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
@@ -1340,7 +1344,7 @@ fn select_gguf_variant(
                 detail: format!("unsafe remote repository path '{path}'"),
             });
         }
-        if !is_gguf_path(path) {
+        if !is_gguf_or_ngram_aux_path(path) {
             continue;
         }
         match path.split_once('/') {
@@ -1350,9 +1354,7 @@ fn select_gguf_variant(
                     root_mmprojs.push(path);
                 } else if is_ple_filename_hint(&lower) {
                     root_ples.push(path);
-                } else if blocks::gguf::is_dfly_filename_hint(path)
-                    || is_dspark_only_filename_hint(path)
-                {
+                } else if blocks::gguf::is_dfly_filename_hint(path) {
                     root_drafters.push(path);
                 } else if !is_drafter_or_aux_gguf_filename(path) {
                     let (name, is_split) = match parse_gguf_split_suffix(path) {
@@ -1389,9 +1391,7 @@ fn select_gguf_variant(
                     entry.mmproj_files.push(path);
                 } else if is_ple_filename_hint(&lower_file) {
                     entry.ple_files.push(path);
-                } else if blocks::gguf::is_dfly_filename_hint(rest)
-                    || is_dspark_only_filename_hint(rest)
-                {
+                } else if blocks::gguf::is_dfly_filename_hint(rest) {
                     entry.drafter_files.push(path);
                 } else if !is_drafter_or_aux_gguf_filename(rest) {
                     entry.backbone_files.push(path);
@@ -6514,8 +6514,18 @@ async fn fetch_remote_gguf_header_with_http_client_async(
 
 /// Fetch lightweight GGUF metadata for an uncached Hugging Face repository via
 /// bounded HTTP `Range` header inspection without downloading tensor payloads.
+#[cfg(test)]
 pub async fn fetch_remote_gguf_metadata_async(
     spec: &HfRepoSpec,
+) -> Result<RemoteGgufMetadata, HfDownloadError> {
+    fetch_remote_gguf_metadata_with_options_async(spec, false).await
+}
+
+/// Like [`fetch_remote_gguf_metadata_async`], optionally skipping remote Range
+/// header inspection of bundled GGUF drafters (e.g. under `--no-speculative`).
+pub async fn fetch_remote_gguf_metadata_with_options_async(
+    spec: &HfRepoSpec,
+    skip_bundled_drafter: bool,
 ) -> Result<RemoteGgufMetadata, HfDownloadError> {
     if is_hf_offline() {
         return Err(HfDownloadError::DownloadFailed {
@@ -6526,12 +6536,22 @@ pub async fn fetch_remote_gguf_metadata_async(
         });
     }
     let client = HFClient::new().map_err(|err| HfDownloadError::ClientInit(err.to_string()))?;
-    fetch_remote_gguf_metadata_with_client_async(&client, spec).await
+    fetch_remote_gguf_metadata_with_client_and_options_async(&client, spec, skip_bundled_drafter)
+        .await
 }
 
+#[cfg(test)]
 pub async fn fetch_remote_gguf_metadata_with_client_async(
     client: &HFClient,
     spec: &HfRepoSpec,
+) -> Result<RemoteGgufMetadata, HfDownloadError> {
+    fetch_remote_gguf_metadata_with_client_and_options_async(client, spec, false).await
+}
+
+pub async fn fetch_remote_gguf_metadata_with_client_and_options_async(
+    client: &HFClient,
+    spec: &HfRepoSpec,
+    skip_bundled_drafter: bool,
 ) -> Result<RemoteGgufMetadata, HfDownloadError> {
     let label = spec.to_string();
     let repo = client.model(spec.owner(), spec.repo_name());
@@ -6631,32 +6651,34 @@ pub async fn fetch_remote_gguf_metadata_with_client_async(
     let mut drafter_repo_path: Option<String> = None;
     let mut drafter_size_bytes: Option<u64> = None;
     let mut drafter_file: Option<blocks::gguf::GgufFile> = None;
-    if let Some(ref drafter_rel) = selected.drafter_file {
-        let repo_path = join_repo_path(spec.subdir(), drafter_rel);
-        let size_bytes = size_by_rel.get(drafter_rel).copied().unwrap_or(0);
-        match fetch_remote_gguf_header_with_http_client_async(
-            client,
-            &http_client,
-            &auth_headers,
-            spec,
-            &commit_hash,
-            &repo_path,
-            size_bytes,
-            DEFAULT_REMOTE_GGUF_HEADER_BYTES,
-            MAX_REMOTE_GGUF_HEADER_BYTES,
-        )
-        .await
-        {
-            Ok(gguf) => {
-                drafter_repo_path = Some(repo_path);
-                drafter_size_bytes = Some(size_bytes);
-                drafter_file = Some(gguf);
-            }
-            Err(err) => {
-                metal::log_warn!(
-                    metal::log::LogDomain::Hub,
-                    "ignoring remote bundled GGUF drafter '{repo_path}' for '{label}': {err}"
-                );
+    if !skip_bundled_drafter {
+        if let Some(ref drafter_rel) = selected.drafter_file {
+            let repo_path = join_repo_path(spec.subdir(), drafter_rel);
+            let size_bytes = size_by_rel.get(drafter_rel).copied().unwrap_or(0);
+            match fetch_remote_gguf_header_with_http_client_async(
+                client,
+                &http_client,
+                &auth_headers,
+                spec,
+                &commit_hash,
+                &repo_path,
+                size_bytes,
+                DEFAULT_REMOTE_GGUF_HEADER_BYTES,
+                MAX_REMOTE_GGUF_HEADER_BYTES,
+            )
+            .await
+            {
+                Ok(gguf) => {
+                    drafter_repo_path = Some(repo_path);
+                    drafter_size_bytes = Some(size_bytes);
+                    drafter_file = Some(gguf);
+                }
+                Err(err) => {
+                    metal::log_warn!(
+                        metal::log::LogDomain::Hub,
+                        "ignoring remote bundled GGUF drafter '{repo_path}' for '{label}': {err}"
+                    );
+                }
             }
         }
     }
@@ -6711,14 +6733,26 @@ pub async fn fetch_remote_gguf_metadata_with_client_async(
 }
 
 /// Synchronous wrapper around [`fetch_remote_gguf_metadata_async`].
+#[allow(dead_code)]
 pub fn fetch_remote_gguf_metadata_blocking(
     spec: &HfRepoSpec,
+) -> Result<RemoteGgufMetadata, HfDownloadError> {
+    fetch_remote_gguf_metadata_blocking_with_options(spec, false)
+}
+
+/// Synchronous wrapper around [`fetch_remote_gguf_metadata_with_options_async`].
+pub fn fetch_remote_gguf_metadata_blocking_with_options(
+    spec: &HfRepoSpec,
+    skip_bundled_drafter: bool,
 ) -> Result<RemoteGgufMetadata, HfDownloadError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|err| HfDownloadError::RuntimeInit(err.to_string()))?;
-    runtime.block_on(fetch_remote_gguf_metadata_async(spec))
+    runtime.block_on(fetch_remote_gguf_metadata_with_options_async(
+        spec,
+        skip_bundled_drafter,
+    ))
 }
 
 fn cached_model_weight_bytes(model: &ResolvedHfModel) -> u64 {
@@ -9675,6 +9709,11 @@ mod tests {
             picked_ci.mmproj_file.as_deref(),
             Some("mmproj-Model-BF16.gguf")
         );
+        assert_eq!(
+            picked_ci.drafter_file.as_deref(),
+            None,
+            "dspark sidecars must not be auto-selected as bundled drafters across arbitrary repos"
+        );
 
         // Selecting a drafter/aux name or unknown variant or omitting variant fails fast with GiB table.
         for bad in [None, Some("dspark"), Some("mtp"), Some("IQ4_K_M")] {
@@ -11384,6 +11423,49 @@ mod tests {
             .drafter_file
             .as_ref()
             .is_some_and(|f| f.is_speculator_draft()));
+
+        // 4. Remote HTTP Range metadata inspection skips drafter fetch when `skip_bundled_drafter` is set.
+        server.clear_requests();
+        let remote_meta_no_spec =
+            fetch_remote_gguf_metadata_with_client_and_options_async(&client, &spec, true)
+                .await
+                .expect("remote GGUF Range metadata fetch with skip_bundled_drafter succeeds");
+        assert!(remote_meta_no_spec.drafter_path.is_none());
+        assert!(remote_meta_no_spec.drafter_size_bytes.is_none());
+        assert!(remote_meta_no_spec.drafter_file.is_none());
+        let no_spec_range_reqs = server.recorded_requests();
+        assert!(
+            !no_spec_range_reqs
+                .iter()
+                .any(|(_, p)| p.contains("dfly-Hy4.1-flash")),
+            "skip_bundled_drafter must avoid fetching remote dfly headers: {no_spec_range_reqs:?}"
+        );
+
+        // 5. `ngram/*.gguf_file` auxiliary PLE entries are recognized alongside `.gguf`.
+        let ngram_gguf_file_repo = vec![
+            RemoteRepoFile {
+                path: "Qwen4-35B-A3B-IQ3_XXS-00001-of-00002.gguf".to_string(),
+                size_bytes: 14 * 1024 * 1024 * 1024,
+            },
+            RemoteRepoFile {
+                path: "ngram/Qwen4-35B-A3B-PLE-Q8_0.gguf_file".to_string(),
+                size_bytes: 20 * 1024 * 1024 * 1024,
+            },
+            RemoteRepoFile {
+                path: "mmproj-Qwen4-35B-A3B-BF16.gguf".to_string(),
+                size_bytes: 900 * 1024 * 1024,
+            },
+        ];
+        let picked_ngram = select_gguf_variant(
+            &ngram_gguf_file_repo,
+            Some("IQ3_XXS"),
+            "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+        )
+        .expect("ngram/*.gguf_file split repo resolves");
+        assert_eq!(
+            picked_ngram.ple_file.as_deref(),
+            Some("ngram/Qwen4-35B-A3B-PLE-Q8_0.gguf_file")
+        );
 
         let _ = std::fs::remove_dir_all(&cache_dir);
     }

@@ -1531,6 +1531,9 @@ pub struct GgufAuxOptions<'a> {
     pub mmproj_path: Option<&'a Path>,
     /// Disable multimodal vision projector loading and auto-discovery (`--no-vision`).
     pub disable_vision: bool,
+    /// Omit bundled GGUF drafters (`dfly-*.gguf` / `dspark-*.gguf`) from planning
+    /// and remote header fetches (`--no-speculative` or explicit drafter override).
+    pub skip_bundled_drafter: bool,
 }
 
 impl ModelProfile {
@@ -1662,6 +1665,7 @@ impl ModelProfile {
                 extra_gguf_shards,
                 mmproj_path: None,
                 disable_vision: false,
+                skip_bundled_drafter: false,
             },
         )
     }
@@ -2442,21 +2446,25 @@ impl ModelProfile {
                     }
                 };
 
-                let bundled_speculator = match blocks::gguf::discover_compatible_dspark(
-                    model_path,
-                    cfg.hidden_size,
-                    cfg.num_layers,
-                ) {
-                    Ok(blocks::gguf::DsparkDiscovery::Selected { path, .. }) => {
-                        let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                        let label = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("dspark.gguf")
-                            .to_string();
-                        Some((bytes, label))
+                let bundled_speculator = if aux.skip_bundled_drafter {
+                    None
+                } else {
+                    match blocks::gguf::discover_compatible_dspark(
+                        model_path,
+                        cfg.hidden_size,
+                        cfg.num_layers,
+                    ) {
+                        Ok(blocks::gguf::DsparkDiscovery::Selected { path, .. }) => {
+                            let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                            let label = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("dspark.gguf")
+                                .to_string();
+                            Some((bytes, label))
+                        }
+                        _ => None,
                     }
-                    _ => None,
                 };
 
                 Ok(build_deepseek_v4_gguf_profile(
@@ -2564,11 +2572,11 @@ impl ModelProfile {
                     }
                 };
 
-                let bundled_speculator = discover_local_hy4_dfly_gguf_summary(
-                    model_path,
-                    aux.extra_gguf_shards,
-                    &cfg,
-                );
+                let bundled_speculator = if aux.skip_bundled_drafter {
+                    None
+                } else {
+                    discover_local_hy4_dfly_gguf_summary(model_path, aux.extra_gguf_shards, &cfg)
+                };
 
                 Ok(build_hy4_flash_gguf_profile(
                     &shards,
@@ -2801,8 +2809,11 @@ impl ModelProfile {
                 } else {
                     (0u64, 0u64)
                 };
-                let (bundled_speculator, drafter_download_bytes) =
-                    remote_dspark_speculator(meta, cfg.hidden_size);
+                let (bundled_speculator, drafter_download_bytes) = if aux.skip_bundled_drafter {
+                    (None, 0u64)
+                } else {
+                    remote_dspark_speculator(meta, cfg.hidden_size)
+                };
                 let total_download = backbone_download_bytes
                     .saturating_add(ple_download_bytes)
                     .saturating_add(mmproj_download_bytes)
@@ -2935,8 +2946,11 @@ impl ModelProfile {
                 } else {
                     (0u64, 0u64)
                 };
-                let (bundled_speculator, drafter_download_bytes) =
-                    remote_hy4_dfly_speculator(meta, &cfg);
+                let (bundled_speculator, drafter_download_bytes) = if aux.skip_bundled_drafter {
+                    (None, 0u64)
+                } else {
+                    remote_hy4_dfly_speculator(meta, &cfg)
+                };
                 let total_download = backbone_download_bytes
                     .saturating_add(ple_download_bytes)
                     .saturating_add(mmproj_download_bytes)
@@ -3137,21 +3151,28 @@ impl ModelProfile {
                     extra_gguf_shards: &merged_shards,
                     mmproj_path: merged_mmproj.as_deref(),
                     disable_vision: aux.disable_vision,
+                    skip_bundled_drafter: aux.skip_bundled_drafter,
                 },
             )?;
             profile.source_label = format!("hf:{spec} (cached)");
             return Ok((profile, is_gguf));
         }
         if spec.variant().is_some() {
-            let gguf_meta =
-                hub::fetch_remote_gguf_metadata_blocking(spec).map_err(|err| err.to_string())?;
+            let gguf_meta = hub::fetch_remote_gguf_metadata_blocking_with_options(
+                spec,
+                aux.skip_bundled_drafter,
+            )
+            .map_err(|err| err.to_string())?;
             return Ok((Self::from_remote_gguf_metadata(&gguf_meta, aux)?, true));
         }
         match hub::fetch_remote_repo_metadata_blocking(spec) {
             Ok(meta) => Ok((Self::from_remote_metadata(&meta)?, false)),
             Err(hub::HfDownloadError::GgufOnlyRepo { .. }) => {
-                let gguf_meta = hub::fetch_remote_gguf_metadata_blocking(spec)
-                    .map_err(|err| err.to_string())?;
+                let gguf_meta = hub::fetch_remote_gguf_metadata_blocking_with_options(
+                    spec,
+                    aux.skip_bundled_drafter,
+                )
+                .map_err(|err| err.to_string())?;
                 Ok((Self::from_remote_gguf_metadata(&gguf_meta, aux)?, true))
             }
             Err(err) => Err(err.to_string()),
@@ -13092,6 +13113,7 @@ pub(crate) mod tests {
                 extra_gguf_shards: &[],
                 mmproj_path: Some(&q8_mmproj),
                 disable_vision: false,
+                ..GgufAuxOptions::default()
             },
         )
         .expect("explicit Q8_0 mmproj profile");
@@ -13107,6 +13129,7 @@ pub(crate) mod tests {
                 extra_gguf_shards: &[],
                 mmproj_path: None,
                 disable_vision: true,
+                ..GgufAuxOptions::default()
             },
         )
         .expect("disable_vision profile");
@@ -13360,6 +13383,7 @@ pub(crate) mod tests {
                 extra_gguf_shards: &[],
                 mmproj_path: None,
                 disable_vision: true,
+                ..GgufAuxOptions::default()
             },
         )
         .expect("from_local_path_with_gguf_options with --no-vision succeeds");
@@ -13377,6 +13401,7 @@ pub(crate) mod tests {
                 extra_gguf_shards: std::slice::from_ref(&override_ple),
                 mmproj_path: Some(&mmproj_path),
                 disable_vision: false,
+                ..GgufAuxOptions::default()
             },
         )
         .expect("missing trailing Shard 2 + explicit --ple must plan cleanly");
@@ -13400,6 +13425,7 @@ pub(crate) mod tests {
                 extra_gguf_shards: std::slice::from_ref(&override_ple),
                 mmproj_path: Some(&bad_mmproj),
                 disable_vision: false,
+                ..GgufAuxOptions::default()
             },
         )
         .expect_err("incompatible mmproj projection_dim must fail");
@@ -13829,6 +13855,7 @@ pub(crate) mod tests {
                 extra_gguf_shards: &[],
                 mmproj_path: None,
                 disable_vision: true,
+                ..GgufAuxOptions::default()
             },
         )
         .expect("from_remote_gguf_metadata with --no-vision succeeds");
@@ -13932,6 +13959,7 @@ pub(crate) mod tests {
                 extra_gguf_shards: std::slice::from_ref(&external_ple),
                 mmproj_path: None,
                 disable_vision: true,
+                ..GgufAuxOptions::default()
             },
         )
         .expect("from_local_path_with_gguf_options must succeed");
@@ -14021,6 +14049,7 @@ pub(crate) mod tests {
                 extra_gguf_shards: std::slice::from_ref(&local_ple_path),
                 mmproj_path: None,
                 disable_vision: true,
+                ..GgufAuxOptions::default()
             },
         )
         .expect("from_remote_gguf_metadata with explicit local --ple succeeds");
@@ -14453,6 +14482,7 @@ pub(crate) mod tests {
                     extra_gguf_shards: std::slice::from_ref(&ple_path),
                     mmproj_path: None,
                     disable_vision: false,
+                    ..GgufAuxOptions::default()
                 },
             )
             .expect("local qwen4exp");
@@ -14795,6 +14825,7 @@ pub(crate) mod tests {
                 extra_gguf_shards: std::slice::from_ref(&bad_ple_path),
                 mmproj_path: None,
                 disable_vision: true,
+                ..GgufAuxOptions::default()
             },
         )
         .expect_err("PLE Q5_0 must fail fast");
@@ -14929,6 +14960,274 @@ pub(crate) mod tests {
             "active bundled DFly2.1 GGUF bytes must be included in UMA totals"
         );
 
+        // 4. `skip_bundled_drafter` suppresses bundled DFly2.1 accounting on both local and remote plans.
+        let hy4_profile_no_spec = ModelProfile::from_local_path_with_gguf_options(
+            &hy4_path,
+            GgufAuxOptions {
+                skip_bundled_drafter: true,
+                ..GgufAuxOptions::default()
+            },
+        )
+        .expect("hy4 profile with skip_bundled_drafter");
+        assert_eq!(hy4_profile_no_spec.bundled_speculator_bytes, 0);
+        assert!(hy4_profile_no_spec.bundled_speculator_label.is_none());
+
+        let hy4_remote_meta = hub::RemoteGgufMetadata {
+            spec: hub::parse_hf_repo_spec("ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF:IQ2_S").unwrap(),
+            revision: "deadbeef".to_string(),
+            shard_set: blocks::gguf::GgufShardSet::from_files(
+                vec![blocks::gguf::GgufFile::from_bytes(&hy4_bb).unwrap()],
+                Vec::new(),
+            )
+            .unwrap(),
+            backbone_shards: vec![("Hy4.1-flash-IQ2_S.gguf".to_string(), hy4_bb.len() as u64)],
+            primary_path: "Hy4.1-flash-IQ2_S.gguf".to_string(),
+            primary_size_bytes: hy4_bb.len() as u64,
+            ple_path: None,
+            ple_size_bytes: None,
+            mmproj_path: None,
+            mmproj_size_bytes: None,
+            mmproj_file: None,
+            drafter_path: Some("dfly-Hy4.1-flash-BF16.gguf".to_string()),
+            drafter_size_bytes: Some(hy4_dfly.len() as u64),
+            drafter_file: Some(blocks::gguf::GgufFile::from_bytes(&hy4_dfly).unwrap()),
+        };
+        let remote_with_dfly =
+            ModelProfile::from_remote_gguf_metadata(&hy4_remote_meta, GgufAuxOptions::default())
+                .expect("remote hy4 profile with dfly");
+        let remote_skip_dfly = ModelProfile::from_remote_gguf_metadata(
+            &hy4_remote_meta,
+            GgufAuxOptions {
+                skip_bundled_drafter: true,
+                ..GgufAuxOptions::default()
+            },
+        )
+        .expect("remote hy4 profile skipping dfly");
+        assert_eq!(
+            remote_with_dfly.bundled_speculator_bytes,
+            hy4_dfly.len() as u64
+        );
+        assert_eq!(remote_skip_dfly.bundled_speculator_bytes, 0);
+        assert_eq!(
+            remote_with_dfly.total_download_bytes - remote_skip_dfly.total_download_bytes,
+            hy4_dfly.len() as u64
+        );
+
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gsq_rco_four_repo_tensor_class_ggml_type_header_census() {
+        use blocks::gguf::GgmlType;
+
+        // Per-variant `(arch, tensor_class, ggml_type)` census recorded across all four
+        // target GSQ-RCO GGUF repositories:
+        //   1. `ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF` & `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`
+        //   2. `ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF`
+        //   3. `ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF`
+        //   4. `ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF`
+        #[derive(Clone, Copy)]
+        enum TensorClass {
+            Dense2D,
+            RoutedMoe3D,
+            Ple,
+            Norm1D,
+        }
+        let supported_census: &[(&str, &str, TensorClass, &[GgmlType])] = &[
+            // Swift-Qwen4 / Qwen4-35B-A3B (`qwen4exp`) IQ3_S / IQ3_XXS / IQ2_S
+            (
+                qwen4::GGUF_ARCHITECTURE,
+                "Swift-Qwen4-35B-A3B:IQ3_S/IQ3_XXS/IQ2_S",
+                TensorClass::Dense2D,
+                &[
+                    GgmlType::Bf16,
+                    GgmlType::F16,
+                    GgmlType::Q8_0,
+                    GgmlType::Q6_K,
+                    GgmlType::Q5_K,
+                    GgmlType::Q4_K,
+                    GgmlType::Iq4Nl,
+                    GgmlType::Iq4Xs,
+                    GgmlType::Iq3S,
+                ],
+            ),
+            (
+                qwen4::GGUF_ARCHITECTURE,
+                "Swift-Qwen4-35B-A3B:IQ3_S/IQ3_XXS/IQ2_S",
+                TensorClass::RoutedMoe3D,
+                &[
+                    GgmlType::Iq3S,
+                    GgmlType::Iq3Xxs,
+                    GgmlType::Iq2S,
+                    GgmlType::Iq2Xs,
+                    GgmlType::Iq2Xxs,
+                    GgmlType::Iq1M,
+                    GgmlType::Iq1S,
+                    GgmlType::Q2_0,
+                ],
+            ),
+            (
+                qwen4::GGUF_ARCHITECTURE,
+                "Swift-Qwen4 / ISTA-Qwen4 PLE",
+                TensorClass::Ple,
+                &[GgmlType::Bf16, GgmlType::Q8_0, GgmlType::Iq4Nl],
+            ),
+            // Hy4.1-Flash (`hy_v4_flash`) IQ2_S / IQ2_XXS
+            (
+                hy4_flash::HY4_GGUF_ARCHITECTURE,
+                "Hy4.1-Flash:IQ2_S/IQ2_XXS",
+                TensorClass::Dense2D,
+                &[
+                    GgmlType::F32,
+                    GgmlType::Bf16,
+                    GgmlType::F16,
+                    GgmlType::Q8_0,
+                    GgmlType::Q6_K,
+                    GgmlType::Q5_K,
+                    GgmlType::Q4_K,
+                    GgmlType::Iq4Nl,
+                    GgmlType::Iq4Xs,
+                    GgmlType::Iq3S,
+                    GgmlType::Iq3Xxs,
+                    GgmlType::Iq2S,
+                ],
+            ),
+            (
+                hy4_flash::HY4_GGUF_ARCHITECTURE,
+                "Hy4.1-Flash:IQ2_S/IQ2_XXS",
+                TensorClass::RoutedMoe3D,
+                &[
+                    GgmlType::Q1_0,
+                    GgmlType::Iq1S,
+                    GgmlType::Iq1M,
+                    GgmlType::Iq2Xxs,
+                    GgmlType::Iq2Xs,
+                    GgmlType::Iq2S,
+                    GgmlType::Iq3Xxs,
+                    GgmlType::Iq3S,
+                    GgmlType::Iq4Xs,
+                    GgmlType::Iq4Nl,
+                    GgmlType::Q2_0,
+                ],
+            ),
+            (
+                hy4_flash::HY4_GGUF_ARCHITECTURE,
+                "Hy4.1-Flash Engram",
+                TensorClass::Ple,
+                &[GgmlType::Bf16],
+            ),
+            // NemoChonk-Nano-95B-A7B-Preview (`nemochonk`) IQ3_S / IQ3_XXS / IQ2_S
+            (
+                mistral_large5::NEMOCHONK_GGUF_ARCHITECTURE,
+                "NemoChonk-Nano-95B:IQ3_S/IQ3_XXS/IQ2_S",
+                TensorClass::Dense2D,
+                &[
+                    GgmlType::F32,
+                    GgmlType::Bf16,
+                    GgmlType::F16,
+                    GgmlType::Q8_0,
+                    GgmlType::Q6_K,
+                    GgmlType::Q5_K,
+                    GgmlType::Q4_K,
+                    GgmlType::Iq4Nl,
+                    GgmlType::Iq4Xs,
+                    GgmlType::Iq3S,
+                    GgmlType::Iq3Xxs,
+                    GgmlType::Iq2S,
+                    GgmlType::Iq2Xs,
+                    GgmlType::Iq2Xxs,
+                    GgmlType::Iq1M,
+                    GgmlType::Iq1S,
+                ],
+            ),
+            (
+                mistral_large5::NEMOCHONK_GGUF_ARCHITECTURE,
+                "NemoChonk-Nano-95B:IQ3_S/IQ3_XXS/IQ2_S",
+                TensorClass::RoutedMoe3D,
+                &[
+                    GgmlType::Iq3S,
+                    GgmlType::Iq3Xxs,
+                    GgmlType::Iq2S,
+                    GgmlType::Iq2Xs,
+                    GgmlType::Iq2Xxs,
+                    GgmlType::Iq1M,
+                    GgmlType::Iq1S,
+                    GgmlType::Q2_0,
+                    GgmlType::Mxfp4,
+                ],
+            ),
+            // Muse-Glimmer-1.5-30B (`muse-glimmer`) IQ3_S / IQ3_XXS / IQ2_S / IQ2_XS
+            (
+                muse_glimmer::GGUF_ARCHITECTURE,
+                "Muse-Glimmer-1.5-30B:IQ3_S/IQ3_XXS/IQ2_S/IQ2_XS",
+                TensorClass::Dense2D,
+                &[
+                    GgmlType::F32,
+                    GgmlType::Bf16,
+                    GgmlType::F16,
+                    GgmlType::Q8_0,
+                    GgmlType::Q6_K,
+                    GgmlType::Q5_K,
+                    GgmlType::Q4_K,
+                    GgmlType::Q3_K,
+                    GgmlType::Q2_K,
+                    GgmlType::Iq4Nl,
+                    GgmlType::Iq4Xs,
+                    GgmlType::Iq3S,
+                    GgmlType::Iq3Xxs,
+                    GgmlType::Iq2S,
+                    GgmlType::Iq2Xs,
+                    GgmlType::Iq2Xxs,
+                    GgmlType::Iq1M,
+                    GgmlType::Iq1S,
+                    GgmlType::Q2_0,
+                ],
+            ),
+            (
+                muse_glimmer::GGUF_ARCHITECTURE,
+                "Muse-Glimmer-1.5-30B norms",
+                TensorClass::Norm1D,
+                &[GgmlType::F32, GgmlType::F16, GgmlType::Bf16],
+            ),
+        ];
+
+        for &(arch, label, class, types) in supported_census {
+            for &ty in types {
+                match class {
+                    TensorClass::Dense2D => {
+                        assert!(
+                            is_float_ggml_type(ty)
+                                || mistral_large5::ggml_type_to_weight_format(ty).is_some(),
+                            "{label} dense {ty:?} must be supported"
+                        );
+                    }
+                    TensorClass::RoutedMoe3D => {
+                        assert!(
+                            mistral_large5::ggml_type_to_moe_format(ty).is_some(),
+                            "{label} routed MoE {ty:?} must be supported"
+                        );
+                    }
+                    TensorClass::Ple => {
+                        validate_gguf_ple_tensor_type(arch, ty)
+                            .unwrap_or_else(|e| panic!("{label} PLE {ty:?} must pass: {e}"));
+                    }
+                    TensorClass::Norm1D => {
+                        assert!(
+                            is_float_ggml_type(ty),
+                            "{label} 1D norm {ty:?} must be float"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Negative controls: unsupported `(tensor_class, ggml_type)` pairs must fail fast.
+        assert!(mistral_large5::ggml_type_to_weight_format(GgmlType::Q5_0).is_none());
+        assert!(mistral_large5::ggml_type_to_moe_format(GgmlType::Q4_K).is_none());
+        assert!(validate_gguf_ple_tensor_type(qwen4::GGUF_ARCHITECTURE, GgmlType::Q5_0).is_err());
+        assert!(
+            validate_gguf_ple_tensor_type(hy4_flash::HY4_GGUF_ARCHITECTURE, GgmlType::Iq4Nl)
+                .is_err()
+        );
     }
 }

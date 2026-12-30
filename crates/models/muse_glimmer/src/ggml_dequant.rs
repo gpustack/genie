@@ -16,6 +16,12 @@ pub(crate) fn dequantize_ggml_matrix_to_f32(
     rows: usize,
     cols: usize,
 ) -> Result<Vec<f32>, MuseGlimmerWeightError> {
-    blocks::gguf_dequant::dequantize_ggml_matrix_to_f32(ggml_type, bytes, rows, cols, "muse-glimmer")
-        .map_err(MuseGlimmerWeightError::UnsupportedQuantization)
+    blocks::gguf_dequant::dequantize_ggml_matrix_to_f32(
+        ggml_type,
+        bytes,
+        rows,
+        cols,
+        "muse-glimmer",
+    )
+    .map_err(MuseGlimmerWeightError::UnsupportedQuantization)
 }

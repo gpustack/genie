@@ -345,3 +345,17 @@ genie attach --served-model-name daisyrose \
   --model-hf gpustack/DaisyRose-27B-MLX-4bit-dynamic \
   --kv-format int8 --activation-format auto --context 128k --concurrency 2
 ```
+
+### Teacher-Forced Perplexity (`genie eval-ppl`)
+
+Run teacher-forced token perplexity (`NLL` / `PPL` JSON summary) on local or Hugging Face MLX and GGUF checkpoints (`muse_glimmer` / `muse-glimmer`, `qwen4_moe` / `qwen4exp`, `deepseek41`, `mistral_large5` / `nemochonk`):
+
+```sh
+# 1) Evaluate an MLX checkpoint with HqK4V3 KV
+genie eval-ppl --model-hf gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic \
+  --corpus ./corpus.txt --max-tokens 4096 --kv-format hqk4v3
+
+# 2) Evaluate a GSQ-RCO GGUF checkpoint directly
+genie eval-ppl --model-hf ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF:IQ3_XXS \
+  --corpus ./corpus.txt --max-tokens 4096 --kv-format int8
+```
