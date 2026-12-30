@@ -16,19 +16,18 @@ Recommended configurations per host UMA tier. GPU UMA footprints exclude NVMe-st
 | --- | --- | --- | --- | --- | --- |
 | **16 GiB** | Fast daily chat / light coding | `MiniCPM5-15B-A2.5B` (`openbmb/MiniCPM5-15B-A2.5B-MLX` or `gpustack/MiniCPM5-15B-A2.5B-MLX-5bit-dynamic`) | `~8.6 GiB` | `--kv-format int8 --context 64k --concurrency 1` | — |
 | **16 GiB** | Looped reasoning / light VLM | `Inkling-2-Mini` (`gpustack/Inkling-2-Mini-MLX-4bit-dynamic` or `mlx-community/Inkling-2-Mini-4bit`) | `~15.7 GiB` (streamed MoE) | `--kv-format int8 --context 64k --concurrency 1` | Bundled `DFlash2` (skipped if tight; `--no-speculative` if needed) |
-| **16 GiB** | Multimodal / text-only 30B dense | `Muse-Glimmer-1.5-30B` (`ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF:IQ2_S` or `:IQ3_XXS`) | `~9.3–11.0 GiB` (backbone only) | `--no-vision --kv-format hqk4v3 --context 32k --concurrency 1` | Optional `--no-speculative` on 16 GiB |
 | **16 GiB** | Decision / SystemOne & Speech ASR | `Cloudflare/clef-flash` · `CohereLabs` ASR (`gpustack/Cohere-Transcribe-2.0-MLX-4bit-dynamic` / `Nano`) | `~7.0 GiB` (Clef-Flash) · `1.24 GiB` / `362 MiB` (ASR) | `--context 32k` (`clef-flash`) · `genie transcribe` / `serve` | — |
-| **24 GiB** | Coding / agentic MoE (peak value) | `Muse-Glimmer-1.5-30B` (`ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF:IQ3_XXS`) | `~9.3 GiB` text (`~11.8 GiB` + `mmproj`) | `--kv-format int8 --context 64k --concurrency 1` | Hybrid `--speculative-hf meta-models/Muse-Glimmer-1.5-30B-assistant` |
-| **24 GiB** | Hybrid GDN + QSA coding MoE | `Swift-Qwen4-35B-A3B` (`ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF:IQ3_XXS`) | `~13.1 GiB` (`+38.2 GiB` NVMe BF16 PLE) | `--kv-format int8 --context 64k --concurrency 1` | Hybrid `--speculative-hf RadixArk/Qwen4-35B-A3B-Dflash2` (`--no-vision` frees `~1.4 GiB`) |
+| **24 GiB** | Hybrid GDN + QSA coding MoE | `Swift-Qwen4-35B-A3B` (`ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF:IQ3_XXS`) | `~14.0 GiB` (`+38.2 GiB` NVMe BF16 PLE) | `--kv-format int8 --context 64k --concurrency 1` | Hybrid `--speculative-hf RadixArk/Qwen4-35B-A3B-Dflash2` (`--no-vision` frees `~0.86 GiB`) |
+| **24 GiB** | Dense 30B coding / math (text-only) | `Muse-Glimmer-1.5-30B` (`ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF:IQ3_XXS`) | `~11.8 GiB` text (`~15.3 GiB` + `mmproj`) | `--no-vision --kv-format int8 --context 64k --concurrency 1` (`hqk4v3` for `128k`) | Hybrid `--speculative-hf meta-models/Muse-Glimmer-1.5-30B-assistant` |
 | **24 GiB** | Block-diffusion self-speculative MoE | `Clover-35B-A3B-Preview` (`gpustack/Clover-35B-A3B-Preview-MLX-4bit-dynamic`) | `~19 GiB` (streamed MoE) | `--kv-format int8 --context 64k --concurrency 1` | Native self-speculative (no external drafter) |
 | **24 GiB** | Decision / SystemOne (Clef-2) | `Clef-2` (`gpustack/Clef-2-MLX-4bit-dynamic`) | `~31 GiB` (streamed MoE + PLE) | `--kv-format int8 --context 32k --concurrency 1` | — |
-| **32–36 GiB** | Multimodal / video / coding 30B | `Muse-Glimmer-1.5-30B` (`gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic` or `GSQ-RCO-GGUF:IQ3_XXS`) | `~16–18 GiB` (`MLX`) · `~11.8 GiB` (`IQ3_XXS` + `mmproj`) | `--kv-format int8 --activation-format auto --context 96k --concurrency 2` (`hqk4v3` for `128k+`) | Bundled `DFlash2` (`meta-models/Muse-Glimmer-1.5-30B-assistant`) |
-| **32–36 GiB** | Hybrid GDN + QSA coding MoE | `Swift-Qwen4-35B-A3B` (`GSQ-RCO-GGUF:IQ3_XXS` / `:IQ3_S` or `MLX-4bit-dynamic`) | `~13.1–15.5 GiB` (`GGUF`) · `~20.2 GiB` (`MLX` streamed) | `--kv-format int8 --context 96k --concurrency 2` | `RadixArk/Qwen4-35B-A3B-Dflash2` |
+| **32–36 GiB** | Multimodal / video / coding 30B | `Muse-Glimmer-1.5-30B` (`gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic`; `:IQ3_XXS` optional) | `~17–18 GiB` (`MLX`) · `~15.3 GiB` (`IQ3_XXS` + `mmproj`) | `--kv-format int8 --activation-format auto --context 96k --concurrency 2` (`hqk4v3` for `128k+`) | Bundled `DFlash2` (`meta-models/Muse-Glimmer-1.5-30B-assistant`) |
+| **32–36 GiB** | Hybrid GDN + QSA coding MoE | `Swift-Qwen4-35B-A3B` (`GSQ-RCO-GGUF:IQ3_XXS` / `:IQ3_S` or `MLX-4bit-dynamic`) | `~14.0–15.5 GiB` (`GGUF` + SSD PLE) · `~20.2 GiB` (`MLX`) | `--kv-format int8 --context 96k --concurrency 2` | `RadixArk/Qwen4-35B-A3B-Dflash2` |
 | **32–36 GiB** | Dense hybrid GDN coding | `Qwen3.8-27B` (`mlx-community/Qwen3.8-27B-4bit`) or `Qwen3.5-27B` (`mlx-community/Qwen3.5-27B-4bit`) | `~19.2 GiB` | `--kv-format int8 --context 96k --concurrency 1` | `--speculative-hf incoai/Qwen3.8-27B-DFlash2` |
-| **48 GiB** | Frontier LatentMoE (full-resident) | `NemoChonk-Nano-95B-A7B-Preview` (`ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ2_S` or `:IQ3_XXS`, or `oQ3e-mtp`) | `~31.7–34.5 GiB` (`GGUF`) · `~46.6 GiB` (`oQ3e-mtp`, lazy `pixtral` `mmproj`: `0 B` text) | `--no-vision --kv-format int8 --context 64k --concurrency 1` (`:IQ2_S` fits safest) | Hybrid `--speculative-hf TensorFold/NemoChonk-Nano-95B-A7B-DFlash2` or native 3-token MTP (`oQ3e-mtp`) |
-| **48 GiB** | Fast 35B MoE + ANE / W4A8 | `Swift-Qwen4-35B-A3B` (`gpustack/Swift-Qwen4-35B-A3B-MLX-4bit-dynamic`) or `Clover-35B-A3B-Preview` (`4bit-dynamic`) | `~20.2 GiB` (`+11 GiB` PLE) · `~19 GiB` (`Clover`) | `--kv-format int8 --activation-format auto --context 128k --concurrency 2` | Bundled `DFlash2` (`Swift-Qwen4`) · Native self-spec (`Clover`) |
+| **48 GiB** | Frontier LatentMoE (full-resident / streamed) | `NemoChonk-Nano-95B-A7B-Preview` (`ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ2_S` or `:IQ3_XXS`) | `~31.7–34.5 GiB` (`GGUF`, lazy `3.1 GiB` `mmproj`: `0 B` text) | `--no-vision --kv-format int8 --context 64k --concurrency 1` (`:IQ2_S` fits safest) | Optional `--speculative-hf TensorFold/NemoChonk-Nano-95B-A7B-DFlash2` (helps when streamed) |
+| **48 GiB** | Fast 35B MoE + W4A8 | `Swift-Qwen4-35B-A3B` (`gpustack/Swift-Qwen4-35B-A3B-MLX-4bit-dynamic`) or `Clover-35B-A3B-Preview` (`4bit-dynamic`) | `~20.2 GiB` (`+11 GiB` PLE) · `~19 GiB` (`Clover`) | `--kv-format int8 --activation-format auto --context 128k --concurrency 2` | Bundled `DFlash2` (`Swift-Qwen4`) · Native self-spec (`Clover`) |
 | **48 GiB** | Coding hybrid MoE (`qwen4exp`) | `Qwen3.8-Flash-Next` (`ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF:IQ1_M` or `...-GGUF:IQ2_XS`) | `~28–34 GiB` (`+27 GiB` NVMe PLE) | `--kv-format int8 --context 128k --concurrency 2` | — |
-| **64 GiB** | Frontier 95B LatentMoE (full-resident) | `NemoChonk-Nano-95B-A7B-Preview` (`ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS` / `:IQ3_S`, or `oQ3e-mtp` / `oQ4e-mtp`) | `~34.5–37.2 GiB` (`GGUF`) · `~46.6 GiB` (`oQ3e-mtp`) · `~53.6 GiB` (`MLX-4bit-dynamic`, text `0 B` vision) | `--kv-format int8 --context 128k --concurrency 2` | Hybrid `--speculative-hf TensorFold/NemoChonk-Nano-95B-A7B-DFlash2` or native 3-token MTP (`oQ3e-mtp` / `oQ4e-mtp`) |
+| **64 GiB** | Frontier 95B LatentMoE (full-resident) | `NemoChonk-Nano-95B-A7B-Preview` (`ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS` / `:IQ3_S`, or `MLX-4bit-dynamic` streamed) | `~34.5–37.2 GiB` (`GGUF` auto-promoted full-resident) · `~53.6 GiB` (`MLX-4bit-dynamic` streamed; `0 B` text vision) | `--kv-format int8 --context 128k --concurrency 2` | None needed on full-resident `:IQ3_XXS` (faster plain); native 3-token MTP on `MLX-4bit-dynamic` |
 | **64 GiB** | Frontier MLA + Engram + DFly2.1 | `Hy4.1-Flash` (`ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF:IQ2_XXS` or `:IQ2_S`) | `~41.4–50.4 GiB` (`+118 GiB` NVMe BF16 Engram) | `--kv-format int8 --context 64k --concurrency 1` (`:IQ2_XXS` leaves widest KV room) | Bundled `dfly-Hy4.1-flash-BF16.gguf` / `Q8_0` (`DFly2.1`, auto-discovered) |
 | **64 GiB** | High-throughput coding / multimodal | `Swift-Qwen4-35B-A3B-MLX-4bit-dynamic` · `Muse-Glimmer-1.5-30B-MLX-4bit-dynamic` (`5bit-dynamic`) | `~20.2 GiB` · `~18–21 GiB` | `--kv-format bf16` (or `int8` for `128k–256k`) `--activation-format auto --concurrency 2` | Bundled `DFlash2` (`Swift-Qwen4`, `Muse-Glimmer`) |
 | **64 GiB** | Multi-model co-residency | `Swift-Qwen4-35B-A3B` + `Clef-2` / `Cohere-Transcribe-2.0` | Combined `<= safe UMA` | `--max-loaded-models 2` (or `auto`; optional `GENIE_EXPERT_CACHE_BYTES`) | Per attached model |
@@ -42,15 +41,16 @@ Recommended configurations per host UMA tier. GPU UMA footprints exclude NVMe-st
 
 Genie supports both native MLX group-64 dynamic checkpoints and native zero-copy `MAP_PRIVATE` GSQ-RCO GGUF v3 checkpoints through the same GPU prefix cache, SSD Cold Tier, and OpenAI/Anthropic APIs. Choose between them based on your host UMA and Roofline regime:
 
-1. **Pick MLX `4bit-dynamic` / `5bit-dynamic` when the full model fits comfortably in your Mac's UMA (`FullResident`)**:
-   - **Apple10+ Metal 4 `W4A8` MXU repacking**: At load time, Genie repacks `Q4G64` / `Q4G32` weights into `512 B` MXU-aligned tiles (and `PlanarQ5` / planar `Q6`/`Q8` tiles on higher-bit dynamic layers) to reach peak `matmul2d` TensorOps prefill compute throughput. GSQ-RCO GGUF decodes through `constant`-space IQ/K-quant codebooks (`4 KiB` `w_tile` `matmul2d`), which trades lower bits-per-weight for slightly lower prefill TFLOPS than MXU-repacked `W4A8`.
-   - **Apple9+ Neural Engine (ANE) FFN co-prefill**: On eligible dense `Q4G64` checkpoints (such as `Qwen3.8-27B`, `Qwen3.5-27B`, and `Muse-Glimmer-1.5-30B-MLX-4bit-dynamic`), Genie's startup Roofline probe splits large prefill FFNs (`>= 512` rows) across GPU and ANE. GGUF checkpoints always run pure GPU.
-   - **Bundled SafeTensors `DFlash2` & `HqK4V3`**: `gpustack/*-MLX-*-dynamic` repositories ship pre-validated `<model>/speculator/` `DFlash2` drafters and aligned safetensors layouts out of the box.
+1. **Pick MLX `4bit-dynamic` / `5bit-dynamic` when the full model already fits comfortably in your Mac's UMA (`FullResident`)**:
+   - **Higher throughput on `32–64+ GiB` Macs**: At load time, Genie repacks `Q4G64` / `Q4G32` weights into `512 B` Apple10+ Metal 4 `W4A8` MXU tiles (and `PlanarQ5` / planar `Q6`/`Q8` tiles on higher-bit dynamic layers) and keeps 4-bit PLE resident on `Qwen4`/`Swift-Qwen4`. On `64 GiB` Macs, `MLX 4bit` delivers higher single-stream and concurrent throughput on `Swift-Qwen4-35B-A3B` and `Muse-Glimmer-1.5-30B` than `IQ3_XXS` GGUF.
+   - **Apple9+ Neural Engine (ANE) FFN co-prefill**: On eligible dense `Q4G64` checkpoints (`Qwen3.8-27B`, `Qwen3.5-27B`, `Muse-Glimmer-1.5-30B-MLX-4bit-dynamic`), Genie's startup Roofline probe splits large prefill FFNs (`>= 512` rows) across GPU and ANE. GGUF checkpoints run pure GPU.
+   - **30B dense sweet spot (`Muse-Glimmer-1.5-30B`)**: Even though Genie fuses low-bit `gate+up+SwiGLU` across `IQ3_XXS`/`IQ2_*`/`IQ1_*`/`Q2_K`/`Q3_K` (bringing single-stream `IQ3_XXS + DFlash2` close to `4bit-dynamic`), `IQ3_XXS + mmproj` (`~15.3 GiB`) saves only `~2 GiB` over `MLX-4bit-dynamic` (`~17–18 GiB`). Prefer `MLX-4bit-dynamic` on `32 GiB+` Macs for higher quality, multi-lane concurrency, and prefill speed; use `IQ3_XXS` (`--no-vision`, `~11.8 GiB`) primarily on `24 GiB` Macs.
+   - **Bundled SafeTensors `DFlash2` & `HqK4V3`**: `gpustack/*-MLX-*-dynamic` repositories ship pre-validated `<model>/speculator/` `DFlash2` drafters and native MTP heads out of the box.
 
-2. **Pick GSQ-RCO GGUF (`IQ3_XXS`, `IQ3_S`, `IQ2_S`, `IQ2_XXS`, `IQ1_M`) when you want to avoid MoE NVMe streaming or step up a model tier (`16–64 GiB` Macs)**:
-   - **Eliminating NVMe MoE streaming**: A `~53.6 GiB` `MLX-4bit-dynamic` checkpoint (`NemoChonk-Nano-95B`) or `~86 GiB` checkpoint (`Hy4-Flash`) exceeds safe UMA on a `64 GiB` Mac and must stream routed experts from NVMe via `MoeSlotPool`. GSQ-RCO GGUF shrinks `NemoChonk-Nano-95B` to `~34.5 GiB` (`IQ3_XXS`) and `Hy4.1-Flash` to `~41.4–50.4 GiB` (`IQ2_XXS` / `IQ2_S`), keeping the entire active GPU trunk and routed experts **100% full-resident in zero-copy `MAP_PRIVATE` Metal buffers** while leaving room for `64k–128k` KV context.
-   - **Unlocking 30B–35B models on `16–36 GiB` Macs**: `Muse-Glimmer-1.5-30B` (`IQ3_XXS` `~9.3 GiB` text / `~11.8 GiB` with `mmproj`) and `Swift-Qwen4-35B-A3B` (`IQ3_XXS` `~13.1 GiB` GPU + SSD PLE) bring 30B–35B frontier quality down to `24 GiB` (and text-only `16 GiB`) Macs without manual conversion.
-   - **Cross-format `DFlash2` pairing sweet spot**: When pairing a GGUF backbone (`qwen4exp`, `nemochonk`, `muse-glimmer`) with a SafeTensors `DFlash2` drafter via `--speculative-hf`, prefer **`IQ3_XXS`** or **`IQ3_S`** builds. Higher bit-depth backbones preserve tighter logit alignment with the upstream `BF16` drafter, yielding higher speculative acceptance (`tau`) than `IQ2_*` builds while still fitting comfortably in `24–64 GiB` UMA. (And on `Hy4.1-Flash`, the repository bundles native GGUF `DFly2.1` drafters directly.)
+2. **Pick GSQ-RCO GGUF (`IQ3_XXS`, `IQ3_S`, `IQ2_S`, `IQ2_XXS`, `IQ1_M`) when you want to cross from NVMe MoE streaming into `FullResident`, or run 30B–35B models on `24–36 GiB` Macs**:
+   - **Eliminating NVMe MoE streaming (biggest speedup win)**: A `~53.6 GiB` `MLX-4bit-dynamic` checkpoint (`NemoChonk-Nano-95B`) or `~86 GiB` checkpoint (`Hy4-Flash`) exceeds safe UMA on a `64 GiB` Mac and must stream routed experts from NVMe via `MoeSlotPool`. GSQ-RCO GGUF shrinks `NemoChonk-Nano-95B` to `~34.5 GiB` (`IQ3_XXS`) and `Hy4.1-Flash` to `~41.4–50.4 GiB` (`IQ2_XXS` / `IQ2_S`). Genie **automatically promotes fitting zero-copy `MAP_PRIVATE` GGUF MoE models to `FullResident`** (no `--no-expert-streaming` flag needed), outperforming streamed `MLX-4bit-dynamic` on `64 GiB` Macs by `+30–39%` while leaving headroom for `64k–128k` KV context.
+   - **Unlocking 30B–35B models on `24–36 GiB` Macs**: `Swift-Qwen4-35B-A3B` (`IQ3_XXS` `~14.0 GiB` GPU + `38.2 GiB` NVMe PLE) and `Muse-Glimmer-1.5-30B` (`IQ3_XXS` `~11.8 GiB` text-only with `--no-vision`) bring 30B–35B quality down to `24 GiB` Macs without manual conversion.
+   - **Cross-format `DFlash2` pairing guidance**: Pairing a GGUF backbone with a SafeTensors `DFlash2` drafter (`--speculative-hf`) yields strong lossless speedups (`1.7×–2.6×`) on **`Swift-Qwen4-35B-A3B`** and **`Muse-Glimmer-1.5-30B`** (`IQ3_XXS` / `IQ3_S` recommended). On full-resident **`NemoChonk-Nano-95B:IQ3_XXS`**, running plain (no external `DFlash2`) is faster for single-stream decode because `IQ3_XXS` logits diverge further from the `BF16` drafter (`DFlash2` still helps in streamed mode or on `:IQ3_S`). On `Hy4.1-Flash`, use the repository's native bundled GGUF `DFly2.1` drafter.
 
 ---
 
@@ -63,13 +63,13 @@ Every command below works with `genie plan`, `genie serve`, `genie start` (backg
 35B/3B hybrid GDN + QSA sparse MoE (`256` routed experts, `262K` native context) with `qwen3vl_merger` vision and NVMe-streamed Per-Layer Embeddings (PLE).
 
 - **GSQ-RCO GGUF repositories**:
-  - [`ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF) (flat 2-shard layout: Shard 1 backbone `~12.5–15.5 GiB` + Shard 2 `BF16` `38.15 GiB` PLE + `mmproj-Qwen4-35B-A3B-BF16.gguf`)
+  - [`ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF) (flat 2-shard layout: Shard 1 backbone `~14.0–15.5 GiB` GPU + Shard 2 `BF16` `38.15 GiB` NVMe PLE + `mmproj-Qwen4-35B-A3B-BF16.gguf` `~0.86 GiB`)
   - [`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) (Shard 1 backbone + optional `ngram/*-Q8_0` `20.27 GiB` PLE)
 - **MLX Dynamic repositories**:
   - `Swift-Qwen4-35B-A3B`: [4bit](https://huggingface.co/gpustack/Swift-Qwen4-35B-A3B-MLX-4bit-dynamic) / [5bit](https://huggingface.co/gpustack/Swift-Qwen4-35B-A3B-MLX-5bit-dynamic) / [8bit](https://huggingface.co/gpustack/Swift-Qwen4-35B-A3B-MLX-8bit-dynamic)
   - `Qwen4-35B-A3B`: [4bit](https://huggingface.co/gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic) / [5bit](https://huggingface.co/gpustack/Qwen4-35B-A3B-MLX-5bit-dynamic) / [8bit](https://huggingface.co/gpustack/Qwen4-35B-A3B-MLX-8bit-dynamic) · [`mlx-community/Qwen4-35B-A3B-4bit`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit)
 - **PLE disk & `--ple` notes**: PLE tables stay strictly out of GPU UMA (`BF16` `256 B/row` or `Q8_0` `136 B/row` or `IQ4_NL` `90 B/row`) and stream over `F_NOCACHE` `pread` + byte-budgeted Clock-LRU. Keep `~20–38 GiB` free SSD space when pulling GGUF PLE repos, or pass `--ple /path/to/ngram-Q8_0.gguf` for an explicit external PLE shard.
-- **Vision & hybrid speculation**: Pass `--no-vision` on `24 GiB` Macs to save `~1.4 GiB` UMA and disable `mmproj` download/load. Pair GGUF backbones (`IQ3_XXS` / `IQ3_S` recommended) with SafeTensors `DFlash2` via `--speculative-hf RadixArk/Qwen4-35B-A3B-Dflash2`, or use `--no-speculative` when maximizing context headroom.
+- **Vision & hybrid speculation**: Pass `--no-vision` on `24 GiB` Macs to save `~0.86 GiB` UMA and disable `mmproj` download/load. Pair GGUF backbones (`IQ3_XXS` / `IQ3_S` recommended) with SafeTensors `DFlash2` via `--speculative-hf RadixArk/Qwen4-35B-A3B-Dflash2`, or use `--no-speculative` when maximizing context headroom.
 - **Reasoning & anti-overthinking**: Supports `reasoning_effort` (`off`, `low`, `medium`, `high`, `xhigh`) and Qwen XML `<tool_call>` parsing. For long coding-agent runs, bounded launch penalties (`--presence-penalty 0.2 --frequency-penalty 0.15 --suffix-repetition-length 256`) prevent `<think>` loops without penalizing earlier code context.
 
 ```sh
@@ -118,23 +118,21 @@ genie attach --served-model-name hy41-flash \
 
 95B/7B hybrid trunk (`32` Rank-3 Gated DeltaProduct + `8` NoPE Sparse-MQA with DSA `topk = 2048`, `28` LatentMoE layers with `512` top-10 2-matrix `ClampedSquaredRelu` experts + `1` shared expert, `3`-stream wide residual, `1M` native context) and lazy `30`-layer `pixtral` `mmproj`.
 
-- **GSQ-RCO GGUF repository**: [`ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) (`:IQ3_XXS` `~34.5 GiB`, `:IQ3_S` `~37.2 GiB`, `:IQ2_S` `~31.7 GiB` — unlocks full-resident execution on `48–64 GiB` Macs)
-- **MLX Dynamic & Community MTP repositories**: [4bit](https://huggingface.co/gpustack/NemoChonk-Nano-95B-A7B-Preview-MLX-4bit-dynamic) / [5bit](https://huggingface.co/gpustack/NemoChonk-Nano-95B-A7B-Preview-MLX-5bit-dynamic) / [8bit](https://huggingface.co/gpustack/NemoChonk-Nano-95B-A7B-Preview-MLX-8bit-dynamic) (`~53.6 GiB` in `4bit-dynamic`; streams `MXFP4` experts on `64 GiB` Macs, full-resident on `96+ GiB`), [oQ3e](https://huggingface.co/mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ3e-mtp) (`Q3G64` experts + `Q8` trunk + native 3-token MTP, `~46.6 GiB`), and [oQ4e](https://huggingface.co/mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp) (`MXFP4` experts + `Q8` trunk + native MTP)
-- **Lazy `pixtral` vision**: Vision weights stay unloaded (`0 B` UMA) during text-only traffic and load on demand upon the first `image_url` request (video / `--frames` are unsupported). Pass `--no-vision` to prevent downloading or admitting `mmproj` completely.
-- **Speculation (`DFlash2` & native MoE-MTP)**: Pair GGUF backbones (`IQ3_XXS` / `IQ3_S` recommended) with SafeTensors `DFlash2` via `--speculative-hf TensorFold/NemoChonk-Nano-95B-A7B-DFlash2`. On MLX checkpoints with built-in `mtp.layers.0`, Genie falls back to native 3-token MoE-MTP (`--speculative-max-proposals 1..3`) when no external `DFlash2` fits or is provided. Disable speculation with `--no-speculative`.
+- **GSQ-RCO GGUF repository**: [`ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) (`:IQ3_XXS` `~34.5 GiB`, `:IQ3_S` `~37.2 GiB`, `:IQ2_S` `~31.7 GiB` — automatically promotes to full-resident zero-copy GPU execution on `64 GiB` Macs)
+- **MLX Dynamic repositories**: [4bit](https://huggingface.co/gpustack/NemoChonk-Nano-95B-A7B-Preview-MLX-4bit-dynamic) / [5bit](https://huggingface.co/gpustack/NemoChonk-Nano-95B-A7B-Preview-MLX-5bit-dynamic) / [8bit](https://huggingface.co/gpustack/NemoChonk-Nano-95B-A7B-Preview-MLX-8bit-dynamic) (`~53.6 GiB` in `4bit-dynamic`; streams `MXFP4` experts on `64 GiB` Macs, full-resident on `96+ GiB`, includes native 3-token MoE-MTP)
+- **Lazy `pixtral` vision**: Vision weights (`~3.1 GiB` `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`) stay unloaded (`0 B` UMA) during text-only traffic and load on demand upon the first `image_url` request (video / `--frames` are unsupported). Pass `--no-vision` to prevent downloading or admitting `mmproj` completely.
+- **Speculation (`DFlash2` & native MoE-MTP)**: On full-resident `64 GiB` Macs running `:IQ3_XXS`, plain decode (no external drafter) is fastest for single-stream generation because `IQ3_XXS` logits diverge from the `BF16` drafter. Optional hybrid `--speculative-hf TensorFold/NemoChonk-Nano-95B-A7B-DFlash2` helps on streamed runs (`48 GiB` or memory-capped `64 GiB`) or `:IQ3_S`. On MLX checkpoints with built-in `mtp.layers.0`, Genie automatically uses native 3-token MoE-MTP (`--speculative-max-proposals 1..3`) when no external `DFlash2` fits or is provided. Disable speculation with `--no-speculative`.
 - **Reasoning & tools**: Uses `tekken-num3` BPE tokenization, `[THINK]...[/THINK]` reasoning (`reasoning_effort`: `"none"` / `"minimal"` / `"low"` omit `[THINK]`; `"high"` / `"max"` enable it), and `[TOOL_CALLS]<name>[ARGS]<json_object>` tool calls.
 
 ```sh
-# 1) Plan NemoChonk GSQ-RCO IQ3_XXS + hybrid SafeTensors DFlash2
-genie plan --model-hf ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS \
-  --speculative-hf TensorFold/NemoChonk-Nano-95B-A7B-DFlash2
+# 1) Plan NemoChonk GSQ-RCO IQ3_XXS (auto-promotes full-resident on 64 GiB Macs)
+genie plan --model-hf ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS
 
-# 2) Serve full-resident on 64 GiB Mac with hybrid DFlash2
+# 2) Serve full-resident on 64 GiB Mac (peak single-stream decode without NVMe paging)
 genie serve --model-hf ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS \
-  --speculative-hf TensorFold/NemoChonk-Nano-95B-A7B-DFlash2 \
   --kv-format int8 --context 128k --concurrency 2
 
-# 3) Attach MLX 4bit-dynamic on 64-128 GiB Macs (auto-streams MXFP4 if needed)
+# 3) Attach MLX 4bit-dynamic on 64-128 GiB Macs (auto-streams MXFP4 on 64 GiB, native MTP)
 genie attach --served-model-name nemochonk \
   --model-hf gpustack/NemoChonk-Nano-95B-A7B-Preview-MLX-4bit-dynamic \
   --kv-format int8 --context 128k --concurrency 2
@@ -144,23 +142,23 @@ genie attach --served-model-name nemochonk \
 
 `52`-layer dense split-KV backbone (`39` SWA-2048 ring layers + `13` global NoPE paged layers, `1M+` native context) with `50`-layer perception tower supporting `image_url`, `frame_sequence`, and MP4/MOV `video_url` inputs (`2.0 fps`, up to `600` frames via macOS `AVFoundation` with zero `ffmpeg`).
 
-- **GSQ-RCO GGUF repository**: [`ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) (`:IQ3_XXS` `~9.3 GiB` text / `~11.8 GiB` + `mmproj`, `:IQ3_S` `~12.5 GiB`, `:IQ2_S` `~11.0 GiB`, `:IQ2_XS`)
-- **MLX Dynamic repositories**: [4bit](https://huggingface.co/gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic) / [5bit](https://huggingface.co/gpustack/Muse-Glimmer-1.5-30B-MLX-5bit-dynamic) / [8bit](https://huggingface.co/gpustack/Muse-Glimmer-1.5-30B-MLX-8bit-dynamic) (`~16–18 GiB` in `4bit-dynamic`, bundled `<model>/speculator/` [`meta-models/Muse-Glimmer-1.5-30B-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant))
+- **GSQ-RCO GGUF repository**: [`ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) (`:IQ3_XXS` `~11.8 GiB` text / `~15.3 GiB` + `3.6 GiB` `mmproj`, `:IQ3_S` `~12.5 GiB` text, `:IQ2_S` `~11.0 GiB` text)
+- **MLX Dynamic repositories**: [4bit](https://huggingface.co/gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic) / [5bit](https://huggingface.co/gpustack/Muse-Glimmer-1.5-30B-MLX-5bit-dynamic) / [8bit](https://huggingface.co/gpustack/Muse-Glimmer-1.5-30B-MLX-8bit-dynamic) (`~17–18 GiB` in `4bit-dynamic`, bundled `<model>/speculator/` [`meta-models/Muse-Glimmer-1.5-30B-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant) — recommended on `32 GiB+` Macs)
 - **`HqK4V3` compressed global KV**: One of two Genie architectures (alongside `qwen3_5` `head_dim ∈ {128, 256}`) supporting `--kv-format hqk4v3` (`4.41×`–`4.49×` smaller global KV pages and SSD Cold Tier snapshots vs `bf16`, preserving SWA-2048 rings untouched).
-- **Hybrid `DFlash2` speculation**: Pair GGUF `:IQ3_XXS` or `:IQ3_S` with `--speculative-hf meta-models/Muse-Glimmer-1.5-30B-assistant`.
+- **Hybrid `DFlash2` speculation**: Pair GGUF `:IQ3_XXS` or `:IQ3_S` with `--speculative-hf meta-models/Muse-Glimmer-1.5-30B-assistant` (`2.5×` lossless single-stream decode speedup via fused low-bit `gate+up+SwiGLU`).
 - **Reasoning & tools**: Maps `reasoning_effort` (`low` → `8`, `medium` → `32`, `high` → `256`, `xhigh` → `512`) and parses recipient-channel streams (`to=self`, `to=commentary`, `to=<tool_name>` with `<atem:function_calls>` / `<atem:invoke>`).
 
 ```sh
-# 1) Plan Muse-Glimmer GSQ-RCO IQ3_XXS + hybrid DFlash2
+# 1) Plan Muse-Glimmer GSQ-RCO IQ3_XXS + hybrid DFlash2 (text-only on 24 GiB Mac)
 genie plan --model-hf ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF:IQ3_XXS \
-  --speculative-hf meta-models/Muse-Glimmer-1.5-30B-assistant
+  --no-vision --speculative-hf meta-models/Muse-Glimmer-1.5-30B-assistant
 
-# 2) Serve GSQ-RCO GGUF on 24-36 GiB Macs (text + vision/video + hybrid DFlash2)
+# 2) Serve GSQ-RCO GGUF on 24 GiB Mac (text-only + hybrid DFlash2)
 genie serve --model-hf ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF:IQ3_XXS \
-  --speculative-hf meta-models/Muse-Glimmer-1.5-30B-assistant \
+  --no-vision --speculative-hf meta-models/Muse-Glimmer-1.5-30B-assistant \
   --kv-format int8 --context 64k --concurrency 1
 
-# 3) Attach MLX 4bit-dynamic with HqK4V3 compressed global KV & W4A8 prefill for ultra-long context
+# 3) Attach MLX 4bit-dynamic on 32+ GiB Macs with HqK4V3 compressed global KV & W4A8 prefill
 genie attach --served-model-name muse-glimmer \
   --model-hf gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic \
   --kv-format hqk4v3 --activation-format auto --context 128k --concurrency 2
@@ -320,7 +318,7 @@ genie attach --served-model-name cohere-asr \
   --model-hf gpustack/Cohere-Transcribe-2.0-MLX-4bit-dynamic
 ```
 
-### 12. Domain & Post-Trained Specialists (`gpustack/genie` Collection)
+### 12. Specialized Coding, Security & Agentic Models
 
 Ready-to-run `MLX-dynamic` checkpoints under [`gpustack/genie`](https://huggingface.co/collections/gpustack/genie) preserve sensitive trunk/gate projections at higher bit-widths and ship bundled speculative drafters (`speculator/` or native MTP):
 
