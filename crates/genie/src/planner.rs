@@ -267,6 +267,50 @@ impl HostProfile {
 
     /// Query the live wireable UMA ceiling on the current macOS host without
     /// crediting back any in-process Genie allocations ([`EvictableBytes::ZERO`]).
+    /// Return whether the host should reserve `B_ubc_reserve` (`is_streaming_shards = true`)
+    /// when computing its live wireable UMA ceiling for `model`.
+    ///
+    /// Zero-copy `MAP_PRIVATE` GGUF backbones consist of read-only file-backed clean pages
+    /// rather than anonymous `SlotPool` allocations; when their full-resident weights plus
+    /// minimal single-lane session state fit inside the non-streaming physical safe ceiling,
+    /// they run zero-copy full-resident and must not incur the `10%` `B_ubc_reserve` penalty.
+    pub fn should_reserve_streaming_ubc(
+        &self,
+        model: &ModelProfile,
+        expert_residency: ExpertResidencyPolicy,
+        evictable_bytes: EvictableBytes,
+        external_drafter_bytes: u64,
+    ) -> bool {
+        if !model.architecture.supports_expert_streaming()
+            || expert_residency == ExpertResidencyPolicy::ForceResident
+        {
+            return false;
+        }
+        if model.is_zero_copy_gguf && expert_residency == ExpertResidencyPolicy::Auto {
+            let non_stream_live = self.live_genie_ceiling_bytes_with_held(evictable_bytes, false);
+            let non_stream_safe = match non_stream_live {
+                Some(live) => self
+                    .safe_budget_bytes()
+                    .min(live.saturating_sub(SCRATCH_RESERVE_BYTES)),
+                None => self.safe_budget_bytes(),
+            };
+            let min_ctx = MINIMAL_SESSION_CONTEXT.min(model.default_target_context());
+            let min_kv = if model.architecture.supports_int8_kv() {
+                KvFormat::Int8
+            } else {
+                KvFormat::Bf16
+            };
+            let min_session = model.session_state_bytes_per_lane(min_ctx, min_kv);
+            let full_weights = model
+                .resident_weight_bytes
+                .saturating_add(external_drafter_bytes);
+            if full_weights.saturating_add(min_session) <= non_stream_safe {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn live_genie_ceiling_bytes_for_streaming(&self, is_streaming_shards: bool) -> Option<u64> {
         self.live_genie_ceiling_bytes_with_held(EvictableBytes::ZERO, is_streaming_shards)
     }
@@ -396,6 +440,10 @@ impl ModelArchitecture {
 pub struct ModelProfile {
     pub source_label: String,
     pub is_remote: bool,
+    /// True when the checkpoint is a zero-copy `MAP_PRIVATE` GGUF backbone whose
+    /// full-resident weight footprint consists of read-only file-backed clean pages
+    /// rather than anonymous `StorageModeShared` `SlotPool` allocations.
+    pub is_zero_copy_gguf: bool,
     pub kind: ModelKind,
     pub architecture: ModelArchitecture,
     pub quant_label: String,
@@ -1011,6 +1059,7 @@ fn build_deepseek_v4_gguf_profile(
         total_download_bytes: download_bytes,
         asr_per_chunk_workspace_bytes: 0,
         asr_per_stream_decoder_bytes: 0,
+        is_zero_copy_gguf: true,
     }
 }
 
@@ -1118,6 +1167,7 @@ fn build_qwen4_gguf_profile(
         total_download_bytes: download_bytes,
         asr_per_chunk_workspace_bytes: 0,
         asr_per_stream_decoder_bytes: 0,
+        is_zero_copy_gguf: true,
     }
 }
 
@@ -1277,6 +1327,7 @@ fn build_hy4_flash_gguf_profile(
         total_download_bytes: download_bytes,
         asr_per_chunk_workspace_bytes: 0,
         asr_per_stream_decoder_bytes: 0,
+        is_zero_copy_gguf: true,
     }
 }
 
@@ -1449,6 +1500,7 @@ fn build_nemochonk_gguf_profile(
         total_download_bytes: download_bytes,
         asr_per_chunk_workspace_bytes: 0,
         asr_per_stream_decoder_bytes: 0,
+        is_zero_copy_gguf: true,
     }
 }
 
@@ -1518,6 +1570,7 @@ fn build_muse_glimmer_gguf_profile(
         total_download_bytes: download_bytes,
         asr_per_chunk_workspace_bytes: 0,
         asr_per_stream_decoder_bytes: 0,
+        is_zero_copy_gguf: true,
     }
 }
 
@@ -3744,60 +3797,6 @@ pub fn plan_runtime(
     // when two large models exceed safe UMA, ModelManager evicts the idle
     // model cleanly so the active model retains full context and W=1 speed.
     let moe_bounds = MoeGeometryBounds::from_model(model);
-    let is_auto_streamed =
-        moe_bounds.is_some() && matches!(constraints.expert_residency, ExpertResidencyPolicy::Auto);
-    let base_budget = if is_auto_streamed {
-        safe_budget.min(anon_ceil)
-    } else {
-        safe_budget
-    };
-    let phase1_budget = base_budget;
-
-    // Physical UMA auto-admission gate for DeepSeek-V4.1-Flash auto-discovered
-    // DSpark sidecars: omit auto-DSpark when reserving its bytes would shrink
-    // `MoeSlotPool` below one verify working set (`moe_min_bytes`).
-    let mut dspark_auto_omitted_reason: Option<String> = None;
-    if model.architecture == ModelArchitecture::DeepSeekV4Flash
-        && !constraints.speculative_disabled
-        && constraints.external_drafter_bytes == 0
-        && drafter_weight_bytes > 0
-    {
-        if let Some(bounds) = &moe_bounds {
-            let probe_conc = constraints.concurrency.unwrap_or(1).max(1);
-            let probe_ctx = constraints.context.unwrap_or(target_context);
-            let probe_sessions = model
-                .session_state_bytes_per_lane(probe_ctx, KvFormat::Bf16)
-                .saturating_mul(probe_conc as u64);
-            let (moe_required_bytes, residency_label) = match constraints.expert_residency {
-                ExpertResidencyPolicy::ForceResident => {
-                    (bounds.routed_plus_staging_bytes(), "FullResident MoE")
-                }
-                ExpertResidencyPolicy::CappedBytes(cap) => {
-                    ((cap as u64).max(bounds.moe_min_bytes), "MoeSlotPool")
-                }
-                ExpertResidencyPolicy::Auto => (bounds.moe_min_bytes, "MoeSlotPool"),
-            };
-            let min_required_with_dspark = bounds
-                .non_expert_bytes
-                .saturating_add(moe_required_bytes)
-                .saturating_add(probe_sessions)
-                .saturating_add(drafter_weight_bytes);
-            if min_required_with_dspark > phase1_budget {
-                dspark_auto_omitted_reason = Some(format!(
-                    "Auto-DSpark ({}, {}) omitted on this UMA budget ({}) to preserve required {} residency ({}); pass --speculative <path.gguf> or GENIE_SPEC_FORCE=1 to force",
-                    active_speculator_label.as_deref().unwrap_or("dspark.gguf"),
-                    hub::format_bytes(drafter_weight_bytes),
-                    hub::format_bytes(phase1_budget),
-                    residency_label,
-                    hub::format_bytes(moe_required_bytes),
-                ));
-                drafter_weight_bytes = 0;
-                active_speculator_label = None;
-                bundled_local_drafter_dir = None;
-            }
-        }
-    }
-
     let explicit_hqk4v3_unsupported =
         constraints.kv_format == Some(KvFormat::HqK4V3) && !model.supports_hqk4v3_kv();
     let kv_candidates: Vec<KvFormat> = match constraints.kv_format {
@@ -3851,6 +3850,106 @@ pub fn plan_runtime(
         }
     }
 
+    // Zero-copy `MAP_PRIVATE` GGUF MoE checkpoints consist of read-only file-backed
+    // clean pages (`0 B` anonymous `SlotPool`). When all routed experts plus a viable
+    // session fit inside `safe_budget` (still respecting any live wireable ceiling),
+    // promote directly to zero-copy full-resident instead of clamping to the 60%
+    // anonymous `SlotPool` ceiling (`anon_ceil`) or spilling into NVMe streaming.
+    let zero_copy_gguf_auto_full_resident = if model.is_zero_copy_gguf
+        && matches!(constraints.expert_residency, ExpertResidencyPolicy::Auto)
+    {
+        if let Some(ref bounds) = moe_bounds {
+            let full_weights = bounds
+                .non_expert_bytes
+                .saturating_add(bounds.routed_expert_bytes);
+            let min_ctx = constraints
+                .context
+                .unwrap_or_else(|| MINIMAL_SESSION_CONTEXT.min(target_context))
+                .max(1);
+            let probe_conc = constraints.concurrency.unwrap_or(1).max(1);
+            let weights_total = full_weights.saturating_add(drafter_weight_bytes);
+            weights_total <= safe_budget
+                && tiers.iter().any(|&(kv, cached, _)| {
+                    let peak = estimate_peak_uma_bytes(
+                        model,
+                        full_weights,
+                        drafter_weight_bytes,
+                        kv,
+                        cached,
+                        probe_conc,
+                        min_ctx,
+                        constraints.prefix_cache_enabled,
+                        spec_mode,
+                        constraints.mode,
+                        effective_lookup_window,
+                    );
+                    peak <= safe_budget.saturating_add(SCRATCH_RESERVE_BYTES)
+                })
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    let is_auto_streamed = moe_bounds.is_some()
+        && matches!(constraints.expert_residency, ExpertResidencyPolicy::Auto)
+        && !zero_copy_gguf_auto_full_resident;
+    let base_budget = if is_auto_streamed {
+        safe_budget.min(anon_ceil)
+    } else {
+        safe_budget
+    };
+    let phase1_budget = base_budget;
+
+    // Physical UMA auto-admission gate for DeepSeek-V4.1-Flash auto-discovered
+    // DSpark sidecars: omit auto-DSpark when reserving its bytes would shrink
+    // `MoeSlotPool` below one verify working set (`moe_min_bytes`).
+    let mut dspark_auto_omitted_reason: Option<String> = None;
+    if model.architecture == ModelArchitecture::DeepSeekV4Flash
+        && !constraints.speculative_disabled
+        && constraints.external_drafter_bytes == 0
+        && drafter_weight_bytes > 0
+    {
+        if let Some(bounds) = &moe_bounds {
+            let probe_conc = constraints.concurrency.unwrap_or(1).max(1);
+            let probe_ctx = constraints.context.unwrap_or(target_context);
+            let probe_sessions = model
+                .session_state_bytes_per_lane(probe_ctx, KvFormat::Bf16)
+                .saturating_mul(probe_conc as u64);
+            let (moe_required_bytes, residency_label) = match constraints.expert_residency {
+                ExpertResidencyPolicy::ForceResident => {
+                    (bounds.routed_plus_staging_bytes(), "FullResident MoE")
+                }
+                ExpertResidencyPolicy::CappedBytes(cap) => {
+                    ((cap as u64).max(bounds.moe_min_bytes), "MoeSlotPool")
+                }
+                ExpertResidencyPolicy::Auto if zero_copy_gguf_auto_full_resident => {
+                    (bounds.routed_expert_bytes, "FullResident GGUF MoE")
+                }
+                ExpertResidencyPolicy::Auto => (bounds.moe_min_bytes, "MoeSlotPool"),
+            };
+            let min_required_with_dspark = bounds
+                .non_expert_bytes
+                .saturating_add(moe_required_bytes)
+                .saturating_add(probe_sessions)
+                .saturating_add(drafter_weight_bytes);
+            if min_required_with_dspark > phase1_budget {
+                dspark_auto_omitted_reason = Some(format!(
+                    "Auto-DSpark ({}, {}) omitted on this UMA budget ({}) to preserve required {} residency ({}); pass --speculative <path.gguf> or GENIE_SPEC_FORCE=1 to force",
+                    active_speculator_label.as_deref().unwrap_or("dspark.gguf"),
+                    hub::format_bytes(drafter_weight_bytes),
+                    hub::format_bytes(phase1_budget),
+                    residency_label,
+                    hub::format_bytes(moe_required_bytes),
+                ));
+                drafter_weight_bytes = 0;
+                active_speculator_label = None;
+                bundled_local_drafter_dir = None;
+            }
+        }
+    }
+
     let max_cap = constraints
         .context
         .map_or_else(|| model.max_configurable_context(), |c| c.max(1));
@@ -3858,6 +3957,26 @@ pub fn plan_runtime(
     // Phase 1: Solve (kv_format, cached_state_format, activation_format, concurrency, context).
     let (kv_format, cached_state_format, activation_format, concurrency, context) =
         match (&moe_bounds, constraints.expert_residency) {
+            (Some(bounds), ExpertResidencyPolicy::Auto) if zero_copy_gguf_auto_full_resident => {
+                let full_weights = bounds
+                    .non_expert_bytes
+                    .saturating_add(bounds.routed_expert_bytes);
+                search_phase1_tiers(
+                    phase1_budget,
+                    host.supports_tensor_ops,
+                    model,
+                    full_weights,
+                    drafter_weight_bytes,
+                    spec_mode,
+                    &tiers,
+                    &conc_candidates,
+                    constraints,
+                    effective_lookup_window,
+                    max_cap,
+                    target_context,
+                    constraints.context,
+                )
+            }
             (Some(bounds), ExpertResidencyPolicy::Auto) => solve_auto_moe_joint(
                 bounds,
                 host,
@@ -3997,6 +4116,17 @@ pub fn plan_runtime(
                 false,
             )
         }
+        (Some(bounds), ExpertResidencyPolicy::Auto) if zero_copy_gguf_auto_full_resident => (
+            bounds
+                .non_expert_bytes
+                .saturating_add(bounds.routed_expert_bytes),
+            false,
+            None,
+            None,
+            false,
+            false,
+            false,
+        ),
         (Some(bounds), ExpertResidencyPolicy::Auto) => {
             let b_sustain_final =
                 bounds.sustain_bytes(model, drafter_weight_bytes, constraints, concurrency);
@@ -4284,7 +4414,9 @@ pub fn plan_runtime(
         let mut cells = Vec::with_capacity(MATRIX_CONCURRENCIES.len());
         for &m_conc in MATRIX_CONCURRENCIES {
             let (m_ctx, m_weights) = match (&moe_bounds, constraints.expert_residency) {
-                (Some(bounds), ExpertResidencyPolicy::Auto) => {
+                (Some(bounds), ExpertResidencyPolicy::Auto)
+                    if !zero_copy_gguf_auto_full_resident =>
+                {
                     let b_sustain =
                         bounds.sustain_bytes(model, drafter_weight_bytes, constraints, m_conc);
                     let cell_ctx = max_context_for_budget(
@@ -5675,6 +5807,7 @@ fn build_profile_from_config(
                 total_download_bytes,
                 asr_per_chunk_workspace_bytes: 0,
                 asr_per_stream_decoder_bytes: 0,
+                is_zero_copy_gguf: false,
             })
         }
         ModelArchitecture::Hy4Flash => {
@@ -5724,6 +5857,7 @@ fn build_profile_from_config(
                 total_download_bytes,
                 asr_per_chunk_workspace_bytes: 0,
                 asr_per_stream_decoder_bytes: 0,
+                is_zero_copy_gguf: false,
             })
         }
         ModelArchitecture::MiniCpm5Moe => {
@@ -5763,6 +5897,7 @@ fn build_profile_from_config(
                 total_download_bytes,
                 asr_per_chunk_workspace_bytes: 0,
                 asr_per_stream_decoder_bytes: 0,
+                is_zero_copy_gguf: false,
             })
         }
         ModelArchitecture::Inkling2Loop => {
@@ -5833,6 +5968,7 @@ fn build_profile_from_config(
                 total_download_bytes,
                 asr_per_chunk_workspace_bytes: 0,
                 asr_per_stream_decoder_bytes: 0,
+                is_zero_copy_gguf: false,
             })
         }
         ModelArchitecture::Qwen35 => {
@@ -5888,6 +6024,7 @@ fn build_profile_from_config(
                 total_download_bytes,
                 asr_per_chunk_workspace_bytes: 0,
                 asr_per_stream_decoder_bytes: 0,
+                is_zero_copy_gguf: false,
             })
         }
         ModelArchitecture::CloverMoe => {
@@ -5937,6 +6074,7 @@ fn build_profile_from_config(
                 total_download_bytes,
                 asr_per_chunk_workspace_bytes: 0,
                 asr_per_stream_decoder_bytes: 0,
+                is_zero_copy_gguf: false,
             })
         }
         ModelArchitecture::MuseGlimmer => {
@@ -5988,6 +6126,7 @@ fn build_profile_from_config(
                 total_download_bytes,
                 asr_per_chunk_workspace_bytes: 0,
                 asr_per_stream_decoder_bytes: 0,
+                is_zero_copy_gguf: false,
             })
         }
         ModelArchitecture::CohereAsrV2 => {
@@ -6029,6 +6168,7 @@ fn build_profile_from_config(
                 total_download_bytes,
                 asr_per_chunk_workspace_bytes,
                 asr_per_stream_decoder_bytes,
+                is_zero_copy_gguf: false,
             })
         }
         ModelArchitecture::DeepSeekV4Flash => Err(
@@ -6084,6 +6224,7 @@ fn build_profile_from_config(
                 total_download_bytes,
                 asr_per_chunk_workspace_bytes: 0,
                 asr_per_stream_decoder_bytes: 0,
+                is_zero_copy_gguf: false,
             })
         }
     }
@@ -7554,6 +7695,7 @@ pub(crate) mod tests {
             total_download_bytes: (resident_gib + 11) * GIB + 750 * MIB,
             asr_per_chunk_workspace_bytes: 0,
             asr_per_stream_decoder_bytes: 0,
+            is_zero_copy_gguf: false,
         }
     }
 
@@ -7592,6 +7734,7 @@ pub(crate) mod tests {
             total_download_bytes: 15 * GIB,
             asr_per_chunk_workspace_bytes: 0,
             asr_per_stream_decoder_bytes: 0,
+            is_zero_copy_gguf: false,
         }
     }
 
@@ -8906,6 +9049,7 @@ pub(crate) mod tests {
                 .saturating_add(bundled_speculator_bytes),
             asr_per_chunk_workspace_bytes: 0,
             asr_per_stream_decoder_bytes: 0,
+            is_zero_copy_gguf: false,
         }
     }
 
@@ -12288,6 +12432,7 @@ pub(crate) mod tests {
             total_download_bytes: non_expert_bytes + routed_expert_bytes + 110_600_000_000,
             asr_per_chunk_workspace_bytes: 0,
             asr_per_stream_decoder_bytes: 0,
+            is_zero_copy_gguf: false,
         };
 
         // 1. On 64 GiB M5 Max, Auto plans Streamed `MoeSlotPool` fitting cleanly inside safe UMA!
@@ -13188,6 +13333,7 @@ pub(crate) mod tests {
             total_download_bytes: 24 * GIB + 750 * MIB,
             asr_per_chunk_workspace_bytes: 0,
             asr_per_stream_decoder_bytes: 0,
+            is_zero_copy_gguf: false,
         };
 
         // Baseline idle 64 GiB host (macOS + apps occupy 10 GiB wired + 4 GiB anon + 1 GiB comp).
@@ -15228,6 +15374,128 @@ pub(crate) mod tests {
         assert!(
             validate_gguf_ple_tensor_type(hy4_flash::HY4_GGUF_ARCHITECTURE, GgmlType::Iq4Nl)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn zero_copy_gguf_moe_promotes_full_resident_on_64g_and_streams_under_tight_uma() {
+        let host_64g = HostProfile {
+            chip_name: "Apple M5 Max".to_string(),
+            gpu_family_label: "apple10, metal4".to_string(),
+            supports_tensor_ops: true,
+            total_uma_bytes: 64 * GIB,
+            working_set_bytes: 48 * GIB,
+        };
+        let host_48g = HostProfile {
+            total_uma_bytes: 48 * GIB,
+            working_set_bytes: 36 * GIB,
+            ..host_64g.clone()
+        };
+        let non_expert = 4 * GIB;
+        let routed = 30 * GIB + 512 * MIB;
+        let per_expert = (routed as usize) / (28 * 512);
+        let moe_layer_specs = vec![
+            LayerExpertSpec {
+                num_experts: 512,
+                top_k: 10,
+                bytes_per_expert: per_expert,
+                visit_weight: 1,
+            };
+            28
+        ];
+        let profile = ModelProfile {
+            source_label: "mock:nemochonk-iq3-xxs".to_string(),
+            is_remote: false,
+            is_zero_copy_gguf: true,
+            kind: ModelKind::Generation,
+            architecture: ModelArchitecture::MistralLarge5,
+            quant_label: "IQ3_XXS".to_string(),
+            max_position_embeddings: 1_048_576,
+            full_attention_layers: 8,
+            kv_heads: 1,
+            head_dim: 256,
+            fixed_kv_bytes_per_token: None,
+            extra_kv_bytes_per_token: 2048,
+            lazy_vision_weight_bytes: 3 * GIB,
+            gdn_layers: 32,
+            gdn_conv_bytes_per_layer: 0,
+            gdn_state_bytes_per_layer_bf16: 960 * 1024,
+            gdn_state_bytes_per_layer_int8: 960 * 1024,
+            self_spec_staging_bytes_per_lane: 0,
+            resident_weight_bytes: non_expert + routed,
+            joint_head_weight_bytes: 0,
+            disk_backed_weight_bytes: 0,
+            disk_backed_label: None,
+            non_expert_weight_bytes: Some(non_expert),
+            routed_expert_weight_bytes: Some(routed),
+            moe_layer_specs,
+            moe_shared_staging_bytes: 0,
+            bundled_speculator_bytes: 0,
+            bundled_speculator_label: None,
+            bundled_speculator_is_native_mtp: false,
+            native_mtp_fallback_bytes: 0,
+            native_mtp_fallback_label: None,
+            total_download_bytes: non_expert + routed,
+            asr_per_chunk_workspace_bytes: 0,
+            asr_per_stream_decoder_bytes: 0,
+        };
+
+        // Positive control: 34.5 GiB zero-copy GGUF fits 64 GiB safe_budget (41.1 GiB)
+        // even though 34.5 GiB + runtime exceeds 60% anon_ceil (38.4 GiB) at c=8.
+        let plan_64g = plan_runtime(
+            &host_64g,
+            &profile,
+            &PlannerConstraints {
+                context: Some(8192),
+                kv_format: Some(KvFormat::Int8),
+                prefix_cache_enabled: false,
+                speculative_disabled: true,
+                expert_residency: ExpertResidencyPolicy::Auto,
+                ..PlannerConstraints::default()
+            },
+        );
+        assert!(
+            !plan_64g.expert_streaming_expected,
+            "64 GiB host must promote fitting zero-copy GGUF to FullResident, not stream"
+        );
+        assert!(plan_64g.auto_expert_pool_cap_bytes.is_none());
+        assert!(plan_64g.fits_safe_budget);
+
+        // Negative control 1: tight live ceiling (28 GiB) must fall back to streamed MoE.
+        let plan_tight = plan_runtime(
+            &host_64g,
+            &profile,
+            &PlannerConstraints {
+                context: Some(8192),
+                kv_format: Some(KvFormat::Int8),
+                prefix_cache_enabled: false,
+                speculative_disabled: true,
+                expert_residency: ExpertResidencyPolicy::Auto,
+                live_genie_ceiling_bytes: Some(28 * GIB),
+                ..PlannerConstraints::default()
+            },
+        );
+        assert!(
+            plan_tight.expert_streaming_expected,
+            "tight live UMA ceiling (28 GiB < 34.5 GiB) must fall back to streamed MoE"
+        );
+
+        // Negative control 2: 48 GiB host (safe_budget < 34.5 GiB) must stream.
+        let plan_48g = plan_runtime(
+            &host_48g,
+            &profile,
+            &PlannerConstraints {
+                context: Some(8192),
+                kv_format: Some(KvFormat::Int8),
+                prefix_cache_enabled: false,
+                speculative_disabled: true,
+                expert_residency: ExpertResidencyPolicy::Auto,
+                ..PlannerConstraints::default()
+            },
+        );
+        assert!(
+            plan_48g.expert_streaming_expected,
+            "48 GiB host cannot fit 34.5 GiB full-resident and must fall back to streamed MoE"
         );
     }
 }

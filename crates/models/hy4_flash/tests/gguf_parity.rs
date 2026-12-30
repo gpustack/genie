@@ -2896,10 +2896,12 @@ fn gguf_full_resident_vs_streamed_raw_split_parity_and_promotion() {
     let decode_toks = [103u32, 115, 127];
 
     let weights_info = Hy4GgufWeights::open(&bb_path).unwrap();
+    let full_routed_bytes = weights_info.routed_expert_weight_bytes() as usize;
     // 2 MoE layers (layers 1 & 2), `N_EXPERTS = 4` experts/layer -> cap to 50% of routed
-    // bytes (= 2 slots/layer) to force eviction on every step, and use `Auto` to exercise
-    // demand-paged streaming + in-place Identity-Slot promotion.
-    let two_slot_cap = (weights_info.routed_expert_weight_bytes() as usize) / 2;
+    // bytes (= 2 slots/layer) to force eviction on every step, cap to 100% of routed bytes
+    // to exercise demand-paged identity-slot streaming, and use uncapped `Auto` to verify
+    // automatic zero-copy `FullResident` promotion when full weights fit UMA.
+    let two_slot_cap = full_routed_bytes / 2;
 
     let mut resident = Hy4FlashModel::load_gguf(
         &bb_path,
@@ -2908,6 +2910,15 @@ fn gguf_full_resident_vs_streamed_raw_split_parity_and_promotion() {
             .with_max_context_tokens(64)
             .with_max_batch_tokens(32)
             .with_residency_policy(ExpertResidencyPolicy::ForceResident),
+    )
+    .unwrap();
+    let mut auto_resident = Hy4FlashModel::load_gguf(
+        &bb_path,
+        &[],
+        Hy4OpenOptions::default()
+            .with_max_context_tokens(64)
+            .with_max_batch_tokens(32)
+            .with_residency_policy(ExpertResidencyPolicy::Auto),
     )
     .unwrap();
     let mut streamed_evict = Hy4FlashModel::load_gguf(
@@ -2925,20 +2936,28 @@ fn gguf_full_resident_vs_streamed_raw_split_parity_and_promotion() {
         Hy4OpenOptions::default()
             .with_max_context_tokens(64)
             .with_max_batch_tokens(32)
-            .with_residency_policy(ExpertResidencyPolicy::Auto),
+            .with_residency_policy(ExpertResidencyPolicy::CappedBytes(full_routed_bytes)),
     )
     .unwrap();
 
     assert!(!resident.is_expert_streamed());
+    assert!(
+        !auto_resident.is_expert_streamed(),
+        "uncapped Auto GGUF must promote directly to zero-copy FullResident when all experts fit"
+    );
     assert!(streamed_evict.is_expert_streamed());
     assert!(streamed_promote.is_expert_streamed());
 
     let mut s_res = resident.new_session_with_context(64).unwrap();
+    let mut s_auto = auto_resident.new_session_with_context(64).unwrap();
     let mut s_ev = streamed_evict.new_session_with_context(64).unwrap();
     let mut s_pr = streamed_promote.new_session_with_context(64).unwrap();
 
     let l_res = resident
         .forward(&mut s_res, &prompt, Hy4LogitMode::LastToken)
+        .unwrap();
+    let l_auto = auto_resident
+        .forward(&mut s_auto, &prompt, Hy4LogitMode::LastToken)
         .unwrap();
     let l_ev = streamed_evict
         .forward(&mut s_ev, &prompt, Hy4LogitMode::LastToken)
@@ -2947,7 +2966,11 @@ fn gguf_full_resident_vs_streamed_raw_split_parity_and_promotion() {
         .forward(&mut s_pr, &prompt, Hy4LogitMode::LastToken)
         .unwrap();
 
-    for (label, cand) in [("evict2", &l_ev), ("promote4", &l_pr)] {
+    for (label, cand) in [
+        ("auto_zero_copy", &l_auto),
+        ("evict2", &l_ev),
+        ("promote4", &l_pr),
+    ] {
         let max_abs = l_res
             .iter()
             .zip(cand.iter())
@@ -2964,13 +2987,20 @@ fn gguf_full_resident_vs_streamed_raw_split_parity_and_promotion() {
         let d_res = resident
             .forward(&mut s_res, &[tok], Hy4LogitMode::LastToken)
             .unwrap();
+        let d_auto = auto_resident
+            .forward(&mut s_auto, &[tok], Hy4LogitMode::LastToken)
+            .unwrap();
         let d_ev = streamed_evict
             .forward(&mut s_ev, &[tok], Hy4LogitMode::LastToken)
             .unwrap();
         let d_pr = streamed_promote
             .forward(&mut s_pr, &[tok], Hy4LogitMode::LastToken)
             .unwrap();
-        for (label, cand) in [("evict2", &d_ev), ("promote4", &d_pr)] {
+        for (label, cand) in [
+            ("auto_zero_copy", &d_auto),
+            ("evict2", &d_ev),
+            ("promote4", &d_pr),
+        ] {
             let max_abs = d_res
                 .iter()
                 .zip(cand.iter())

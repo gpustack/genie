@@ -2700,27 +2700,15 @@ impl MistralLarge5Model {
         } else {
             0
         };
+        let total_uma = metal::os::total_memory_bytes()
+            .unwrap_or_else(|| device.recommended_max_working_set_bytes());
+        let managed_uma = metal::os::managed_memory_bytes().unwrap_or(total_uma);
+        let mut ubc_reserve_active = false;
         let planned_slots: Vec<usize> = if moe_layer_specs.is_empty() {
             Vec::new()
         } else {
-            let total_uma = metal::os::total_memory_bytes()
-                .unwrap_or_else(|| device.recommended_max_working_set_bytes());
-            let managed_uma = metal::os::managed_memory_bytes().unwrap_or(total_uma);
             let working_set = device.recommended_max_working_set_bytes();
             let os_reserve = blocks::os_reserve_bytes(managed_uma);
-            let is_streaming_shards =
-                options.expert_residency != ExpertResidencyPolicy::ForceResident;
-            let live_genie_ceiling = startup_vm_snapshot
-                .and_then(|snap| {
-                    metal::os::compute_live_wireable_genie_ceiling_for_device(
-                        snap,
-                        0,
-                        os_reserve,
-                        Some(working_set),
-                        is_streaming_shards,
-                    )
-                })
-                .map(|b| usize::try_from(b).unwrap_or(usize::MAX));
             let t_pool_tokens = kv_pool
                 .capacity_pages()
                 .saturating_mul(options.page_size.max(1));
@@ -2738,48 +2726,98 @@ impl MistralLarge5Model {
                 .saturating_add(gdp_verify_snaps_bytes)
                 .saturating_add(options.planned_speculator_bytes)
                 .saturating_add(options.planned_extra_uma_bytes);
-            let b_moe_min = blocks::moe_cache::moe_min_working_set_bytes(&moe_layer_specs, 0)?;
-            let elastic_prefix_reserve = if is_streaming_shards {
-                let anon_ceil = blocks::moe_cache::anon_vm_ceiling_bytes(working_set, managed_uma);
-                let safe_budget = blocks::moe_cache::safe_uma_budget_bytes(
-                    working_set,
-                    managed_uma,
-                    blocks::moe_cache::DEFAULT_PLANNER_SCRATCH_RESERVE_BYTES,
-                );
-                let mut ceiling = safe_budget.min(anon_ceil);
-                if let Some(live) = live_genie_ceiling {
-                    ceiling = ceiling.min(live);
-                }
-                compute_elastic_prefix_cache_reserve_bytes(
-                    options.planned_prefix_cache_bytes,
-                    ceiling,
-                    hard_fixed_non_expert_bytes,
-                    b_moe_min,
-                )
-            } else {
-                options.planned_prefix_cache_bytes
-            };
-            reserved_prefix_cache_bytes = elastic_prefix_reserve;
-            let fixed_non_expert_bytes =
-                hard_fixed_non_expert_bytes.saturating_add(elastic_prefix_reserve);
-            let effective_policy = match options.expert_residency {
-                ExpertResidencyPolicy::CappedBytes(cap) => {
-                    ExpertResidencyPolicy::CappedBytes(cap.max(b_moe_min))
-                }
-                other => other,
-            };
-            let plan_inputs = ContextFirstResidencyInputs::new(
+            let total_routed_bytes: usize = moe_layer_specs.iter().fold(0usize, |acc, s| {
+                acc.saturating_add(s.num_experts.saturating_mul(s.bytes_per_expert))
+            });
+            let safe_budget = blocks::moe_cache::safe_uma_budget_bytes(
                 working_set,
                 managed_uma,
-                fixed_non_expert_bytes,
-                0,
-                moe_layer_specs,
-                effective_policy,
-            )
-            .with_auto_expert_pool_cap_bytes(options.auto_expert_pool_cap_bytes)
-            .with_live_genie_ceiling_bytes(live_genie_ceiling);
-            let plan = plan_moe_residency_context_first(&plan_inputs)?;
-            plan.layer_slots
+                blocks::moe_cache::DEFAULT_PLANNER_SCRATCH_RESERVE_BYTES,
+            );
+            let non_streaming_live_ceiling = startup_vm_snapshot
+                .and_then(|snap| {
+                    metal::os::compute_live_wireable_genie_ceiling_for_device(
+                        snap,
+                        0,
+                        os_reserve,
+                        Some(working_set),
+                        false,
+                    )
+                })
+                .map(|b| usize::try_from(b).unwrap_or(usize::MAX));
+            let non_streaming_ceiling =
+                non_streaming_live_ceiling.map_or(safe_budget, |live| safe_budget.min(live));
+
+            // Zero-copy `MAP_PRIVATE` GGUF shards are read-only file-backed clean
+            // pages (`0 B` anonymous `SlotPool`, `0 B` UBC streaming traffic).
+            // Check whether full-resident zero-copy fits under the non-streaming
+            // physical UMA ceiling BEFORE subtracting `B_ubc_reserve` or clamping
+            // file-backed weights to the 60% anonymous `SlotPool` ceiling.
+            let zero_copy_full_fits =
+                matches!(options.expert_residency, ExpertResidencyPolicy::Auto)
+                    && options.streamed_slots_per_layer.is_none()
+                    && options
+                        .auto_expert_pool_cap_bytes
+                        .is_none_or(|cap| cap >= total_routed_bytes)
+                    && hard_fixed_non_expert_bytes.saturating_add(total_routed_bytes)
+                        <= non_streaming_ceiling;
+
+            if zero_copy_full_fits {
+                moe_layer_specs.iter().map(|s| s.num_experts).collect()
+            } else {
+                let is_streaming_shards =
+                    options.expert_residency != ExpertResidencyPolicy::ForceResident;
+                let live_genie_ceiling = startup_vm_snapshot
+                    .and_then(|snap| {
+                        metal::os::compute_live_wireable_genie_ceiling_for_device(
+                            snap,
+                            0,
+                            os_reserve,
+                            Some(working_set),
+                            is_streaming_shards,
+                        )
+                    })
+                    .map(|b| usize::try_from(b).unwrap_or(usize::MAX));
+                ubc_reserve_active = is_streaming_shards && live_genie_ceiling.is_some();
+                let b_moe_min = blocks::moe_cache::moe_min_working_set_bytes(&moe_layer_specs, 0)?;
+                let elastic_prefix_reserve = if is_streaming_shards {
+                    let anon_ceil =
+                        blocks::moe_cache::anon_vm_ceiling_bytes(working_set, managed_uma);
+                    let mut ceiling = safe_budget.min(anon_ceil);
+                    if let Some(live) = live_genie_ceiling {
+                        ceiling = ceiling.min(live);
+                    }
+                    compute_elastic_prefix_cache_reserve_bytes(
+                        options.planned_prefix_cache_bytes,
+                        ceiling,
+                        hard_fixed_non_expert_bytes,
+                        b_moe_min,
+                    )
+                } else {
+                    options.planned_prefix_cache_bytes
+                };
+                reserved_prefix_cache_bytes = elastic_prefix_reserve;
+                let fixed_non_expert_bytes =
+                    hard_fixed_non_expert_bytes.saturating_add(elastic_prefix_reserve);
+                let effective_policy = match options.expert_residency {
+                    ExpertResidencyPolicy::CappedBytes(cap) => {
+                        ExpertResidencyPolicy::CappedBytes(cap.max(b_moe_min))
+                    }
+                    other => other,
+                };
+                let plan_inputs = ContextFirstResidencyInputs::new(
+                    working_set,
+                    managed_uma,
+                    fixed_non_expert_bytes,
+                    0,
+                    moe_layer_specs,
+                    effective_policy,
+                )
+                .with_auto_expert_pool_cap_bytes(options.auto_expert_pool_cap_bytes)
+                .with_live_genie_ceiling_bytes(live_genie_ceiling);
+                let plan = plan_moe_residency_context_first(&plan_inputs)?;
+                plan.layer_slots
+            }
         };
 
         let resolved_slots: Vec<usize> = expert_disk_index
@@ -3269,7 +3307,19 @@ impl MistralLarge5Model {
             FfnGpuWeights::Moe(m) => !m.runtime.promoted_full,
             _ => false,
         });
-        if has_streamed_moe {
+        // Keep XNU UBC enabled on `PreadTransport` shards when `B_ubc_reserve`
+        // actively protects `vm_page_filecache_min` on >32 GiB hosts under
+        // normal VM pressure so evicted/adjacent ~50 KiB GGML expert slices hit
+        // RAM page cache instead of raw NVMe. Enforce `F_NOCACHE` on `<= 32 GiB`
+        // hosts, elevated VM pressure, or `GENIE_IO_TRANSPORT=metal`.
+        let metal_io_override = std::env::var(metal::io::IO_TRANSPORT_ENV)
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("metal"));
+        let keep_ubc_for_streamed = ubc_reserve_active
+            && managed_uma > (32u64 << 30)
+            && metal::os::vm_pressure_level().unwrap_or(2) == 1
+            && !metal_io_override;
+        if has_streamed_moe && !keep_ubc_for_streamed {
             io_transport.set_nocache_hint();
         }
 

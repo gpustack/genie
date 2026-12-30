@@ -2569,8 +2569,12 @@ fn resolve_generate_plan(
         &profile,
         cold_dir.as_deref(),
     );
-    let is_streaming_shards = profile.architecture.supports_expert_streaming()
-        && expert_residency != blocks::ExpertResidencyPolicy::ForceResident;
+    let is_streaming_shards = host.should_reserve_streaming_ubc(
+        &profile,
+        expert_residency,
+        planner::EvictableBytes::ZERO,
+        constraints.external_drafter_bytes,
+    );
     constraints.live_genie_ceiling_bytes =
         host.live_genie_ceiling_bytes_for_streaming(is_streaming_shards);
     let plan = planner::plan_runtime(&host, &profile, &constraints);
@@ -5599,8 +5603,12 @@ fn plan_command(arguments: &[String]) -> Result<(), String> {
         expert_residency,
         mode: planner::PlannerMode::Serve,
         live_genie_ceiling_bytes: host.live_genie_ceiling_bytes_for_streaming(
-            profile.architecture.supports_expert_streaming()
-                && expert_residency != blocks::ExpertResidencyPolicy::ForceResident,
+            host.should_reserve_streaming_ubc(
+                &profile,
+                expert_residency,
+                planner::EvictableBytes::ZERO,
+                external_drafter_bytes,
+            ),
         ),
         ..planner::PlannerConstraints::default()
     };
@@ -8286,8 +8294,12 @@ fn plan_runtime_for_serve_dir(
         hotset_knee_bandwidths: None,
         live_genie_ceiling_bytes: host.live_genie_ceiling_bytes_with_held(
             inputs.evictable_bytes,
-            inputs.profile.architecture.supports_expert_streaming()
-                && inputs.expert_residency != inkling2::ExpertResidencyPolicy::ForceResident,
+            host.should_reserve_streaming_ubc(
+                inputs.profile,
+                inputs.expert_residency,
+                inputs.evictable_bytes,
+                inputs.external_drafter_bytes,
+            ),
         ),
     };
     constraints.apply_local_expert_hotset(
@@ -11329,6 +11341,7 @@ mod tests {
             total_download_bytes: 16 * GIB,
             asr_per_chunk_workspace_bytes: 0,
             asr_per_stream_decoder_bytes: 0,
+            is_zero_copy_gguf: false,
         };
         let bf16_constraints = |mode: planner::PlannerMode, prefix_cache: bool, conc: usize| {
             planner::PlannerConstraints {
@@ -11474,6 +11487,7 @@ mod tests {
             total_download_bytes: (19.3 * GIB as f64) as u64,
             asr_per_chunk_workspace_bytes: 0,
             asr_per_stream_decoder_bytes: 0,
+            is_zero_copy_gguf: false,
         };
         let plan = planner::plan_runtime(
             &host_64,
@@ -11595,6 +11609,7 @@ mod tests {
             total_download_bytes: weight_gib * GIB,
             asr_per_chunk_workspace_bytes: 0,
             asr_per_stream_decoder_bytes: 0,
+            is_zero_copy_gguf: false,
         };
         let gen_constraints = planner::PlannerConstraints {
             concurrency: Some(1),
@@ -11986,6 +12001,7 @@ mod tests {
             total_download_bytes: 20 * GIB,
             asr_per_chunk_workspace_bytes: 0,
             asr_per_stream_decoder_bytes: 0,
+            is_zero_copy_gguf: false,
         };
         let base_c = planner::PlannerConstraints {
             kv_format: Some(KvFormat::Bf16),
@@ -13122,6 +13138,7 @@ mod tests {
                 total_download_bytes: non_exp.saturating_add(exact_routed),
                 asr_per_chunk_workspace_bytes: 0,
                 asr_per_stream_decoder_bytes: 0,
+                is_zero_copy_gguf: false,
             }
         };
 

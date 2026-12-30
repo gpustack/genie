@@ -5040,7 +5040,8 @@ impl Hy4FlashModel {
                 .saturating_mul(4)
                 .max(recommended_max_working_set_bytes)
         });
-        let residency_plan = if layer_specs.is_empty() {
+        let shard_paths = weights.backbone_shard_paths();
+        let mut residency_plan = if layer_specs.is_empty() {
             UmaResidencyPlan {
                 mode: blocks::ExpertResidencyMode::FullResident,
                 layer_slots: Vec::new(),
@@ -5050,22 +5051,74 @@ impl Hy4FlashModel {
                 total_pool_bytes: 0,
             }
         } else {
-            let inputs = ContextFirstResidencyInputs::new(
+            let total_routed_bytes: usize = layer_specs.iter().fold(0usize, |acc, s| {
+                acc.saturating_add(s.num_experts.saturating_mul(s.bytes_per_expert))
+            });
+            let safe_budget = blocks::moe_cache::safe_uma_budget_bytes(
                 recommended_max_working_set_bytes,
                 total_uma_bytes,
-                fixed_non_expert_bytes,
-                0,
-                layer_specs,
-                options.residency_policy,
-            )
-            .with_auto_expert_pool_cap_bytes(options.auto_expert_pool_cap_bytes)
-            .with_hotset_profile(options.hotset_profile);
-            plan_moe_residency_context_first(&inputs)?
+                blocks::moe_cache::DEFAULT_PLANNER_SCRATCH_RESERVE_BYTES,
+            );
+            let managed_uma = metal::os::managed_memory_bytes().unwrap_or(total_uma_bytes);
+            let os_reserve = blocks::os_reserve_bytes(managed_uma);
+            let non_streaming_live_ceiling = metal::os::host_vm_snapshot()
+                .and_then(|snap| {
+                    metal::os::compute_live_wireable_genie_ceiling_for_device(
+                        snap,
+                        0,
+                        os_reserve,
+                        Some(recommended_max_working_set_bytes),
+                        false,
+                    )
+                })
+                .map(|b| usize::try_from(b).unwrap_or(usize::MAX));
+            let non_streaming_ceiling =
+                non_streaming_live_ceiling.map_or(safe_budget, |live| safe_budget.min(live));
+            let zero_copy_full_fits =
+                matches!(options.residency_policy, ExpertResidencyPolicy::Auto)
+                    && options
+                        .auto_expert_pool_cap_bytes
+                        .is_none_or(|cap| cap >= total_routed_bytes)
+                    && fixed_non_expert_bytes.saturating_add(total_routed_bytes)
+                        <= non_streaming_ceiling;
+            if zero_copy_full_fits {
+                let total_experts: usize = layer_specs.iter().map(|s| s.num_experts).sum();
+                UmaResidencyPlan {
+                    mode: blocks::ExpertResidencyMode::FullResident,
+                    layer_slots: layer_specs.iter().map(|s| s.num_experts).collect(),
+                    total_experts,
+                    expert_budget_bytes: total_routed_bytes,
+                    shared_staging_bytes: 0,
+                    total_pool_bytes: total_routed_bytes,
+                }
+            } else {
+                let inputs = ContextFirstResidencyInputs::new(
+                    recommended_max_working_set_bytes,
+                    total_uma_bytes,
+                    fixed_non_expert_bytes,
+                    0,
+                    layer_specs,
+                    options.residency_policy,
+                )
+                .with_auto_expert_pool_cap_bytes(options.auto_expert_pool_cap_bytes)
+                .with_hotset_profile(options.hotset_profile);
+                plan_moe_residency_context_first(&inputs)?
+            }
         };
+        let all_experts_fit = !gguf_moe_layers.is_empty()
+            && residency_plan.layer_slots.len() == gguf_moe_layers.len()
+            && residency_plan
+                .layer_slots
+                .iter()
+                .zip(gguf_moe_layers.iter())
+                .all(|(&slots, layer)| slots >= layer.num_experts);
+        if matches!(options.residency_policy, ExpertResidencyPolicy::Auto) && all_experts_fit {
+            residency_plan.mode = blocks::ExpertResidencyMode::FullResident;
+            residency_plan.shared_staging_bytes = 0;
+        }
         let is_streamed = residency_plan.is_streamed();
 
         // Map backbone GGUF shards zero-copy when resident (NEVER map `engram_gguf_path`!).
-        let shard_paths = weights.backbone_shard_paths();
         let shard_buffers: Vec<Option<Buffer>> = if is_streamed {
             vec![None; shard_paths.len()]
         } else {
