@@ -1748,6 +1748,7 @@ name = "mistral_large5"
 version = "0.0.0"
 dependencies = [
  "blocks",
+ "memmap2",
  "metal",
  "minijinja",
  "minijinja-contrib",

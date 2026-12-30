@@ -13,7 +13,11 @@
 //!   (`SiLU`), and projector uses `encode_vision_gelu(..., VISION_GELU_TANH_KERNEL)`.
 
 use std::fmt;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 
+use blocks::gguf::{inspect_mmproj_gguf, GgmlType, GgufFile};
 use blocks::{rms_norm_f64, NormWeightCentering};
 use metal::dflash::{encode_swiglu, SWIGLU_KERNEL};
 use metal::nn::conformer::{
@@ -26,8 +30,8 @@ use metal::nn::state_codec::{
     STATE_CODEC_DECODE_BF16_KERNEL, STATE_CODEC_ENCODE_BF16_KERNEL,
 };
 use metal::nn::{
-    encode_linear, encode_rmsnorm, encode_vision_gelu, Buffer, Device, GpuError, LinearParams,
-    LinearScratch, RMSNORM_KERNEL, VISION_GELU_TANH_KERNEL,
+    encode_rmsnorm, encode_vision_gelu, Buffer, Device, GpuError, LinearParams, LinearScratch,
+    RMSNORM_KERNEL, VISION_GELU_TANH_KERNEL,
 };
 use vision::resample::{resample_bicubic, rescale_and_normalize_rgb, OPENCLIP_MEAN, OPENCLIP_STD};
 use vision::{
@@ -35,10 +39,12 @@ use vision::{
 };
 
 use crate::config::{MistralLarge5Config, MistralLarge5VisionConfig};
+use crate::ggml_dequant::dequantize_ggml_matrix_to_f32;
 use crate::weights::{
-    decode_bytes_to_f32, f32_slice_to_bytes, GpuLinearWeight, MappedMistralLarge5Weights,
-    MistralLarge5Weights, MistralLarge5WeightsError, NormCenteringReport,
-    PersistentWeightTransport,
+    decode_bytes_to_f32, f32_slice_to_bytes, ggml_type_to_weight_format, map_gguf_shard_zero_copy,
+    validate_pixtral_mmproj_aggregate_norms, validate_pixtral_vit_norm_tensor, Dtype,
+    GpuLinearWeight, MappedMistralLarge5Weights, MistralLarge5Weights, MistralLarge5WeightsError,
+    NormCenteringReport, PersistentWeightTransport, WEIGHT_BUFFER_ALIGNMENT,
 };
 
 /// Scalar elementwise `f32` residual add kernel (`nn_loop_ops.metal`, fallback for `count < 256`).
@@ -326,6 +332,73 @@ pub fn apply_pixtral_2d_rope_cpu(
     Ok(())
 }
 
+/// 2D axial RoPE pairing layout for Pixtral ViT queries and keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PixtralRopeLayout {
+    /// Hugging Face / SafeTensors half-split NeoX pairs `(i, i + head_dim / 2)`.
+    HfNeoxHalfSplit,
+    /// GGUF `mmproj` `LLAMA_ROPE_TYPE_NORM` adjacent pairs `(2 * i, 2 * i + 1)`
+    /// matching `llama.cpp` `conversion/llava.py`'s Q/K permutation (zero weight-page COW).
+    GgufNormAdjacent,
+}
+
+/// Apply exact Pixtral 2D axial RoPE in-place on `[rows, heads, head_dim]` FP32
+/// using GGUF `LLAMA_ROPE_TYPE_NORM` adjacent pairs `(2 * i, 2 * i + 1)`:
+/// - `i in 0..head_dim/4`: height angle `row * theta^(-4i / head_dim)` on `(2*i, 2*i + 1)`
+/// - `i = head_dim/4 + p`: width angle `col * theta^(-(4p + 2) / head_dim)` on `(2*i, 2*i + 1)`
+pub fn apply_pixtral_2d_rope_gguf_norm_cpu(
+    x: &mut [f32],
+    positions: &[[u32; 2]],
+    heads: usize,
+    head_dim: usize,
+    theta: f32,
+) -> Result<(), MistralLarge5VisionError> {
+    let rows = positions.len();
+    if head_dim == 0 || !head_dim.is_multiple_of(4) || x.len() != rows * heads * head_dim {
+        return Err(MistralLarge5VisionError::InvalidInput(format!(
+            "Pixtral GGUF NORM 2D RoPE shape mismatch: len={}, rows={rows}, heads={heads}, head_dim={head_dim}",
+            x.len()
+        )));
+    }
+    let half = head_dim / 2;
+    let quarter = half / 2;
+    let mut inv_h = Vec::with_capacity(quarter);
+    let mut inv_w = Vec::with_capacity(quarter);
+    for p in 0..quarter {
+        let j_h = (2 * p) as f64;
+        let j_w = (2 * p + 1) as f64;
+        inv_h.push(f64::from(theta).powf(-2.0 * j_h / head_dim as f64));
+        inv_w.push(f64::from(theta).powf(-2.0 * j_w / head_dim as f64));
+    }
+
+    let mut cos_t = vec![0.0f32; half];
+    let mut sin_t = vec![0.0f32; half];
+    for (r, &[py, px]) in positions.iter().enumerate() {
+        let row_f = f64::from(py);
+        let col_f = f64::from(px);
+        for p in 0..quarter {
+            let ah = row_f * inv_h[p];
+            cos_t[p] = ah.cos() as f32;
+            sin_t[p] = ah.sin() as f32;
+            let aw = col_f * inv_w[p];
+            cos_t[quarter + p] = aw.cos() as f32;
+            sin_t[quarter + p] = aw.sin() as f32;
+        }
+        for h in 0..heads {
+            let base = (r * heads + h) * head_dim;
+            for i in 0..half {
+                let x0 = x[base + 2 * i];
+                let x1 = x[base + 2 * i + 1];
+                let c = cos_t[i];
+                let s = sin_t[i];
+                x[base + 2 * i] = x0 * c - x1 * s;
+                x[base + 2 * i + 1] = x1 * c + x0 * s;
+            }
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // GPU Pixtral Vision Encoder (Lazy-Loaded)
 // ---------------------------------------------------------------------------
@@ -361,6 +434,7 @@ impl PixtralGpuBlock {
 pub struct MistralLarge5VisionEncoder {
     vcfg: MistralLarge5VisionConfig,
     text_hidden_size: usize,
+    rope_layout: PixtralRopeLayout,
     patch_conv: GpuLinearWeight,
     ln_pre: Buffer,
     layers: Vec<PixtralGpuBlock>,
@@ -368,6 +442,7 @@ pub struct MistralLarge5VisionEncoder {
     patch_merger: GpuLinearWeight,
     linear_1: GpuLinearWeight,
     linear_2: GpuLinearWeight,
+    img_break_embedding: Option<Vec<f32>>,
     gpu_bytes: usize,
 }
 
@@ -489,6 +564,7 @@ impl MistralLarge5VisionEncoder {
         Ok(Self {
             vcfg,
             text_hidden_size: th,
+            rope_layout: PixtralRopeLayout::HfNeoxHalfSplit,
             patch_conv,
             ln_pre,
             layers,
@@ -496,12 +572,287 @@ impl MistralLarge5VisionEncoder {
             patch_merger,
             linear_1,
             linear_2,
+            img_break_embedding: None,
+            gpu_bytes,
+        })
+    }
+
+    /// Lazily load a companion `pixtral` `mmproj-*.gguf` (`BF16` or `Q8_0`, supporting
+    /// `F32` `v.patch_embd.weight` and `F32` `mm.patch_merger.weight`) onto `device`
+    /// via zero-copy `MAP_PRIVATE` mapping with zero weight-page mutation (`GgufNormAdjacent`).
+    pub fn load_from_mmproj(
+        device: &Device,
+        mmproj_path: &Path,
+        expected_text_hidden_size: usize,
+    ) -> Result<Self, MistralLarge5VisionError> {
+        let meta = inspect_mmproj_gguf(mmproj_path)
+            .map_err(|e| MistralLarge5VisionError::InvalidWeights(e.to_string()))?;
+        let file = GgufFile::open(mmproj_path)
+            .map_err(|e| MistralLarge5VisionError::InvalidWeights(e.to_string()))?;
+        let vcfg = MistralLarge5VisionConfig::from_mmproj_metadata(
+            &meta,
+            &file,
+            expected_text_hidden_size,
+        )
+        .map_err(|e| MistralLarge5VisionError::InvalidWeights(e.to_string()))?;
+
+        let vh = vcfg.hidden_size;
+        let vi = vcfg.intermediate_size;
+        let th = expected_text_hidden_size;
+        let p = vcfg.patch_size;
+        let patch_in = 3 * p * p;
+        let merged_in = vcfg.merged_hidden_size();
+
+        let shard_buf = map_gguf_shard_zero_copy(device, mmproj_path);
+
+        struct RawMmprojTensor {
+            ty: GgmlType,
+            dims: Vec<u64>,
+            bytes: Vec<u8>,
+        }
+
+        let read_raw = |name: &str| -> Result<RawMmprojTensor, MistralLarge5VisionError> {
+            let info = file.tensor(name).ok_or_else(|| {
+                MistralLarge5VisionError::InvalidWeights(format!(
+                    "missing required mmproj tensor '{name}'"
+                ))
+            })?;
+            let byte_len = usize::try_from(info.byte_len).map_err(|_| {
+                MistralLarge5VisionError::InvalidWeights(format!(
+                    "mmproj tensor '{name}' byte_len exceeds usize"
+                ))
+            })?;
+            let mut f = File::open(mmproj_path).map_err(|e| {
+                MistralLarge5VisionError::InvalidWeights(format!(
+                    "cannot open {}: {e}",
+                    mmproj_path.display()
+                ))
+            })?;
+            f.seek(SeekFrom::Start(info.data_offset)).map_err(|e| {
+                MistralLarge5VisionError::InvalidWeights(format!("seek '{name}': {e}"))
+            })?;
+            let mut bytes = vec![0u8; byte_len];
+            f.read_exact(&mut bytes).map_err(|e| {
+                MistralLarge5VisionError::InvalidWeights(format!("read '{name}': {e}"))
+            })?;
+            Ok(RawMmprojTensor {
+                ty: info.ggml_type,
+                dims: info.dims.clone(),
+                bytes,
+            })
+        };
+
+        let load_f32_vec =
+            |name: &str, expected_len: usize| -> Result<Vec<f32>, MistralLarge5VisionError> {
+                let raw = read_raw(name)?;
+                let elems: u64 = raw.dims.iter().product();
+                if elems != expected_len as u64 {
+                    return Err(MistralLarge5VisionError::InvalidWeights(format!(
+                        "mmproj tensor '{name}' dims {:?} != expected {expected_len} elements",
+                        raw.dims
+                    )));
+                }
+                let vals = match raw.ty {
+                    GgmlType::F32 => decode_bytes_to_f32(Dtype::F32, &raw.bytes)?,
+                    GgmlType::Bf16 => decode_bytes_to_f32(Dtype::Bf16, &raw.bytes)?,
+                    GgmlType::F16 => decode_bytes_to_f32(Dtype::F16, &raw.bytes)?,
+                    other => {
+                        return Err(MistralLarge5VisionError::InvalidWeights(format!(
+                            "mmproj tensor '{name}' expected float dtype, got {other:?}"
+                        )));
+                    }
+                };
+                Ok(vals)
+            };
+
+        let bind_linear_2d = |name: &str,
+                              out_f: usize,
+                              in_f: usize,
+                              expected_dims_override: Option<&[u64]>|
+         -> Result<GpuLinearWeight, MistralLarge5VisionError> {
+            let info = file.tensor(name).ok_or_else(|| {
+                MistralLarge5VisionError::InvalidWeights(format!(
+                    "missing required mmproj tensor '{name}'"
+                ))
+            })?;
+            let valid_dims = if let Some(exp) = expected_dims_override {
+                info.dims.as_slice() == exp || info.dims == [in_f as u64, out_f as u64]
+            } else {
+                info.dims == [in_f as u64, out_f as u64]
+            };
+            if !valid_dims {
+                return Err(MistralLarge5VisionError::InvalidWeights(format!(
+                    "mmproj tensor '{name}' dims {:?} disagree with [in={in_f}, out={out_f}]",
+                    info.dims
+                )));
+            }
+            let byte_len = usize::try_from(info.byte_len).map_err(|_| {
+                MistralLarge5VisionError::InvalidWeights(format!(
+                    "mmproj tensor '{name}' byte_len exceeds usize"
+                ))
+            })?;
+            match info.ggml_type {
+                GgmlType::F32 => {
+                    let weight = if let Some(sb) = shard_buf.as_ref().filter(|_| {
+                        info.data_offset
+                            .is_multiple_of(WEIGHT_BUFFER_ALIGNMENT as u64)
+                    }) {
+                        sb.byte_slice(info.data_offset as usize, byte_len)?
+                    } else {
+                        let raw = read_raw(name)?;
+                        device.buffer_from_bytes(&raw.bytes)?
+                    };
+                    Ok(GpuLinearWeight::F32 {
+                        weight,
+                        out_features: out_f,
+                        in_features: in_f,
+                    })
+                }
+                GgmlType::Bf16 => {
+                    let weight = if let Some(sb) = shard_buf.as_ref().filter(|_| {
+                        info.data_offset
+                            .is_multiple_of(WEIGHT_BUFFER_ALIGNMENT as u64)
+                    }) {
+                        sb.byte_slice(info.data_offset as usize, byte_len)?
+                    } else {
+                        let raw = read_raw(name)?;
+                        device.buffer_from_bytes(&raw.bytes)?
+                    };
+                    Ok(GpuLinearWeight::Bf16 {
+                        weight,
+                        out_features: out_f,
+                        in_features: in_f,
+                    })
+                }
+                ty => {
+                    let fmt = ggml_type_to_weight_format(ty).ok_or_else(|| {
+                        MistralLarge5VisionError::InvalidWeights(format!(
+                            "mmproj tensor '{name}' has unsupported dtype {ty:?}"
+                        ))
+                    })?;
+                    let (weight, byte_offset) = if let Some(sb) = &shard_buf {
+                        (sb.clone(), info.data_offset)
+                    } else {
+                        let raw = read_raw(name)?;
+                        (device.buffer_from_bytes(&raw.bytes)?, 0u64)
+                    };
+                    Ok(GpuLinearWeight::Ggml {
+                        format: fmt,
+                        weight,
+                        byte_offset,
+                        byte_len,
+                        out_features: out_f,
+                        in_features: in_f,
+                    })
+                }
+            }
+        };
+
+        // GGML `[W=P, H=P, C=3, O=vh]` is byte-for-byte row-major CHW `[O=vh, C=3, H=P, W=P]`.
+        let patch_conv = bind_linear_2d(
+            "v.patch_embd.weight",
+            vh,
+            patch_in,
+            Some(&[p as u64, p as u64, 3, vh as u64]),
+        )?;
+
+        let pre_ln_vals = load_f32_vec("v.pre_ln.weight", vh)?;
+        let _ = validate_pixtral_vit_norm_tensor("v.pre_ln.weight", &pre_ln_vals)?;
+        let ln_pre = device.buffer_from_bytes(&f32_slice_to_bytes(&pre_ln_vals))?;
+
+        let mut layers = Vec::with_capacity(vcfg.num_hidden_layers);
+        let mut block_norm_means = Vec::with_capacity(vcfg.num_hidden_layers * 2);
+        for l in 0..vcfg.num_hidden_layers {
+            let ln1_name = format!("v.blk.{l}.ln1.weight");
+            let ln1_vals = load_f32_vec(&ln1_name, vh)?;
+            let (ln1_mean, _) = validate_pixtral_vit_norm_tensor(&ln1_name, &ln1_vals)?;
+            block_norm_means.push(ln1_mean);
+            let attention_norm = device.buffer_from_bytes(&f32_slice_to_bytes(&ln1_vals))?;
+
+            let q_proj = bind_linear_2d(&format!("v.blk.{l}.attn_q.weight"), vh, vh, None)?;
+            let k_proj = bind_linear_2d(&format!("v.blk.{l}.attn_k.weight"), vh, vh, None)?;
+            let v_proj = bind_linear_2d(&format!("v.blk.{l}.attn_v.weight"), vh, vh, None)?;
+            let o_proj = bind_linear_2d(&format!("v.blk.{l}.attn_out.weight"), vh, vh, None)?;
+
+            let ln2_name = format!("v.blk.{l}.ln2.weight");
+            let ln2_vals = load_f32_vec(&ln2_name, vh)?;
+            let (ln2_mean, _) = validate_pixtral_vit_norm_tensor(&ln2_name, &ln2_vals)?;
+            block_norm_means.push(ln2_mean);
+            let ffn_norm = device.buffer_from_bytes(&f32_slice_to_bytes(&ln2_vals))?;
+
+            let gate_proj = bind_linear_2d(&format!("v.blk.{l}.ffn_gate.weight"), vi, vh, None)?;
+            let up_proj = bind_linear_2d(&format!("v.blk.{l}.ffn_up.weight"), vi, vh, None)?;
+            let down_proj = bind_linear_2d(&format!("v.blk.{l}.ffn_down.weight"), vh, vi, None)?;
+
+            layers.push(PixtralGpuBlock {
+                attention_norm,
+                q_proj,
+                k_proj,
+                v_proj,
+                o_proj,
+                ffn_norm,
+                gate_proj,
+                up_proj,
+                down_proj,
+            });
+        }
+
+        let mm_norm_vals = load_f32_vec("mm.input_norm.weight", vh)?;
+        let (mm_norm_mean, _) =
+            validate_pixtral_vit_norm_tensor("mm.input_norm.weight", &mm_norm_vals)?;
+        validate_pixtral_mmproj_aggregate_norms(&block_norm_means, mm_norm_mean)?;
+        let pre_mm_projector_norm = device.buffer_from_bytes(&f32_slice_to_bytes(&mm_norm_vals))?;
+
+        let patch_merger = bind_linear_2d("mm.patch_merger.weight", vh, merged_in, None)?;
+        let linear_1 = bind_linear_2d("mm.1.weight", th, vh, None)?;
+        let linear_2 = bind_linear_2d("mm.2.weight", th, th, None)?;
+
+        let img_break_embedding = if file.tensor("v.token_embd.img_break").is_some() {
+            let vals = load_f32_vec("v.token_embd.img_break", th)?;
+            if vals.iter().any(|v| !v.is_finite()) {
+                return Err(MistralLarge5VisionError::InvalidWeights(
+                    "v.token_embd.img_break contains non-finite values".to_string(),
+                ));
+            }
+            Some(vals)
+        } else {
+            None
+        };
+
+        let gpu_bytes = patch_conv.gpu_bytes()
+            + ln_pre.len()
+            + layers.iter().map(PixtralGpuBlock::gpu_bytes).sum::<usize>()
+            + pre_mm_projector_norm.len()
+            + patch_merger.gpu_bytes()
+            + linear_1.gpu_bytes()
+            + linear_2.gpu_bytes();
+
+        Ok(Self {
+            vcfg,
+            text_hidden_size: th,
+            rope_layout: PixtralRopeLayout::GgufNormAdjacent,
+            patch_conv,
+            ln_pre,
+            layers,
+            pre_mm_projector_norm,
+            patch_merger,
+            linear_1,
+            linear_2,
+            img_break_embedding,
             gpu_bytes,
         })
     }
 
     pub const fn config(&self) -> &MistralLarge5VisionConfig {
         &self.vcfg
+    }
+
+    pub const fn rope_layout(&self) -> PixtralRopeLayout {
+        self.rope_layout
+    }
+
+    pub fn img_break_embedding(&self) -> Option<&[f32]> {
+        self.img_break_embedding.as_deref()
     }
 
     /// Total GPU/UMA weight bytes owned by this vision encoder.
@@ -550,11 +901,10 @@ impl MistralLarge5VisionEncoder {
         // 1. patch_conv + ln_pre
         {
             let enc = device.encode()?;
-            encode_linear(
+            self.patch_conv.encode(
                 &enc,
                 LinearParams::f32_out(num_patches, vh, patch_in),
                 &patches_buf,
-                self.patch_conv.as_linear_weight(),
                 &x_buf,
                 scratch,
             )?;
@@ -577,27 +927,24 @@ impl MistralLarge5VisionEncoder {
                     num_patches,
                     eps,
                 )?;
-                encode_linear(
+                layer.q_proj.encode(
                     &enc,
                     LinearParams::f32_out(num_patches, vh, vh),
                     &normed_buf,
-                    layer.q_proj.as_linear_weight(),
                     &q_buf,
                     scratch,
                 )?;
-                encode_linear(
+                layer.k_proj.encode(
                     &enc,
                     LinearParams::f32_out(num_patches, vh, vh),
                     &normed_buf,
-                    layer.k_proj.as_linear_weight(),
                     &k_buf,
                     scratch,
                 )?;
-                encode_linear(
+                layer.v_proj.encode(
                     &enc,
                     LinearParams::f32_out(num_patches, vh, vh),
                     &normed_buf,
-                    layer.v_proj.as_linear_weight(),
                     &v_buf,
                     scratch,
                 )?;
@@ -610,20 +957,40 @@ impl MistralLarge5VisionEncoder {
             // kernel is added to `crates/metal`.
             let mut q_host = read_f32_buf(&q_buf, num_patches * vh)?;
             let mut k_host = read_f32_buf(&k_buf, num_patches * vh)?;
-            apply_pixtral_2d_rope_cpu(
-                &mut q_host,
-                &prepared.axial_positions,
-                self.vcfg.num_attention_heads,
-                self.vcfg.head_dim,
-                self.vcfg.rope_theta,
-            )?;
-            apply_pixtral_2d_rope_cpu(
-                &mut k_host,
-                &prepared.axial_positions,
-                self.vcfg.num_attention_heads,
-                self.vcfg.head_dim,
-                self.vcfg.rope_theta,
-            )?;
+            match self.rope_layout {
+                PixtralRopeLayout::HfNeoxHalfSplit => {
+                    apply_pixtral_2d_rope_cpu(
+                        &mut q_host,
+                        &prepared.axial_positions,
+                        self.vcfg.num_attention_heads,
+                        self.vcfg.head_dim,
+                        self.vcfg.rope_theta,
+                    )?;
+                    apply_pixtral_2d_rope_cpu(
+                        &mut k_host,
+                        &prepared.axial_positions,
+                        self.vcfg.num_attention_heads,
+                        self.vcfg.head_dim,
+                        self.vcfg.rope_theta,
+                    )?;
+                }
+                PixtralRopeLayout::GgufNormAdjacent => {
+                    apply_pixtral_2d_rope_gguf_norm_cpu(
+                        &mut q_host,
+                        &prepared.axial_positions,
+                        self.vcfg.num_attention_heads,
+                        self.vcfg.head_dim,
+                        self.vcfg.rope_theta,
+                    )?;
+                    apply_pixtral_2d_rope_gguf_norm_cpu(
+                        &mut k_host,
+                        &prepared.axial_positions,
+                        self.vcfg.num_attention_heads,
+                        self.vcfg.head_dim,
+                        self.vcfg.rope_theta,
+                    )?;
+                }
+            }
             q_buf.write_range(0, &f32_slice_to_bytes(&q_host))?;
             k_buf.write_range(0, &f32_slice_to_bytes(&k_host))?;
 
@@ -663,11 +1030,10 @@ impl MistralLarge5VisionEncoder {
                     &attn_f32,
                     0,
                 )?;
-                encode_linear(
+                layer.o_proj.encode(
                     &enc,
                     LinearParams::f32_out(num_patches, vh, vh),
                     &attn_f32,
-                    layer.o_proj.as_linear_weight(),
                     &proj_out,
                     scratch,
                 )?;
@@ -683,29 +1049,26 @@ impl MistralLarge5VisionEncoder {
                     num_patches,
                     eps,
                 )?;
-                encode_linear(
+                layer.gate_proj.encode(
                     &enc,
                     LinearParams::f32_out(num_patches, vi, vh),
                     &normed_buf,
-                    layer.gate_proj.as_linear_weight(),
                     &gate_buf,
                     scratch,
                 )?;
-                encode_linear(
+                layer.up_proj.encode(
                     &enc,
                     LinearParams::f32_out(num_patches, vi, vh),
                     &normed_buf,
-                    layer.up_proj.as_linear_weight(),
                     &up_buf,
                     scratch,
                 )?;
                 encode_swiglu(&enc, &gate_buf, &up_buf, &act_buf, num_patches, vi)
                     .map_err(|e| MistralLarge5VisionError::Gpu(GpuError::Encode(e.to_string())))?;
-                encode_linear(
+                layer.down_proj.encode(
                     &enc,
                     LinearParams::f32_out(num_patches, vh, vi),
                     &act_buf,
-                    layer.down_proj.as_linear_weight(),
                     &proj_out,
                     scratch,
                 )?;
@@ -749,19 +1112,17 @@ impl MistralLarge5VisionEncoder {
         let out_buf = device.buffer(merged_tokens * th * 4)?;
         {
             let enc = device.encode()?;
-            encode_linear(
+            self.patch_merger.encode(
                 &enc,
                 LinearParams::f32_out(merged_tokens, vh, merged_in),
                 &merged_in_buf,
-                self.patch_merger.as_linear_weight(),
                 &merged_h_buf,
                 scratch,
             )?;
-            encode_linear(
+            self.linear_1.encode(
                 &enc,
                 LinearParams::f32_out(merged_tokens, th, vh),
                 &merged_h_buf,
-                self.linear_1.as_linear_weight(),
                 &proj1_buf,
                 scratch,
             )?;
@@ -773,11 +1134,10 @@ impl MistralLarge5VisionEncoder {
                 &gelu_buf,
             )
             .map_err(|e| MistralLarge5VisionError::Gpu(GpuError::Encode(e.to_string())))?;
-            encode_linear(
+            self.linear_2.encode(
                 &enc,
                 LinearParams::f32_out(merged_tokens, th, th),
                 &gelu_buf,
-                self.linear_2.as_linear_weight(),
                 &out_buf,
                 scratch,
             )?;
@@ -899,6 +1259,121 @@ pub struct PixtralVisionCpuWeights {
     pub linear_2: Vec<f32>,
 }
 
+impl PixtralVisionCpuWeights {
+    /// Load and CPU-dequantize a companion `pixtral` `mmproj-*.gguf` (`BF16` or `Q8_0`)
+    /// into host FP32 buffers for independent CPU parity reference.
+    pub fn load_from_mmproj(
+        mmproj_path: &Path,
+        expected_text_hidden_size: usize,
+    ) -> Result<Self, MistralLarge5VisionError> {
+        let meta = inspect_mmproj_gguf(mmproj_path)
+            .map_err(|e| MistralLarge5VisionError::InvalidWeights(e.to_string()))?;
+        let file = GgufFile::open(mmproj_path)
+            .map_err(|e| MistralLarge5VisionError::InvalidWeights(e.to_string()))?;
+        let vcfg = MistralLarge5VisionConfig::from_mmproj_metadata(
+            &meta,
+            &file,
+            expected_text_hidden_size,
+        )
+        .map_err(|e| MistralLarge5VisionError::InvalidWeights(e.to_string()))?;
+
+        let vh = vcfg.hidden_size;
+        let vi = vcfg.intermediate_size;
+        let th = expected_text_hidden_size;
+        let patch_in = 3 * vcfg.patch_size * vcfg.patch_size;
+        let merged_in = vcfg.merged_hidden_size();
+
+        let read_mat = |name: &str,
+                        out_f: usize,
+                        in_f: usize|
+         -> Result<Vec<f32>, MistralLarge5VisionError> {
+            let info = file.tensor(name).ok_or_else(|| {
+                MistralLarge5VisionError::InvalidWeights(format!("missing mmproj tensor '{name}'"))
+            })?;
+            let byte_len = usize::try_from(info.byte_len).map_err(|_| {
+                MistralLarge5VisionError::InvalidWeights(format!(
+                    "mmproj tensor '{name}' byte_len overflow"
+                ))
+            })?;
+            let mut f = File::open(mmproj_path).map_err(|e| {
+                MistralLarge5VisionError::InvalidWeights(format!(
+                    "cannot open {}: {e}",
+                    mmproj_path.display()
+                ))
+            })?;
+            f.seek(SeekFrom::Start(info.data_offset)).map_err(|e| {
+                MistralLarge5VisionError::InvalidWeights(format!("seek '{name}': {e}"))
+            })?;
+            let mut raw = vec![0u8; byte_len];
+            f.read_exact(&mut raw).map_err(|e| {
+                MistralLarge5VisionError::InvalidWeights(format!("read '{name}': {e}"))
+            })?;
+            Ok(dequantize_ggml_matrix_to_f32(
+                info.ggml_type,
+                &raw,
+                out_f,
+                in_f,
+                name,
+            )?)
+        };
+
+        let read_vec = |name: &str, len: usize| -> Result<Vec<f32>, MistralLarge5VisionError> {
+            read_mat(name, 1, len)
+        };
+
+        let patch_conv = read_mat("v.patch_embd.weight", vh, patch_in)?;
+        let ln_pre = read_vec("v.pre_ln.weight", vh)?;
+        let _ = validate_pixtral_vit_norm_tensor("v.pre_ln.weight", &ln_pre)?;
+
+        let mut layers = Vec::with_capacity(vcfg.num_hidden_layers);
+        let mut block_means = Vec::with_capacity(vcfg.num_hidden_layers * 2);
+        for l in 0..vcfg.num_hidden_layers {
+            let ln1_name = format!("v.blk.{l}.ln1.weight");
+            let attention_norm = read_vec(&ln1_name, vh)?;
+            let (m1, _) = validate_pixtral_vit_norm_tensor(&ln1_name, &attention_norm)?;
+            block_means.push(m1);
+
+            let ln2_name = format!("v.blk.{l}.ln2.weight");
+            let ffn_norm = read_vec(&ln2_name, vh)?;
+            let (m2, _) = validate_pixtral_vit_norm_tensor(&ln2_name, &ffn_norm)?;
+            block_means.push(m2);
+
+            layers.push(PixtralVisionBlockCpuWeights {
+                attention_norm,
+                q_proj: read_mat(&format!("v.blk.{l}.attn_q.weight"), vh, vh)?,
+                k_proj: read_mat(&format!("v.blk.{l}.attn_k.weight"), vh, vh)?,
+                v_proj: read_mat(&format!("v.blk.{l}.attn_v.weight"), vh, vh)?,
+                o_proj: read_mat(&format!("v.blk.{l}.attn_out.weight"), vh, vh)?,
+                ffn_norm,
+                gate_proj: read_mat(&format!("v.blk.{l}.ffn_gate.weight"), vi, vh)?,
+                up_proj: read_mat(&format!("v.blk.{l}.ffn_up.weight"), vi, vh)?,
+                down_proj: read_mat(&format!("v.blk.{l}.ffn_down.weight"), vh, vi)?,
+            });
+        }
+
+        let pre_mm_projector_norm = read_vec("mm.input_norm.weight", vh)?;
+        let (mm_mean, _) =
+            validate_pixtral_vit_norm_tensor("mm.input_norm.weight", &pre_mm_projector_norm)?;
+        validate_pixtral_mmproj_aggregate_norms(&block_means, mm_mean)?;
+
+        let patch_merger = read_mat("mm.patch_merger.weight", vh, merged_in)?;
+        let linear_1 = read_mat("mm.1.weight", th, vh)?;
+        let linear_2 = read_mat("mm.2.weight", th, th)?;
+
+        Ok(Self {
+            vcfg,
+            text_hidden_size: th,
+            patch_conv,
+            ln_pre,
+            layers,
+            pre_mm_projector_norm,
+            patch_merger,
+            linear_1,
+            linear_2,
+        })
+    }
+}
+
 fn cpu_linear_f32(x: &[f32], w: &[f32], rows: usize, out_f: usize, in_f: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; rows * out_f];
     for r in 0..rows {
@@ -933,10 +1408,21 @@ fn cpu_rmsnorm_rows(x: &[f32], w: &[f32], rows: usize, dim: usize, eps: f32) -> 
     out
 }
 
-/// Independent FP64-accumulated CPU reference for Pixtral vision + `patch_merge` projector.
+/// Independent FP64-accumulated CPU reference for Pixtral vision + `patch_merge` projector
+/// (using HF NeoX half-split 2D RoPE).
 pub fn vision_forward_cpu(
     w: &PixtralVisionCpuWeights,
     prepared: &PixtralPreparedImage,
+) -> Result<Vec<f32>, MistralLarge5VisionError> {
+    vision_forward_cpu_with_rope_layout(w, prepared, PixtralRopeLayout::HfNeoxHalfSplit)
+}
+
+/// Independent FP64-accumulated CPU reference for Pixtral vision + `patch_merge` projector
+/// with explicit 2D RoPE pairing layout (`HfNeoxHalfSplit` vs GGUF `GgufNormAdjacent`).
+pub fn vision_forward_cpu_with_rope_layout(
+    w: &PixtralVisionCpuWeights,
+    prepared: &PixtralPreparedImage,
+    rope_layout: PixtralRopeLayout,
 ) -> Result<Vec<f32>, MistralLarge5VisionError> {
     let num_patches = prepared.patch_rows * prepared.patch_cols;
     let vh = w.vcfg.hidden_size;
@@ -962,20 +1448,40 @@ pub fn vision_forward_cpu(
         let mut q = cpu_linear_f32(&h, &layer.q_proj, num_patches, vh, vh);
         let mut k = cpu_linear_f32(&h, &layer.k_proj, num_patches, vh, vh);
         let v = cpu_linear_f32(&h, &layer.v_proj, num_patches, vh, vh);
-        apply_pixtral_2d_rope_cpu(
-            &mut q,
-            &prepared.axial_positions,
-            heads,
-            hd,
-            w.vcfg.rope_theta,
-        )?;
-        apply_pixtral_2d_rope_cpu(
-            &mut k,
-            &prepared.axial_positions,
-            heads,
-            hd,
-            w.vcfg.rope_theta,
-        )?;
+        match rope_layout {
+            PixtralRopeLayout::HfNeoxHalfSplit => {
+                apply_pixtral_2d_rope_cpu(
+                    &mut q,
+                    &prepared.axial_positions,
+                    heads,
+                    hd,
+                    w.vcfg.rope_theta,
+                )?;
+                apply_pixtral_2d_rope_cpu(
+                    &mut k,
+                    &prepared.axial_positions,
+                    heads,
+                    hd,
+                    w.vcfg.rope_theta,
+                )?;
+            }
+            PixtralRopeLayout::GgufNormAdjacent => {
+                apply_pixtral_2d_rope_gguf_norm_cpu(
+                    &mut q,
+                    &prepared.axial_positions,
+                    heads,
+                    hd,
+                    w.vcfg.rope_theta,
+                )?;
+                apply_pixtral_2d_rope_gguf_norm_cpu(
+                    &mut k,
+                    &prepared.axial_positions,
+                    heads,
+                    hd,
+                    w.vcfg.rope_theta,
+                )?;
+            }
+        }
 
         let mut attn = vec![0.0f32; num_patches * vh];
         let mut scores = vec![0.0f64; num_patches];

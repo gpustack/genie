@@ -286,7 +286,7 @@ Tasks are ordered as vertical tracer bullets with disjoint `Owns:` globs so inde
 
 #### Wave 4 — Dense-GGML Model Backends & Hybrid `DFlash2` Seam (Parallel)
 
-- [ ] **T7 · `NemoChonk-Nano-95B` (`nemochonk`) GGUF Backbone & Lazy `pixtral` `mmproj`**
+- [x] **T7 · `NemoChonk-Nano-95B` (`nemochonk`) GGUF Backbone & Lazy `pixtral` `mmproj`**
       Blocked by: T1, T2, T5
       Owns: `crates/models/mistral_large5/**`
       Gate: review

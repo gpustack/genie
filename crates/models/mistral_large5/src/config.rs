@@ -9,6 +9,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use blocks::gguf::{GgufFile, GgufMetadataValue, GgufShardSet, MmprojHeaderMetadata};
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 
@@ -20,6 +21,12 @@ pub const TEXT_ONLY_ARCHITECTURE: &str = "MistralLarge5ForCausalLM";
 pub const MODEL_TYPE: &str = "mistral_large5";
 /// Canonical vision `model_type` in `vision_config`.
 pub const VISION_MODEL_TYPE: &str = "pixtral";
+/// Canonical GGUF `general.architecture` for `NemoChonk-Nano-95B`.
+pub const NEMOCHONK_GGUF_ARCHITECTURE: &str = "nemochonk";
+/// Canonical GGUF `clip.projector_type` for companion Pixtral `mmproj` files.
+pub const PIXTRAL_MMPROJ_PROJECTOR_TYPE: &str = "pixtral";
+/// Upstream `llama.cpp` enum discriminant for sigmoid MoE expert gating.
+const LLAMA_EXPERT_GATING_FUNC_SIGMOID: u32 = 2;
 
 /// Native OCP `MXFP4` quantization mode string.
 pub const MXFP4_QUANT_MODE: &str = "mxfp4";
@@ -260,6 +267,125 @@ impl MistralLarge5VisionConfig {
             self.patch_size as u32,
             self.spatial_merge_size as u32,
         )
+    }
+
+    /// Parse and validate a Pixtral vision encoder configuration from a companion
+    /// `mmproj-*.gguf` header (`clip.projector_type == "pixtral"`).
+    pub fn from_mmproj_metadata(
+        meta: &MmprojHeaderMetadata,
+        file: &GgufFile,
+        expected_text_hidden_size: usize,
+    ) -> Result<Self, MistralLarge5ConfigError> {
+        if meta.projector_type != PIXTRAL_MMPROJ_PROJECTOR_TYPE {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "clip.projector_type".to_string(),
+                reason: format!(
+                    "expected {PIXTRAL_MMPROJ_PROJECTOR_TYPE:?}, got {:?}",
+                    meta.projector_type
+                ),
+            });
+        }
+        if !meta.has_vision_encoder {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "clip.has_vision_encoder".to_string(),
+                reason: "must be true for Pixtral mmproj".to_string(),
+            });
+        }
+        if !meta.use_silu || file.metadata_bool("clip.use_gelu").unwrap_or(false) {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "clip.use_silu".to_string(),
+                reason: "Pixtral mmproj requires clip.use_silu == true and clip.use_gelu != true"
+                    .to_string(),
+            });
+        }
+        if meta.projection_dim != expected_text_hidden_size {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "clip.vision.projection_dim".to_string(),
+                reason: format!(
+                    "mmproj projection_dim ({}) does not match text hidden_size ({expected_text_hidden_size})",
+                    meta.projection_dim
+                ),
+            });
+        }
+        let hidden_size = meta.embedding_length;
+        let intermediate_size = meta.feed_forward_length;
+        let num_hidden_layers = meta.block_count;
+        let num_attention_heads = meta.head_count;
+        if hidden_size == 0
+            || intermediate_size == 0
+            || num_hidden_layers == 0
+            || num_attention_heads == 0
+            || !hidden_size.is_multiple_of(num_attention_heads)
+        {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "clip.vision.*".to_string(),
+                reason: format!(
+                    "invalid ViT dimensions: hidden={hidden_size}, inter={intermediate_size}, layers={num_hidden_layers}, heads={num_attention_heads}"
+                ),
+            });
+        }
+        let head_dim = hidden_size / num_attention_heads;
+        if head_dim == 0 || !head_dim.is_multiple_of(4) {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "clip.vision.head_dim".to_string(),
+                reason: format!("head_dim ({head_dim}) must be a positive multiple of 4"),
+            });
+        }
+        let patch_size = meta.patch_size;
+        let max_image_size = file
+            .metadata_u32("clip.vision.preproc_image_size")
+            .map(|v| v as usize)
+            .unwrap_or(meta.image_size);
+        let spatial_merge_size = meta
+            .spatial_merge_size
+            .unwrap_or_else(|| meta.projector_scale_factor.max(1));
+        if patch_size == 0 || max_image_size == 0 || spatial_merge_size == 0 {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "clip.vision.patch_size".to_string(),
+                reason: "patch_size, image_size, and spatial_merge_size must be > 0".to_string(),
+            });
+        }
+        let rope_theta = file
+            .metadata_f32("clip.rope.freq_base")
+            .unwrap_or(DEFAULT_VISION_ROPE_THETA);
+        if !rope_theta.is_finite() || rope_theta <= 0.0 {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "clip.rope.freq_base".to_string(),
+                reason: format!("expected positive finite float, got {rope_theta}"),
+            });
+        }
+        let rms_norm_eps = meta.layer_norm_epsilon;
+        if !rms_norm_eps.is_finite() || rms_norm_eps <= 0.0 {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "clip.vision.attention.layer_norm_epsilon".to_string(),
+                reason: format!("expected positive finite float, got {rms_norm_eps}"),
+            });
+        }
+        for bias_name in ["mm.1.bias", "mm.2.bias", "mm.patch_merger.bias"] {
+            if file.tensor(bias_name).is_some() {
+                return Err(MistralLarge5ConfigError::Invalid {
+                    field: bias_name.to_string(),
+                    reason:
+                        "Pixtral mmproj projector biases are unsupported (adapter_bias == false)"
+                            .to_string(),
+                });
+            }
+        }
+        Ok(Self {
+            model_type: VISION_MODEL_TYPE.to_string(),
+            hidden_size,
+            intermediate_size,
+            num_hidden_layers,
+            num_attention_heads,
+            head_dim,
+            patch_size,
+            max_image_size,
+            spatial_merge_size,
+            rope_theta,
+            hidden_act: "silu".to_string(),
+            adapter_bias: false,
+            rms_norm_eps,
+        })
     }
 }
 
@@ -725,6 +851,759 @@ impl MistralLarge5Config {
         }
         self.estimated_trunk_bytes_per_expert()
     }
+
+    /// Parse and validate a `nemochonk` (`NemoChonk-Nano-95B`) GGUF v3 backbone
+    /// from an already-opened [`GgufShardSet`].
+    pub fn from_gguf_shard_set(shards: &GgufShardSet) -> Result<Self, MistralLarge5ConfigError> {
+        let primary = shards.primary();
+        let arch = primary
+            .metadata_str("general.architecture")
+            .ok_or_else(|| MistralLarge5ConfigError::MissingField {
+                field: "general.architecture".to_string(),
+            })?;
+        if arch != NEMOCHONK_GGUF_ARCHITECTURE {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "general.architecture".to_string(),
+                reason: format!("expected {NEMOCHONK_GGUF_ARCHITECTURE:?}, got {arch:?}"),
+            });
+        }
+        if shards.tensor("output_norm.weight").is_none()
+            || shards.tensor("blk.0.attn_norm.weight").is_none()
+        {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "output_norm.weight".to_string(),
+                reason: "standalone nemochonk MTP drafter GGUF cannot be opened as a backbone (pair backbone GGUF with SafeTensors DFlash2)".to_string(),
+            });
+        }
+
+        let block_count = gguf_req_pos_usize(primary, "nemochonk.block_count")?;
+        let nextn = gguf_opt_usize(primary, "nemochonk.nextn_predict_layers")?.unwrap_or(0);
+        if nextn > 1 || nextn >= block_count {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "nemochonk.nextn_predict_layers".to_string(),
+                reason: format!(
+                    "requires nextn_predict_layers <= 1 and < block_count ({block_count}), got {nextn}"
+                ),
+            });
+        }
+        let num_hidden_layers = block_count - nextn;
+        let max_position_embeddings = gguf_req_pos_usize(primary, "nemochonk.context_length")?;
+        let hidden_size = gguf_req_pos_usize(primary, "nemochonk.embedding_length")?;
+        if !hidden_size.is_multiple_of(4) {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "nemochonk.embedding_length".to_string(),
+                reason: format!("hidden_size ({hidden_size}) must be a multiple of 4"),
+            });
+        }
+
+        let embed_tensor = shards.tensor("token_embd.weight").ok_or_else(|| {
+            MistralLarge5ConfigError::MissingField {
+                field: "token_embd.weight".to_string(),
+            }
+        })?;
+        if embed_tensor.info.dims.len() != 2 {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "token_embd.weight".to_string(),
+                reason: format!(
+                    "expected 2D [hidden_size, vocab_size], got {:?}",
+                    embed_tensor.info.dims
+                ),
+            });
+        }
+        let vocab_size = gguf_opt_usize(primary, "nemochonk.vocab_size")?
+            .unwrap_or(embed_tensor.info.dims[1] as usize);
+        if vocab_size == 0
+            || embed_tensor.info.dims[0] != hidden_size as u64
+            || embed_tensor.info.dims[1] != vocab_size as u64
+        {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "token_embd.weight".to_string(),
+                reason: format!(
+                    "dims {:?} disagree with [hidden_size={hidden_size}, vocab_size={vocab_size}]",
+                    embed_tensor.info.dims
+                ),
+            });
+        }
+
+        let num_residual_streams = gguf_opt_usize(primary, "nemochonk.hyper_connection.count")?
+            .unwrap_or(DEFAULT_NUM_RESIDUAL_STREAMS);
+        if num_residual_streams != DEFAULT_NUM_RESIDUAL_STREAMS {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "nemochonk.hyper_connection.count".to_string(),
+                reason: format!(
+                    "nemochonk requires hyper_connection.count == {DEFAULT_NUM_RESIDUAL_STREAMS}, got {num_residual_streams}"
+                ),
+            });
+        }
+        // GGUF pre-bakes `hc_*_mix` diagonals directly in `[0, 1]`; setting
+        // `wide_residual_max_forget = 1.0` makes `1 - max_forget * sigmoid(-r) == sigmoid(r)`
+        // exact with zero double-transform.
+        let wide_residual_max_forget = 1.0f32;
+
+        let rms_norm_eps = gguf_opt_pos_f32(
+            primary,
+            "nemochonk.attention.layer_norm_rms_epsilon",
+            DEFAULT_RMS_NORM_EPS,
+        )?;
+        let indexer_norm_eps = gguf_opt_pos_f32(
+            primary,
+            "nemochonk.attention.layer_norm_epsilon",
+            DEFAULT_INDEXER_NORM_EPS,
+        )?;
+
+        // Pure NoPE trunk: ignore unused boilerplate `nemochonk.rope.freq_base`,
+        // fail closed only if `nemochonk.rope.dimension_count` is explicitly non-zero.
+        if let Some(rope_dim) = gguf_opt_usize(primary, "nemochonk.rope.dimension_count")? {
+            if rope_dim != 0 {
+                return Err(MistralLarge5ConfigError::Invalid {
+                    field: "nemochonk.rope.dimension_count".to_string(),
+                    reason: format!(
+                        "nemochonk text trunk is pure NoPE (expected absent or 0, got {rope_dim})"
+                    ),
+                });
+            }
+        }
+
+        let num_attention_heads = gguf_req_pos_usize(primary, "nemochonk.attention.head_count")?;
+        let kv_heads_per_layer = gguf_req_layer_usize_vec(
+            primary,
+            "nemochonk.attention.head_count_kv",
+            num_hidden_layers,
+        )?;
+        let mut layer_types = Vec::with_capacity(num_hidden_layers);
+        let mut resolved_kv_heads: Option<usize> = None;
+        for (l, &kv_h) in kv_heads_per_layer.iter().enumerate() {
+            if kv_h == 0 {
+                layer_types.push(MistralLarge5LayerType::LinearAttention);
+            } else {
+                if let Some(prev) = resolved_kv_heads {
+                    if prev != kv_h {
+                        return Err(MistralLarge5ConfigError::Invalid {
+                            field: format!("nemochonk.attention.head_count_kv[{l}]"),
+                            reason: format!(
+                                "inconsistent full-attention KV head count: expected {prev}, got {kv_h}"
+                            ),
+                        });
+                    }
+                } else {
+                    resolved_kv_heads = Some(kv_h);
+                }
+                layer_types.push(MistralLarge5LayerType::FullAttention);
+            }
+        }
+        let num_key_value_heads = resolved_kv_heads.unwrap_or(1);
+        if num_key_value_heads != 1 {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "nemochonk.attention.head_count_kv".to_string(),
+                reason: format!(
+                    "nemochonk requires MQA num_key_value_heads == 1, got {num_key_value_heads}"
+                ),
+            });
+        }
+
+        let head_dim = gguf_req_pos_usize(primary, "nemochonk.attention.key_length")?;
+        let v_head_dim =
+            gguf_opt_usize(primary, "nemochonk.attention.value_length")?.unwrap_or(head_dim);
+        if head_dim != v_head_dim || !matches!(head_dim, 64 | 128 | 256) {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "nemochonk.attention.key_length".to_string(),
+                reason: format!(
+                    "expected key_length == value_length in {{64, 128, 256}}, got key={head_dim}, value={v_head_dim}"
+                ),
+            });
+        }
+
+        let index_n_heads = gguf_opt_usize(primary, "nemochonk.attention.indexer.head_count")?
+            .unwrap_or(DEFAULT_INDEX_N_HEADS);
+        let index_head_dim = gguf_opt_usize(primary, "nemochonk.attention.indexer.key_length")?
+            .unwrap_or(DEFAULT_INDEX_HEAD_DIM);
+        let index_topk = gguf_opt_usize(primary, "nemochonk.attention.indexer.top_k")?
+            .unwrap_or(DEFAULT_INDEX_TOPK);
+        if index_n_heads == 0 || index_head_dim == 0 || index_topk == 0 {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "nemochonk.attention.indexer.*".to_string(),
+                reason: "indexer head_count, key_length, and top_k must be > 0".to_string(),
+            });
+        }
+
+        let linear_conv_kernel_dim = gguf_opt_usize(primary, "nemochonk.ssm.conv_kernel")?
+            .unwrap_or(DEFAULT_LINEAR_CONV_KERNEL_DIM);
+        if linear_conv_kernel_dim != DEFAULT_LINEAR_CONV_KERNEL_DIM {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "nemochonk.ssm.conv_kernel".to_string(),
+                reason: format!(
+                    "nemochonk requires conv_kernel == {DEFAULT_LINEAR_CONV_KERNEL_DIM}, got {linear_conv_kernel_dim}"
+                ),
+            });
+        }
+        let linear_num_key_heads = gguf_req_pos_usize(primary, "nemochonk.ssm.group_count")?;
+        let linear_num_value_heads = gguf_opt_usize(primary, "nemochonk.ssm.time_step_rank")?
+            .unwrap_or(linear_num_key_heads);
+        if linear_num_value_heads != linear_num_key_heads {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "nemochonk.ssm.time_step_rank".to_string(),
+                reason: format!(
+                    "must equal nemochonk.ssm.group_count ({linear_num_key_heads}), got {linear_num_value_heads}"
+                ),
+            });
+        }
+        let linear_key_head_dim = gguf_req_pos_usize(primary, "nemochonk.ssm.state_size")?;
+        if !linear_key_head_dim.is_multiple_of(4) {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "nemochonk.ssm.state_size".to_string(),
+                reason: format!(
+                    "linear_key_head_dim ({linear_key_head_dim}) must be a multiple of 4"
+                ),
+            });
+        }
+        let ssm_inner_size = gguf_req_pos_usize(primary, "nemochonk.ssm.inner_size")?;
+        if !ssm_inner_size.is_multiple_of(linear_num_value_heads) {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "nemochonk.ssm.inner_size".to_string(),
+                reason: format!(
+                    "inner_size ({ssm_inner_size}) must be divisible by time_step_rank ({linear_num_value_heads})"
+                ),
+            });
+        }
+        let linear_value_head_dim = ssm_inner_size / linear_num_value_heads;
+        let first_gdp = layer_types
+            .iter()
+            .position(|&t| t == MistralLarge5LayerType::LinearAttention);
+        let linear_num_householder = if let Some(l0) = first_gdp {
+            let v_name = format!("blk.{l0}.attn_v.weight");
+            let v_info =
+                shards
+                    .tensor(&v_name)
+                    .ok_or_else(|| MistralLarge5ConfigError::MissingField {
+                        field: v_name.clone(),
+                    })?;
+            if v_info.info.dims.len() != 2
+                || v_info.info.dims[0] != hidden_size as u64
+                || !(v_info.info.dims[1] as usize).is_multiple_of(ssm_inner_size)
+            {
+                return Err(MistralLarge5ConfigError::Invalid {
+                    field: v_name,
+                    reason: format!(
+                        "dims {:?} incompatible with [hidden_size={hidden_size}, steps * inner_size({ssm_inner_size})]",
+                        v_info.info.dims
+                    ),
+                });
+            }
+            let steps = (v_info.info.dims[1] as usize) / ssm_inner_size;
+            if steps == 0 || steps > 24 {
+                return Err(MistralLarge5ConfigError::Invalid {
+                    field: "linear_num_householder".to_string(),
+                    reason: format!("derived linear_num_householder ({steps}) must be in 1..=24"),
+                });
+            }
+            // Cross-check `attn_k`, `ssm_beta`, and `ssm_conv1d` shapes on the first GDP layer.
+            let expected_k = linear_num_key_heads * steps * linear_key_head_dim;
+            let k_name = format!("blk.{l0}.attn_k.weight");
+            if let Some(k_info) = shards.tensor(&k_name) {
+                if k_info.info.dims != [hidden_size as u64, expected_k as u64] {
+                    return Err(MistralLarge5ConfigError::Invalid {
+                        field: k_name,
+                        reason: format!(
+                            "expected dims [{hidden_size}, {expected_k}], got {:?}",
+                            k_info.info.dims
+                        ),
+                    });
+                }
+            }
+            let expected_beta = linear_num_key_heads * steps;
+            let beta_name = format!("blk.{l0}.ssm_beta.weight");
+            if let Some(b_info) = shards.tensor(&beta_name) {
+                if b_info.info.dims != [hidden_size as u64, expected_beta as u64] {
+                    return Err(MistralLarge5ConfigError::Invalid {
+                        field: beta_name,
+                        reason: format!(
+                            "expected dims [{hidden_size}, {expected_beta}], got {:?}",
+                            b_info.info.dims
+                        ),
+                    });
+                }
+            }
+            let expected_conv_ch = linear_num_key_heads * linear_key_head_dim
+                + steps * (linear_num_key_heads * linear_key_head_dim + ssm_inner_size);
+            let conv_name = format!("blk.{l0}.ssm_conv1d.weight");
+            if let Some(c_info) = shards.tensor(&conv_name) {
+                if c_info.info.dims != [linear_conv_kernel_dim as u64, expected_conv_ch as u64] {
+                    return Err(MistralLarge5ConfigError::Invalid {
+                        field: conv_name,
+                        reason: format!(
+                            "expected dims [{linear_conv_kernel_dim}, {expected_conv_ch}], got {:?}",
+                            c_info.info.dims
+                        ),
+                    });
+                }
+            }
+            steps
+        } else {
+            DEFAULT_LINEAR_NUM_HOUSEHOLDER
+        };
+
+        let dense_lens =
+            gguf_req_layer_usize_vec(primary, "nemochonk.feed_forward_length", num_hidden_layers)?;
+        let moe_lens = gguf_opt_layer_usize_vec(
+            primary,
+            "nemochonk.expert_feed_forward_length",
+            num_hidden_layers,
+        )?
+        .unwrap_or_else(|| vec![0usize; num_hidden_layers]);
+        let mut ffn_layer_types = Vec::with_capacity(num_hidden_layers);
+        let mut resolved_dense_inter: Option<usize> = None;
+        let mut resolved_moe_inter: Option<usize> = None;
+        for l in 0..num_hidden_layers {
+            match (dense_lens[l], moe_lens[l]) {
+                (0, 0) => ffn_layer_types.push(FfnLayerType::None),
+                (d, 0) => {
+                    if let Some(prev) = resolved_dense_inter {
+                        if prev != d {
+                            return Err(MistralLarge5ConfigError::Invalid {
+                                field: format!("nemochonk.feed_forward_length[{l}]"),
+                                reason: format!("inconsistent dense FFN length {d} vs {prev}"),
+                            });
+                        }
+                    } else {
+                        resolved_dense_inter = Some(d);
+                    }
+                    ffn_layer_types.push(FfnLayerType::Dense);
+                }
+                (0, m) => {
+                    if let Some(prev) = resolved_moe_inter {
+                        if prev != m {
+                            return Err(MistralLarge5ConfigError::Invalid {
+                                field: format!("nemochonk.expert_feed_forward_length[{l}]"),
+                                reason: format!("inconsistent MoE FFN length {m} vs {prev}"),
+                            });
+                        }
+                    } else {
+                        resolved_moe_inter = Some(m);
+                    }
+                    ffn_layer_types.push(FfnLayerType::Moe);
+                }
+                (d, m) => {
+                    return Err(MistralLarge5ConfigError::Invalid {
+                        field: format!("nemochonk.feed_forward_length[{l}]"),
+                        reason: format!(
+                            "layer {l} cannot declare both dense ({d}) and MoE ({m}) feed_forward_length"
+                        ),
+                    });
+                }
+            }
+        }
+        let moe_intermediate_size =
+            resolved_moe_inter.or(resolved_dense_inter).ok_or_else(|| {
+                MistralLarge5ConfigError::Invalid {
+                    field: "nemochonk.expert_feed_forward_length".to_string(),
+                    reason: "at least one Dense or MoE FFN layer must have non-zero width"
+                        .to_string(),
+                }
+            })?;
+        let intermediate_size = resolved_dense_inter.unwrap_or(moe_intermediate_size);
+
+        let n_routed_experts = gguf_req_pos_usize(primary, "nemochonk.expert_count")?;
+        let num_experts_per_tok = gguf_req_pos_usize(primary, "nemochonk.expert_used_count")?;
+        if num_experts_per_tok > n_routed_experts || n_routed_experts > 512 {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "nemochonk.expert_used_count".to_string(),
+                reason: format!(
+                    "requires 1 <= expert_used_count ({num_experts_per_tok}) <= expert_count ({n_routed_experts}) <= 512"
+                ),
+            });
+        }
+        let n_shared_experts =
+            gguf_opt_usize(primary, "nemochonk.expert_shared_count")?.unwrap_or(1);
+        if n_shared_experts != 1 {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "nemochonk.expert_shared_count".to_string(),
+                reason: format!(
+                    "nemochonk requires expert_shared_count == 1, got {n_shared_experts}"
+                ),
+            });
+        }
+        let moe_latent_size = gguf_req_pos_usize(primary, "nemochonk.moe_latent_size")?;
+        if !moe_latent_size.is_multiple_of(QUANT_GROUP_64)
+            || !moe_intermediate_size.is_multiple_of(QUANT_GROUP_64)
+        {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "nemochonk.moe_latent_size".to_string(),
+                reason: format!(
+                    "moe_latent_size ({moe_latent_size}) and moe_intermediate_size ({moe_intermediate_size}) must be multiples of {QUANT_GROUP_64}"
+                ),
+            });
+        }
+        let routed_scaling_factor = gguf_opt_pos_f32(
+            primary,
+            "nemochonk.expert_weights_scale",
+            DEFAULT_ROUTED_SCALING_FACTOR,
+        )?;
+        let norm_topk_prob = primary
+            .metadata_bool("nemochonk.expert_weights_norm")
+            .unwrap_or(true);
+        if !norm_topk_prob {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "nemochonk.expert_weights_norm".to_string(),
+                reason: "nemochonk requires expert_weights_norm == true".to_string(),
+            });
+        }
+        let gating_func = primary
+            .metadata_u32("nemochonk.expert_gating_func")
+            .unwrap_or(LLAMA_EXPERT_GATING_FUNC_SIGMOID);
+        if gating_func != LLAMA_EXPERT_GATING_FUNC_SIGMOID {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "nemochonk.expert_gating_func".to_string(),
+                reason: format!(
+                    "expected sigmoid ({LLAMA_EXPERT_GATING_FUNC_SIGMOID}), got {gating_func}"
+                ),
+            });
+        }
+        let router_bias_space = primary
+            .metadata_str("nemochonk.router_bias_space")
+            .unwrap_or("score")
+            .to_string();
+        if router_bias_space != "score" {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "nemochonk.router_bias_space".to_string(),
+                reason: format!("expected \"score\", got {router_bias_space:?}"),
+            });
+        }
+
+        let bos_token_id = primary
+            .metadata_u32("tokenizer.ggml.bos_token_id")
+            .unwrap_or(DEFAULT_BOS_TOKEN_ID);
+        let eos_token_id = primary
+            .metadata_u32("tokenizer.ggml.eos_token_id")
+            .unwrap_or(DEFAULT_EOS_TOKEN_ID);
+        let pad_token_id = primary
+            .metadata_u32("tokenizer.ggml.padding_token_id")
+            .unwrap_or(DEFAULT_PAD_TOKEN_ID);
+
+        let mut image_token_index = DEFAULT_IMAGE_TOKEN_ID;
+        let mut image_break_token_id = DEFAULT_IMAGE_BREAK_TOKEN_ID;
+        let mut image_end_token_id = DEFAULT_IMAGE_END_TOKEN_ID;
+        if let Some(tokens) = primary
+            .metadata("tokenizer.ggml.tokens")
+            .and_then(GgufMetadataValue::as_string_array)
+        {
+            for (idx, tok) in tokens.iter().enumerate() {
+                if tok == "[IMG]" {
+                    image_token_index = idx as u32;
+                } else if tok == "[IMG_BREAK]" {
+                    image_break_token_id = idx as u32;
+                } else if tok == "[IMG_END]" {
+                    image_end_token_id = idx as u32;
+                }
+            }
+        }
+
+        let tie_word_embeddings = shards.tensor("output.weight").is_none();
+        let text_config = MistralLarge5TextConfig {
+            vocab_size,
+            hidden_size,
+            num_hidden_layers,
+            layer_types,
+            ffn_layer_types,
+            num_residual_streams,
+            wide_residual_max_forget,
+            linear_num_key_heads,
+            linear_num_value_heads,
+            linear_key_head_dim,
+            linear_value_head_dim,
+            linear_num_householder,
+            linear_conv_kernel_dim,
+            num_attention_heads,
+            num_key_value_heads,
+            head_dim,
+            v_head_dim,
+            index_topk,
+            index_n_heads,
+            index_head_dim,
+            indexer_norm_eps,
+            n_routed_experts,
+            num_experts_per_tok,
+            n_shared_experts,
+            moe_latent_size,
+            moe_intermediate_size,
+            intermediate_size,
+            routed_scaling_factor,
+            activation_tanh_clamp_scale: DEFAULT_ACTIVATION_TANH_CLAMP_SCALE,
+            scoring_func: "sigmoid".to_string(),
+            router_bias_space,
+            norm_topk_prob,
+            use_load_balancing_bias: true,
+            shortcut_moe_pos1: true,
+            rms_norm_eps,
+            max_position_embeddings,
+            tie_word_embeddings,
+            unemb_logits_in_fp32: true,
+            bos_token_id,
+            eos_token_id,
+            pad_token_id,
+            mtp_config: None,
+        };
+
+        let generation_config = MistralLarge5GenerationConfig {
+            bos_token_id,
+            eos_token_ids: vec![eos_token_id],
+            pad_token_id: Some(pad_token_id),
+            ..MistralLarge5GenerationConfig::default()
+        };
+
+        Ok(Self {
+            model_type: MODEL_TYPE.to_string(),
+            architectures: vec![ARCHITECTURE.to_string()],
+            text_config,
+            vision_config: None,
+            quantization: None,
+            generation_config,
+            image_token_index,
+            image_break_token_id,
+            image_end_token_id,
+        })
+    }
+
+    /// Parse and validate a `nemochonk` GGUF v3 backbone from a single [`GgufFile`].
+    pub fn from_gguf(file: &GgufFile) -> Result<Self, MistralLarge5ConfigError> {
+        let shards = GgufShardSet::from_files(vec![file.clone()], Vec::new()).map_err(|err| {
+            MistralLarge5ConfigError::Invalid {
+                field: "gguf".to_string(),
+                reason: err.to_string(),
+            }
+        })?;
+        Self::from_gguf_shard_set(&shards)
+    }
+
+    /// Parse and validate a `nemochonk` GGUF v3 backbone from a `.gguf` file or directory.
+    pub fn from_gguf_file(path: &Path) -> Result<Self, MistralLarge5ConfigError> {
+        Self::from_gguf_path(path)
+    }
+
+    /// Parse and validate a `nemochonk` GGUF v3 backbone from a `.gguf` file or directory.
+    pub fn from_gguf_path(path: &Path) -> Result<Self, MistralLarge5ConfigError> {
+        let backbone_paths = discover_nemochonk_backbone_paths(path)?;
+        let shards = GgufShardSet::open_explicit(&backbone_paths, &[]).map_err(|err| {
+            MistralLarge5ConfigError::Io {
+                path: path.to_path_buf(),
+                reason: err.to_string(),
+            }
+        })?;
+        Self::from_gguf_shard_set(&shards)
+    }
+}
+
+/// Return `true` when `file` is a standalone `nemochonk` MTP drafter sidecar
+/// (`general.architecture == "nemochonk"` without `output_norm.weight` or `blk.0.attn_norm.weight`).
+pub fn is_nemochonk_mtp_only_gguf(file: &GgufFile) -> bool {
+    file.metadata_str("general.architecture") == Some(NEMOCHONK_GGUF_ARCHITECTURE)
+        && (file.tensor("output_norm.weight").is_none()
+            || file.tensor("blk.0.attn_norm.weight").is_none())
+}
+
+/// Discover `nemochonk` backbone `.gguf` shard path(s) from a `.gguf` file or directory,
+/// filtering out companion `mmproj`, PLE, speculator, and standalone `mtp-NemoChonk-*.gguf` sidecars.
+pub(crate) fn discover_nemochonk_backbone_paths(
+    path: &Path,
+) -> Result<Vec<PathBuf>, MistralLarge5ConfigError> {
+    if path.is_file() {
+        let discovered = blocks::gguf::discover_gguf_shards(path).map_err(|err| {
+            MistralLarge5ConfigError::Io {
+                path: path.to_path_buf(),
+                reason: err.to_string(),
+            }
+        })?;
+        return Ok(discovered.backbone_shards);
+    }
+    if !path.is_dir() {
+        return Err(MistralLarge5ConfigError::Io {
+            path: path.to_path_buf(),
+            reason: "path is neither a .gguf file nor a directory".to_string(),
+        });
+    }
+    let mut candidates: Vec<PathBuf> = fs::read_dir(path)
+        .map_err(|err| MistralLarge5ConfigError::Io {
+            path: path.to_path_buf(),
+            reason: err.to_string(),
+        })?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+        })
+        .collect();
+    candidates.sort();
+
+    let mut backbones = Vec::new();
+    let mut saw_mtp_only = false;
+    for cand in candidates {
+        let Ok(file) = GgufFile::open(&cand) else {
+            continue;
+        };
+        if file.is_mmproj() || file.is_ple_only() || file.is_speculator_draft() {
+            continue;
+        }
+        if file.metadata_str("general.architecture") != Some(NEMOCHONK_GGUF_ARCHITECTURE) {
+            continue;
+        }
+        if is_nemochonk_mtp_only_gguf(&file) {
+            saw_mtp_only = true;
+            continue;
+        }
+        backbones.push(cand);
+    }
+    if backbones.is_empty() {
+        if saw_mtp_only {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: "output_norm.weight".to_string(),
+                reason: "standalone nemochonk MTP drafter GGUF cannot be opened as a backbone (pair backbone GGUF with SafeTensors DFlash2)".to_string(),
+            });
+        }
+        return Err(MistralLarge5ConfigError::Io {
+            path: path.to_path_buf(),
+            reason: "no nemochonk backbone .gguf files found in directory".to_string(),
+        });
+    }
+    // If the directory holds multiple split shards for the first backbone, delegate to
+    // `discover_gguf_shards` on the first sorted backbone file so split ordering is verified.
+    if backbones.len() == 1 {
+        return Ok(backbones);
+    }
+    if let Ok(disc) = blocks::gguf::discover_gguf_shards(&backbones[0]) {
+        if !disc.backbone_shards.is_empty() {
+            return Ok(disc.backbone_shards);
+        }
+    }
+    Ok(vec![backbones.remove(0)])
+}
+
+/// Fast path probe returning `true` when `path` is a `nemochonk` GGUF v3 backbone
+/// file or a directory containing one (excluding standalone MTP / `mmproj` sidecars).
+pub fn is_mistral_large5_gguf_path(path: &Path) -> bool {
+    if path.is_file() {
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return false;
+        };
+        if !ext.eq_ignore_ascii_case("gguf") {
+            return false;
+        }
+        let Ok(file) = GgufFile::open(path) else {
+            return false;
+        };
+        return !file.is_mmproj()
+            && !file.is_ple_only()
+            && !file.is_speculator_draft()
+            && file.metadata_str("general.architecture") == Some(NEMOCHONK_GGUF_ARCHITECTURE)
+            && !is_nemochonk_mtp_only_gguf(&file);
+    }
+    if path.is_dir() {
+        return discover_nemochonk_backbone_paths(path).is_ok();
+    }
+    false
+}
+
+fn gguf_opt_usize(file: &GgufFile, key: &str) -> Result<Option<usize>, MistralLarge5ConfigError> {
+    let Some(val) = file.metadata(key) else {
+        return Ok(None);
+    };
+    let n = val
+        .as_usize()
+        .ok_or_else(|| MistralLarge5ConfigError::Invalid {
+            field: key.to_string(),
+            reason: format!("expected non-negative integer, got {val:?}"),
+        })?;
+    Ok(Some(n))
+}
+
+fn gguf_req_pos_usize(file: &GgufFile, key: &str) -> Result<usize, MistralLarge5ConfigError> {
+    let n = gguf_opt_usize(file, key)?.ok_or_else(|| MistralLarge5ConfigError::MissingField {
+        field: key.to_string(),
+    })?;
+    if n == 0 {
+        return Err(MistralLarge5ConfigError::Invalid {
+            field: key.to_string(),
+            reason: "must be > 0".to_string(),
+        });
+    }
+    Ok(n)
+}
+
+fn gguf_opt_pos_f32(
+    file: &GgufFile,
+    key: &str,
+    default: f32,
+) -> Result<f32, MistralLarge5ConfigError> {
+    let Some(val) = file.metadata(key) else {
+        return Ok(default);
+    };
+    let f = val
+        .as_f32()
+        .or_else(|| val.as_f64().map(|v| v as f32))
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .ok_or_else(|| MistralLarge5ConfigError::Invalid {
+            field: key.to_string(),
+            reason: format!("expected positive finite float, got {val:?}"),
+        })?;
+    Ok(f)
+}
+
+fn gguf_opt_layer_usize_vec(
+    file: &GgufFile,
+    key: &str,
+    layers: usize,
+) -> Result<Option<Vec<usize>>, MistralLarge5ConfigError> {
+    let Some(val) = file.metadata(key) else {
+        return Ok(None);
+    };
+    if let Some(arr) = val.as_u32_array() {
+        if arr.len() < layers {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: key.to_string(),
+                reason: format!("array length {} < num_hidden_layers ({layers})", arr.len()),
+            });
+        }
+        return Ok(Some(arr[..layers].iter().map(|&v| v as usize).collect()));
+    }
+    if let Some(arr) = val.as_i32_array() {
+        if arr.len() < layers {
+            return Err(MistralLarge5ConfigError::Invalid {
+                field: key.to_string(),
+                reason: format!("array length {} < num_hidden_layers ({layers})", arr.len()),
+            });
+        }
+        let mut out = Vec::with_capacity(layers);
+        for (idx, &v) in arr[..layers].iter().enumerate() {
+            if v < 0 {
+                return Err(MistralLarge5ConfigError::Invalid {
+                    field: format!("{key}[{idx}]"),
+                    reason: format!("expected non-negative integer, got {v}"),
+                });
+            }
+            out.push(v as usize);
+        }
+        return Ok(Some(out));
+    }
+    if let Some(scalar) = val.as_usize() {
+        return Ok(Some(vec![scalar; layers]));
+    }
+    Err(MistralLarge5ConfigError::Invalid {
+        field: key.to_string(),
+        reason: format!("expected u32/i32 array or scalar integer, got {val:?}"),
+    })
+}
+
+fn gguf_req_layer_usize_vec(
+    file: &GgufFile,
+    key: &str,
+    layers: usize,
+) -> Result<Vec<usize>, MistralLarge5ConfigError> {
+    gguf_opt_layer_usize_vec(file, key, layers)?.ok_or_else(|| {
+        MistralLarge5ConfigError::MissingField {
+            field: key.to_string(),
+        }
+    })
 }
 
 /// Fast directory probe returning `true` when `path/config.json` identifies a

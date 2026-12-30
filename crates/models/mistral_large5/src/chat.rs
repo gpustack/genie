@@ -10,6 +10,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
+use blocks::gguf::{GgufFile, GgufShardSet};
 use minijinja::{
     Environment, Error as JinjaError, ErrorKind as JinjaErrorKind, Value as JinjaValue,
 };
@@ -325,11 +326,33 @@ impl MistralLarge5ChatTemplate {
         Ok(Self { source, env })
     }
 
+    /// Load `tokenizer.chat_template` from a parsed [`GgufFile`], falling back to
+    /// [`DEFAULT_MISTRAL_LARGE5_CHAT_TEMPLATE`] when absent or empty.
+    pub fn from_gguf_file(file: &GgufFile) -> Result<Self, ChatError> {
+        if let Some(tmpl) = file.metadata_str("tokenizer.chat_template") {
+            if !tmpl.trim().is_empty() {
+                return Self::from_source(tmpl.to_string());
+            }
+        }
+        Self::from_source(DEFAULT_MISTRAL_LARGE5_CHAT_TEMPLATE.to_string())
+    }
+
+    /// Load `tokenizer.chat_template` from the primary shard of a [`GgufShardSet`],
+    /// falling back to [`DEFAULT_MISTRAL_LARGE5_CHAT_TEMPLATE`] when absent or empty.
+    pub fn from_gguf_shard_set(shards: &GgufShardSet) -> Result<Self, ChatError> {
+        Self::from_gguf_file(shards.primary())
+    }
+
     pub fn source(&self) -> &str {
         &self.source
     }
 
     /// Render a conversation into the Mistral 5 prompt string.
+    ///
+    /// Assistant `tool_calls` are lowered with both flat (`name`, `arguments`) and
+    /// OpenAI/Mistral nested (`id`, `type`, `function: { name, arguments }`) fields
+    /// so both [`DEFAULT_MISTRAL_LARGE5_CHAT_TEMPLATE`] and the embedded NemoChonk
+    /// GGUF Jinja template render tool calls cleanly without `UndefinedError`.
     pub fn render(
         &self,
         messages: &[ChatMessage],
@@ -340,8 +363,9 @@ impl MistralLarge5ChatTemplate {
             .get_template("chat")
             .map_err(|e| ChatError::Template(e.to_string()))?;
 
+        let lowered_messages = lower_messages_for_jinja(messages);
         let ctx = minijinja::context! {
-            messages => JinjaValue::from_serialize(messages),
+            messages => JinjaValue::from_serialize(&lowered_messages),
             tools => JinjaValue::from_serialize(options.tools),
             reasoning_effort => options.reasoning_effort.as_str(),
             add_generation_prompt => options.add_generation_prompt,
@@ -351,6 +375,48 @@ impl MistralLarge5ChatTemplate {
         tmpl.render(ctx)
             .map_err(|e| ChatError::Template(e.to_string()))
     }
+}
+
+fn lower_messages_for_jinja(messages: &[ChatMessage]) -> Vec<JsonValue> {
+    let mut call_counter = 0usize;
+    let mut out = Vec::with_capacity(messages.len());
+    for msg in messages {
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "role".to_string(),
+            serde_json::to_value(msg.role).unwrap_or(JsonValue::Null),
+        );
+        obj.insert(
+            "content".to_string(),
+            serde_json::to_value(&msg.content).unwrap_or(JsonValue::Null),
+        );
+        if let Some(reasoning) = &msg.reasoning_content {
+            obj.insert(
+                "reasoning_content".to_string(),
+                JsonValue::String(reasoning.clone()),
+            );
+        }
+        if let Some(calls) = &msg.tool_calls {
+            let mut lowered_calls = Vec::with_capacity(calls.len());
+            for call in calls {
+                let id = format!("call{call_counter:05}");
+                call_counter += 1;
+                lowered_calls.push(serde_json::json!({
+                    "id": id,
+                    "type": "function",
+                    "name": call.name,
+                    "arguments": call.arguments,
+                    "function": {
+                        "name": call.name,
+                        "arguments": call.arguments,
+                    },
+                }));
+            }
+            obj.insert("tool_calls".to_string(), JsonValue::Array(lowered_calls));
+        }
+        out.push(JsonValue::Object(obj));
+    }
+    out
 }
 
 fn build_jinja_env(source: &str) -> Result<Environment<'static>, ChatError> {
