@@ -1,6 +1,6 @@
 # Spec: High-Value GSQ-RCO GGUF Alignment, Hybrid Speculation, and UMA Models Guide
 
-Status: Building
+Status: Built
 Type: Feature
 
 ## Summary
@@ -323,7 +323,7 @@ Tasks are ordered as vertical tracer bullets with disjoint `Owns:` globs so inde
 
 #### Wave 6 — Documentation Refactor & Living Knowledge Base Back-Propagation
 
-- [ ] **T12 · Extract `docs/models.md` (Apple Silicon UMA Tiers), Slim `docs/serve.md`, & Back-Propagate Metal KB**
+- [x] **T12 · Extract `docs/models.md` (Apple Silicon UMA Tiers), Slim `docs/serve.md`, & Back-Propagate Metal KB**
       Blocked by: T10, T11
       Owns: `docs/models.md`, `docs/serve.md`, `docs/README.md`, `README.md`, `.agents/skills/genie-metal-kernels-overview/**`, `.agents/skills/genie-model-bringup/**`
       Acceptance: `docs/models.md` ships the complete Apple Silicon UMA tier matrix (`16`, `24`, `32–36`, `48`, `64`, `96–128`, `192+` GiB), MLX vs GSQ-RCO decision guide, and per-model `genie plan` / `serve` / `attach` runbooks (including GGUF + SafeTensors `DFlash2` examples); `docs/serve.md` removes verbose per-model sections and cross-links `docs/models.md`; `docs/README.md` and `README.md` register `docs/models.md`; every file and heading-anchor Markdown link across `docs/`, `README.md`, `tools/*/README.md`, and `.agents/skills/` resolves; every `genie` command in `docs/models.md` parses against clap; newly verified Metal 3.1/Metal 4 GGML kernel findings are recorded in `.agents/skills/genie-metal-kernels-overview/`.
