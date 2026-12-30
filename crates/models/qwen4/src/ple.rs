@@ -60,7 +60,9 @@ use crate::hc::{
     encode_gpu_linear_pair, grouped_rmsnorm_zero_centered_cpu, matmul_nt_cpu, sigmoid_f64,
     silu_f64, HcError,
 };
-use crate::weights::{f16_to_f32, GpuLinearWeight, PleMmapLayout, PleMmapTable, Qwen4WeightError};
+use crate::weights::{
+    bf16_to_f32, f16_to_f32, GpuLinearWeight, PleMmapLayout, PleMmapTable, Qwen4WeightError,
+};
 
 /// SplitMix64 additive increment (`floor(2^64 / phi)`).
 pub const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -4899,18 +4901,116 @@ pub fn ple_forward_cpu_with_vision_mask<S: PleTableSource>(
 }
 
 // ---------------------------------------------------------------------------
-// GGUF NVMe `IQ4_NL` PLE backend (`90 B/row` for `head_dim = 160`, generalized
-// via `(head_dim / 32) * 18`), `QD = 16` per-worker-`fd` `F_NOCACHE` `pread`,
-// bounded host `RawEngramClockCache`, async read-ahead & GPU unpack
+// GGUF NVMe PLE backend (`BF16`, `Q8_0`, and `IQ4_NL`), `QD = 16`
+// per-worker-`fd` `F_NOCACHE` `pread`, byte-budgeted host
+// `RawEngramClockCache`, async read-ahead & GPU unpack
 // ---------------------------------------------------------------------------
 
+/// Elements per GGML `Q8_0` quantization block (`32`).
+pub const Q8_0_BLOCK_VALUES: usize = 32;
+/// Encoded byte size per GGML `Q8_0` quantization block (`2 B` f16 scale + `32 B` i8 quants).
+pub const Q8_0_BLOCK_BYTES: usize = size_of::<u16>() + Q8_0_BLOCK_VALUES;
+
 /// Encoded GGML `IQ4_NL` byte width per PLE row (`(head_dim / 32) * 18`, e.g.
-/// `90 B` for `ple_head_dim = 160`).
+/// `90 B` for `ple_head_dim = 160`, `144 B` for `head_dim = 256`).
 pub const fn iq4_nl_row_bytes(head_dim: usize) -> Option<usize> {
     if head_dim == 0 || !head_dim.is_multiple_of(IQ4_NL_BLOCK_VALUES) {
         return None;
     }
-    Some((head_dim / IQ4_NL_BLOCK_VALUES) * IQ4_NL_BLOCK_BYTES)
+    (head_dim / IQ4_NL_BLOCK_VALUES).checked_mul(IQ4_NL_BLOCK_BYTES)
+}
+
+/// Encoded GGML `Q8_0` byte width per PLE row (`(head_dim / 32) * 34`, e.g.
+/// `136 B` for `ple_head_dim = 128`).
+pub const fn q8_0_row_bytes(head_dim: usize) -> Option<usize> {
+    if head_dim == 0 || !head_dim.is_multiple_of(Q8_0_BLOCK_VALUES) {
+        return None;
+    }
+    (head_dim / Q8_0_BLOCK_VALUES).checked_mul(Q8_0_BLOCK_BYTES)
+}
+
+/// Encoded `BF16` byte width per PLE row (`head_dim * 2`, e.g. `256 B` for
+/// `ple_head_dim = 128`).
+pub const fn bf16_row_bytes(head_dim: usize) -> Option<usize> {
+    if head_dim == 0 {
+        return None;
+    }
+    head_dim.checked_mul(size_of::<u16>())
+}
+
+/// Supported external GGUF `per_layer_token_embd.weight` storage formats
+/// streamed over `F_NOCACHE` `pread` with a byte-budgeted host Clock-LRU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GgufPleFormat {
+    /// Block-32 `IQ4_NL` (`(head_dim / 32) * 18` bytes/row; unpacked on GPU).
+    Iq4Nl,
+    /// Block-32 `Q8_0` (`(head_dim / 32) * 34` bytes/row; host-dequantized per batch).
+    Q8_0,
+    /// Uncompressed `BF16` (`head_dim * 2` bytes/row; uploaded raw and decoded on GPU).
+    Bf16,
+}
+
+impl GgufPleFormat {
+    /// Convert a [`GgmlType`] into a supported [`GgufPleFormat`].
+    pub const fn from_ggml_type(ggml_type: GgmlType) -> Option<Self> {
+        match ggml_type {
+            GgmlType::Iq4Nl => Some(Self::Iq4Nl),
+            GgmlType::Q8_0 => Some(Self::Q8_0),
+            GgmlType::Bf16 => Some(Self::Bf16),
+            _ => None,
+        }
+    }
+
+    /// Underlying [`GgmlType`] tag.
+    pub const fn ggml_type(self) -> GgmlType {
+        match self {
+            Self::Iq4Nl => GgmlType::Iq4Nl,
+            Self::Q8_0 => GgmlType::Q8_0,
+            Self::Bf16 => GgmlType::Bf16,
+        }
+    }
+
+    /// Canonical lowercase format name used in logs and Cold Tier identity digests.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Iq4Nl => "iq4_nl",
+            Self::Q8_0 => "q8_0",
+            Self::Bf16 => "bf16",
+        }
+    }
+
+    /// Encoded on-disk byte width per PLE row for `head_dim`.
+    pub const fn row_bytes(self, head_dim: usize) -> Option<usize> {
+        match self {
+            Self::Iq4Nl => iq4_nl_row_bytes(head_dim),
+            Self::Q8_0 => q8_0_row_bytes(head_dim),
+            Self::Bf16 => bf16_row_bytes(head_dim),
+        }
+    }
+
+    /// Dequantize one raw row of this format into FP32.
+    pub fn dequant_row_f32(self, raw_row: &[u8], dst: &mut [f32]) -> Result<(), PleError> {
+        match self {
+            Self::Iq4Nl => dequant_iq4_nl_row_f32(raw_row, dst),
+            Self::Q8_0 => dequant_q8_0_row_f32(raw_row, dst),
+            Self::Bf16 => dequant_bf16_row_f32(raw_row, dst),
+        }
+    }
+
+    /// Dequantize one raw row of this format into exact FP64 reference values.
+    pub fn dequant_row_f64(self, raw_row: &[u8], dst: &mut [f64]) -> Result<(), PleError> {
+        match self {
+            Self::Iq4Nl => dequant_iq4_nl_row_f64(raw_row, dst),
+            Self::Q8_0 => dequant_q8_0_row_f64(raw_row, dst),
+            Self::Bf16 => dequant_bf16_row_f64(raw_row, dst),
+        }
+    }
+}
+
+impl fmt::Display for GgufPleFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Shipped Metal kernel name used by [`encode_ple_iq4_nl_unpack_gpu`].
@@ -4919,6 +5019,177 @@ pub const fn ple_iq4_nl_unpack_kernel(out_dtype: Iq4NlOutDtype) -> &'static str 
         Iq4NlOutDtype::F32 => IQ4_NL_UNPACK_ROWS_F32_KERNEL,
         Iq4NlOutDtype::F16 => IQ4_NL_UNPACK_ROWS_F16_KERNEL,
     }
+}
+
+/// Dequantize one raw `BF16` row (`head_dim * 2` bytes) into FP32.
+pub fn dequant_bf16_row_f32(raw_row: &[u8], dst: &mut [f32]) -> Result<(), PleError> {
+    let expected_bytes = bf16_row_bytes(dst.len()).ok_or_else(|| PleError::InvalidShape {
+        context: "dequant_bf16_row_f32",
+        detail: "dst len must be non-zero".to_owned(),
+    })?;
+    if raw_row.len() != expected_bytes {
+        return Err(PleError::InvalidShape {
+            context: "dequant_bf16_row_f32",
+            detail: format!(
+                "expected {expected_bytes} raw BF16 bytes for width {}, got {}",
+                dst.len(),
+                raw_row.len()
+            ),
+        });
+    }
+    let (chunks, _) = raw_row.as_chunks::<{ size_of::<u16>() }>();
+    for (out, &chunk) in dst.iter_mut().zip(chunks.iter()) {
+        *out = bf16_to_f32(u16::from_le_bytes(chunk));
+    }
+    Ok(())
+}
+
+/// FP64 reference decode of one raw `BF16` row (`head_dim * 2` bytes).
+pub fn dequant_bf16_row_f64(raw_row: &[u8], dst: &mut [f64]) -> Result<(), PleError> {
+    let expected_bytes = bf16_row_bytes(dst.len()).ok_or_else(|| PleError::InvalidShape {
+        context: "dequant_bf16_row_f64",
+        detail: "dst len must be non-zero".to_owned(),
+    })?;
+    if raw_row.len() != expected_bytes {
+        return Err(PleError::InvalidShape {
+            context: "dequant_bf16_row_f64",
+            detail: format!(
+                "expected {expected_bytes} raw BF16 bytes for width {}, got {}",
+                dst.len(),
+                raw_row.len()
+            ),
+        });
+    }
+    let (chunks, _) = raw_row.as_chunks::<{ size_of::<u16>() }>();
+    for (out, &chunk) in dst.iter_mut().zip(chunks.iter()) {
+        *out = f64::from(bf16_to_f32(u16::from_le_bytes(chunk)));
+    }
+    Ok(())
+}
+
+/// Dequantize one raw GGML `Q8_0` row (`(head_dim / 32) * 34` bytes) into FP32,
+/// matching `llama.cpp` `dequantize_row_q8_0`.
+pub fn dequant_q8_0_row_f32(raw_row: &[u8], dst: &mut [f32]) -> Result<(), PleError> {
+    let expected_bytes = q8_0_row_bytes(dst.len()).ok_or_else(|| PleError::InvalidShape {
+        context: "dequant_q8_0_row_f32",
+        detail: format!(
+            "dst len ({}) must be a positive multiple of {Q8_0_BLOCK_VALUES}",
+            dst.len()
+        ),
+    })?;
+    if raw_row.len() != expected_bytes {
+        return Err(PleError::InvalidShape {
+            context: "dequant_q8_0_row_f32",
+            detail: format!(
+                "expected {expected_bytes} raw Q8_0 bytes for width {}, got {}",
+                dst.len(),
+                raw_row.len()
+            ),
+        });
+    }
+    let blocks = dst.len() / Q8_0_BLOCK_VALUES;
+    for b in 0..blocks {
+        let blk = &raw_row[b * Q8_0_BLOCK_BYTES..(b + 1) * Q8_0_BLOCK_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let out_base = b * Q8_0_BLOCK_VALUES;
+        for j in 0..Q8_0_BLOCK_VALUES {
+            dst[out_base + j] = d * f32::from(blk[2 + j] as i8);
+        }
+    }
+    Ok(())
+}
+
+/// FP64 reference dequantization of one raw GGML `Q8_0` row (`(head_dim / 32) * 34` bytes).
+pub fn dequant_q8_0_row_f64(raw_row: &[u8], dst: &mut [f64]) -> Result<(), PleError> {
+    let expected_bytes = q8_0_row_bytes(dst.len()).ok_or_else(|| PleError::InvalidShape {
+        context: "dequant_q8_0_row_f64",
+        detail: format!(
+            "dst len ({}) must be a positive multiple of {Q8_0_BLOCK_VALUES}",
+            dst.len()
+        ),
+    })?;
+    if raw_row.len() != expected_bytes {
+        return Err(PleError::InvalidShape {
+            context: "dequant_q8_0_row_f64",
+            detail: format!(
+                "expected {expected_bytes} raw Q8_0 bytes for width {}, got {}",
+                dst.len(),
+                raw_row.len()
+            ),
+        });
+    }
+    let blocks = dst.len() / Q8_0_BLOCK_VALUES;
+    for b in 0..blocks {
+        let blk = &raw_row[b * Q8_0_BLOCK_BYTES..(b + 1) * Q8_0_BLOCK_BYTES];
+        let d = f64::from(f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])));
+        let out_base = b * Q8_0_BLOCK_VALUES;
+        for j in 0..Q8_0_BLOCK_VALUES {
+            dst[out_base + j] = d * f64::from(blk[2 + j] as i8);
+        }
+    }
+    Ok(())
+}
+
+/// Batch-dequantize `num_rows` raw `Q8_0` rows directly into little-endian FP32 bytes
+/// (`num_rows * head_dim * size_of::<f32>()`), avoiding intermediate `Vec<f32>` allocations.
+pub fn dequant_q8_0_rows_to_f32_le_bytes(
+    raw_rows: &[u8],
+    head_dim: usize,
+    dst_le_bytes: &mut [u8],
+) -> Result<(), PleError> {
+    let row_bytes = q8_0_row_bytes(head_dim).ok_or_else(|| PleError::InvalidShape {
+        context: "dequant_q8_0_rows_to_f32_le_bytes",
+        detail: format!("head_dim ({head_dim}) must be a positive multiple of {Q8_0_BLOCK_VALUES}"),
+    })?;
+    if !raw_rows.len().is_multiple_of(row_bytes) {
+        return Err(PleError::InvalidShape {
+            context: "dequant_q8_0_rows_to_f32_le_bytes",
+            detail: format!(
+                "raw_rows length ({}) is not a multiple of row_bytes ({row_bytes})",
+                raw_rows.len()
+            ),
+        });
+    }
+    let num_rows = raw_rows.len() / row_bytes;
+    let out_row_bytes =
+        head_dim
+            .checked_mul(size_of::<f32>())
+            .ok_or_else(|| PleError::InvalidShape {
+                context: "dequant_q8_0_rows_to_f32_le_bytes",
+                detail: "FP32 row byte length overflow".to_owned(),
+            })?;
+    let expected_out =
+        num_rows
+            .checked_mul(out_row_bytes)
+            .ok_or_else(|| PleError::InvalidShape {
+                context: "dequant_q8_0_rows_to_f32_le_bytes",
+                detail: "FP32 batch byte length overflow".to_owned(),
+            })?;
+    if dst_le_bytes.len() != expected_out {
+        return Err(PleError::InvalidShape {
+            context: "dequant_q8_0_rows_to_f32_le_bytes",
+            detail: format!(
+                "expected {expected_out} FP32 output bytes for {num_rows} rows, got {}",
+                dst_le_bytes.len()
+            ),
+        });
+    }
+    let blocks_per_row = head_dim / Q8_0_BLOCK_VALUES;
+    for r in 0..num_rows {
+        let src_row = &raw_rows[r * row_bytes..(r + 1) * row_bytes];
+        let dst_row = &mut dst_le_bytes[r * out_row_bytes..(r + 1) * out_row_bytes];
+        for b in 0..blocks_per_row {
+            let blk = &src_row[b * Q8_0_BLOCK_BYTES..(b + 1) * Q8_0_BLOCK_BYTES];
+            let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+            let elem_base = b * Q8_0_BLOCK_VALUES;
+            for j in 0..Q8_0_BLOCK_VALUES {
+                let val = d * f32::from(blk[2 + j] as i8);
+                let byte_off = (elem_base + j) * size_of::<f32>();
+                dst_row[byte_off..byte_off + size_of::<f32>()].copy_from_slice(&val.to_le_bytes());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Dequantize one raw GGML `IQ4_NL` row (`(head_dim / 32) * 18` bytes) into FP32,
@@ -5004,22 +5275,28 @@ pub fn encode_ple_iq4_nl_unpack_gpu(
     Ok(())
 }
 
-/// Descriptor for an external NVMe GGUF `IQ4_NL` PLE table (`per_layer_token_embd.weight`).
+/// Descriptor for an external NVMe GGUF PLE table (`per_layer_token_embd.weight`)
+/// stored in `BF16`, `Q8_0`, or `IQ4_NL`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GgufIq4NlPleTensor {
+pub struct GgufPleTensor {
     /// Backing GGUF shard path (Shard 2 or explicit `--ple` file).
     pub path: PathBuf,
+    /// Storage encoding (`Bf16`, `Q8_0`, or `Iq4Nl`).
+    pub format: GgufPleFormat,
     /// Absolute byte offset of row `0` inside `path`.
     pub file_offset: u64,
     /// Total rows in `per_layer_token_embd.weight` (`ne[1]`).
     pub total_rows: u64,
-    /// Per-head element width (`ne[0]`, e.g. `160` for Qwen3.8-Flash-Next).
+    /// Per-head element width (`ne[0]`, e.g. `128` for Qwen4-35B, `160` for Qwen3.8-Flash-Next).
     pub head_dim: usize,
-    /// Encoded byte width per row (`(head_dim / 32) * 18`, e.g. `90 B`).
+    /// Encoded byte width per row derived from `(format, head_dim)`.
     pub row_bytes: usize,
 }
 
-impl GgufIq4NlPleTensor {
+/// Backwards-compatible alias for [`GgufPleTensor`].
+pub type GgufIq4NlPleTensor = GgufPleTensor;
+
+impl GgufPleTensor {
     /// Resolve `per_layer_token_embd.weight` from a [`GgufShardSet`] (checks both
     /// auxiliary/partitioned PLE shards and backbone shards).
     pub fn from_gguf_shard_set(shards: &GgufShardSet) -> Result<Self, PleError> {
@@ -5033,7 +5310,7 @@ impl GgufIq4NlPleTensor {
         let path = shard.path.clone().ok_or_else(|| {
             PleError::InvalidState("PLE GGUF shard has no filesystem path".to_owned())
         })?;
-        Self::from_tensor_info(path, &entry.info)
+        Self::from_tensor_info(path, &entry.info, shard.file_len)
     }
 
     /// Resolve `per_layer_token_embd.weight` from an individual [`GgufFile`] on disk.
@@ -5041,44 +5318,83 @@ impl GgufIq4NlPleTensor {
         let info = file.tensor(PLE_TENSOR_NAME).ok_or_else(|| {
             PleError::InvalidState(format!("missing GGUF tensor '{PLE_TENSOR_NAME}'"))
         })?;
-        Self::from_tensor_info(path.as_ref().to_path_buf(), info)
+        Self::from_tensor_info(path.as_ref().to_path_buf(), info, file.file_len)
     }
 
     fn from_tensor_info(
         path: PathBuf,
         info: &blocks::gguf::GgufTensorInfo,
+        file_len: u64,
     ) -> Result<Self, PleError> {
-        if info.ggml_type != GgmlType::Iq4Nl {
-            return Err(PleError::InvalidState(format!(
-                "GGUF '{PLE_TENSOR_NAME}' has type {}, expected iq4_nl",
-                info.ggml_type
-            )));
-        }
+        let format = GgufPleFormat::from_ggml_type(info.ggml_type).ok_or_else(|| {
+            PleError::InvalidShape {
+                context: "GgufPleTensor",
+                detail: format!(
+                    "unsupported GGUF '{PLE_TENSOR_NAME}' type {} (expected bf16, q8_0, or iq4_nl)",
+                    info.ggml_type
+                ),
+            }
+        })?;
         if info.dims.len() != 2 {
             return Err(PleError::InvalidShape {
-                context: "GgufIq4NlPleTensor",
+                context: "GgufPleTensor",
                 detail: format!("expected 2D tensor, got dims {:?}", info.dims),
             });
         }
         let head_dim = usize::try_from(info.dims[0]).map_err(|_| PleError::InvalidShape {
-            context: "GgufIq4NlPleTensor",
+            context: "GgufPleTensor",
             detail: "head_dim overflows usize".to_owned(),
         })?;
-        let row_bytes = iq4_nl_row_bytes(head_dim).ok_or_else(|| PleError::InvalidShape {
-            context: "GgufIq4NlPleTensor",
-            detail: format!(
-                "IQ4_NL head_dim ({head_dim}) must be a positive multiple of {IQ4_NL_BLOCK_VALUES}"
+        let row_bytes = format
+            .row_bytes(head_dim)
+            .ok_or_else(|| PleError::InvalidShape {
+                context: "GgufPleTensor",
+                detail: format!(
+                "invalid {format} PLE head_dim ({head_dim}): must satisfy format block geometry"
             ),
-        })?;
+            })?;
         let total_rows = info.dims[1];
         if total_rows == 0 {
             return Err(PleError::InvalidShape {
-                context: "GgufIq4NlPleTensor",
+                context: "GgufPleTensor",
                 detail: "total_rows must be non-zero".to_owned(),
+            });
+        }
+        let expected_payload_bytes =
+            total_rows
+                .checked_mul(row_bytes as u64)
+                .ok_or_else(|| PleError::InvalidShape {
+                    context: "GgufPleTensor",
+                    detail: "PLE payload byte size overflow".to_owned(),
+                })?;
+        if info.byte_len < expected_payload_bytes {
+            return Err(PleError::InvalidShape {
+                context: "GgufPleTensor",
+                detail: format!(
+                    "GGUF '{PLE_TENSOR_NAME}' byte_len ({}) < required {expected_payload_bytes}",
+                    info.byte_len
+                ),
+            });
+        }
+        let expected_end = info
+            .data_offset
+            .checked_add(expected_payload_bytes)
+            .ok_or_else(|| PleError::InvalidShape {
+                context: "GgufPleTensor",
+                detail: "PLE file end offset overflow".to_owned(),
+            })?;
+        if file_len < expected_end {
+            return Err(PleError::InvalidShape {
+                context: "GgufPleTensor",
+                detail: format!(
+                    "truncated GGUF PLE shard '{}': file length {file_len} < required end offset {expected_end}",
+                    path.display()
+                ),
             });
         }
         Ok(Self {
             path,
+            format,
             file_offset: info.data_offset,
             total_rows,
             head_dim,
@@ -5086,12 +5402,12 @@ impl GgufIq4NlPleTensor {
         })
     }
 
-    /// Validate that this GGUF `IQ4_NL` PLE tensor matches `spec`'s per-head
-    /// embedding width and covers at least `spec.padded_vocab_size` rows.
+    /// Validate that this GGUF PLE tensor matches `spec`'s per-head embedding
+    /// width and covers at least `spec.padded_vocab_size` rows.
     pub fn validate_against_hash_spec(&self, spec: &PleHashSpec) -> Result<(), PleError> {
         if self.head_dim != spec.ple_head_dim {
             return Err(PleError::InvalidShape {
-                context: "GgufIq4NlPleTensor::validate_against_hash_spec",
+                context: "GgufPleTensor::validate_against_hash_spec",
                 detail: format!(
                     "GGUF PLE head_dim ({}) != spec.ple_head_dim ({})",
                     self.head_dim, spec.ple_head_dim
@@ -5101,7 +5417,7 @@ impl GgufIq4NlPleTensor {
         let required_rows = spec.padded_vocab_size as u64;
         if self.total_rows < required_rows {
             return Err(PleError::InvalidShape {
-                context: "GgufIq4NlPleTensor::validate_against_hash_spec",
+                context: "GgufPleTensor::validate_against_hash_spec",
                 detail: format!(
                     "GGUF PLE total_rows ({}) < spec.padded_vocab_size ({required_rows})",
                     self.total_rows
@@ -5112,14 +5428,17 @@ impl GgufIq4NlPleTensor {
     }
 }
 
-/// Per-batch cache and NVMe I/O statistics returned by [`GgufNvmeIq4NlPleStore::gather_raw_iq4_nl_into`].
+/// Per-batch cache and NVMe I/O statistics returned by [`GgufNvmePleStore::gather_raw_rows_into`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct PleIq4NlBatchStats {
+pub struct GgufPleBatchStats {
     pub lookups: usize,
     pub hits: usize,
     pub misses: usize,
     pub unique_disk_reads: usize,
 }
+
+/// Backwards-compatible alias for [`GgufPleBatchStats`].
+pub type PleIq4NlBatchStats = GgufPleBatchStats;
 
 struct GgufPreadBatchJob {
     row_ids: Vec<u64>,
@@ -5444,7 +5763,7 @@ struct GgufPrefetchQueue {
 }
 
 struct GgufPleStoreInner {
-    tensor: GgufIq4NlPleTensor,
+    tensor: GgufPleTensor,
     direct_fd: File,
     pool: GgufPerWorkerFdPreadPool,
     cache: Mutex<RawEngramClockCache>,
@@ -5557,23 +5876,23 @@ impl GgufPleStoreInner {
         })
     }
 
-    fn gather_raw_iq4_nl_into(
+    fn gather_raw_rows_into(
         &self,
         lookups: &[PleHeadLookup],
         dst_raw_bytes: &mut [u8],
-    ) -> Result<PleIq4NlBatchStats, PleError> {
+    ) -> Result<GgufPleBatchStats, PleError> {
         let row_bytes = self.tensor.row_bytes;
         let expected_bytes =
             lookups
                 .len()
                 .checked_mul(row_bytes)
                 .ok_or_else(|| PleError::InvalidShape {
-                    context: "GgufNvmeIq4NlPleStore::gather_raw_iq4_nl_into",
+                    context: "GgufNvmePleStore::gather_raw_rows_into",
                     detail: "output raw byte length overflow".to_owned(),
                 })?;
         if dst_raw_bytes.len() != expected_bytes {
             return Err(PleError::InvalidShape {
-                context: "GgufNvmeIq4NlPleStore::gather_raw_iq4_nl_into",
+                context: "GgufNvmePleStore::gather_raw_rows_into",
                 detail: format!(
                     "expected {expected_bytes} bytes for {} lookups * {row_bytes}B, got {}",
                     lookups.len(),
@@ -5582,7 +5901,7 @@ impl GgufPleStoreInner {
             });
         }
         if lookups.is_empty() {
-            return Ok(PleIq4NlBatchStats::default());
+            return Ok(GgufPleBatchStats::default());
         }
 
         let mut miss_positions: Vec<(usize, u64)> = Vec::new();
@@ -5596,7 +5915,7 @@ impl GgufPleStoreInner {
                 let row = lk.global_row as u64;
                 if row >= self.tensor.total_rows {
                     return Err(PleError::InvalidShape {
-                        context: "GgufNvmeIq4NlPleStore::gather_raw_iq4_nl_into",
+                        context: "GgufNvmePleStore::gather_raw_rows_into",
                         detail: format!(
                             "global_row {row} out of bounds 0..{}",
                             self.tensor.total_rows
@@ -5663,7 +5982,7 @@ impl GgufPleStoreInner {
             }
         }
 
-        Ok(PleIq4NlBatchStats {
+        Ok(GgufPleBatchStats {
             lookups: lookups.len(),
             hits,
             misses: miss_positions.len(),
@@ -5706,49 +6025,61 @@ fn gguf_prefetch_worker_loop(inner: Arc<GgufPleStoreInner>, queue: Arc<GgufPrefe
     }
 }
 
-/// NVMe-backed GGUF `IQ4_NL` PLE store (`90 B/row` for `ple_head_dim = 160`)
-/// with `QD = 16` independent `O_RDONLY + F_NOCACHE + F_RDAHEAD = 0` file
-/// descriptors, bounded compressed host `RawEngramClockCache`, memory-pressure
-/// shedding, and cross-chunk async read-ahead. Never maps the PLE shard into GPU UMA.
-pub struct GgufNvmeIq4NlPleStore {
+/// NVMe-backed GGUF PLE store (`BF16`, `Q8_0`, or `IQ4_NL`) with `QD = 16`
+/// independent `O_RDONLY + F_NOCACHE + F_RDAHEAD = 0` file descriptors,
+/// byte-budgeted host `RawEngramClockCache`, memory-pressure shedding, and
+/// cross-chunk async read-ahead. Never maps the PLE shard into GPU UMA.
+pub struct GgufNvmePleStore {
     inner: Arc<GgufPleStoreInner>,
     prefetch_queue: Arc<GgufPrefetchQueue>,
     prefetch_workers: Vec<JoinHandle<()>>,
 }
 
-impl fmt::Debug for GgufNvmeIq4NlPleStore {
+/// Backwards-compatible alias for [`GgufNvmePleStore`].
+pub type GgufNvmeIq4NlPleStore = GgufNvmePleStore;
+
+impl fmt::Debug for GgufNvmePleStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GgufNvmeIq4NlPleStore")
+        f.debug_struct("GgufNvmePleStore")
             .field("inner", &self.inner)
             .field("prefetch_workers", &self.prefetch_workers.len())
             .finish()
     }
 }
 
-impl GgufNvmeIq4NlPleStore {
+impl GgufNvmePleStore {
     /// Open `per_layer_token_embd.weight` with `pread_threads` (`0` -> `QD = 16`)
     /// independent `F_NOCACHE` file descriptors and a bounded host Clock-LRU
-    /// cache sized to `host_cache_bytes`.
+    /// cache sized strictly in bytes to `host_cache_bytes`.
     pub fn open(
-        tensor: GgufIq4NlPleTensor,
+        tensor: GgufPleTensor,
         host_cache_bytes: usize,
         pread_threads: usize,
     ) -> Result<Self, PleError> {
         let expected_row_bytes =
-            iq4_nl_row_bytes(tensor.head_dim).ok_or_else(|| PleError::InvalidShape {
-                context: "GgufNvmeIq4NlPleStore::open",
-                detail: format!(
-                    "head_dim ({}) must be a positive multiple of {IQ4_NL_BLOCK_VALUES}",
-                    tensor.head_dim
-                ),
-            })?;
+            tensor
+                .format
+                .row_bytes(tensor.head_dim)
+                .ok_or_else(|| PleError::InvalidShape {
+                    context: "GgufNvmePleStore::open",
+                    detail: format!(
+                        "invalid {} PLE head_dim ({})",
+                        tensor.format, tensor.head_dim
+                    ),
+                })?;
         if tensor.row_bytes != expected_row_bytes {
             return Err(PleError::InvalidShape {
-                context: "GgufNvmeIq4NlPleStore::open",
+                context: "GgufNvmePleStore::open",
                 detail: format!(
-                    "row_bytes ({}) != expected {expected_row_bytes} for head_dim {}",
-                    tensor.row_bytes, tensor.head_dim
+                    "row_bytes ({}) != expected {expected_row_bytes} for {} head_dim {}",
+                    tensor.row_bytes, tensor.format, tensor.head_dim
                 ),
+            });
+        }
+        if tensor.total_rows == 0 {
+            return Err(PleError::InvalidShape {
+                context: "GgufNvmePleStore::open",
+                detail: "total_rows must be non-zero".to_owned(),
             });
         }
         let meta = fs::metadata(&tensor.path).map_err(|err| {
@@ -5761,22 +6092,25 @@ impl GgufNvmeIq4NlPleStore {
             .total_rows
             .checked_mul(tensor.row_bytes as u64)
             .ok_or_else(|| PleError::InvalidShape {
-                context: "GgufNvmeIq4NlPleStore::open",
+                context: "GgufNvmePleStore::open",
                 detail: "PLE payload byte size overflow".to_owned(),
             })?;
         let expected_end = tensor
             .file_offset
             .checked_add(payload_bytes)
             .ok_or_else(|| PleError::InvalidShape {
-                context: "GgufNvmeIq4NlPleStore::open",
+                context: "GgufNvmePleStore::open",
                 detail: "PLE file end offset overflow".to_owned(),
             })?;
         if meta.len() < expected_end {
-            return Err(PleError::InvalidState(format!(
-                "GGUF PLE file '{}' length {} < required end offset {expected_end}",
-                tensor.path.display(),
-                meta.len()
-            )));
+            return Err(PleError::InvalidShape {
+                context: "GgufNvmePleStore::open",
+                detail: format!(
+                    "truncated GGUF PLE file '{}' length {} < required end offset {expected_end}",
+                    tensor.path.display(),
+                    meta.len()
+                ),
+            });
         }
 
         let direct_fd = crate::mmap::open_nocache_readonly(&tensor.path).map_err(|err| {
@@ -5832,17 +6166,22 @@ impl GgufNvmeIq4NlPleStore {
         })
     }
 
-    /// Backing external `IQ4_NL` tensor descriptor.
-    pub fn tensor(&self) -> &GgufIq4NlPleTensor {
+    /// Backing external GGUF PLE tensor descriptor.
+    pub fn tensor(&self) -> &GgufPleTensor {
         &self.inner.tensor
     }
 
-    /// Per-head element width (`ne[0]`, e.g. `160`).
+    /// Storage format (`Bf16`, `Q8_0`, or `Iq4Nl`).
+    pub fn format(&self) -> GgufPleFormat {
+        self.inner.tensor.format
+    }
+
+    /// Per-head element width (`ne[0]`, e.g. `128` or `160`).
     pub fn row_width(&self) -> usize {
         self.inner.tensor.head_dim
     }
 
-    /// Encoded `IQ4_NL` byte width per row (`90 B` for `head_dim = 160`).
+    /// Encoded byte width per row derived from `(format, head_dim)`.
     pub fn row_bytes(&self) -> usize {
         self.inner.tensor.row_bytes
     }
@@ -5852,13 +6191,28 @@ impl GgufNvmeIq4NlPleStore {
         self.inner.pool.worker_count()
     }
 
+    /// Gather raw encoded PLE rows into `dst_raw_bytes` (`lookups.len() * row_bytes`).
+    pub fn gather_raw_rows_into(
+        &self,
+        lookups: &[PleHeadLookup],
+        dst_raw_bytes: &mut [u8],
+    ) -> Result<GgufPleBatchStats, PleError> {
+        self.inner.gather_raw_rows_into(lookups, dst_raw_bytes)
+    }
+
     /// Gather compressed `IQ4_NL` rows into `dst_raw_bytes` (`lookups.len() * row_bytes`).
     pub fn gather_raw_iq4_nl_into(
         &self,
         lookups: &[PleHeadLookup],
         dst_raw_bytes: &mut [u8],
-    ) -> Result<PleIq4NlBatchStats, PleError> {
-        self.inner.gather_raw_iq4_nl_into(lookups, dst_raw_bytes)
+    ) -> Result<GgufPleBatchStats, PleError> {
+        if self.format() != GgufPleFormat::Iq4Nl {
+            return Err(PleError::InvalidShape {
+                context: "GgufNvmePleStore::gather_raw_iq4_nl_into",
+                detail: format!("expected iq4_nl GGUF PLE store, found {}", self.format()),
+            });
+        }
+        self.inner.gather_raw_rows_into(lookups, dst_raw_bytes)
     }
 
     /// Gather and dequantize per-head embeddings into contiguous FP32
@@ -5871,7 +6225,7 @@ impl GgufNvmeIq4NlPleStore {
     ) -> Result<Vec<f32>, PleError> {
         if lookups.len() != tokens * ngram_heads {
             return Err(PleError::InvalidShape {
-                context: "GgufNvmeIq4NlPleStore::gather_embeddings_f32",
+                context: "GgufNvmePleStore::gather_embeddings_f32",
                 detail: format!(
                     "expected {} lookups, got {}",
                     tokens * ngram_heads,
@@ -5881,16 +6235,80 @@ impl GgufNvmeIq4NlPleStore {
         }
         let row_bytes = self.row_bytes();
         let width = self.row_width();
+        let format = self.format();
         let mut raw = vec![0u8; lookups.len() * row_bytes];
-        let _ = self.gather_raw_iq4_nl_into(lookups, &mut raw)?;
+        let _ = self.gather_raw_rows_into(lookups, &mut raw)?;
         let mut out = vec![0.0f32; lookups.len() * width];
         for i in 0..lookups.len() {
-            dequant_iq4_nl_row_f32(
+            format.dequant_row_f32(
                 &raw[i * row_bytes..(i + 1) * row_bytes],
                 &mut out[i * width..(i + 1) * width],
             )?;
         }
         Ok(out)
+    }
+
+    /// Gather raw rows using reusable `scratch_raw` and host-dequantize into
+    /// little-endian FP32 bytes (`lookups.len() * head_dim * size_of::<f32>()`).
+    pub fn gather_embeddings_f32_le_bytes_into(
+        &self,
+        lookups: &[PleHeadLookup],
+        scratch_raw: &mut Vec<u8>,
+        dst_le_bytes: &mut [u8],
+    ) -> Result<GgufPleBatchStats, PleError> {
+        let row_bytes = self.row_bytes();
+        let width = self.row_width();
+        let need_raw =
+            lookups
+                .len()
+                .checked_mul(row_bytes)
+                .ok_or_else(|| PleError::InvalidShape {
+                    context: "GgufNvmePleStore::gather_embeddings_f32_le_bytes_into",
+                    detail: "raw scratch byte length overflow".to_owned(),
+                })?;
+        let need_out = lookups
+            .len()
+            .checked_mul(width)
+            .and_then(|v| v.checked_mul(size_of::<f32>()))
+            .ok_or_else(|| PleError::InvalidShape {
+                context: "GgufNvmePleStore::gather_embeddings_f32_le_bytes_into",
+                detail: "FP32 output byte length overflow".to_owned(),
+            })?;
+        if dst_le_bytes.len() != need_out {
+            return Err(PleError::InvalidShape {
+                context: "GgufNvmePleStore::gather_embeddings_f32_le_bytes_into",
+                detail: format!(
+                    "expected {need_out} output bytes for {} lookups * {width} f32s, got {}",
+                    lookups.len(),
+                    dst_le_bytes.len()
+                ),
+            });
+        }
+        if scratch_raw.len() < need_raw {
+            scratch_raw.resize(need_raw, 0);
+        }
+        let stats = self.gather_raw_rows_into(lookups, &mut scratch_raw[..need_raw])?;
+        match self.format() {
+            GgufPleFormat::Q8_0 => {
+                dequant_q8_0_rows_to_f32_le_bytes(&scratch_raw[..need_raw], width, dst_le_bytes)?;
+            }
+            GgufPleFormat::Bf16 | GgufPleFormat::Iq4Nl => {
+                let mut row_f32 = vec![0.0f32; width];
+                let out_row_bytes = width * size_of::<f32>();
+                for i in 0..lookups.len() {
+                    self.format().dequant_row_f32(
+                        &scratch_raw[i * row_bytes..(i + 1) * row_bytes],
+                        &mut row_f32,
+                    )?;
+                    let dst_row = &mut dst_le_bytes[i * out_row_bytes..(i + 1) * out_row_bytes];
+                    for (c, &val) in row_f32.iter().enumerate() {
+                        dst_row[c * size_of::<f32>()..(c + 1) * size_of::<f32>()]
+                            .copy_from_slice(&val.to_le_bytes());
+                    }
+                }
+            }
+        }
+        Ok(stats)
     }
 
     /// Launch non-blocking cross-chunk async read-ahead for chunk `k + 1` while
@@ -5916,7 +6334,7 @@ impl GgufNvmeIq4NlPleStore {
             let row = lk.global_row as u64;
             if row >= self.inner.tensor.total_rows {
                 return Err(PleError::InvalidShape {
-                    context: "GgufNvmeIq4NlPleStore::prefetch_chunk_readahead",
+                    context: "GgufNvmePleStore::prefetch_chunk_readahead",
                     detail: format!(
                         "global_row {row} out of bounds 0..{}",
                         self.inner.tensor.total_rows
@@ -5958,7 +6376,7 @@ impl GgufNvmeIq4NlPleStore {
         })
     }
 
-    /// Raw compressed payload bytes currently resident in the host Clock-LRU cache.
+    /// Raw payload bytes currently resident in the host Clock-LRU cache.
     pub fn host_cache_resident_bytes(&self) -> usize {
         self.inner
             .cache
@@ -5976,7 +6394,16 @@ impl GgufNvmeIq4NlPleStore {
             .estimated_bytes()
     }
 
-    /// Number of currently cached compressed rows.
+    /// Maximum cached rows derived from `host_cache_bytes` and `row_bytes`.
+    pub fn host_cache_capacity(&self) -> usize {
+        self.inner
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .capacity()
+    }
+
+    /// Number of currently cached raw rows.
     pub fn host_cache_len(&self) -> usize {
         self.inner
             .cache
@@ -6024,7 +6451,7 @@ impl GgufNvmeIq4NlPleStore {
     }
 }
 
-impl Drop for GgufNvmeIq4NlPleStore {
+impl Drop for GgufNvmePleStore {
     fn drop(&mut self) {
         {
             let mut st = self
@@ -6041,7 +6468,7 @@ impl Drop for GgufNvmeIq4NlPleStore {
     }
 }
 
-impl PleTableSource for GgufNvmeIq4NlPleStore {
+impl PleTableSource for GgufNvmePleStore {
     fn row_width(&self) -> usize {
         self.row_width()
     }
@@ -6060,12 +6487,12 @@ impl PleTableSource for GgufNvmeIq4NlPleStore {
             heap_buf = vec![0u8; row_bytes];
             &mut heap_buf
         };
-        let _ = self.gather_raw_iq4_nl_into(&[lookup], raw)?;
-        dequant_iq4_nl_row_f32(raw, dst)
+        let _ = self.gather_raw_rows_into(&[lookup], raw)?;
+        self.format().dequant_row_f32(raw, dst)
     }
 }
 
-impl PleTableSource for Arc<GgufNvmeIq4NlPleStore> {
+impl PleTableSource for Arc<GgufNvmePleStore> {
     fn row_width(&self) -> usize {
         (**self).row_width()
     }
@@ -6083,7 +6510,7 @@ impl PleTableSource for Arc<GgufNvmeIq4NlPleStore> {
 #[derive(Debug)]
 pub enum PleBackendReadaheadTicket {
     Safetensors(PleReadaheadTicket),
-    GgufIq4Nl(GgufPleReadaheadTicket),
+    Gguf(GgufPleReadaheadTicket),
 }
 
 impl PleBackendReadaheadTicket {
@@ -6091,13 +6518,14 @@ impl PleBackendReadaheadTicket {
     pub fn cancel(self) {
         match self {
             Self::Safetensors(t) => t.cancel(),
-            Self::GgufIq4Nl(t) => t.cancel(),
+            Self::Gguf(t) => t.cancel(),
         }
     }
 }
 
 /// Unified PLE table storage backend separating SafeTensors mmap/packed tables
-/// from GGUF NVMe-streamed `IQ4_NL` tables (`per_layer_token_embd.weight`).
+/// from GGUF NVMe-streamed tables (`per_layer_token_embd.weight` in `BF16`,
+/// `Q8_0`, or `IQ4_NL`).
 #[derive(Debug)]
 pub enum PleTableBackend {
     /// Existing SafeTensors `PleMmapTable` + optional single-`pread` packed cache
@@ -6105,10 +6533,10 @@ pub enum PleTableBackend {
     SafetensorsMmap {
         row_cache: Arc<Mutex<PleRowCache<PackedPleTable<PleMmapTable>>>>,
     },
-    /// External NVMe GGUF `IQ4_NL` PLE shard (`90 B/row` for `head_dim = 160`)
-    /// read via `QD = 16` per-worker-`fd` `F_NOCACHE` `pread` + bounded host
-    /// `RawEngramClockCache`.
-    GgufNvmeIq4Nl(Arc<GgufNvmeIq4NlPleStore>),
+    /// External NVMe GGUF PLE shard (`BF16`, `Q8_0`, or `IQ4_NL`) read via
+    /// `QD = 16` per-worker-`fd` `F_NOCACHE` `pread` + byte-budgeted host
+    /// `RawEngramClockCache`. Never maps the PLE shard into GPU UMA.
+    GgufNvme(Arc<GgufNvmePleStore>),
 }
 
 impl PleTableBackend {
@@ -6119,29 +6547,65 @@ impl PleTableBackend {
         Self::SafetensorsMmap { row_cache }
     }
 
-    /// Open a GGUF NVMe-streamed `IQ4_NL` PLE backend.
-    pub fn open_gguf_iq4_nl(
-        tensor: GgufIq4NlPleTensor,
+    /// Open a GGUF NVMe-streamed PLE backend (`BF16`, `Q8_0`, or `IQ4_NL`).
+    pub fn open_gguf(
+        tensor: GgufPleTensor,
         host_cache_bytes: usize,
         pread_threads: usize,
     ) -> Result<Self, PleError> {
-        Ok(Self::GgufNvmeIq4Nl(Arc::new(GgufNvmeIq4NlPleStore::open(
+        Ok(Self::GgufNvme(Arc::new(GgufNvmePleStore::open(
             tensor,
             host_cache_bytes,
             pread_threads,
         )?)))
     }
 
-    /// Whether this backend streams compressed `IQ4_NL` rows from a GGUF shard.
-    pub const fn is_gguf_iq4_nl(&self) -> bool {
-        matches!(self, Self::GgufNvmeIq4Nl(_))
+    /// Open a GGUF NVMe-streamed `IQ4_NL` PLE backend.
+    pub fn open_gguf_iq4_nl(
+        tensor: GgufPleTensor,
+        host_cache_bytes: usize,
+        pread_threads: usize,
+    ) -> Result<Self, PleError> {
+        if tensor.format != GgufPleFormat::Iq4Nl {
+            return Err(PleError::InvalidShape {
+                context: "PleTableBackend::open_gguf_iq4_nl",
+                detail: format!("expected iq4_nl PLE tensor, found {}", tensor.format),
+            });
+        }
+        Self::open_gguf(tensor, host_cache_bytes, pread_threads)
     }
 
-    /// Borrow the underlying GGUF `IQ4_NL` store when active.
-    pub fn as_gguf_iq4_nl(&self) -> Option<&Arc<GgufNvmeIq4NlPleStore>> {
+    /// Whether this backend streams rows from an external GGUF PLE shard.
+    pub const fn is_gguf(&self) -> bool {
+        matches!(self, Self::GgufNvme(_))
+    }
+
+    /// Whether this backend streams compressed `IQ4_NL` rows from a GGUF shard.
+    pub fn is_gguf_iq4_nl(&self) -> bool {
+        self.gguf_format() == Some(GgufPleFormat::Iq4Nl)
+    }
+
+    /// Active GGUF PLE format (`Some(...)` for `GgufNvme`, `None` for `SafetensorsMmap`).
+    pub fn gguf_format(&self) -> Option<GgufPleFormat> {
         match self {
-            Self::GgufNvmeIq4Nl(store) => Some(store),
+            Self::GgufNvme(store) => Some(store.format()),
             Self::SafetensorsMmap { .. } => None,
+        }
+    }
+
+    /// Borrow the underlying GGUF NVMe PLE store when active.
+    pub fn as_gguf(&self) -> Option<&Arc<GgufNvmePleStore>> {
+        match self {
+            Self::GgufNvme(store) => Some(store),
+            Self::SafetensorsMmap { .. } => None,
+        }
+    }
+
+    /// Borrow the underlying GGUF store when backed specifically by `IQ4_NL`.
+    pub fn as_gguf_iq4_nl(&self) -> Option<&Arc<GgufNvmePleStore>> {
+        match self {
+            Self::GgufNvme(store) if store.format() == GgufPleFormat::Iq4Nl => Some(store),
+            _ => None,
         }
     }
 
@@ -6153,30 +6617,51 @@ impl PleTableBackend {
                 .unwrap_or_else(|e| e.into_inner())
                 .source()
                 .row_width(),
-            Self::GgufNvmeIq4Nl(store) => store.row_width(),
+            Self::GgufNvme(store) => store.row_width(),
         }
     }
 
-    /// Compressed `IQ4_NL` byte width per row (`Some(90)` for `head_dim = 160` on
-    /// `GgufNvmeIq4Nl`, `None` for `SafetensorsMmap`).
-    pub fn raw_iq4_nl_row_bytes(&self) -> Option<usize> {
+    /// Encoded on-disk byte width per row (`Some(row_bytes)` for `GgufNvme`,
+    /// `None` for `SafetensorsMmap`).
+    pub fn raw_row_bytes(&self) -> Option<usize> {
         match self {
-            Self::GgufNvmeIq4Nl(store) => Some(store.row_bytes()),
+            Self::GgufNvme(store) => Some(store.row_bytes()),
             Self::SafetensorsMmap { .. } => None,
         }
     }
 
+    /// Compressed `IQ4_NL` byte width per row (`Some(...)` when `GgufNvme` with
+    /// `IQ4_NL`, `None` otherwise).
+    pub fn raw_iq4_nl_row_bytes(&self) -> Option<usize> {
+        self.as_gguf_iq4_nl().map(|store| store.row_bytes())
+    }
+
+    /// Gather raw encoded PLE rows (`lookups.len() * row_bytes`) when backed by
+    /// `GgufNvme`.
+    pub fn gather_raw_rows_into(
+        &self,
+        lookups: &[PleHeadLookup],
+        dst_raw_bytes: &mut [u8],
+    ) -> Result<GgufPleBatchStats, PleError> {
+        match self {
+            Self::GgufNvme(store) => store.gather_raw_rows_into(lookups, dst_raw_bytes),
+            Self::SafetensorsMmap { .. } => Err(PleError::InvalidState(
+                "gather_raw_rows_into requires PleTableBackend::GgufNvme".to_owned(),
+            )),
+        }
+    }
+
     /// Gather compressed `IQ4_NL` rows (`lookups.len() * row_bytes`) when backed
-    /// by `GgufNvmeIq4Nl`.
+    /// by an `IQ4_NL` GGUF PLE store.
     pub fn gather_raw_iq4_nl_into(
         &self,
         lookups: &[PleHeadLookup],
         dst_raw_bytes: &mut [u8],
-    ) -> Result<PleIq4NlBatchStats, PleError> {
+    ) -> Result<GgufPleBatchStats, PleError> {
         match self {
-            Self::GgufNvmeIq4Nl(store) => store.gather_raw_iq4_nl_into(lookups, dst_raw_bytes),
+            Self::GgufNvme(store) => store.gather_raw_iq4_nl_into(lookups, dst_raw_bytes),
             Self::SafetensorsMmap { .. } => Err(PleError::InvalidState(
-                "gather_raw_iq4_nl_into requires PleTableBackend::GgufNvmeIq4Nl".to_owned(),
+                "gather_raw_iq4_nl_into requires PleTableBackend::GgufNvme(Iq4Nl)".to_owned(),
             )),
         }
     }
@@ -6193,7 +6678,7 @@ impl PleTableBackend {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .gather_embeddings(tokens, ngram_heads, lookups),
-            Self::GgufNvmeIq4Nl(store) => store.gather_embeddings_f32(tokens, ngram_heads, lookups),
+            Self::GgufNvme(store) => store.gather_embeddings_f32(tokens, ngram_heads, lookups),
         }
     }
 
@@ -6219,7 +6704,7 @@ impl PleTableBackend {
                     )?;
                 Ok(PleBackendReadaheadTicket::Safetensors(ticket))
             }
-            Self::GgufNvmeIq4Nl(store) => Ok(PleBackendReadaheadTicket::GgufIq4Nl(
+            Self::GgufNvme(store) => Ok(PleBackendReadaheadTicket::Gguf(
                 store.prefetch_chunk_readahead(
                     hash_spec,
                     token_context,
@@ -6237,7 +6722,7 @@ impl PleTableBackend {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .host_cache_resident_bytes(),
-            Self::GgufNvmeIq4Nl(store) => store.host_cache_resident_bytes(),
+            Self::GgufNvme(store) => store.host_cache_resident_bytes(),
         }
     }
 
@@ -6248,7 +6733,7 @@ impl PleTableBackend {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .host_cache_budget_bytes(),
-            Self::GgufNvmeIq4Nl(store) => store.host_cache_budget_bytes(),
+            Self::GgufNvme(store) => store.host_cache_budget_bytes(),
         }
     }
 
@@ -6265,7 +6750,7 @@ impl PleTableBackend {
                     0
                 }
             }
-            Self::GgufNvmeIq4Nl(store) => store.shed_host_cache_bytes(bytes_to_free),
+            Self::GgufNvme(store) => store.shed_host_cache_bytes(bytes_to_free),
         }
     }
 
@@ -6282,7 +6767,7 @@ impl PleTableBackend {
                     0
                 }
             }
-            Self::GgufNvmeIq4Nl(store) => store.shrink_host_cache_to_bytes(max_bytes),
+            Self::GgufNvme(store) => store.shrink_host_cache_to_bytes(max_bytes),
         }
     }
 
@@ -6295,7 +6780,7 @@ impl PleTableBackend {
                     .unwrap_or_else(|e| e.into_inner())
                     .clear_host_cache();
             }
-            Self::GgufNvmeIq4Nl(store) => store.clear_host_cache(),
+            Self::GgufNvme(store) => store.clear_host_cache(),
         }
     }
 }
@@ -9149,6 +9634,7 @@ mod tests {
 
         let tensor = GgufIq4NlPleTensor {
             path: path.clone(),
+            format: GgufPleFormat::Iq4Nl,
             file_offset,
             total_rows: num_rows as u64,
             head_dim,
@@ -9502,6 +9988,7 @@ mod tests {
 
         let valid = GgufIq4NlPleTensor {
             path: PathBuf::from("ple.gguf"),
+            format: GgufPleFormat::Iq4Nl,
             file_offset: 0,
             total_rows: spec.padded_vocab_size as u64,
             head_dim: spec.ple_head_dim,

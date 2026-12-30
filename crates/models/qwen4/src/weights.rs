@@ -57,7 +57,7 @@ use crate::config::{
     Qwen4Config, Qwen4ConfigError, Qwen4LayerType, QUANT_GROUP_128, QUANT_GROUP_32, QUANT_GROUP_64,
 };
 use crate::mmap::{open_nocache_readonly, MappedShard};
-use crate::ple::{GgufIq4NlPleTensor, PleError, PleHashSpec};
+use crate::ple::{GgufPleFormat, GgufPleTensor, PleError, PleHashSpec};
 
 /// Prefix of alignment-padding entries emitted by `tools/convert`.
 pub const PAD_PREFIX: &str = "__genie_align_";
@@ -6378,7 +6378,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 // ---------------------------------------------------------------------------
 
 /// Version tag framing [`Qwen4GgufWeights::weight_identity`].
-const GGUF_WEIGHT_IDENTITY_VERSION: &str = "genie.qwen4-gguf-weight-identity/1";
+const GGUF_WEIGHT_IDENTITY_VERSION: &str = "genie.qwen4-gguf-weight-identity/2";
 
 /// Map a block-quantized [`GgmlType`] to Genie's dense/embedding [`GgmlWeightFormat`].
 pub const fn ggml_type_to_weight_format(ggml_type: GgmlType) -> Option<GgmlWeightFormat> {
@@ -6451,6 +6451,44 @@ pub struct Qwen4GgufFormatSummary {
     pub has_bf16_linear: bool,
     pub has_ggml_linear: bool,
     pub has_ple_iq4_nl: bool,
+    pub ple_format: Option<GgufPleFormat>,
+}
+
+/// Header-level GGUF vocabulary tensor storage dtype (`token_embd.weight` or
+/// `output.weight`) resolved from [`Qwen4GgufWeights`] without GPU upload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Qwen4GgufVocabDtype {
+    /// Block-quantized GGML format (`Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, `IQ4_XS`, `IQ4_NL`, `IQ3_S`, `Q2_0`).
+    Ggml(GgmlWeightFormat),
+    /// Unquantized dense `BF16` matrix.
+    Bf16,
+    /// Lossless `F32` (or `F16` promoted to `F32` at upload) matrix.
+    F32,
+}
+
+/// Header-level GGUF descriptor for one vocabulary matrix (`embed_tokens` or `lm_head`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Qwen4GgufVocabTensorDesc {
+    pub tensor_name: String,
+    pub shard_index: usize,
+    pub shard_path: PathBuf,
+    pub byte_offset: u64,
+    pub byte_len: u64,
+    pub ggml_type: GgmlType,
+    pub dtype: Qwen4GgufVocabDtype,
+    pub out_features: usize,
+    pub in_features: usize,
+}
+
+/// Header-level GGUF vocabulary descriptor pairing `token_embd.weight` and
+/// `output.weight` (or tied `token_embd.weight` when `output.weight` is absent).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Qwen4GgufVocabularyDescriptor {
+    pub vocab_size: usize,
+    pub hidden_size: usize,
+    pub tied_embeddings: bool,
+    pub embed: Qwen4GgufVocabTensorDesc,
+    pub head: Qwen4GgufVocabTensorDesc,
 }
 
 /// GPU-bound slice descriptor for one 3D GGML MoE weight (`gate`, `up`, or `down`).
@@ -6477,13 +6515,14 @@ impl fmt::Debug for GgufMoeSliceSpec {
 }
 
 /// Validated `qwen4exp` GGUF v3 checkpoint handle separating zero-copy backbone
-/// shards from external NVMe-only `IQ4_NL` PLE shards (`per_layer_token_embd.weight`).
+/// shards from external NVMe-only PLE shards (`per_layer_token_embd.weight` in
+/// `BF16`, `Q8_0`, or `IQ4_NL`).
 pub struct Qwen4GgufWeights {
     source_path: PathBuf,
     shards: GgufShardSet,
     config: Qwen4Config,
     backbone_shard_paths: Vec<PathBuf>,
-    ple_tensor: Option<GgufIq4NlPleTensor>,
+    ple_tensor: Option<GgufPleTensor>,
     gpu_weight_bytes: u64,
     ple_disk_bytes: u64,
     weight_identity: String,
@@ -6574,7 +6613,7 @@ impl Qwen4GgufWeights {
         let ple_tensor = if config.text.ple_layer_ids.is_empty() {
             None
         } else {
-            let tensor = GgufIq4NlPleTensor::from_gguf_shard_set(&shards)?;
+            let tensor = GgufPleTensor::from_gguf_shard_set(&shards)?;
             for layer_idx in 0..config.text.num_hidden_layers {
                 if config.text.is_ple_layer(layer_idx) {
                     let spec = PleHashSpec::from_config(&config.text, layer_idx)?;
@@ -6618,6 +6657,34 @@ impl Qwen4GgufWeights {
                 }
             }
         }
+        // Explicitly domain-separate PLE format and source identity (split vs auxiliary)
+        // so Cold Tier prefix-cache namespaces never collide across `BF16`, `Q8_0`,
+        // and `IQ4_NL` PLE shards.
+        identity_hasher.update(b"ple-source:");
+        if let Some(ple) = &ple_tensor {
+            identity_hasher.update([1u8]);
+            let fmt_tag = ple.format.as_str().as_bytes();
+            identity_hasher.update((fmt_tag.len() as u64).to_le_bytes());
+            identity_hasher.update(fmt_tag);
+            identity_hasher.update(ple.format.ggml_type().as_u32().to_le_bytes());
+            identity_hasher.update((ple.head_dim as u64).to_le_bytes());
+            identity_hasher.update((ple.row_bytes as u64).to_le_bytes());
+            identity_hasher.update(ple.total_rows.to_le_bytes());
+            identity_hasher.update(ple.file_offset.to_le_bytes());
+            let is_aux = shards
+                .tensor(PLE_TENSOR_NAME)
+                .map_or(0u8, |st| u8::from(st.is_auxiliary));
+            identity_hasher.update([is_aux]);
+            let ple_file_name = ple
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("ple.gguf");
+            identity_hasher.update((ple_file_name.len() as u64).to_le_bytes());
+            identity_hasher.update(ple_file_name.as_bytes());
+        } else {
+            identity_hasher.update([0u8]);
+        }
         let weight_identity = hex_lower(&identity_hasher.finalize());
 
         Ok(Self {
@@ -6652,10 +6719,97 @@ impl Qwen4GgufWeights {
         &self.backbone_shard_paths
     }
 
-    /// Validated external NVMe `IQ4_NL` PLE tensor descriptor (`per_layer_token_embd.weight`),
-    /// when PLE is enabled in config.
-    pub fn ple_tensor(&self) -> Option<&GgufIq4NlPleTensor> {
+    /// Validated external NVMe PLE tensor descriptor (`per_layer_token_embd.weight`
+    /// in `BF16`, `Q8_0`, or `IQ4_NL`), when PLE is enabled in config.
+    pub fn ple_tensor(&self) -> Option<&GgufPleTensor> {
         self.ple_tensor.as_ref()
+    }
+
+    /// Active external GGUF PLE format (`Bf16`, `Q8_0`, or `Iq4Nl`), if PLE is enabled.
+    pub fn ple_format(&self) -> Option<GgufPleFormat> {
+        self.ple_tensor.as_ref().map(|t| t.format)
+    }
+
+    /// Resolve header-level GGML/float vocabulary descriptors for `token_embd.weight`
+    /// and `output.weight` (falling back to tied `token_embd.weight` when `output.weight`
+    /// is absent), ready for cross-format speculative drafters (`DFlash2`) and planners.
+    pub fn vocabulary_descriptor(&self) -> Result<Qwen4GgufVocabularyDescriptor, Qwen4WeightError> {
+        let vocab_size = self.config.text.vocab_size;
+        let hidden_size = self.config.text.hidden_size;
+        let embed = self.resolve_vocab_tensor_desc("token_embd.weight", vocab_size, hidden_size)?;
+        let has_explicit_output = self
+            .shards
+            .tensor("output.weight")
+            .is_some_and(|st| !st.is_auxiliary && st.shard_index < self.backbone_shard_paths.len());
+        let (head, tied_embeddings) = if has_explicit_output {
+            (
+                self.resolve_vocab_tensor_desc("output.weight", vocab_size, hidden_size)?,
+                false,
+            )
+        } else {
+            (embed.clone(), true)
+        };
+        Ok(Qwen4GgufVocabularyDescriptor {
+            vocab_size,
+            hidden_size,
+            tied_embeddings,
+            embed,
+            head,
+        })
+    }
+
+    fn resolve_vocab_tensor_desc(
+        &self,
+        name: &str,
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<Qwen4GgufVocabTensorDesc, Qwen4WeightError> {
+        let st = self.require_backbone_tensor(name)?;
+        let expected_dims = [in_features as u64, out_features as u64];
+        if st.info.dims.as_slice() != expected_dims {
+            return Err(Qwen4WeightError::ShapeMismatch {
+                name: name.to_owned(),
+                expected: format!("{expected_dims:?}"),
+                actual: st.info.dims.iter().map(|&d| d as usize).collect(),
+            });
+        }
+        let dtype = if let Some(fmt) = ggml_type_to_weight_format(st.info.ggml_type) {
+            Qwen4GgufVocabDtype::Ggml(fmt)
+        } else if st.info.ggml_type == GgmlType::Bf16 {
+            Qwen4GgufVocabDtype::Bf16
+        } else if matches!(st.info.ggml_type, GgmlType::F32 | GgmlType::F16) {
+            Qwen4GgufVocabDtype::F32
+        } else {
+            return Err(Qwen4WeightError::UnsupportedQuant {
+                name: name.to_owned(),
+                reason: format!(
+                    "unsupported GGUF vocabulary tensor type {} (expected GGML linear format, BF16, F16, or F32)",
+                    st.info.ggml_type
+                ),
+            });
+        };
+        let shard_path = self
+            .backbone_shard_paths
+            .get(st.shard_index)
+            .cloned()
+            .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                path: self.source_path.display().to_string(),
+                reason: format!(
+                    "vocabulary tensor '{name}' references invalid shard_index {}",
+                    st.shard_index
+                ),
+            })?;
+        Ok(Qwen4GgufVocabTensorDesc {
+            tensor_name: name.to_owned(),
+            shard_index: st.shard_index,
+            shard_path,
+            byte_offset: st.info.data_offset,
+            byte_len: st.info.byte_len,
+            ggml_type: st.info.ggml_type,
+            dtype,
+            out_features,
+            in_features,
+        })
     }
 
     /// GGUF `qwen4exp` checkpoints always pre-fold `1 + w` into every norm weight.
@@ -6681,8 +6835,10 @@ impl Qwen4GgufWeights {
     /// Inspect GGUF header metadata (0 payload bytes read) to collect every GGML
     /// dense, embedding, and MoE kernel format required by this checkpoint.
     pub fn collect_ggml_formats(&self) -> Result<Qwen4GgufFormatSummary, Qwen4WeightError> {
+        let ple_format = self.ple_format();
         let mut out = Qwen4GgufFormatSummary {
-            has_ple_iq4_nl: self.ple_tensor.is_some(),
+            has_ple_iq4_nl: ple_format == Some(GgufPleFormat::Iq4Nl),
+            ple_format,
             ..Qwen4GgufFormatSummary::default()
         };
         let push_weight = |vec: &mut Vec<GgmlWeightFormat>, fmt: GgmlWeightFormat| {

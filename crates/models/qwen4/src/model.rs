@@ -80,8 +80,8 @@ use metal::nn::gated_hc::{
 use metal::nn::ggml_linear::{
     encode_ggml_embed_gather, encode_ggml_f32_to_f16, encode_ggml_gate_up_swiglu,
     encode_ggml_linear_f16, encode_ggml_linear_f16_metal3, required_ggml_gate_up_swiglu_kernels,
-    supports_ggml_gate_up_swiglu_pair, GgmlLinearShape, GgmlWeight, GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
-    GGML_MAX_PANEL_BYTES, GGML_TILED_DEQUANT_MIN_ROWS,
+    supports_ggml_gate_up_swiglu_pair, GgmlLinearShape, GgmlWeight, GgmlWeightFormat,
+    GGML_GATE_UP_SWIGLU_ACT_SWIGLU, GGML_MAX_PANEL_BYTES, GGML_TILED_DEQUANT_MIN_ROWS,
 };
 use metal::nn::host_step::{HostStepGpuMode, HostStepTicket, DEFAULT_HOST_STEP_AWAKE_SPIN_ITERS};
 use metal::nn::ihc_engram::Iq4NlOutDtype;
@@ -151,9 +151,10 @@ use metal::nn::quant_tensor::{
 };
 use metal::nn::relpos_prefill::{MoeTensorPrefillScratch, MOE_TENSOR_KERNELS};
 use metal::nn::state_codec::{
-    encode_state_codec_dequantize_i8_b32, encode_state_codec_f32_to_bf16,
-    encode_state_codec_quantize_i8_b32, state_codec_i8_b32_layer_bytes,
-    state_codec_i8_b32_scales_offset, StateCodecShape, STATE_CODEC_BLOCK, STATE_CODEC_KERNELS,
+    encode_state_codec_bf16_to_f32, encode_state_codec_dequantize_i8_b32,
+    encode_state_codec_f32_to_bf16, encode_state_codec_quantize_i8_b32,
+    state_codec_i8_b32_layer_bytes, state_codec_i8_b32_scales_offset, StateCodecShape,
+    STATE_CODEC_BLOCK, STATE_CODEC_KERNELS,
 };
 use metal::nn::{
     build_interleaved_mrope_selector,
@@ -211,10 +212,10 @@ use crate::hc::{
 };
 use crate::ple::{
     encode_ple_iq4_nl_unpack_gpu, encode_ple_residual_gpu, encode_ple_residual_gpu_segmented,
-    encode_ple_residual_tree_gpu, iq4_nl_row_bytes, ple_iq4_nl_unpack_kernel,
-    GgufPleReadaheadTicket, PackedPleTable, PleBackendReadaheadTicket, PleError, PleGpuScratch,
-    PleGpuSlab, PleGpuWeights, PleHashSpec, PleHeadLookup, PlePrefetchTicket, PleRowCache,
-    PleState, PleTableBackend, DEFAULT_GGUF_PLE_CACHE_BYTES, DEFAULT_GGUF_PLE_PREAD_THREADS,
+    encode_ple_residual_tree_gpu, ple_iq4_nl_unpack_kernel, GgufPleFormat, GgufPleReadaheadTicket,
+    GgufPleTensor, PackedPleTable, PleBackendReadaheadTicket, PleError, PleGpuScratch, PleGpuSlab,
+    PleGpuWeights, PleHashSpec, PleHeadLookup, PlePrefetchTicket, PleRowCache, PleState,
+    PleTableBackend, DEFAULT_GGUF_PLE_CACHE_BYTES, DEFAULT_GGUF_PLE_PREAD_THREADS,
     DEFAULT_PLE_CACHE_ROWS, PLE_GATE_EPS,
 };
 use crate::qsa::{
@@ -525,6 +526,212 @@ pub struct Qwen4VocabularyParts<'a> {
     pub head: Qwen4VocabHead<'a>,
     pub linear_scratch: LinearScratch<'a>,
     pub is_direct_q4_head: bool,
+}
+
+/// Borrowed GPU weight descriptor for a GGML-capable vocabulary matrix
+/// (`embed_tokens` or `lm_head`) exposed to cross-format speculative drafters
+/// (such as SafeTensors `DFlash2` paired with a GGUF backbone).
+#[derive(Clone, Copy)]
+pub enum Qwen4GgmlVocabWeight<'a> {
+    /// Block-quantized GGML matrix inside a zero-copy shard buffer (or compact
+    /// dense buffer in streamed-MoE mode) addressed by `weight_offset_bytes`.
+    Ggml {
+        format: GgmlWeightFormat,
+        weight: &'a Buffer,
+        weight_offset_bytes: u64,
+        out_features: usize,
+        in_features: usize,
+    },
+    /// Unquantized dense `BF16` matrix (`weight_offset_bytes == 0`).
+    Bf16 {
+        weight: &'a Buffer,
+        out_features: usize,
+        in_features: usize,
+    },
+    /// Lossless `F32` matrix (`weight_offset_bytes == 0`).
+    F32 {
+        weight: &'a Buffer,
+        out_features: usize,
+        in_features: usize,
+    },
+}
+
+impl<'a> Qwen4GgmlVocabWeight<'a> {
+    /// Backing Metal [`Buffer`] holding this vocabulary matrix.
+    pub const fn weight(&self) -> &'a Buffer {
+        match *self {
+            Self::Ggml { weight, .. } | Self::Bf16 { weight, .. } | Self::F32 { weight, .. } => {
+                weight
+            }
+        }
+    }
+
+    /// 64-bit byte offset of row `0` inside [`Self::weight`].
+    pub const fn weight_offset_bytes(&self) -> u64 {
+        match *self {
+            Self::Ggml {
+                weight_offset_bytes,
+                ..
+            } => weight_offset_bytes,
+            Self::Bf16 { .. } | Self::F32 { .. } => 0,
+        }
+    }
+
+    /// Underlying [`GgmlWeightFormat`] when backed by a GGML quantized matrix.
+    pub const fn ggml_format(&self) -> Option<GgmlWeightFormat> {
+        match *self {
+            Self::Ggml { format, .. } => Some(format),
+            Self::Bf16 { .. } | Self::F32 { .. } => None,
+        }
+    }
+
+    /// Logical `(out_features, in_features)` dimensions of this matrix.
+    pub const fn shape(&self) -> (usize, usize) {
+        match *self {
+            Self::Ggml {
+                out_features,
+                in_features,
+                ..
+            }
+            | Self::Bf16 {
+                out_features,
+                in_features,
+                ..
+            }
+            | Self::F32 {
+                out_features,
+                in_features,
+                ..
+            } => (out_features, in_features),
+        }
+    }
+
+    /// Borrow a [`GgmlWeight`] handle when backed by a GGML quantized matrix.
+    pub fn as_ggml_weight(&self) -> Option<GgmlWeight<'a>> {
+        match *self {
+            Self::Ggml {
+                format,
+                weight,
+                weight_offset_bytes,
+                ..
+            } => Some(GgmlWeight::new(format, weight, weight_offset_bytes)),
+            Self::Bf16 { .. } | Self::F32 { .. } => None,
+        }
+    }
+
+    /// Borrow a dense [`EmbedWeight`] when backed by `BF16` or `F32`.
+    pub const fn as_embed_weight(&self) -> Option<EmbedWeight<'a>> {
+        match *self {
+            Self::Bf16 { weight, .. } => Some(EmbedWeight::Bf16 { table: weight }),
+            Self::F32 { weight, .. } => Some(EmbedWeight::F32 { table: weight }),
+            Self::Ggml { .. } => None,
+        }
+    }
+
+    /// Borrow a dense [`LinearWeight`] when backed by `BF16` or `F32`.
+    pub const fn as_linear_weight(&self) -> Option<LinearWeight<'a>> {
+        match *self {
+            Self::Bf16 { weight, .. } => Some(LinearWeight::Bf16 { weight }),
+            Self::F32 { weight, .. } => Some(LinearWeight::F32 { weight }),
+            Self::Ggml { .. } => None,
+        }
+    }
+
+    fn from_gpu_linear(w: &'a GpuLinearWeight) -> Option<Self> {
+        match w {
+            GpuLinearWeight::Ggml {
+                format,
+                byte_offset,
+                weight,
+                out_features,
+                in_features,
+                ..
+            } => Some(Self::Ggml {
+                format: *format,
+                weight,
+                weight_offset_bytes: *byte_offset,
+                out_features: *out_features,
+                in_features: *in_features,
+            }),
+            GpuLinearWeight::Bf16 {
+                out_features,
+                in_features,
+                weight,
+            } => Some(Self::Bf16 {
+                weight,
+                out_features: *out_features,
+                in_features: *in_features,
+            }),
+            GpuLinearWeight::F32 {
+                out_features,
+                in_features,
+                weight,
+            } => Some(Self::F32 {
+                weight,
+                out_features: *out_features,
+                in_features: *in_features,
+            }),
+            GpuLinearWeight::AffineG64(_)
+            | GpuLinearWeight::MxuQ4(_)
+            | GpuLinearWeight::PlanarBf16(_) => None,
+        }
+    }
+}
+
+impl fmt::Debug for Qwen4GgmlVocabWeight<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Ggml {
+                format,
+                weight,
+                weight_offset_bytes,
+                out_features,
+                in_features,
+            } => f
+                .debug_struct("Qwen4GgmlVocabWeight::Ggml")
+                .field("format", &format)
+                .field("buffer_bytes", &weight.len())
+                .field("weight_offset_bytes", &weight_offset_bytes)
+                .field("out_features", &out_features)
+                .field("in_features", &in_features)
+                .finish(),
+            Self::Bf16 {
+                weight,
+                out_features,
+                in_features,
+            } => f
+                .debug_struct("Qwen4GgmlVocabWeight::Bf16")
+                .field("buffer_bytes", &weight.len())
+                .field("out_features", &out_features)
+                .field("in_features", &in_features)
+                .finish(),
+            Self::F32 {
+                weight,
+                out_features,
+                in_features,
+            } => f
+                .debug_struct("Qwen4GgmlVocabWeight::F32")
+                .field("buffer_bytes", &weight.len())
+                .field("out_features", &out_features)
+                .field("in_features", &in_features)
+                .finish(),
+        }
+    }
+}
+
+/// Borrowed GGML-capable target vocabulary descriptor (`embed_tokens` + `lm_head`)
+/// ready for cross-format speculative drafters (`DFlash2` `MetalVocabHead::Ggml` /
+/// `EmbedWeight::Ggml`).
+#[derive(Clone, Copy)]
+pub struct Qwen4GgmlVocabularyDescriptor<'a> {
+    pub device: &'a Device,
+    pub vocab_size: usize,
+    pub head_vocab_size: usize,
+    pub hidden_size: usize,
+    pub embed: Qwen4GgmlVocabWeight<'a>,
+    pub head: Qwen4GgmlVocabWeight<'a>,
+    pub linear_scratch: LinearScratch<'a>,
+    pub tied_embeddings: bool,
 }
 
 /// Speculative draft-tree topology (`W <= 16` nodes, canonical `parents[t] < t`)
@@ -984,7 +1191,7 @@ pub fn required_qwen4_gguf_kernels(
 
 enum PleStepPrefetch {
     Safetensors(PlePrefetchTicket),
-    GgufIq4Nl {
+    Gguf {
         lookups: Vec<PleHeadLookup>,
         readahead: Option<GgufPleReadaheadTicket>,
     },
@@ -994,7 +1201,7 @@ impl PleStepPrefetch {
     fn has_pending_io(&self) -> bool {
         match self {
             Self::Safetensors(t) => t.has_pending_io(),
-            Self::GgufIq4Nl { readahead, .. } => readahead.as_ref().is_some_and(|ra| !ra.is_done()),
+            Self::Gguf { readahead, .. } => readahead.as_ref().is_some_and(|ra| !ra.is_done()),
         }
     }
 }
@@ -1012,7 +1219,7 @@ impl LayerPleGpu {
     ) -> Option<&Arc<Mutex<PleRowCache<PackedPleTable<PleMmapTable>>>>> {
         match &self.backend {
             PleTableBackend::SafetensorsMmap { row_cache } => Some(row_cache),
-            PleTableBackend::GgufNvmeIq4Nl(_) => None,
+            PleTableBackend::GgufNvme(_) => None,
         }
     }
 }
@@ -1374,11 +1581,11 @@ struct Qwen4GpuScratch {
     hc_scratch: HcGpuScratch,
     ple_scratch: Option<PleGpuScratch>,
     ple_emb_slots: Vec<Option<Buffer>>,
-    ple_iq4_raw_slots: Vec<Option<Buffer>>,
+    ple_raw_slots: Vec<Option<Buffer>>,
     ple_hashed_rows_buf: Vec<Option<Buffer>>,
     ple_slot_ids_buf: Vec<Option<Buffer>>,
     ple_host_bytes: Vec<u8>,
-    ple_iq4_host_bytes: Vec<u8>,
+    ple_raw_host_bytes: Vec<u8>,
 
     // Shared linear staging
     linear_activation: Buffer,
@@ -1459,7 +1666,7 @@ impl Qwen4GpuScratch {
         enable_w4a8: bool,
         w_tiled_bytes: usize,
         reuse_w_tiled: Option<Buffer>,
-        alloc_ple_iq4_raw: bool,
+        gguf_ple_format: Option<GgufPleFormat>,
     ) -> Result<Self, Qwen4ModelError> {
         let max_tokens = max_tokens.max(1);
         let max_logit_rows = max_logit_rows.max(1);
@@ -1513,43 +1720,53 @@ impl Qwen4GpuScratch {
         };
         let ple_slot_bytes = (max_tokens * cfg.ple_embed_dim * size_of::<f32>()).max(64);
         let ple_ngram_heads = cfg.ngram_heads().max(1);
-        let ple_iq4_raw_bytes = if alloc_ple_iq4_raw {
-            let row_bytes = iq4_nl_row_bytes(cfg.ple_head_dim()).unwrap_or(0);
-            (max_tokens * ple_ngram_heads * row_bytes).max(64)
+        let ple_gpu_raw_format = matches!(
+            gguf_ple_format,
+            Some(GgufPleFormat::Iq4Nl | GgufPleFormat::Bf16)
+        );
+        let ple_raw_row_bytes = gguf_ple_format
+            .and_then(|fmt| fmt.row_bytes(cfg.ple_head_dim()))
+            .unwrap_or(0);
+        let ple_raw_gpu_bytes = if ple_gpu_raw_format {
+            (max_tokens * ple_ngram_heads * ple_raw_row_bytes).max(64)
         } else {
             0
         };
         let ple_hash_bytes = (max_tokens * ple_ngram_heads * 2 * size_of::<u32>()).max(64);
         let ple_ids_bytes = (max_tokens * ple_ngram_heads * size_of::<u32>()).max(64);
         let mut ple_emb_slots = Vec::with_capacity(cfg.num_hidden_layers);
-        let mut ple_iq4_raw_slots = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut ple_raw_slots = Vec::with_capacity(cfg.num_hidden_layers);
         let mut ple_hashed_rows_buf = Vec::with_capacity(cfg.num_hidden_layers);
         let mut ple_slot_ids_buf = Vec::with_capacity(cfg.num_hidden_layers);
         for layer_idx in 0..cfg.num_hidden_layers {
             if cfg.is_ple_layer(layer_idx) {
                 ple_emb_slots.push(Some(device.buffer(ple_slot_bytes)?));
-                if alloc_ple_iq4_raw {
-                    ple_iq4_raw_slots.push(Some(device.buffer(ple_iq4_raw_bytes)?));
+                if ple_gpu_raw_format {
+                    ple_raw_slots.push(Some(device.buffer(ple_raw_gpu_bytes)?));
                 } else {
-                    ple_iq4_raw_slots.push(None);
+                    ple_raw_slots.push(None);
                 }
                 ple_hashed_rows_buf.push(Some(device.buffer(ple_hash_bytes)?));
                 ple_slot_ids_buf.push(Some(device.buffer(ple_ids_bytes)?));
             } else {
                 ple_emb_slots.push(None);
-                ple_iq4_raw_slots.push(None);
+                ple_raw_slots.push(None);
                 ple_hashed_rows_buf.push(None);
                 ple_slot_ids_buf.push(None);
             }
         }
-        let ple_host_bytes = if cfg.ple_layer_ids.is_empty() || alloc_ple_iq4_raw {
-            Vec::new()
-        } else {
+        // Host FP32 staging buffer is used for SafeTensors PLE and host-dequantized
+        // GGUF `Q8_0` PLE; `IQ4_NL` and `BF16` GGUF PLE upload raw rows directly to
+        // `ple_raw_slots` and decode on GPU.
+        let need_host_f32_ple = !cfg.ple_layer_ids.is_empty()
+            && matches!(gguf_ple_format, None | Some(GgufPleFormat::Q8_0));
+        let ple_host_bytes = if need_host_f32_ple {
             vec![0u8; max_tokens * cfg.ple_embed_dim * size_of::<f32>()]
+        } else {
+            Vec::new()
         };
-        let ple_iq4_host_bytes = if alloc_ple_iq4_raw && !cfg.ple_layer_ids.is_empty() {
-            let row_bytes = iq4_nl_row_bytes(cfg.ple_head_dim()).unwrap_or(0);
-            vec![0u8; max_tokens * ple_ngram_heads * row_bytes]
+        let ple_raw_host_bytes = if gguf_ple_format.is_some() && !cfg.ple_layer_ids.is_empty() {
+            vec![0u8; max_tokens * ple_ngram_heads * ple_raw_row_bytes]
         } else {
             Vec::new()
         };
@@ -1645,11 +1862,11 @@ impl Qwen4GpuScratch {
             hc_scratch: HcGpuScratch::new(device, max_tokens, hc_count, h, cfg.hc_lowrank)?,
             ple_scratch,
             ple_emb_slots,
-            ple_iq4_raw_slots,
+            ple_raw_slots,
             ple_hashed_rows_buf,
             ple_slot_ids_buf,
             ple_host_bytes,
-            ple_iq4_host_bytes,
+            ple_raw_host_bytes,
             linear_activation: device.buffer(padded_rows * padded_k * size_of::<u16>())?,
             linear_row_sums: device.buffer(row_sums_bytes)?,
             w_tiled,
@@ -1812,7 +2029,7 @@ impl Qwen4GpuScratch {
         for slot in self.ple_emb_slots.iter().flatten() {
             total = total.saturating_add(slot.len() as u64);
         }
-        for slot in self.ple_iq4_raw_slots.iter().flatten() {
+        for slot in self.ple_raw_slots.iter().flatten() {
             total = total.saturating_add(slot.len() as u64);
         }
         for slot in self.ple_hashed_rows_buf.iter().flatten() {
@@ -5552,9 +5769,10 @@ pub struct Qwen4Model {
     config: Qwen4Config,
     options: Qwen4RuntimeOptions,
     is_gguf: bool,
+    tied_embeddings: bool,
     gguf_shard_buffers: Vec<Buffer>,
     gguf_w_tiled_bytes: usize,
-    has_gguf_ple: bool,
+    gguf_ple_format: Option<GgufPleFormat>,
     weight_identity: String,
     residency_plan: UmaResidencyPlan,
     moe_stream: Option<RefCell<Qwen4MoeStreamState>>,
@@ -5932,7 +6150,7 @@ impl Qwen4Model {
             enable_w4a8,
             0,
             None,
-            false,
+            None,
         )?;
 
         let moe_stream = if is_streamed {
@@ -6010,14 +6228,16 @@ impl Qwen4Model {
             weights.gpu_weight_bytes()
         };
 
+        let tied_embeddings = config.text.tie_word_embeddings;
         Ok(Self {
             device,
             config,
             options,
             is_gguf: false,
+            tied_embeddings,
             gguf_shard_buffers: Vec::new(),
             gguf_w_tiled_bytes: 0,
-            has_gguf_ple: false,
+            gguf_ple_format: None,
             weight_identity: weights.weight_identity().to_owned(),
             residency_plan,
             moe_stream,
@@ -6203,9 +6423,10 @@ impl Qwen4Model {
         let gguf_shard_buffers = ctx.shard_buffers();
 
         // 1. Embeddings & LM head (supporting tied embeddings when `output.weight` is absent).
+        let tied_embeddings = !ctx.has_tensor("output.weight");
         let embed_tokens =
             ctx.upload_linear("token_embd.weight", text.vocab_size, text.hidden_size)?;
-        let lm_head = if ctx.has_tensor("output.weight") {
+        let lm_head = if !tied_embeddings {
             ctx.upload_linear("output.weight", text.vocab_size, text.hidden_size)?
         } else {
             ctx.upload_linear("token_embd.weight", text.vocab_size, text.hidden_size)?
@@ -6317,7 +6538,7 @@ impl Qwen4Model {
         } else {
             0
         };
-        let has_gguf_ple = weights.ple_tensor().is_some();
+        let gguf_ple_format = weights.ple_format();
 
         let scratch = Qwen4GpuScratch::allocate(
             &device,
@@ -6328,7 +6549,7 @@ impl Qwen4Model {
             false,
             gguf_w_tiled_bytes,
             None,
-            has_gguf_ple,
+            gguf_ple_format,
         )?;
 
         let moe_stream = if is_streamed {
@@ -6406,9 +6627,10 @@ impl Qwen4Model {
             config,
             options,
             is_gguf: true,
+            tied_embeddings,
             gguf_shard_buffers,
             gguf_w_tiled_bytes,
-            has_gguf_ple,
+            gguf_ple_format,
             weight_identity: weights.weight_identity().to_owned(),
             residency_plan,
             moe_stream,
@@ -6438,6 +6660,12 @@ impl Qwen4Model {
     /// Returns `true` when this model was loaded from a `qwen4exp` GGUF checkpoint.
     pub const fn is_gguf(&self) -> bool {
         self.is_gguf
+    }
+
+    /// Active external GGUF PLE format (`Bf16`, `Q8_0`, or `Iq4Nl`), or `None` for
+    /// SafeTensors checkpoints or models without PLE layers.
+    pub const fn ple_format(&self) -> Option<GgufPleFormat> {
+        self.gguf_ple_format
     }
 
     /// Returns `true` when the shared Apple7-Apple9 `w_tiled` GGML panel scratch
@@ -6837,6 +7065,37 @@ impl Qwen4Model {
                 ),
             is_direct_q4_head,
         }
+    }
+
+    /// Borrow GGML-capable target embedding + `lm_head` descriptors (buffer ref,
+    /// `u64` byte offset, `GgmlWeightFormat` or `Bf16`/`F32` dtype) for cross-format
+    /// speculative drafters (`DFlash2` `MetalVocabHead::Ggml` / `EmbedWeight::Ggml`).
+    ///
+    /// Returns `None` for SafeTensors models whose vocabulary weights are stored
+    /// in affine `G64`, `MxuQ4`, or `PlanarBf16` layouts (use [`Self::vocabulary_parts`]).
+    pub fn ggml_vocabulary_descriptor(&self) -> Option<Qwen4GgmlVocabularyDescriptor<'_>> {
+        let embed = Qwen4GgmlVocabWeight::from_gpu_linear(&self.embed_tokens)?;
+        let head = Qwen4GgmlVocabWeight::from_gpu_linear(&self.lm_head)?;
+        let (head_vocab_size, _) = head.shape();
+        Some(Qwen4GgmlVocabularyDescriptor {
+            device: &self.device,
+            vocab_size: self.config.text.vocab_size,
+            head_vocab_size,
+            hidden_size: self.config.text.hidden_size,
+            embed,
+            head,
+            linear_scratch: LinearScratch::new()
+                .with_activation(Some(&self.scratch.linear_activation))
+                .with_skinny_row_sums(Some(&self.scratch.linear_row_sums))
+                .with_w4a8_codes(self.scratch.w4a8_codes.as_ref())
+                .with_mxu_or_w4a8_scales(
+                    self.scratch
+                        .w4a8_scales
+                        .as_ref()
+                        .or(Some(&self.scratch.linear_row_sums)),
+                ),
+            tied_embeddings: self.tied_embeddings,
+        })
     }
 
     /// Bind external per-layer `[max_rows, hidden_size]` FP32 capture buffers for
@@ -8004,8 +8263,8 @@ impl Qwen4Model {
                             .prefetch_embeddings(total_rows, ngram_heads, &all_lookups)?;
                         ple_tickets.push(Some(PleStepPrefetch::Safetensors(ticket)));
                     }
-                    PleTableBackend::GgufNvmeIq4Nl(_) => {
-                        ple_tickets.push(Some(PleStepPrefetch::GgufIq4Nl {
+                    PleTableBackend::GgufNvme(_) => {
+                        ple_tickets.push(Some(PleStepPrefetch::Gguf {
                             lookups: all_lookups,
                             readahead: None,
                         }));
@@ -10576,7 +10835,7 @@ impl Qwen4Model {
                 !self.is_gguf && self.options.activation_format.uses_w4a8_prefill(),
                 self.gguf_w_tiled_bytes,
                 reuse_w_tiled,
-                self.has_gguf_ple,
+                self.gguf_ple_format,
             )?;
             #[cfg(test)]
             {
@@ -10677,7 +10936,7 @@ impl Qwen4Model {
                         st_ticket.cancel();
                     }
                 }
-                PleBackendReadaheadTicket::GgufIq4Nl(gguf_ticket) => {
+                PleBackendReadaheadTicket::Gguf(gguf_ticket) => {
                     gguf_ticket.cancel();
                 }
             }
@@ -10774,7 +11033,7 @@ impl Qwen4Model {
                             (Some(PleBackendReadaheadTicket::Safetensors(ra)), Some(st)) => {
                                 ra.matches(&st.token_context, &effective_ids)
                             }
-                            (Some(PleBackendReadaheadTicket::GgufIq4Nl(ra)), Some(st)) => {
+                            (Some(PleBackendReadaheadTicket::Gguf(ra)), Some(st)) => {
                                 ra.matches(&st.token_context, &effective_ids)
                             }
                             _ => false,
@@ -10857,21 +11116,21 @@ impl Qwen4Model {
                         };
                         out.push(Some(PleStepPrefetch::Safetensors(ticket)));
                     }
-                    PleTableBackend::GgufNvmeIq4Nl(_) => {
+                    PleTableBackend::GgufNvme(_) => {
                         let lookups = ple_gpu.hash_spec.hash_tokens_with_vision_mask(
                             input_ids,
                             vision_mask.as_deref(),
                             &mut ple_state.token_context,
                         )?;
                         let gguf_ra = match maybe_ra {
-                            Some(PleBackendReadaheadTicket::GgufIq4Nl(ra)) => Some(ra),
+                            Some(PleBackendReadaheadTicket::Gguf(ra)) => Some(ra),
                             Some(other) => {
                                 other.cancel();
                                 None
                             }
                             None => None,
                         };
-                        out.push(Some(PleStepPrefetch::GgufIq4Nl {
+                        out.push(Some(PleStepPrefetch::Gguf {
                             lookups,
                             readahead: gguf_ra,
                         }));
@@ -10921,8 +11180,8 @@ impl Qwen4Model {
                             .prefetch_embeddings(lanes, ngram_heads, &all_lookups)?;
                         out.push(Some(PleStepPrefetch::Safetensors(ticket)));
                     }
-                    PleTableBackend::GgufNvmeIq4Nl(_) => {
-                        out.push(Some(PleStepPrefetch::GgufIq4Nl {
+                    PleTableBackend::GgufNvme(_) => {
+                        out.push(Some(PleStepPrefetch::Gguf {
                             lookups: all_lookups,
                             readahead: None,
                         }));
@@ -11069,8 +11328,8 @@ impl Qwen4Model {
                             .prefetch_embeddings(total_rows, ngram_heads, &all_lookups)?;
                         out.push(Some(PleStepPrefetch::Safetensors(ticket)));
                     }
-                    PleTableBackend::GgufNvmeIq4Nl(_) => {
-                        out.push(Some(PleStepPrefetch::GgufIq4Nl {
+                    PleTableBackend::GgufNvme(_) => {
+                        out.push(Some(PleStepPrefetch::Gguf {
                             lookups: all_lookups,
                             readahead: None,
                         }));
@@ -11489,67 +11748,128 @@ impl Qwen4Model {
                                 })?;
                             dst_buf.write_range(0, &scratch.ple_host_bytes[..need_bytes])?;
                         }
-                        PleStepPrefetch::GgufIq4Nl { lookups, readahead } => {
+                        PleStepPrefetch::Gguf { lookups, readahead } => {
                             if let Some(ra) = readahead {
                                 let _ = ra.wait()?;
                             }
-                            let (ngram_heads, ple_head_dim, row_bytes) = {
+                            let (ple_format, ngram_heads, ple_head_dim) = {
                                 let ple_gpu =
                                     self.layers[layer_idx].ple.as_ref().ok_or_else(|| {
                                         Qwen4ModelError::InvalidSession(format!(
                                             "missing PLE weights at layer {layer_idx}"
                                         ))
                                     })?;
-                                let store = ple_gpu.backend.as_gguf_iq4_nl().ok_or_else(|| {
+                                let store = ple_gpu.backend.as_gguf().ok_or_else(|| {
                                     Qwen4ModelError::InvalidSession(format!(
-                                        "expected GgufNvmeIq4Nl PLE backend at layer {layer_idx}"
+                                        "expected GgufNvme PLE backend at layer {layer_idx}"
                                     ))
                                 })?;
+                                let format = store.format();
                                 let rb = store.row_bytes();
-                                let need_raw = lookups.len() * rb;
                                 let scratch = &mut self.scratch;
-                                if scratch.ple_iq4_host_bytes.len() < need_raw {
-                                    scratch.ple_iq4_host_bytes.resize(need_raw, 0);
+                                match format {
+                                    GgufPleFormat::Iq4Nl | GgufPleFormat::Bf16 => {
+                                        let need_raw = lookups.len() * rb;
+                                        if scratch.ple_raw_host_bytes.len() < need_raw {
+                                            scratch.ple_raw_host_bytes.resize(need_raw, 0);
+                                        }
+                                        let _ = store.gather_raw_rows_into(
+                                            &lookups,
+                                            &mut scratch.ple_raw_host_bytes[..need_raw],
+                                        )?;
+                                        let raw_buf = scratch.ple_raw_slots[layer_idx]
+                                            .as_mut()
+                                            .ok_or_else(|| {
+                                                Qwen4ModelError::InvalidSession(format!(
+                                                    "missing PLE raw staging buffer at layer {layer_idx}"
+                                                ))
+                                            })?;
+                                        raw_buf.write_range(
+                                            0,
+                                            &scratch.ple_raw_host_bytes[..need_raw],
+                                        )?;
+                                    }
+                                    GgufPleFormat::Q8_0 => {
+                                        let need_bytes =
+                                            total_rows * ple_embed_dim * size_of::<f32>();
+                                        if scratch.ple_host_bytes.len() < need_bytes {
+                                            scratch.ple_host_bytes.resize(need_bytes, 0);
+                                        }
+                                        let _ = store.gather_embeddings_f32_le_bytes_into(
+                                            &lookups,
+                                            &mut scratch.ple_raw_host_bytes,
+                                            &mut scratch.ple_host_bytes[..need_bytes],
+                                        )?;
+                                        let dst_buf = scratch.ple_emb_slots[layer_idx]
+                                            .as_mut()
+                                            .ok_or_else(|| {
+                                                Qwen4ModelError::InvalidSession(format!(
+                                                    "missing PLE embedding buffer at layer {layer_idx}"
+                                                ))
+                                            })?;
+                                        dst_buf.write_range(
+                                            0,
+                                            &scratch.ple_host_bytes[..need_bytes],
+                                        )?;
+                                    }
                                 }
-                                let _ = store.gather_raw_iq4_nl_into(
-                                    &lookups,
-                                    &mut scratch.ple_iq4_host_bytes[..need_raw],
-                                )?;
-                                let raw_buf = scratch.ple_iq4_raw_slots[layer_idx]
-                                    .as_mut()
-                                    .ok_or_else(|| {
-                                        Qwen4ModelError::InvalidSession(format!(
-                                            "missing PLE IQ4_NL raw buffer at layer {layer_idx}"
-                                        ))
-                                    })?;
-                                raw_buf.write_range(0, &scratch.ple_iq4_host_bytes[..need_raw])?;
                                 (
+                                    format,
                                     ple_gpu.hash_spec.ngram_heads,
                                     ple_gpu.hash_spec.ple_head_dim,
-                                    rb,
                                 )
                             };
-                            let _ = row_bytes;
-                            let raw_buf = self.scratch.ple_iq4_raw_slots[layer_idx]
-                                .as_ref()
-                                .expect("checked Some above");
-                            let dst_buf = self.scratch.ple_emb_slots[layer_idx]
-                                .as_ref()
-                                .ok_or_else(|| {
-                                    Qwen4ModelError::InvalidSession(format!(
-                                        "missing PLE embedding buffer at layer {layer_idx}"
-                                    ))
-                                })?;
-                            encode_ple_iq4_nl_unpack_gpu(
-                                &encoder,
-                                total_rows,
-                                ngram_heads,
-                                ple_head_dim,
-                                Iq4NlOutDtype::F32,
-                                raw_buf,
-                                0,
-                                dst_buf,
-                            )?;
+                            match ple_format {
+                                GgufPleFormat::Iq4Nl => {
+                                    let raw_buf = self.scratch.ple_raw_slots[layer_idx]
+                                        .as_ref()
+                                        .expect("checked Some above");
+                                    let dst_buf = self.scratch.ple_emb_slots[layer_idx]
+                                        .as_ref()
+                                        .ok_or_else(|| {
+                                            Qwen4ModelError::InvalidSession(format!(
+                                                "missing PLE embedding buffer at layer {layer_idx}"
+                                            ))
+                                        })?;
+                                    encode_ple_iq4_nl_unpack_gpu(
+                                        &encoder,
+                                        total_rows,
+                                        ngram_heads,
+                                        ple_head_dim,
+                                        Iq4NlOutDtype::F32,
+                                        raw_buf,
+                                        0,
+                                        dst_buf,
+                                    )?;
+                                }
+                                GgufPleFormat::Bf16 => {
+                                    let raw_buf = self.scratch.ple_raw_slots[layer_idx]
+                                        .as_ref()
+                                        .expect("checked Some above");
+                                    let dst_buf = self.scratch.ple_emb_slots[layer_idx]
+                                        .as_ref()
+                                        .ok_or_else(|| {
+                                            Qwen4ModelError::InvalidSession(format!(
+                                                "missing PLE embedding buffer at layer {layer_idx}"
+                                            ))
+                                        })?;
+                                    let decode_shape = StateCodecShape::packed_bf16(
+                                        1,
+                                        total_rows * ple_embed_dim,
+                                    )?;
+                                    encode_state_codec_bf16_to_f32(
+                                        &encoder,
+                                        decode_shape,
+                                        raw_buf,
+                                        0,
+                                        dst_buf,
+                                        0,
+                                    )?;
+                                }
+                                GgufPleFormat::Q8_0 => {
+                                    // Already host-dequantized and uploaded into `ple_emb_slots[layer_idx]`.
+                                }
+                            }
                         }
                     }
 
@@ -25553,7 +25873,7 @@ fn load_ple_layer_gguf(
     ctx: &Qwen4GgufUploadContext<'_>,
     text: &Qwen4TextConfig,
     layer_idx: usize,
-    ple_tensor: &crate::ple::GgufIq4NlPleTensor,
+    ple_tensor: &GgufPleTensor,
     host_cache_bytes: usize,
     pread_threads: usize,
 ) -> Result<LayerPleGpu, Qwen4ModelError> {
@@ -25612,8 +25932,7 @@ fn load_ple_layer_gguf(
         conv1d_weight: buffer_from_f32(device, &conv1d)?,
     };
 
-    let backend =
-        PleTableBackend::open_gguf_iq4_nl(ple_tensor.clone(), host_cache_bytes, pread_threads)?;
+    let backend = PleTableBackend::open_gguf(ple_tensor.clone(), host_cache_bytes, pread_threads)?;
 
     Ok(LayerPleGpu {
         hash_spec,
@@ -26615,7 +26934,7 @@ mod tests {
         }"#;
         let cfg = Qwen4Config::from_json_str(cfg_json).unwrap().text;
         let mut scratch =
-            Qwen4GpuScratch::allocate(&device, &cfg, 64, 2_048, 16, false, 0, None, false)
+            Qwen4GpuScratch::allocate(&device, &cfg, 64, 2_048, 16, false, 0, None, None)
                 .expect("allocate initial scratch");
         let main_embed_addr = scratch.embed_out.gpu_address();
         let main_moe_addr = scratch.router_logits.gpu_address();
@@ -27054,7 +27373,7 @@ mod tests {
         let cfg = Qwen4Config::from_json_str(cfg_json).unwrap().text;
 
         // 1. Verify pre-populated static 16-word causal-chain ancestor mask `[0x1, 0x3, ..., 0xFFFF]`.
-        let scratch = Qwen4GpuScratch::allocate(&device, &cfg, 16, 64, 4, false, 0, None, false)
+        let scratch = Qwen4GpuScratch::allocate(&device, &cfg, 16, 64, 4, false, 0, None, None)
             .expect("allocate Qwen4GpuScratch");
         let raw = scratch
             .qsa_linear_anc_masks
