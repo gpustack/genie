@@ -334,6 +334,7 @@ pub fn discover_dfly2_gguf(
     auxiliary_paths: &[PathBuf],
     target_cfg: &Hy4Config,
 ) -> Dfly2GgufDiscovery {
+    let mut valid_aux: Vec<(bool, PathBuf, DflyHeaderMetadata, Dfly2Config)> = Vec::new();
     for aux in auxiliary_paths {
         let is_dfly_name = aux
             .file_name()
@@ -381,8 +382,14 @@ pub fn discover_dfly2_gguf(
                 reason: format!("DFly2.1 target mismatch: {err}"),
             };
         }
+        let prefer_bf16 = meta.weight_type == GgmlType::Bf16;
+        valid_aux.push((prefer_bf16, aux.clone(), meta, config));
+    }
+    if !valid_aux.is_empty() {
+        valid_aux.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let (_, path, meta, config) = valid_aux.into_iter().next().expect("non-empty");
         return Dfly2GgufDiscovery::Found {
-            path: aux.clone(),
+            path,
             meta,
             config: Box::new(config),
         };
@@ -2153,12 +2160,11 @@ impl Dfly2Drafter {
             }
         }
 
-        let lc = self
-            .logit_correction
-            .as_ref()
-            .expect("v2 drafter always has logit_correction");
+        let lc = self.logit_correction.as_ref().ok_or_else(|| {
+            Hy4ModelError::InvalidState("DFly2.1 drafter is missing logit_correction".to_string())
+        })?;
 
-        let run_result: Result<(), Hy4ModelError> = (|| {
+        let mut run_result: Result<(), Hy4ModelError> = (|| {
             let enc = target.device().encode()?;
 
             // Target embedding lookup for all `w_width` rows.
@@ -2500,7 +2506,13 @@ impl Dfly2Drafter {
         for (target_l, orig) in saved_kv_tails {
             if let SessionLayerCache::Dsa { kv_cache, .. } = &session.layers[target_l] {
                 let mut buf = kv_cache.clone();
-                let _ = buf.write_range(tail_start, &orig);
+                if let Err(err) = buf.write_range(tail_start, &orig) {
+                    if run_result.is_ok() {
+                        run_result = Err(Hy4ModelError::InvalidState(format!(
+                            "DFly2.1 KV tail restore failed at layer {target_l}: {err}"
+                        )));
+                    }
+                }
             }
         }
         run_result
@@ -2516,10 +2528,9 @@ impl Dfly2Drafter {
         prev_token: u32,
         eos_mask: &[u32],
     ) -> Result<(u32, Option<u32>, f32, f32, f32), Hy4ModelError> {
-        let lc = self
-            .logit_correction
-            .as_ref()
-            .expect("caller checks logit_correction.is_some()");
+        let lc = self.logit_correction.as_ref().ok_or_else(|| {
+            Hy4ModelError::InvalidState("DFly2.1 drafter is missing logit_correction".to_string())
+        })?;
         let h = self.config.hidden_size;
         let rank = lc.rank;
         let vocab_size = target.trunk.config.text.vocab_size;

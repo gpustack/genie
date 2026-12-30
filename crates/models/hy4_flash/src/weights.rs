@@ -4681,8 +4681,28 @@ fn classify_auxiliary_paths(
     for aux in auxiliary_paths {
         let parsed = GgufFile::open(aux)?;
         if parsed.is_ple_only() {
+            if let Some(prev) = &explicit_engram {
+                return Err(WeightsError::Index {
+                    path: aux.clone(),
+                    reason: format!(
+                        "duplicate Engram GGUF auxiliary paths: '{}' and '{}'",
+                        prev.display(),
+                        aux.display()
+                    ),
+                });
+            }
             explicit_engram = Some(aux.clone());
         } else if parsed.is_mmproj() {
+            if let Some(prev) = &explicit_mmproj {
+                return Err(WeightsError::Index {
+                    path: aux.clone(),
+                    reason: format!(
+                        "duplicate mmproj GGUF auxiliary paths: '{}' and '{}'",
+                        prev.display(),
+                        aux.display()
+                    ),
+                });
+            }
             explicit_mmproj = Some(aux.clone());
         } else if parsed.is_speculator_draft()
             || parsed
@@ -4690,6 +4710,16 @@ fn classify_auxiliary_paths(
                 .and_then(|v| v.as_str())
                 == Some(crate::config::HY4_DFLY_GGUF_ARCHITECTURE)
         {
+            if let Some(prev) = &explicit_dfly {
+                return Err(WeightsError::Index {
+                    path: aux.clone(),
+                    reason: format!(
+                        "duplicate DFly GGUF auxiliary paths: '{}' and '{}'",
+                        prev.display(),
+                        aux.display()
+                    ),
+                });
+            }
             explicit_dfly = Some(aux.clone());
         } else {
             other_aux.push(aux.clone());
@@ -5447,6 +5477,12 @@ impl Hy4GgufWeights {
                     d_st.info.ggml_type
                 ))
             })?;
+            if u_st.info.ggml_type != g_st.info.ggml_type {
+                return Err(WeightsError::UnsupportedQuantization(format!(
+                    "blk.{l}.ffn_up_exps.weight dtype {} disagrees with blk.{l}.ffn_gate_exps.weight dtype {}",
+                    u_st.info.ggml_type, g_st.info.ggml_type
+                )));
+            }
             let gate_row_stride_bytes =
                 gate_up_format.row_stride_bytes(latent_dim).map_err(|e| {
                     WeightsError::UnsupportedQuantization(format!(
@@ -5461,6 +5497,32 @@ impl Hy4GgufWeights {
             let gate_expert_bytes = moe_inter * gate_row_stride_bytes;
             let up_expert_bytes = moe_inter * gate_row_stride_bytes;
             let down_expert_bytes = latent_dim * down_row_stride_bytes;
+            for (name, actual, expected) in [
+                (
+                    format!("blk.{l}.ffn_gate_exps.weight"),
+                    g_st.info.byte_len,
+                    (num_experts as u64).saturating_mul(gate_expert_bytes as u64),
+                ),
+                (
+                    format!("blk.{l}.ffn_up_exps.weight"),
+                    u_st.info.byte_len,
+                    (num_experts as u64).saturating_mul(up_expert_bytes as u64),
+                ),
+                (
+                    format!("blk.{l}.ffn_down_exps.weight"),
+                    d_st.info.byte_len,
+                    (num_experts as u64).saturating_mul(down_expert_bytes as u64),
+                ),
+            ] {
+                if actual != expected {
+                    return Err(WeightsError::ShapeDisagreement {
+                        key: name,
+                        reason: format!(
+                            "expected {expected} bytes for {num_experts} experts, got {actual}"
+                        ),
+                    });
+                }
+            }
             let gate_slot_stride = gate_expert_bytes.next_multiple_of(16);
             let up_slot_stride = up_expert_bytes.next_multiple_of(16);
             let down_slot_stride = down_expert_bytes.next_multiple_of(16);

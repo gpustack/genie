@@ -886,6 +886,14 @@ impl GpuLinear2d {
                     ))
                 })?;
                 if let Some(sb) = shard_buf {
+                    let end = info.data_offset.checked_add(byte_len as u64);
+                    if end.is_none_or(|e| e > sb.len() as u64) {
+                        return Err(WeightsError::CorruptSpan {
+                            path: path.to_path_buf(),
+                            key: info.name.clone(),
+                        }
+                        .into());
+                    }
                     Ok(Self::Ggml {
                         buffer: sb.clone(),
                         byte_offset: info.data_offset,
@@ -926,11 +934,36 @@ impl GpuLinear2d {
             let item = match &full {
                 Self::Bf16 { weight, .. } => {
                     let slab_bytes = slab_out_features * in_features * 2;
+                    let expected_total = N.checked_mul(slab_bytes).ok_or_else(|| {
+                        WeightsError::ShapeDisagreement {
+                            key: info.name.clone(),
+                            reason: "BF16 slab byte size overflow".to_string(),
+                        }
+                    })?;
+                    if weight.len() != expected_total {
+                        return Err(WeightsError::ShapeDisagreement {
+                            key: info.name.clone(),
+                            reason: format!(
+                                "expected {} bytes for {N} BF16 slabs, got {}",
+                                expected_total,
+                                weight.len()
+                            ),
+                        }
+                        .into());
+                    }
                     let off = s * slab_bytes;
                     let view = if off.is_multiple_of(16) {
                         weight.byte_slice(off, slab_bytes)?
                     } else {
-                        device.buffer_from_bytes(&weight.as_bytes()[off..off + slab_bytes])?
+                        let slice =
+                            weight
+                                .as_bytes()
+                                .get(off..off + slab_bytes)
+                                .ok_or_else(|| WeightsError::CorruptSpan {
+                                    path: path.to_path_buf(),
+                                    key: info.name.clone(),
+                                })?;
+                        device.buffer_from_bytes(slice)?
                     };
                     Self::Bf16 {
                         weight: view,
@@ -940,11 +973,36 @@ impl GpuLinear2d {
                 }
                 Self::F32 { weight, .. } => {
                     let slab_bytes = slab_out_features * in_features * 4;
+                    let expected_total = N.checked_mul(slab_bytes).ok_or_else(|| {
+                        WeightsError::ShapeDisagreement {
+                            key: info.name.clone(),
+                            reason: "F32 slab byte size overflow".to_string(),
+                        }
+                    })?;
+                    if weight.len() != expected_total {
+                        return Err(WeightsError::ShapeDisagreement {
+                            key: info.name.clone(),
+                            reason: format!(
+                                "expected {} bytes for {N} F32 slabs, got {}",
+                                expected_total,
+                                weight.len()
+                            ),
+                        }
+                        .into());
+                    }
                     let off = s * slab_bytes;
                     let view = if off.is_multiple_of(16) {
                         weight.byte_slice(off, slab_bytes)?
                     } else {
-                        device.buffer_from_bytes(&weight.as_bytes()[off..off + slab_bytes])?
+                        let slice =
+                            weight
+                                .as_bytes()
+                                .get(off..off + slab_bytes)
+                                .ok_or_else(|| WeightsError::CorruptSpan {
+                                    path: path.to_path_buf(),
+                                    key: info.name.clone(),
+                                })?;
+                        device.buffer_from_bytes(slice)?
                     };
                     Self::F32 {
                         weight: view,
@@ -955,14 +1013,47 @@ impl GpuLinear2d {
                 Self::Ggml {
                     buffer,
                     byte_offset,
+                    byte_len,
                     format,
                     ..
                 } => {
                     let row_stride = format.row_bytes(in_features)?;
                     let slab_bytes = slab_out_features * row_stride;
+                    let expected_total = N.checked_mul(slab_bytes).ok_or_else(|| {
+                        WeightsError::ShapeDisagreement {
+                            key: info.name.clone(),
+                            reason: "GGML slab byte size overflow".to_string(),
+                        }
+                    })?;
+                    if *byte_len != expected_total {
+                        return Err(WeightsError::ShapeDisagreement {
+                            key: info.name.clone(),
+                            reason: format!(
+                                "expected {} bytes for {N} GGML slabs, got {}",
+                                expected_total, byte_len
+                            ),
+                        }
+                        .into());
+                    }
+                    let slab_off = byte_offset
+                        .checked_add((s * slab_bytes) as u64)
+                        .ok_or_else(|| WeightsError::CorruptSpan {
+                            path: path.to_path_buf(),
+                            key: info.name.clone(),
+                        })?;
+                    if slab_off
+                        .checked_add(slab_bytes as u64)
+                        .is_none_or(|end| end > buffer.len() as u64)
+                    {
+                        return Err(WeightsError::CorruptSpan {
+                            path: path.to_path_buf(),
+                            key: info.name.clone(),
+                        }
+                        .into());
+                    }
                     Self::Ggml {
                         buffer: buffer.clone(),
-                        byte_offset: byte_offset + (s * slab_bytes) as u64,
+                        byte_offset: slab_off,
                         byte_len: slab_bytes,
                         format: *format,
                         out_features: slab_out_features,
@@ -5403,10 +5494,37 @@ impl Hy4FlashModel {
                                          exp_bytes: usize|
                          -> Result<GgmlResidentMatrix, Hy4ModelError> {
                             let st = weights.require_tensor(name)?;
-                            let logical_bytes = n_exp * exp_bytes;
+                            let logical_bytes = n_exp.checked_mul(exp_bytes).ok_or_else(|| {
+                                WeightsError::ShapeDisagreement {
+                                    key: name.to_string(),
+                                    reason: "expert matrix logical byte size overflow".to_string(),
+                                }
+                            })?;
+                            if st.info.byte_len != logical_bytes as u64 {
+                                return Err(WeightsError::ShapeDisagreement {
+                                    key: name.to_string(),
+                                    reason: format!(
+                                        "expected {logical_bytes} bytes ({n_exp} experts * {exp_bytes} B), got {}",
+                                        st.info.byte_len
+                                    ),
+                                }
+                                .into());
+                            }
                             if let Some(sb) =
                                 shard_buffers.get(st.shard_index).and_then(Option::as_ref)
                             {
+                                if st
+                                    .info
+                                    .data_offset
+                                    .checked_add(logical_bytes as u64)
+                                    .is_none_or(|end| end > sb.len() as u64)
+                                {
+                                    return Err(WeightsError::CorruptSpan {
+                                        path: shard_paths[st.shard_index].clone(),
+                                        key: name.to_string(),
+                                    }
+                                    .into());
+                                }
                                 Ok(GgmlResidentMatrix {
                                     buffer: sb.clone(),
                                     format: fmt,

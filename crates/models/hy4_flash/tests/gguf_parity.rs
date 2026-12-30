@@ -3120,9 +3120,11 @@ fn gguf_external_bf16_engram_lru_dead_token_masking_and_negative_controls() {
         "resident GPU weight bytes must not map external Engram table into UMA"
     );
 
-    // 2. Byte-budgeted host LRU eviction and hit-rate check (`3 * 192 B` = 3 rows).
-    let store = EngramStore::open_gguf_bf16(&eng_path, &[1], ENGRAM_ROW_DIM, 10, 3 * 192).unwrap();
-    let mut dst = vec![0u8; 5 * 192];
+    // 2. Byte-budgeted host LRU eviction and hit-rate check (3 rows).
+    let row_bytes = ENGRAM_ROW_DIM * std::mem::size_of::<u16>();
+    let store =
+        EngramStore::open_gguf_bf16(&eng_path, &[1], ENGRAM_ROW_DIM, 10, 3 * row_bytes).unwrap();
+    let mut dst = vec![0u8; 5 * row_bytes];
     store
         .fetch_rows_into(1, &[0, 1, 2, 3, 4], &mut dst)
         .unwrap();
@@ -3133,7 +3135,7 @@ fn gguf_external_bf16_engram_lru_dead_token_masking_and_negative_controls() {
         "expected LRU evictions, got {stats1:?}"
     );
     // Re-fetching the 3 most-recent rows `[2, 3, 4]` must hit 100% cache!
-    let mut dst3 = vec![0u8; 3 * 192];
+    let mut dst3 = vec![0u8; 3 * row_bytes];
     store.fetch_rows_into(1, &[2, 3, 4], &mut dst3).unwrap();
     let stats2 = store.cache_stats();
     assert_eq!(stats2.hits - stats1.hits, 3);

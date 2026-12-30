@@ -2110,7 +2110,7 @@ fn build_production_dfly2_1_builder(matrix_ty: GgmlType) -> SynthGgufBuilder {
         GgufMetadataValue::U32(2048),
     );
 
-    // 40..52 tokenizer.* (13 keys)
+    // 40..=52 tokenizer.* (13 keys)
     b.set_kv(
         "tokenizer.ggml.mask_token_id",
         GgufMetadataValue::U32(120_009),
@@ -3379,7 +3379,10 @@ fn gguf_hy4_imrope_and_nemochonk_nope_pixtral_2d_rope_contract() {
     let mut q_txt_wrong = q_txt.clone();
     apply_1d_rope_norm_adjacent_f64(&mut q_txt_wrong, 500, theta_pix);
     assert!(cosine_sim_f64(&q_txt, &q_txt_wrong) < 0.85);
-    assert_eq!(dot_f64(&q_txt, &k_txt), dot_f64(&q_txt, &k_txt));
+    assert!(
+        (dot_f64(&q_txt_wrong, &k_txt) - dot_f64(&q_txt, &k_txt)).abs() > 1e-2,
+        "applying position RoPE to a NoPE text query must perturb attention dot product"
+    );
 
     // Pixtral 2D RoPE: W_hf = Pi_pixtral(W_gguf).
     let wq_gguf: Vec<f64> = (0..d_pix * in_dim)

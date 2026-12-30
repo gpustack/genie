@@ -3339,16 +3339,21 @@ impl Hy4Config {
         let pad_token_id = gguf_opt_u32(file, "tokenizer.ggml.padding_token_id")?;
         let mut eos_ids = BTreeSet::new();
         if let Some(eos_val) = file.metadata("tokenizer.ggml.eos_token_id") {
-            if let Ok(u) = gguf_val_to_u64(eos_val, "tokenizer.ggml.eos_token_id") {
-                if let Ok(v) = u32::try_from(u) {
-                    eos_ids.insert(v);
-                }
-            } else if eos_val.as_array().is_some() {
+            if eos_val.as_array().is_some() {
                 for id in gguf_parse_usize_array(eos_val, "tokenizer.ggml.eos_token_id")? {
-                    if let Ok(u) = u32::try_from(id) {
-                        eos_ids.insert(u);
-                    }
+                    let u = u32::try_from(id).map_err(|_| Hy4ConfigError::Invalid {
+                        field: "tokenizer.ggml.eos_token_id".to_string(),
+                        reason: format!("contains out-of-range id {id}"),
+                    })?;
+                    eos_ids.insert(u);
                 }
+            } else {
+                let u = gguf_val_to_u64(eos_val, "tokenizer.ggml.eos_token_id")?;
+                let v = u32::try_from(u).map_err(|_| Hy4ConfigError::Invalid {
+                    field: "tokenizer.ggml.eos_token_id".to_string(),
+                    reason: format!("value {u} exceeds u32::MAX"),
+                })?;
+                eos_ids.insert(v);
             }
         }
         if let Some(user_stop) = find_tokenizer_token_id(file, "<｜hy_User｜>") {
