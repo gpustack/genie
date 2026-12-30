@@ -1812,27 +1812,10 @@ fn q1_0_3mat_and_2mat_parity_across_odd_k_and_m_regimes() {
                     }
                 }
             }
-        } else {
-            // Unaligned `intermediate_size = 131` (N tail on `up` when `down` uses Q1_0-aligned K or Iq4Nl).
-            let up_raw = fill_random_ggml_weights(
-                GgmlMoeFormat::Q1_0,
-                num_experts,
-                inter,
-                hidden,
-                0x4400 + inter as u64,
-                0.025,
-            );
-            let down_pad_inter = inter.next_multiple_of(128);
-            // Only test `up` tail when paired with `Mxfp4`/`Iq4Nl` requires 32-aligned; here test `up` alone via a 256-aligned `down` check on K=640, I=131?
-            // Instead test `up` with `down` padded to 128? No, `down` takes `inter` as `in_features`, which must be multiple of `down.format.block_elems()`.
-            // For `hidden = 640`, test unaligned N tail on `up` via `down`? Wait: `inter = 131` isn't multiple of 32/128, so instead verify `hidden = 640, inter = 256` AND `hidden = 640` N-tail on `down`!
-            let _ = (up_raw, down_pad_inter);
         }
     }
 
-    // Explicit unaligned N-tail test where `in_features` IS block-aligned and `out_features` is NOT a multiple of 8/64 (`hidden = 640, inter = 128` -> `hidden % 64 == 0` vs `hidden = 131`? Wait: `hidden = 640` -> `down` has `out_features = hidden`, `up` has `in_features = hidden`).
-    // Use `inter = 256`, `hidden = 128 * 5 = 640` (`down` has `640` rows, `up` has `256` rows), AND `up = Iq2S` (`in = 3072`), `down = Q1_0` (`in = 1536`, and `in = 640` with `90 B/row % 4 == 2`) + unaligned `inter = 160` (`down = Iq4Nl`) / `inter = 128 + 32 = 160`? Wait: `Q1_0` up requires `hidden % 128 == 0`, while `inter` (`up` out_features) only needs to be multiple of `down.format.block_elems()`!
-    // Mixed-format pairing 1: `up` in `Iq2S` (`K = 3072`) + `down` in `Q1_0` (`inter = 640` -> `90 B/row % 4 == 2`, `hidden = 3072` with `256 + 128` etc.).
+    // Mixed-format pairings with odd-block row strides (`90 B/row % 4 == 2`) and large K/I:
     for &(up_fmt, down_fmt, h, i) in &[
         (
             GgmlMoeFormat::Iq2S,
