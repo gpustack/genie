@@ -236,7 +236,7 @@ Tasks are ordered as vertical tracer bullets with disjoint `Owns:` globs so inde
 
 #### Wave 1 — Shared Foundations & De-Risking PoCs
 
-- [ ] **T1 · `blocks` GGUF `mmproj`, `dfly`, `tekken-num3`, & geometry invariants**
+- [x] **T1 · `blocks` GGUF `mmproj`, `dfly`, `tekken-num3`, & geometry invariants**
       Blocked by: None
       Owns: `crates/models/blocks/src/gguf.rs`, `crates/models/blocks/src/gguf_tokenizer.rs`, `crates/models/blocks/tests/**`
       Gate: review
