@@ -308,7 +308,7 @@ Tasks are ordered as vertical tracer bullets with disjoint `Owns:` globs so inde
 
 #### Wave 5 — Engine Residents, Hub `dfly` Fix, & Planner Integration (Parallel)
 
-- [ ] **T10 · Engine Residents, Hybrid Speculation Wiring, & Cold Tier Namespace Alignment**
+- [x] **T10 · Engine Residents, Hybrid Speculation Wiring, & Cold Tier Namespace Alignment**
       Blocked by: T3, T6, T7, T8, T9
       Owns: `crates/engine/**`
       Gate: review

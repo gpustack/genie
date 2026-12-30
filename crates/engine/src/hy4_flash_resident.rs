@@ -11,10 +11,12 @@ use std::fmt;
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use blocks::gguf::{is_dfly_filename_hint, GgufFile};
+use blocks::gguf_tokenizer::{EncodeOptions as GgufEncodeOptions, GgufTokenizer};
 use cache::cold::{
     ColdConfig, ColdError, ColdEvent, ColdRestore, ColdTier, Crc32c, EvictionPolicy,
     NamespaceDigest, RestorePoint, DEFAULT_QUEUE_BYTES,
@@ -22,13 +24,14 @@ use cache::cold::{
 use cache::page::{Page, PageRef};
 use cache::Namespace;
 use hy4_flash::{
-    build_hy4_mrope_positions, discover_dfly2_dir, expand_image_placeholders,
+    build_hy4_mrope_positions, discover_dfly2_dir, discover_dfly2_gguf, expand_image_placeholders,
     prepare_encoded_image, Dfly2Discovery, Dfly2DraftOptions, Dfly2DraftTree, Dfly2Drafter,
-    Hy4ChatMessage, Hy4ChatRenderOptions, Hy4ChatTemplate, Hy4Checkpoint, Hy4Config, Hy4FlashModel,
-    Hy4GenerationConfig, Hy4ImageGrid, Hy4ImagePlaceholderGrid, Hy4ModelError, Hy4MropePositions,
-    Hy4MultimodalInput, Hy4OpenOptions, Hy4Session, Hy4Tokenizer, Hy4VerifyCommit, Hy4VerifyLane,
-    Hy4VisionConfig, Hy4VisionSpecialTokens, PreparedHy4Image, DEFAULT_MAX_PIXELS,
-    DEFAULT_MIN_PIXELS, MODEL_TYPE, TOK_HY_END, TOK_HY_PAD, TOK_THINK_BEGIN, TOK_THINK_END,
+    Dfly2GgufDiscovery, Hy4ChatMessage, Hy4ChatRenderOptions, Hy4ChatTemplate, Hy4Checkpoint,
+    Hy4Config, Hy4FlashModel, Hy4GenerationConfig, Hy4GgufWeights, Hy4ImageGrid,
+    Hy4ImagePlaceholderGrid, Hy4ModelError, Hy4MropePositions, Hy4MultimodalInput, Hy4OpenOptions,
+    Hy4Session, Hy4Tokenizer, Hy4VerifyCommit, Hy4VerifyLane, Hy4VisionConfig,
+    Hy4VisionSpecialTokens, PreparedHy4Image, DEFAULT_MAX_PIXELS, DEFAULT_MIN_PIXELS,
+    HY4_GGUF_ARCHITECTURE, MODEL_TYPE, TOK_HY_END, TOK_HY_PAD, TOK_THINK_BEGIN, TOK_THINK_END,
 };
 use metal::nn::mla::MAX_MLA_TREE_NODES;
 use metal::nn::{Buffer, GpuError};
@@ -46,7 +49,7 @@ use crate::expert_hotset::{
 };
 use crate::info::EngineInfo;
 use crate::memory_guard::{MemoryGuard, MemoryPressureSource};
-use crate::prefix_cache::{cold_refusal_is_ordinary, PrefixCacheConfig};
+use crate::prefix_cache::{cold_refusal_is_ordinary, ColdCacheConfig, PrefixCacheConfig};
 use crate::request::{
     ContentPart, GenerationRequest, Message, Role, ToolChoice, VisualKind, VisualSource,
     REASONING_EFFORTS,
@@ -107,8 +110,7 @@ const MIN_TURN_CHECKPOINT_GAP_TOKENS: usize = 128;
 
 const HY4_NATIVE_EFFORTS: [&str; 5] = ["max", "high", "no_think", "none", "minimal"];
 
-/// Detect whether `directory/config.json` declares a `Hy4-flash` (`hy_v4_flash`) checkpoint.
-pub fn is_hy4_flash_directory(directory: &Path) -> bool {
+fn is_hy4_flash_safetensors_dir(directory: &Path) -> bool {
     let Ok(doc) = std::fs::read_to_string(directory.join(CONFIG_FILE)) else {
         return false;
     };
@@ -122,6 +124,97 @@ pub fn is_hy4_flash_directory(directory: &Path) -> bool {
         .and_then(|t| t.get("model_type"))
         .and_then(JsonValue::as_str)
         == Some(MODEL_TYPE)
+}
+
+fn is_gguf_file_path(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+}
+
+fn is_hy4_flash_gguf_backbone_file(path: &Path) -> bool {
+    if !is_gguf_file_path(path) {
+        return false;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    if is_dfly_filename_hint(file_name) {
+        return false;
+    }
+    let Ok(file) = GgufFile::open(path) else {
+        return false;
+    };
+    !file.is_mmproj()
+        && !file.is_ple_only()
+        && !file.is_speculator_draft()
+        && file.metadata_str("general.architecture") == Some(HY4_GGUF_ARCHITECTURE)
+}
+
+pub(crate) fn is_hy4_flash_gguf_path(path: &Path) -> bool {
+    if is_gguf_file_path(path) {
+        return is_hy4_flash_gguf_backbone_file(path);
+    }
+    if path.is_dir() {
+        return std::fs::read_dir(path).ok().is_some_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| is_hy4_flash_gguf_backbone_file(&entry.path()))
+        });
+    }
+    false
+}
+
+/// Detect whether `directory` declares a `Hy4-flash` (`hy_v4_flash`) SafeTensors
+/// or GGUF v3 checkpoint.
+pub fn is_hy4_flash_directory(directory: &Path) -> bool {
+    is_hy4_flash_safetensors_dir(directory) || is_hy4_flash_gguf_path(directory)
+}
+
+/// Detect whether `path` (with optional auxiliary GGUF shards) is a `Hy4-flash`
+/// SafeTensors or GGUF checkpoint.
+pub(crate) fn is_hy4_flash_path_with_auxiliary(path: &Path, _auxiliary_shards: &[PathBuf]) -> bool {
+    is_hy4_flash_directory(path)
+}
+
+enum Hy4ResidentTokenizer {
+    Hf(Box<Hy4Tokenizer>),
+    Gguf(Box<GgufTokenizer>),
+}
+
+impl Hy4ResidentTokenizer {
+    fn id_of(&self, content: &str) -> Option<u32> {
+        match self {
+            Self::Hf(tok) => tok.id_of(content),
+            Self::Gguf(tok) => tok.token_id(content),
+        }
+    }
+
+    fn encode(&self, text: &str) -> Result<Vec<u32>, String> {
+        match self {
+            Self::Hf(tok) => tok.encode(text).map_err(|e| e.to_string()),
+            Self::Gguf(tok) => tok
+                .encode_with_options(
+                    text,
+                    GgufEncodeOptions {
+                        add_bos: false,
+                        add_eos: false,
+                        parse_special: true,
+                    },
+                )
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    fn decode_bytes(&self, tokens: &[u32]) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Hf(tok) => tok.decode_bytes(tokens).map_err(|e| e.to_string()),
+            Self::Gguf(tok) => tok.decode_bytes(tokens, true).map_err(|e| e.to_string()),
+        }
+    }
 }
 
 fn hy4_device_kernels() -> Vec<&'static str> {
@@ -223,13 +316,18 @@ fn hash_token_page(namespace_hash: u64, tokens: &[u32]) -> u64 {
     }
 }
 
-fn hy4_layout_tag(hy4_cfg: &Hy4Config, page_size: usize) -> String {
+fn hy4_layout_tag(
+    hy4_cfg: &Hy4Config,
+    page_size: usize,
+    is_gguf: bool,
+    vision_enabled: bool,
+) -> String {
     let tc = &hy4_cfg.text;
     let swa_layers = (0..tc.num_hidden_layers)
         .filter(|&l| tc.is_swa_layer(l))
         .count();
     let dsa_layers = tc.num_hidden_layers.saturating_sub(swa_layers);
-    format!(
+    let base = format!(
         "kv=fp16-mla/ckpt=v1/layers={}/swa={}/dsa={}/win={}/kvlora={}/qkrope={}/idx={}/page={}",
         tc.num_hidden_layers,
         swa_layers,
@@ -239,7 +337,15 @@ fn hy4_layout_tag(hy4_cfg: &Hy4Config, page_size: usize) -> String {
         tc.qk_rope_head_dim,
         u8::from(tc.use_dsa && tc.use_compressed_indexer),
         page_size.max(1),
-    )
+    );
+    if is_gguf {
+        format!(
+            "{base}/fmt=gguf/vision={}",
+            if vision_enabled { "on" } else { "off" }
+        )
+    } else {
+        base
+    }
 }
 
 /// Derive a deterministic weight identity without scanning multi-gigabyte shards.
@@ -1662,7 +1768,7 @@ fn lower_hy4_message(
 }
 
 fn render_hy4_prompt_tokens(
-    tokenizer: &Hy4Tokenizer,
+    tokenizer: &Hy4ResidentTokenizer,
     template: Option<&Hy4ChatTemplate>,
     vision_config: Option<&Hy4VisionConfig>,
     vision_special: &Hy4VisionSpecialTokens,
@@ -1820,7 +1926,7 @@ struct Hy4SpecRuntime {
 }
 
 pub(crate) struct Hy4FlashResident {
-    tokenizer: Hy4Tokenizer,
+    tokenizer: Hy4ResidentTokenizer,
     template: Option<Hy4ChatTemplate>,
     model: Hy4FlashModel,
     vision_config: Option<Hy4VisionConfig>,
@@ -1846,41 +1952,101 @@ pub(crate) struct Hy4FlashResident {
 pub(crate) fn load_hy4_flash_with_pressure_and_options(
     directory: &Path,
     config: &EngineConfig,
+    cold: Option<ColdCacheConfig>,
     pressure: Arc<dyn MemoryPressureSource>,
     options: EngineOpenOptions,
 ) -> Result<Box<dyn Resident>, EngineError> {
-    let resident = load_hy4_flash_resident(directory, config, pressure, options)?;
+    let resident = load_hy4_flash_resident(directory, config, cold, pressure, options)?;
     Ok(Box::new(resident))
 }
 
 pub(crate) fn load_hy4_flash_resident(
     directory: &Path,
     config: &EngineConfig,
+    cold: Option<ColdCacheConfig>,
     pressure: Arc<dyn MemoryPressureSource>,
     options: EngineOpenOptions,
 ) -> Result<Hy4FlashResident, EngineError> {
-    let hy4_cfg = Hy4Config::from_file(&directory.join(CONFIG_FILE))
-        .map_err(|err| EngineError::Model(format!("{CONFIG_FILE}: {err}")))?;
+    let is_gguf = !is_hy4_flash_safetensors_dir(directory) && is_hy4_flash_gguf_path(directory);
+
+    let mut aux_paths = config.extra_gguf_shards.clone();
+    if is_gguf && !config.disable_vision {
+        if let Some(mmproj) = &config.mmproj_path {
+            if !aux_paths.iter().any(|p| p == mmproj) {
+                aux_paths.push(mmproj.clone());
+            }
+        }
+    }
+
+    let (hy4_cfg, tokenizer, template, gen_cfg, gguf_weights_identity, vision_enabled_for_ns) =
+        if is_gguf {
+            let weights_probe = Hy4GgufWeights::open_with_auxiliary(directory, &aux_paths)
+                .map_err(|err| EngineError::Model(format!("hy4_flash gguf weights: {err}")))?;
+            let cfg = weights_probe.config().clone();
+            let vocab_size = cfg.text.vocab_size;
+
+            config
+                .overrides
+                .validate_banned("EngineConfig.overrides", vocab_size)
+                .map_err(|err| EngineError::InvalidConfig(err.to_string()))?;
+
+            let tok = GgufTokenizer::from_shard_set(weights_probe.shards())
+                .map_err(|err| EngineError::Model(format!("hy4_flash gguf tokenizer: {err}")))?;
+            let tpl = weights_probe
+                .shards()
+                .primary()
+                .metadata_str("tokenizer.chat_template")
+                .and_then(|src| Hy4ChatTemplate::from_jinja(src).ok())
+                .or_else(|| {
+                    directory
+                        .is_dir()
+                        .then(|| Hy4ChatTemplate::open_directory(directory).ok())
+                        .flatten()
+                });
+            let id = weights_probe.weight_identity().to_string();
+            let vision_active =
+                !config.disable_vision && weights_probe.mmproj_gguf_path().is_some();
+            (
+                cfg,
+                Hy4ResidentTokenizer::Gguf(Box::new(tok)),
+                tpl,
+                None,
+                Some(id),
+                vision_active,
+            )
+        } else {
+            let cfg = Hy4Config::from_file(&directory.join(CONFIG_FILE))
+                .map_err(|err| EngineError::Model(format!("{CONFIG_FILE}: {err}")))?;
+            let vocab_size = cfg.text.vocab_size;
+
+            config
+                .overrides
+                .validate_banned("EngineConfig.overrides", vocab_size)
+                .map_err(|err| EngineError::InvalidConfig(err.to_string()))?;
+
+            let tok = Hy4Tokenizer::from_file(&directory.join(TOKENIZER_FILE))
+                .map_err(|err| EngineError::Model(format!("{TOKENIZER_FILE}: {err}")))?;
+            let tpl = Hy4ChatTemplate::open_directory(directory).ok();
+
+            let gen_path = directory.join(GENERATION_CONFIG_FILE);
+            let gen_cfg = if gen_path.is_file() {
+                Some(Hy4GenerationConfig::from_file(&gen_path).map_err(|err| {
+                    EngineError::Model(format!("{GENERATION_CONFIG_FILE}: {err}"))
+                })?)
+            } else {
+                None
+            };
+            let vision_active = !config.disable_vision && cfg.vision.is_some();
+            (
+                cfg,
+                Hy4ResidentTokenizer::Hf(Box::new(tok)),
+                tpl,
+                gen_cfg,
+                None,
+                vision_active,
+            )
+        };
     let vocab_size = hy4_cfg.text.vocab_size;
-
-    config
-        .overrides
-        .validate_banned("EngineConfig.overrides", vocab_size)
-        .map_err(|err| EngineError::InvalidConfig(err.to_string()))?;
-
-    let tokenizer = Hy4Tokenizer::from_file(&directory.join(TOKENIZER_FILE))
-        .map_err(|err| EngineError::Model(format!("{TOKENIZER_FILE}: {err}")))?;
-    let template = Hy4ChatTemplate::open_directory(directory).ok();
-
-    let gen_path = directory.join(GENERATION_CONFIG_FILE);
-    let gen_cfg = if gen_path.is_file() {
-        Some(
-            Hy4GenerationConfig::from_file(&gen_path)
-                .map_err(|err| EngineError::Model(format!("{GENERATION_CONFIG_FILE}: {err}")))?,
-        )
-    } else {
-        None
-    };
 
     let mut eos = hy4_cfg
         .text
@@ -1924,8 +2090,36 @@ pub(crate) fn load_hy4_flash_resident(
         .unwrap_or_default();
     let thinking_boundary = ThinkingBoundary::from_hy4_flash(open_id, close_id, close_inject);
 
+    let effective_prefix_cfg: Option<PrefixCacheConfig> = match (&config.prefix_cache, cold) {
+        (Some(pcfg), Some(cold_cfg)) => {
+            let mut merged = pcfg.clone();
+            if merged.cold_dir.is_none() {
+                merged.cold_dir = Some(cold_cfg.root);
+                merged.cold_disk_quota = Some(cold_cfg.disk_quota);
+            }
+            Some(merged)
+        }
+        (Some(pcfg), None) => Some(pcfg.clone()),
+        (None, Some(cold_cfg)) => Some(PrefixCacheConfig {
+            page_size: 32,
+            gdn_chunk: 1,
+            hot_bytes: 0,
+            ttl_ms: 300_000,
+            admission_total_bytes: (MAX_HY4_PREFIX_CACHE_BYTES as u64) * 2,
+            admission_session_bytes: MAX_HY4_PREFIX_CACHE_BYTES as u64,
+            salt: "hy4_flash".to_string(),
+            cold_dir: Some(cold_cfg.root),
+            cold_disk_quota: Some(cold_cfg.disk_quota),
+        }),
+        (None, None) => None,
+    };
+
     let model_key = format!("hy4_flash/{}", hy4_cfg.text.num_hidden_layers);
-    let weights_key = derive_hy4_weights_key(directory, None);
+    let weights_key = if let Some(id) = gguf_weights_identity {
+        id
+    } else {
+        derive_hy4_weights_key(directory, None)
+    };
     let moe_layer_count = hy4_cfg
         .text
         .mlp_layer_types
@@ -1936,9 +2130,10 @@ pub(crate) fn load_hy4_flash_resident(
         options.expert_residency,
         ExpertResidencyPolicy::ForceResident
     ) {
-        config.prefix_cache.as_ref().and_then(|pcfg| {
+        effective_prefix_cfg.as_ref().and_then(|pcfg| {
             let base_root = pcfg.cold_dir.as_deref()?;
-            let layout_tag = hy4_layout_tag(&hy4_cfg, pcfg.page_size);
+            let layout_tag =
+                hy4_layout_tag(&hy4_cfg, pcfg.page_size, is_gguf, vision_enabled_for_ns);
             let ns = Namespace::new(&model_key, &weights_key, &layout_tag).with_salt(&pcfg.salt);
             let scoped_root = base_root.join(NamespaceDigest::of(&ns).as_hex());
             load_startup_hotset_profile(
@@ -1959,26 +2154,36 @@ pub(crate) fn load_hy4_flash_resident(
         .max_concurrency
         .clamp(1, metal::nn::loop_ops::MAX_MOE_INDIRECT_GEMV_TOKENS);
     let extra_kernels = hy4_device_kernels();
-    // `Hy4PrefixCache` is strictly process-local and owned 1:1 by this resident
-    // model instance; skipping a second 85 GiB full-shard SHA-256 pass avoids
-    // ~100s of redundant I/O and prevents polluting UMA page cache at startup.
-    let (mut model, weight_identity) = Hy4FlashModel::open_with_options(
-        directory,
-        Hy4OpenOptions::new()
-            .with_max_context_tokens(config.context)
-            .with_max_batch_tokens(PREFILL_COLD_BLOCK_ROWS.min(config.context.max(16)))
-            .with_max_lanes(max_lanes)
-            .with_extra_kernels(&extra_kernels)
-            .with_compute_identity(false)
-            .with_residency_policy(options.expert_residency)
-            .with_auto_expert_pool_cap_bytes(options.auto_expert_pool_cap_bytes)
-            .with_hotset_profile(startup_hotset.as_ref())
-            .with_disable_async_schedule(options.disable_async_schedule),
-    )
-    .map_err(|err| match err {
-        Hy4ModelError::Gpu(g) => EngineError::Device(g.to_string()),
-        other => EngineError::Model(other.to_string()),
-    })?;
+    let open_opts = Hy4OpenOptions::new()
+        .with_max_context_tokens(config.context)
+        .with_max_batch_tokens(PREFILL_COLD_BLOCK_ROWS.min(config.context.max(16)))
+        .with_max_lanes(max_lanes)
+        .with_extra_kernels(&extra_kernels)
+        .with_compute_identity(false)
+        .with_residency_policy(options.expert_residency)
+        .with_auto_expert_pool_cap_bytes(options.auto_expert_pool_cap_bytes)
+        .with_hotset_profile(startup_hotset.as_ref())
+        .with_disable_async_schedule(options.disable_async_schedule);
+
+    let (mut model, weight_identity) = if is_gguf {
+        let model =
+            Hy4FlashModel::load_gguf(directory, &aux_paths, open_opts).map_err(
+                |err| match err {
+                    Hy4ModelError::Gpu(g) => EngineError::Device(g.to_string()),
+                    other => EngineError::Model(other.to_string()),
+                },
+            )?;
+        let id = model.weight_identity().map(str::to_owned);
+        (model, id)
+    } else {
+        // `Hy4PrefixCache` is strictly process-local and owned 1:1 by this resident
+        // model instance; skipping a second 85 GiB full-shard SHA-256 pass avoids
+        // ~100s of redundant I/O and prevents polluting UMA page cache at startup.
+        Hy4FlashModel::open_with_options(directory, open_opts).map_err(|err| match err {
+            Hy4ModelError::Gpu(g) => EngineError::Device(g.to_string()),
+            other => EngineError::Model(other.to_string()),
+        })?
+    };
 
     let mut initial_session = model
         .new_session()
@@ -1986,9 +2191,11 @@ pub(crate) fn load_hy4_flash_resident(
     let initial_sampler = Sampler::new(model.device(), vocab_size)
         .map_err(|err| EngineError::Device(err.to_string()))?;
 
-    // Fail-open `DFly2` speculative drafter discovery + UMA memory gate.
+    // Speculative drafter discovery + UMA memory gate (`DFly2` SafeTensors or `DFly2.1` GGUF).
     let (spec_rt, speculative_summary) = init_hy4_dfly2_runtime(
         directory,
+        is_gguf,
+        &aux_paths,
         config,
         options,
         &hy4_cfg,
@@ -2028,9 +2235,10 @@ pub(crate) fn load_hy4_flash_resident(
         MAX_HY4_PREFIX_CACHE_BYTES,
         MAX_CONFIGURED_HY4_PREFIX_CACHE_BYTES,
     );
-    let prefix_cache = match &config.prefix_cache {
+    let prefix_cache = match &effective_prefix_cfg {
         Some(pcfg) => {
-            let layout_tag = hy4_layout_tag(&hy4_cfg, pcfg.page_size);
+            let layout_tag =
+                hy4_layout_tag(&hy4_cfg, pcfg.page_size, is_gguf, vision_enabled_for_ns);
             let cache = match Hy4PrefixCache::open(
                 pcfg,
                 &model_key,
@@ -2120,7 +2328,7 @@ pub(crate) fn load_hy4_flash_resident(
     let dfly_bytes = spec_rt
         .as_ref()
         .map_or(0u64, |rt| rt.drafter.resident_weight_bytes() as u64);
-    let hot_prefix_budget = config.prefix_cache.as_ref().map_or(0u64, |pcfg| {
+    let hot_prefix_budget = effective_prefix_cfg.as_ref().map_or(0u64, |pcfg| {
         resolve_hy4_prefix_budget_bytes(pcfg, Some(uma_safe_cap)) as u64
     });
     let planned_uma_bytes = (resident_bytes as u64)
@@ -2128,7 +2336,7 @@ pub(crate) fn load_hy4_flash_resident(
         .saturating_add(hot_prefix_budget);
 
     let cold_tier_summary = cold_root.as_ref().map(|p| p.display().to_string());
-    let prefix_cache_summary = match &config.prefix_cache {
+    let prefix_cache_summary = match &effective_prefix_cfg {
         Some(pcfg) => crate::startup_log::PrefixCacheSummary::On {
             page_size: pcfg.page_size,
             hot_budget_bytes: resolve_hy4_prefix_budget_bytes(pcfg, Some(uma_safe_cap)) as u64,
@@ -2160,7 +2368,11 @@ pub(crate) fn load_hy4_flash_resident(
     .emit();
 
     let vision_special = Hy4VisionSpecialTokens::from_config(&hy4_cfg);
-    let vision_config = hy4_cfg.vision.clone();
+    let vision_config = if config.disable_vision {
+        None
+    } else {
+        hy4_cfg.vision.clone()
+    };
 
     Ok(Hy4FlashResident {
         tokenizer,
@@ -2190,6 +2402,8 @@ pub(crate) fn load_hy4_flash_resident(
 #[allow(clippy::too_many_arguments)]
 fn init_hy4_dfly2_runtime(
     directory: &Path,
+    is_gguf: bool,
+    auxiliary_paths: &[PathBuf],
     config: &EngineConfig,
     options: EngineOpenOptions,
     hy4_cfg: &Hy4Config,
@@ -2212,7 +2426,7 @@ fn init_hy4_dfly2_runtime(
         ));
     }
 
-    let (probe_root, fail_open, min_proposals, max_proposals_override, confidence_override) =
+    let (explicit_drafter, fail_open, min_proposals, max_proposals_override, confidence_override) =
         match &config.speculative {
             Some(scfg) => {
                 if scfg.enablement == spec::Enablement::Disabled {
@@ -2224,55 +2438,175 @@ fn init_hy4_dfly2_runtime(
                     ));
                 }
                 (
-                    scfg.drafter.as_path(),
+                    Some(scfg.drafter.as_path()),
                     scfg.fail_open,
                     scfg.min_proposals.max(1),
                     scfg.max_proposals,
                     scfg.confidence_threshold,
                 )
             }
-            None => (directory, true, 1, None, None),
+            None => (None, true, 1, None, None),
         };
 
-    let (dfly_dir, estimated_weight_bytes) = match discover_dfly2_dir(probe_root) {
-        Dfly2Discovery::Found {
-            dir,
-            estimated_weight_bytes,
-            ..
-        } => (dir, estimated_weight_bytes),
-        Dfly2Discovery::Absent => {
-            if !fail_open {
-                return Err(EngineError::InvalidConfig(format!(
-                    "speculative drafter {} is not a valid Hy4-flash DFly2 directory (use <model>/dfly/ or --no-speculative)",
-                    probe_root.display()
-                )));
+    enum ResolvedDflySource {
+        SafeTensorsDir {
+            dir: PathBuf,
+            estimated_bytes: usize,
+        },
+        GgufFile {
+            path: PathBuf,
+            estimated_bytes: usize,
+        },
+    }
+
+    let resolved_source = if is_gguf {
+        let discovery = match explicit_drafter {
+            Some(path) if path.is_file() => {
+                // Validate an explicit GGUF drafter file directly via `discover_dfly2_gguf`
+                // passing it as the sole auxiliary candidate, or reject non-dfly files fail-closed.
+                let is_gguf_ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+                if !is_gguf_ext {
+                    Dfly2GgufDiscovery::Invalid {
+                        path: path.to_path_buf(),
+                        reason: "expected a DFly2.1 GGUF file for hy_v4_flash GGUF target"
+                            .to_string(),
+                    }
+                } else {
+                    match blocks::gguf::inspect_dfly_gguf(path) {
+                        Ok(meta) => match blocks::gguf::GgufFile::open(path) {
+                            Ok(file) => {
+                                match hy4_flash::Dfly2Config::from_dfly_metadata(&meta, &file)
+                                    .and_then(|cfg| {
+                                        cfg.validate_against_target(hy4_cfg).map(|()| cfg)
+                                    }) {
+                                    Ok(cfg) => Dfly2GgufDiscovery::Found {
+                                        path: path.to_path_buf(),
+                                        meta,
+                                        config: Box::new(cfg),
+                                    },
+                                    Err(err) => Dfly2GgufDiscovery::Invalid {
+                                        path: path.to_path_buf(),
+                                        reason: err.to_string(),
+                                    },
+                                }
+                            }
+                            Err(err) => Dfly2GgufDiscovery::Invalid {
+                                path: path.to_path_buf(),
+                                reason: err.to_string(),
+                            },
+                        },
+                        Err(err) => Dfly2GgufDiscovery::Invalid {
+                            path: path.to_path_buf(),
+                            reason: err.to_string(),
+                        },
+                    }
+                }
             }
-            return Ok((
-                None,
-                crate::startup_log::SpeculativeSummary::Off {
-                    reason: "no drafter".to_string(),
-                },
-            ));
-        }
-        Dfly2Discovery::Invalid { dir, reason } => {
-            if !fail_open {
-                return Err(EngineError::InvalidConfig(format!(
-                    "invalid Hy4-flash DFly2 drafter {}: {reason}",
-                    dir.display()
-                )));
+            Some(dir) => discover_dfly2_gguf(dir, &[], hy4_cfg),
+            None => discover_dfly2_gguf(directory, auxiliary_paths, hy4_cfg),
+        };
+        match discovery {
+            Dfly2GgufDiscovery::Found { path, .. } => {
+                let estimated_bytes = std::fs::metadata(&path)
+                    .map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX))
+                    .unwrap_or(0);
+                ResolvedDflySource::GgufFile {
+                    path,
+                    estimated_bytes,
+                }
             }
-            metal::log_warn!(
-                metal::log::LogDomain::Speculative,
-                model = hy4_flash::MODEL_TYPE,
-                "ignoring invalid DFly2 drafter ({reason}); continuing without speculative decoding"
-            );
-            return Ok((
-                None,
-                crate::startup_log::SpeculativeSummary::Off {
-                    reason: format!("fail-open ({reason})"),
-                },
-            ));
+            Dfly2GgufDiscovery::Absent => {
+                if !fail_open {
+                    let display = explicit_drafter.unwrap_or(directory).display();
+                    return Err(EngineError::InvalidConfig(format!(
+                        "speculative drafter {display} is not a valid Hy4-flash DFly2.1 GGUF checkpoint (pass dfly-Hy4.1-flash-*.gguf or --no-speculative)"
+                    )));
+                }
+                return Ok((
+                    None,
+                    crate::startup_log::SpeculativeSummary::Off {
+                        reason: "no drafter".to_string(),
+                    },
+                ));
+            }
+            Dfly2GgufDiscovery::Invalid { path, reason } => {
+                if !fail_open {
+                    return Err(EngineError::Model(format!(
+                        "invalid Hy4-flash DFly2.1 GGUF drafter {}: {reason}",
+                        path.display()
+                    )));
+                }
+                metal::log_warn!(
+                    metal::log::LogDomain::Speculative,
+                    model = hy4_flash::MODEL_TYPE,
+                    "ignoring invalid DFly2.1 GGUF drafter '{}' ({reason}); continuing without speculative decoding",
+                    path.display()
+                );
+                return Ok((
+                    None,
+                    crate::startup_log::SpeculativeSummary::Off {
+                        reason: format!("fail-open ({reason})"),
+                    },
+                ));
+            }
         }
+    } else {
+        let probe_root = explicit_drafter.unwrap_or(directory);
+        match discover_dfly2_dir(probe_root) {
+            Dfly2Discovery::Found {
+                dir,
+                estimated_weight_bytes,
+                ..
+            } => ResolvedDflySource::SafeTensorsDir {
+                dir,
+                estimated_bytes: estimated_weight_bytes,
+            },
+            Dfly2Discovery::Absent => {
+                if !fail_open {
+                    return Err(EngineError::InvalidConfig(format!(
+                        "speculative drafter {} is not a valid Hy4-flash DFly2 directory (use <model>/dfly/ or --no-speculative)",
+                        probe_root.display()
+                    )));
+                }
+                return Ok((
+                    None,
+                    crate::startup_log::SpeculativeSummary::Off {
+                        reason: "no drafter".to_string(),
+                    },
+                ));
+            }
+            Dfly2Discovery::Invalid { dir, reason } => {
+                if !fail_open {
+                    return Err(EngineError::InvalidConfig(format!(
+                        "invalid Hy4-flash DFly2 drafter {}: {reason}",
+                        dir.display()
+                    )));
+                }
+                metal::log_warn!(
+                    metal::log::LogDomain::Speculative,
+                    model = hy4_flash::MODEL_TYPE,
+                    "ignoring invalid DFly2 drafter ({reason}); continuing without speculative decoding"
+                );
+                return Ok((
+                    None,
+                    crate::startup_log::SpeculativeSummary::Off {
+                        reason: format!("fail-open ({reason})"),
+                    },
+                ));
+            }
+        }
+    };
+
+    let estimated_weight_bytes = match &resolved_source {
+        ResolvedDflySource::SafeTensorsDir {
+            estimated_bytes, ..
+        }
+        | ResolvedDflySource::GgufFile {
+            estimated_bytes, ..
+        } => *estimated_bytes,
     };
 
     // Enforce UMA memory gate (headroom >= 2 GiB unless `GENIE_SPEC_FORCE=1`).
@@ -2297,10 +2631,23 @@ fn init_hy4_dfly2_runtime(
                 "DFly2 drafter refused by memory gate: {reason}"
             )));
         }
+        metal::log_warn!(
+            metal::log::LogDomain::Speculative,
+            model = hy4_flash::MODEL_TYPE,
+            "DFly2 drafter skipped: {reason}"
+        );
         return Ok((None, crate::startup_log::SpeculativeSummary::Off { reason }));
     }
 
-    let drafter = match Dfly2Drafter::open(model.device(), &dfly_dir, hy4_cfg) {
+    let drafter_res = match &resolved_source {
+        ResolvedDflySource::SafeTensorsDir { dir, .. } => {
+            Dfly2Drafter::open(model.device(), dir, hy4_cfg)
+        }
+        ResolvedDflySource::GgufFile { path, .. } => {
+            Dfly2Drafter::open_gguf(model.device(), path, model)
+        }
+    };
+    let drafter = match drafter_res {
         Ok(d) => d,
         Err(err) => {
             if !fail_open {
@@ -2345,10 +2692,14 @@ fn init_hy4_dfly2_runtime(
     let early_cut = confidence_override
         .unwrap_or(hy4_flash::DEFAULT_DFLY2_EARLY_CUT)
         .clamp(0.0, 0.99);
+    let base_label = match resolved_source {
+        ResolvedDflySource::SafeTensorsDir { .. } => "dfly2",
+        ResolvedDflySource::GgufFile { .. } => "dfly2.1-gguf",
+    };
     let label = if decision.forced {
-        "dfly2 (forced)".to_string()
+        format!("{base_label} (forced)")
     } else {
-        "dfly2".to_string()
+        base_label.to_string()
     };
 
     Ok((

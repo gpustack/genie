@@ -702,6 +702,7 @@ version = "0.0.0"
 dependencies = [
  "ane",
  "audio",
+ "blocks",
  "cache",
  "clover",
  "cohere_asr_v2",

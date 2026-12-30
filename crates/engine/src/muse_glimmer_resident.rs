@@ -23,6 +23,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use blocks::gguf::GgufFile;
 use cache::cold::{
     crc32c, ColdConfig, ColdError, ColdEvent, ColdRestore, ColdTier, Crc32c, EvictionPolicy,
     NamespaceDigest, RestorePoint, DEFAULT_QUEUE_BYTES,
@@ -32,11 +33,11 @@ use cache::Namespace;
 use dflash2::model::{BatchDraftLane, DrafterBatchScratch, PendingCommitSpec};
 use dflash2::selector::LookupAcceptance;
 use dflash2::{
-    best_first_scored_tree_with_lookup, AcceptanceCalibration, CalibrationTracker, CaptureSlotsRef,
-    DraftAheadLaneInput, DraftAheadState, DraftAheadTailConfig, DraftSampleConfig, DraftTree,
-    Drafter, DrafterContext, DrafterContextSnapshot, DrafterScratch, LookupChain, MetalVocabHead,
-    MetalVocabularyRef, SampledDraftTree, ScoredDraftTree, TargetVocabulary,
-    STANDALONE_DRAFTER_KERNELS,
+    best_first_scored_tree_with_lookup, required_dflash2_kernels, AcceptanceCalibration,
+    CalibrationTracker, CaptureSlotsRef, DraftAheadLaneInput, DraftAheadState,
+    DraftAheadTailConfig, DraftSampleConfig, DraftTree, Drafter, DrafterContext,
+    DrafterContextSnapshot, DrafterScratch, LookupChain, MetalVocabHead, MetalVocabularyRef,
+    SampledDraftTree, ScoredDraftTree, TargetVocabulary, STANDALONE_DRAFTER_KERNELS,
 };
 use metal::dflash::{
     DRAFT_AHEAD_MAX_EOS_IDS, DRAFT_AHEAD_MAX_LANES, DRAFT_AHEAD_MAX_WIDTH,
@@ -46,20 +47,22 @@ use metal::dflash::{
 use metal::kv_pool::{KvFormat, KvPagePool, DEFAULT_KV_PAGE_SIZE};
 use metal::nn::swa_attn::SwaRingDtype;
 use metal::nn::{
-    ActivationFormat, Buffer, GpuError, DRAFT_SELECT_MAX_WIDTH, DRAFT_SELECT_TREE_KERNELS,
+    ActivationFormat, Buffer, Device, EmbedWeight, GpuError, HardwareTier, LinearWeight,
+    DRAFT_SELECT_MAX_WIDTH, DRAFT_SELECT_TREE_KERNELS,
 };
 use muse_glimmer::chat::{
     expand_media_placeholders, ChatContent, ChatMessage, ChatRole, ChatToolCall,
     ContentPart as ChatContentPart, MuseGlimmerChatTemplate, MuseGlimmerTokenizer, ReasoningEffort,
     RenderOptions, VideoPlaceholderSpec, EOM_TOKEN, MESSAGE_TOKEN, START_TOKEN,
 };
-use muse_glimmer::config::{MuseGlimmerConfig, EOM_TOKEN_ID, MODEL_TYPE};
+use muse_glimmer::config::{MuseGlimmerConfig, EOM_TOKEN_ID, GGUF_ARCHITECTURE, MODEL_TYPE};
 use muse_glimmer::model::{
-    is_identity_prefix, LogitMode, MuseGlimmerCapturePlan, MuseGlimmerModel, MuseGlimmerModelError,
-    MuseGlimmerRuntimeOptions, MuseGlimmerSession, MuseGlimmerSessionSnapshot,
-    MuseGlimmerVerifyLane, VisionInjection, DEFAULT_MAX_BATCH_TOKENS,
+    is_identity_prefix, LogitMode, MuseGlimmerCapturePlan, MuseGlimmerGgmlVocabWeight,
+    MuseGlimmerModel, MuseGlimmerModelError, MuseGlimmerRuntimeOptions, MuseGlimmerSession,
+    MuseGlimmerSessionSnapshot, MuseGlimmerVerifyLane, VisionInjection, DEFAULT_MAX_BATCH_TOKENS,
 };
 use muse_glimmer::vision::{patchify_image, patchify_video, VisionGrid};
+use muse_glimmer::weights::{MuseGlimmerGgufVocabDtype, MuseGlimmerGgufWeights};
 use sampling::reference::{sample as sample_cpu, Input as SampleCpuInput, ReferenceError};
 use sampling::{SpecTreeChild, SpecTreeNode, SpecTreeNodeOutcome};
 use serde_json::{json, Value as JsonValue};
@@ -121,9 +124,54 @@ const DECODE_GAP_TARGET_MS: f64 = 45.0;
 /// Default decode wall-time share for time-debt interleaving.
 const DECODE_TIME_SHARE: f64 = 0.50;
 
-/// Detect whether `directory/config.json` declares a `muse_glimmer` checkpoint.
+fn is_gguf_file_path(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+}
+
+fn is_muse_glimmer_gguf_backbone_file(path: &Path) -> bool {
+    if !is_gguf_file_path(path) {
+        return false;
+    }
+    let lower_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if lower_name.starts_with("dflash-") || lower_name.contains("-dflash-") {
+        return false;
+    }
+    let Ok(file) = GgufFile::open(path) else {
+        return false;
+    };
+    !file.is_mmproj()
+        && !file.is_ple_only()
+        && !file.is_speculator_draft()
+        && file.metadata_str("general.architecture") == Some(GGUF_ARCHITECTURE)
+}
+
+fn is_muse_glimmer_gguf_path_or_dir(path: &Path) -> bool {
+    if is_gguf_file_path(path) {
+        return is_muse_glimmer_gguf_backbone_file(path);
+    }
+    if path.is_dir() {
+        return std::fs::read_dir(path).ok().is_some_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| is_muse_glimmer_gguf_backbone_file(&entry.path()))
+        });
+    }
+    false
+}
+
+/// Detect whether `directory` declares a `muse_glimmer` SafeTensors or
+/// `muse-glimmer` GGUF v3 checkpoint.
 pub fn is_muse_glimmer_directory(directory: &Path) -> bool {
     muse_glimmer::is_muse_glimmer_directory(directory)
+        || is_muse_glimmer_gguf_path_or_dir(directory)
 }
 
 fn to_sampler_params(p: SamplingParams) -> sampling::Params {
@@ -256,9 +304,10 @@ fn muse_glimmer_layout_tag(
     page_size: usize,
     swa_ring_capacity: usize,
     drafter_tag: Option<&str>,
+    gguf_vision_enabled: Option<bool>,
 ) -> String {
     let tc = &cfg.text_config;
-    format!(
+    let base = format!(
         "mglm/v{COLD_RECORD_VERSION}/L{}/G{}/S{}/kv={}/swa={}/w={}/rc={}/h={}/d={}/p={}/dflash={}",
         tc.num_hidden_layers,
         tc.global_layer_count(),
@@ -271,7 +320,14 @@ fn muse_glimmer_layout_tag(
         tc.head_dim,
         page_size.max(1),
         drafter_tag.unwrap_or("none"),
-    )
+    );
+    match gguf_vision_enabled {
+        Some(vision_enabled) => format!(
+            "{base}/fmt=gguf/mmproj={}",
+            if vision_enabled { "on" } else { "off" }
+        ),
+        None => base,
+    }
 }
 
 fn swa_dtype_tag(dtype: SwaRingDtype) -> &'static str {
@@ -1677,10 +1733,12 @@ impl Drop for MuseGlimmerSpeculator {
     }
 }
 
-impl MuseGlimmerSpeculator {
-    fn borrow_vocabulary<'a>(&self, model: &'a MuseGlimmerModel) -> TargetVocabulary<'a> {
-        let parts = model.vocab_parts();
-        TargetVocabulary::from_metal(MetalVocabularyRef {
+/// Borrow raw un-normed token embeddings and un-softcapped `lm_head` from either
+/// SafeTensors (`try_vocab_parts`) or GGUF (`ggml_vocabulary_descriptor`, preserving
+/// `draftEmbeddingNorm = false`, `draftSoftcap = false`).
+fn borrow_muse_glimmer_vocabulary(model: &MuseGlimmerModel) -> TargetVocabulary<'_> {
+    if let Some(parts) = model.try_vocab_parts() {
+        return TargetVocabulary::from_metal(MetalVocabularyRef {
             device: parts.device,
             vocab_size: parts.vocab_size,
             head_vocab_size: parts.head_vocab_size,
@@ -1688,7 +1746,57 @@ impl MuseGlimmerSpeculator {
             embed: parts.embed,
             head: MetalVocabHead::Linear(parts.head),
             linear_scratch: parts.linear_scratch,
-        })
+        });
+    }
+    let desc = model
+        .ggml_vocabulary_descriptor()
+        .expect("GGUF muse-glimmer model exposes GGML vocabulary descriptor");
+    let embed = match desc.embed {
+        MuseGlimmerGgmlVocabWeight::Ggml {
+            format,
+            weight,
+            weight_offset_bytes,
+            ..
+        } => EmbedWeight::Ggml {
+            format,
+            table: weight,
+            table_offset_bytes: weight_offset_bytes,
+        },
+        MuseGlimmerGgmlVocabWeight::Bf16 { weight, .. } => EmbedWeight::Bf16 { table: weight },
+        MuseGlimmerGgmlVocabWeight::F32 { weight, .. } => EmbedWeight::F32 { table: weight },
+    };
+    let head = match desc.head {
+        MuseGlimmerGgmlVocabWeight::Ggml {
+            format,
+            weight,
+            weight_offset_bytes,
+            ..
+        } => MetalVocabHead::Ggml {
+            format,
+            weight,
+            weight_offset_bytes,
+        },
+        MuseGlimmerGgmlVocabWeight::Bf16 { weight, .. } => {
+            MetalVocabHead::Linear(LinearWeight::Bf16 { weight })
+        }
+        MuseGlimmerGgmlVocabWeight::F32 { weight, .. } => {
+            MetalVocabHead::Linear(LinearWeight::F32 { weight })
+        }
+    };
+    TargetVocabulary::from_metal(MetalVocabularyRef {
+        device: desc.device,
+        vocab_size: desc.vocab_size,
+        head_vocab_size: desc.head_vocab_size,
+        hidden_size: desc.hidden_size,
+        embed,
+        head,
+        linear_scratch: desc.linear_scratch,
+    })
+}
+
+impl MuseGlimmerSpeculator {
+    fn borrow_vocabulary<'a>(&self, model: &'a MuseGlimmerModel) -> TargetVocabulary<'a> {
+        borrow_muse_glimmer_vocabulary(model)
     }
 
     /// Build a zero-copy `CaptureSlotsRef` view over a `MuseGlimmerCapturePlan`.
@@ -2072,6 +2180,18 @@ fn try_open_muse_glimmer_speculator(
         Some(d) => d,
         None => match Drafter::open(&spec_cfg.drafter) {
             Ok(d) => d,
+            Err(err) if spec_cfg.fail_open => {
+                let reason = format!(
+                    "fail-open (cannot open DFlash-2 drafter '{}': {err})",
+                    spec_cfg.drafter.display()
+                );
+                metal::log_warn!(
+                    metal::log::LogDomain::Speculative,
+                    model = MODEL_TYPE,
+                    "drafter skipped: {reason}"
+                );
+                return Ok((None, SpeculativeSummary::Off { reason }));
+            }
             Err(err) => {
                 return Err(EngineError::Model(format!(
                     "cannot open DFlash-2 drafter '{}': {err}",
@@ -2083,22 +2203,19 @@ fn try_open_muse_glimmer_speculator(
     let dcfg = drafter.config().clone();
     let tc = &model.config().text_config;
 
-    if dcfg.hidden_size != tc.hidden_size || dcfg.vocab_size != tc.vocab_size {
-        return Err(EngineError::Model(format!(
-            "DFlash-2 drafter geometry (hidden={}, vocab={}) disagrees with muse_glimmer target (hidden={}, vocab={})",
-            dcfg.hidden_size, dcfg.vocab_size, tc.hidden_size, tc.vocab_size
-        )));
-    }
-    if dcfg.target_layer_ids.is_empty()
-        || dcfg
-            .target_layer_ids
-            .iter()
-            .any(|&id| id >= tc.num_hidden_layers)
+    if let Err(err) =
+        drafter.validate_against_target(tc.num_hidden_layers, tc.hidden_size, tc.vocab_size)
     {
-        return Err(EngineError::Model(format!(
-            "DFlash-2 target_layer_ids {:?} incompatible with {} target layers",
-            dcfg.target_layer_ids, tc.num_hidden_layers
-        )));
+        let reason = format!("incompatible DFlash-2 drafter for muse_glimmer: {err}");
+        if spec_cfg.fail_open {
+            metal::log_warn!(
+                metal::log::LogDomain::Speculative,
+                model = MODEL_TYPE,
+                "drafter skipped: {reason}"
+            );
+            return Ok((None, SpeculativeSummary::Off { reason }));
+        }
+        return Err(EngineError::Model(reason));
     }
 
     let planned_drafter = drafter
@@ -2108,10 +2225,17 @@ fn try_open_muse_glimmer_speculator(
         if planned_drafter > budget {
             let reason =
                 format!("drafter needs {planned_drafter} bytes > configured budget {budget} bytes");
-            eprintln!(
-                "genie: warning: muse_glimmer: disabling DFlash-2 speculative drafter ({reason})"
-            );
-            return Ok((None, SpeculativeSummary::Off { reason }));
+            if spec_cfg.fail_open {
+                metal::log_warn!(
+                    metal::log::LogDomain::Speculative,
+                    model = MODEL_TYPE,
+                    "disabling DFlash-2 speculative drafter ({reason})"
+                );
+                return Ok((None, SpeculativeSummary::Off { reason }));
+            }
+            return Err(EngineError::Model(format!(
+                "DFlash-2 drafter exceeds configured budget: {reason}"
+            )));
         }
     }
 
@@ -2156,6 +2280,11 @@ fn try_open_muse_glimmer_speculator(
             decision.headroom_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             decision.available as f64 / (1024.0 * 1024.0 * 1024.0),
         );
+        if !spec_cfg.fail_open {
+            return Err(EngineError::Device(format!(
+                "DFlash-2 speculative drafter refused by memory gate: {reason}"
+            )));
+        }
         eprintln!(
             "genie: warning: muse_glimmer: disabling DFlash-2 speculative drafter — {reason}"
         );
@@ -2167,9 +2296,20 @@ fn try_open_muse_glimmer_speculator(
         return Ok((None, SpeculativeSummary::Off { reason }));
     }
 
-    drafter
-        .upload(model.device())
-        .map_err(|err| EngineError::Device(format!("DFlash-2 upload failed: {err}")))?;
+    if let Err(err) = drafter.upload(model.device()) {
+        if spec_cfg.fail_open {
+            let reason = format!("DFlash-2 upload failed ({err})");
+            metal::log_warn!(
+                metal::log::LogDomain::Speculative,
+                model = MODEL_TYPE,
+                "drafter skipped: {reason}"
+            );
+            return Ok((None, SpeculativeSummary::Off { reason }));
+        }
+        return Err(EngineError::Device(format!(
+            "DFlash-2 upload failed: {err}"
+        )));
+    }
     if model.device().supports_w4a8_mxu() {
         let _freed = drafter.drop_row_major_q4_for_mxu();
     }
@@ -2651,8 +2791,39 @@ impl MuseGlimmerResident {
         pressure: Arc<dyn MemoryPressureSource>,
         open_options: EngineOpenOptions,
     ) -> Result<Self, EngineError> {
-        let cfg = MuseGlimmerConfig::from_dir(directory)
-            .map_err(|err| EngineError::Model(err.to_string()))?;
+        let is_gguf = !muse_glimmer::is_muse_glimmer_directory(directory)
+            && is_muse_glimmer_gguf_path_or_dir(directory);
+
+        let (mut cfg, tokenizer_auto_path, gguf_vocab_formats) = if is_gguf {
+            let gguf_weights = MuseGlimmerGgufWeights::open(directory)
+                .map_err(|err| EngineError::Model(err.to_string()))?;
+            let cfg = gguf_weights.config().clone();
+            let auto_path = gguf_weights
+                .shards()
+                .primary()
+                .path
+                .clone()
+                .unwrap_or_else(|| directory.to_path_buf());
+            let vdesc = gguf_weights.vocabulary_descriptor();
+            let embed_fmt = match vdesc.embed_tokens.dtype {
+                MuseGlimmerGgufVocabDtype::Ggml(fmt) => Some(fmt),
+                MuseGlimmerGgufVocabDtype::F32
+                | MuseGlimmerGgufVocabDtype::F16
+                | MuseGlimmerGgufVocabDtype::Bf16 => None,
+            };
+            let head_desc = vdesc.lm_head.as_ref().unwrap_or(&vdesc.embed_tokens);
+            let head_fmt = match head_desc.dtype {
+                MuseGlimmerGgufVocabDtype::Ggml(fmt) => Some(fmt),
+                MuseGlimmerGgufVocabDtype::F32
+                | MuseGlimmerGgufVocabDtype::F16
+                | MuseGlimmerGgufVocabDtype::Bf16 => None,
+            };
+            (cfg, auto_path, Some((embed_fmt, head_fmt)))
+        } else {
+            let cfg = MuseGlimmerConfig::from_dir(directory)
+                .map_err(|err| EngineError::Model(err.to_string()))?;
+            (cfg, directory.to_path_buf(), None)
+        };
         let tc = &cfg.text_config;
 
         // Union EOS ids from text_config + generation_config (never `<|eom|>` 200007).
@@ -2665,14 +2836,14 @@ impl MuseGlimmerResident {
             eos_token_ids = muse_glimmer::DEFAULT_EOS_TOKEN_IDS.to_vec();
         }
 
-        let tokenizer = MuseGlimmerTokenizer::open_dir(directory)
+        let tokenizer = MuseGlimmerTokenizer::from_auto_path(&tokenizer_auto_path)
             .and_then(|tok| tok.with_eos_token_ids(eos_token_ids.clone()))
             .map_err(|err| EngineError::Model(err.to_string()))?;
-        let chat_template = MuseGlimmerChatTemplate::open_dir(directory)
+        let chat_template = MuseGlimmerChatTemplate::from_auto_path(&tokenizer_auto_path)
             .map_err(|err| EngineError::Model(err.to_string()))?;
 
         // Build extra kernels list: sampling kernels + DFlash-2 kernels (when speculative enabled).
-        let spec_cfg = if open_options.disable_speculative {
+        let mut spec_cfg = if open_options.disable_speculative {
             None
         } else {
             engine_config.speculative.as_ref()
@@ -2686,21 +2857,74 @@ impl MuseGlimmerResident {
                 extra_kernels.push(k);
             }
         }
-        if spec_cfg.is_some() {
-            for &k in STANDALONE_DRAFTER_KERNELS
-                .iter()
-                .chain(DRAFT_SELECT_TREE_KERNELS.iter())
-                .chain(
-                    [
-                        DRAFT_ATTENTION_BF16_TENSOR_GQA4_SPLIT_HD128_KERNEL,
-                        DRAFT_ATTENTION_SPLIT_REDUCE_HD128_KERNEL,
-                    ]
-                    .iter(),
-                )
-            {
-                if !extra_kernels.contains(&k) {
-                    extra_kernels.push(k);
+
+        let mut preopened_drafter: Option<Drafter> = None;
+        let mut precheck_spec_off_reason: Option<String> = None;
+        if let Some(sc) = spec_cfg {
+            let checked = Drafter::open(&sc.drafter)
+                .map_err(|err| {
+                    format!(
+                        "cannot open DFlash-2 drafter '{}': {err}",
+                        sc.drafter.display()
+                    )
+                })
+                .and_then(|d| {
+                    d.validate_against_target(tc.num_hidden_layers, tc.hidden_size, tc.vocab_size)
+                        .map(|()| d)
+                        .map_err(|err| {
+                            format!("incompatible DFlash-2 drafter for muse_glimmer: {err}")
+                        })
+                });
+            match checked {
+                Ok(d) => {
+                    if let Some((embed_fmt, head_fmt)) = gguf_vocab_formats {
+                        let probe_tier = Device::open(&[])
+                            .map(|dev| HardwareTier::from_device(&dev))
+                            .unwrap_or(HardwareTier::TensorOps);
+                        for &k in required_dflash2_kernels(embed_fmt, head_fmt, probe_tier)
+                            .iter()
+                            .chain(DRAFT_SELECT_TREE_KERNELS.iter())
+                            .chain(
+                                [
+                                    DRAFT_ATTENTION_BF16_TENSOR_GQA4_SPLIT_HD128_KERNEL,
+                                    DRAFT_ATTENTION_SPLIT_REDUCE_HD128_KERNEL,
+                                ]
+                                .iter(),
+                            )
+                        {
+                            if !extra_kernels.contains(&k) {
+                                extra_kernels.push(k);
+                            }
+                        }
+                    } else {
+                        for &k in STANDALONE_DRAFTER_KERNELS
+                            .iter()
+                            .chain(DRAFT_SELECT_TREE_KERNELS.iter())
+                            .chain(
+                                [
+                                    DRAFT_ATTENTION_BF16_TENSOR_GQA4_SPLIT_HD128_KERNEL,
+                                    DRAFT_ATTENTION_SPLIT_REDUCE_HD128_KERNEL,
+                                ]
+                                .iter(),
+                            )
+                        {
+                            if !extra_kernels.contains(&k) {
+                                extra_kernels.push(k);
+                            }
+                        }
+                    }
+                    preopened_drafter = Some(d);
                 }
+                Err(reason) if sc.fail_open => {
+                    metal::log_warn!(
+                        metal::log::LogDomain::Speculative,
+                        model = MODEL_TYPE,
+                        "drafter skipped: {reason}"
+                    );
+                    precheck_spec_off_reason = Some(format!("fail-open ({reason})"));
+                    spec_cfg = None;
+                }
+                Err(reason) => return Err(EngineError::Model(reason)),
             }
         }
 
@@ -2716,9 +2940,6 @@ impl MuseGlimmerResident {
         let max_concurrency = engine_config.max_concurrency.clamp(1, crate::GROUP_LIMIT);
         let swa_dtype = SwaRingDtype::Bf16;
         let swa_ring_capacity = tc.sliding_window + max_batch_tokens;
-        // Header-only drafter open (no payload read / GPU allocation) so `kv_pool_pages`
-        // sizing uses the exact same `DrafterGeometry` as `MuseGlimmerPrefixCache::open`.
-        let preopened_drafter = spec_cfg.and_then(|sc| Drafter::open(&sc.drafter).ok());
         let preopened_drafter_geom = preopened_drafter.as_ref().map(Drafter::geometry);
         let global_layout = metal::kv_pool::KvPoolLayout::new(
             engine_config.kv_format,
@@ -2768,12 +2989,24 @@ impl MuseGlimmerResident {
             page_size,
             kv_pool_pages,
             round_qk_bf16: true,
-            load_vision: true,
+            load_vision: !engine_config.disable_vision,
             extra_kernels,
         };
 
-        let mut model = MuseGlimmerModel::open(directory, runtime_opts)
-            .map_err(|err| EngineError::Model(err.to_string()))?;
+        let mut model = if is_gguf {
+            let explicit_mmproj = if engine_config.disable_vision {
+                None
+            } else {
+                engine_config.mmproj_path.as_deref()
+            };
+            MuseGlimmerModel::open_gguf_with_mmproj(directory, explicit_mmproj, runtime_opts)
+                .map_err(|err| EngineError::Model(err.to_string()))?
+        } else {
+            MuseGlimmerModel::open(directory, runtime_opts)
+                .map_err(|err| EngineError::Model(err.to_string()))?
+        };
+        cfg = model.config().clone();
+        let tc = &cfg.text_config;
 
         if let Some(warn) = model.centering_warning() {
             eprintln!("{warn}");
@@ -2815,7 +3048,9 @@ impl MuseGlimmerResident {
             None => (
                 None,
                 SpeculativeSummary::Off {
-                    reason: if open_options.disable_speculative {
+                    reason: if let Some(reason) = precheck_spec_off_reason {
+                        reason
+                    } else if open_options.disable_speculative {
                         "disabled (--no-speculative)".to_string()
                     } else {
                         "no drafter".to_string()
@@ -2900,7 +3135,10 @@ impl MuseGlimmerResident {
                         .max(auto_hot.saturating_mul(2));
                 }
             }
-            let weights_key = derive_muse_glimmer_weights_key(directory, None);
+            let weights_key = derive_muse_glimmer_weights_key(
+                directory,
+                model.weight_identity().map(str::to_owned),
+            );
             let layout_key = muse_glimmer_layout_tag(
                 &cfg,
                 engine_config.kv_format,
@@ -2908,6 +3146,7 @@ impl MuseGlimmerResident {
                 page_size,
                 swa_ring_capacity,
                 drafter_tag.as_deref(),
+                is_gguf.then(|| model.vision_tower().is_some()),
             );
             let single_cpu_snapshot_bytes =
                 usize::try_from(muse_glimmer_single_cpu_snapshot_bytes(
@@ -2921,7 +3160,11 @@ impl MuseGlimmerResident {
                 &effective_pcfg,
                 explicit_cold.as_ref(),
                 open_options.cold_dir_optional,
-                MODEL_TYPE,
+                if is_gguf {
+                    GGUF_ARCHITECTURE
+                } else {
+                    MODEL_TYPE
+                },
                 &weights_key,
                 &layout_key,
                 geometry,
@@ -2944,7 +3187,11 @@ impl MuseGlimmerResident {
         StartupEntryLog {
             device: DeviceSummary::from_device(model.device()),
             model: ModelSummary {
-                model_type: MODEL_TYPE.to_string(),
+                model_type: if is_gguf {
+                    GGUF_ARCHITECTURE.to_string()
+                } else {
+                    MODEL_TYPE.to_string()
+                },
                 topology: ModelTopology::Dense,
                 context,
                 concurrency: max_concurrency,
@@ -5111,16 +5358,7 @@ impl MuseGlimmerResident {
                 if !launch_draft_ahead {
                     return Ok(None);
                 }
-                let parts = model.vocab_parts();
-                let vocab = TargetVocabulary::from_metal(MetalVocabularyRef {
-                    device: parts.device,
-                    vocab_size: parts.vocab_size,
-                    head_vocab_size: parts.head_vocab_size,
-                    hidden_size: parts.hidden_size,
-                    embed: parts.embed,
-                    head: MetalVocabHead::Linear(parts.head),
-                    linear_scratch: parts.linear_scratch,
-                });
+                let vocab = borrow_muse_glimmer_vocabulary(model);
                 let bs = batch_scratch.as_mut().expect("allocated before CB1");
                 let da_lanes: Vec<DraftAheadLaneInput<'_>> = (0..lane_count)
                     .map(|i| DraftAheadLaneInput {
