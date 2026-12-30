@@ -480,6 +480,59 @@ impl DflashConfig {
         }
         Ok(projection_input / count)
     }
+
+    /// Validate that this drafter is compatible with a standard non-MTP target
+    /// model (`target_num_hidden_layers`, `target_hidden_size`, and
+    /// `target_vocab_size`).
+    ///
+    /// Enforces `id < target_num_hidden_layers` for every ID in
+    /// [`Self::target_layer_ids`] (rejecting trailing MTP layers such as
+    /// `qwen4exp` `blk.40` on a 40-layer target), `hidden_size ==
+    /// target_hidden_size`, `vocab_size == target_vocab_size`, and
+    /// `mask_token_id < target_vocab_size`.
+    pub fn validate_against_target(
+        &self,
+        target_num_hidden_layers: usize,
+        target_hidden_size: usize,
+        target_vocab_size: usize,
+    ) -> Result<(), ConfigError> {
+        if target_num_hidden_layers == 0 {
+            return Err(ConfigError::Invalid {
+                field: "target_num_hidden_layers",
+                value: "0".to_string(),
+                reason: "target must have at least one transformer layer",
+            });
+        }
+        if self.hidden_size != target_hidden_size {
+            return Err(ConfigError::TargetMismatch {
+                field: "hidden_size",
+                drafter_value: self.hidden_size,
+                target_value: target_hidden_size,
+            });
+        }
+        if self.vocab_size != target_vocab_size {
+            return Err(ConfigError::TargetMismatch {
+                field: "vocab_size",
+                drafter_value: self.vocab_size,
+                target_value: target_vocab_size,
+            });
+        }
+        if (self.mask_token_id as usize) >= target_vocab_size {
+            return Err(ConfigError::MaskTokenOutOfRange {
+                id: self.mask_token_id,
+                vocab_size: target_vocab_size,
+            });
+        }
+        for &id in &self.target_layer_ids {
+            if id >= target_num_hidden_layers {
+                return Err(ConfigError::CaptureOutOfRange {
+                    id,
+                    num_target_layers: target_num_hidden_layers,
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Why a `config.json` could not be used.
@@ -521,6 +574,12 @@ pub enum ConfigError {
     },
     /// The draft mask token is outside the vocabulary the drafter names.
     MaskTokenOutOfRange { id: u32, vocab_size: usize },
+    /// A drafter dimension disagrees with the target model it is paired with.
+    TargetMismatch {
+        field: &'static str,
+        drafter_value: usize,
+        target_value: usize,
+    },
 }
 
 impl fmt::Display for ConfigError {
@@ -569,6 +628,14 @@ impl fmt::Display for ConfigError {
             Self::MaskTokenOutOfRange { id, vocab_size } => write!(
                 formatter,
                 "draft mask token {id} is outside the {vocab_size} tokens of the vocabulary"
+            ),
+            Self::TargetMismatch {
+                field,
+                drafter_value,
+                target_value,
+            } => write!(
+                formatter,
+                "drafter {field} ({drafter_value}) disagrees with target {field} ({target_value})"
             ),
         }
     }
@@ -1013,4 +1080,82 @@ pub(crate) fn tensor_matches_module(tensor: &str, module: &str) -> bool {
         }
     }
     leaf.starts_with(module) && leaf[module.len()..].starts_with('.')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_config() -> DflashConfig {
+        DflashConfig {
+            block_size: 8,
+            selector_rank: 64,
+            selector_top_k: 8,
+            target_layer_ids: vec![1, 13, 25, 39],
+            conv_group_size: 16,
+            conv_kernel_size: 2,
+            hidden_size: 2560,
+            intermediate_size: 5120,
+            num_hidden_layers: 5,
+            num_target_layers: 40,
+            vocab_size: 248_320,
+            is_causal: false,
+            rope_theta: 1_000_000.0,
+            sliding_window: 512,
+            mask_token_id: 248_070,
+            attention_heads: AttentionHeads { query: 8, kv: 2 },
+            quant: Quantization {
+                weight_block_size: [128, 128],
+                retained_modules: Vec::new(),
+            },
+            final_logit_softcapping: None,
+            selector_softcap_mode: SelectorSoftcapMode::BeforeCorrection,
+            layer_types: None,
+            no_rope_layers: Vec::new(),
+            tap_mode: DflashTapMode::Default,
+        }
+    }
+
+    #[test]
+    fn validate_against_target_enforces_strict_bounds() {
+        let cfg = sample_config();
+        assert!(cfg.validate_against_target(40, 2560, 248_320).is_ok());
+
+        // Trailing MTP layer (blk.40 on a 40-layer target) must fail closed.
+        let mut mtp_cfg = cfg.clone();
+        mtp_cfg.target_layer_ids = vec![1, 13, 25, 40];
+        let err = mtp_cfg
+            .validate_against_target(40, 2560, 248_320)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::CaptureOutOfRange {
+                id: 40,
+                num_target_layers: 40
+            }
+        ));
+
+        // Mismatched hidden_size and off-by-one vocab_size must fail closed.
+        let err = cfg.validate_against_target(40, 2048, 248_320).unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::TargetMismatch {
+                field: "hidden_size",
+                ..
+            }
+        ));
+
+        for bad_vocab in [248_319usize, 248_321usize] {
+            let err = cfg
+                .validate_against_target(40, 2560, bad_vocab)
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                ConfigError::TargetMismatch {
+                    field: "vocab_size",
+                    ..
+                }
+            ));
+        }
+    }
 }

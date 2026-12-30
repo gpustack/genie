@@ -299,7 +299,7 @@ Tasks are ordered as vertical tracer bullets with disjoint `Owns:` globs so inde
       Acceptance: `muse_glimmer` parses `muse-glimmer.*` GGUF metadata (52L split SWA-2048/NoPE, gated attention, `logit_scale`, `final_logit_softcapping = 20.0`), loads zero-copy `IQ3_S`/`IQ3_XXS`/`IQ2_S`/`IQ2_XS` backbones (with load-time norm mean check and RoPE probe), loads `muse-glimmer-1.5` `mmproj` (`BF16`/`Q8_0`, supporting `image_url`, `frame_sequence`, and `video_url`), and exports GGML vocabulary descriptors preserving raw `token_embd` (`draftEmbeddingNorm = false`, `draftSoftcap = false`); synthetic and live parity passes (`cos_sim >= 0.9999`, teacher-forced top-1 agreement across short, `> 2048` SWA, multi-turn, and multimodal prompts).
       Verify: `cargo test -p muse_glimmer`
 
-- [ ] **T9 · `dflash2` Cross-Format `TargetVocabulary` `Ggml` Seam**
+- [x] **T9 · `dflash2` Cross-Format `TargetVocabulary` `Ggml` Seam**
       Blocked by: T5
       Owns: `crates/models/dflash2/**`
       Gate: review

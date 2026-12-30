@@ -104,20 +104,24 @@ use metal::nn::moe::{
 use metal::nn::{
     encode_bf16_f16a_matmul_tensor_f16, encode_bf16_matmul_tensor_strided, encode_f32_to_bf16_into,
     encode_f32_to_f16_g64_into, encode_f32_to_f16_into, encode_f32_to_i8_g64_into,
-    encode_mma_f32_to_f16, encode_q4_gemv_mxu, encode_q4_matmul_mma_half,
-    encode_q4_matmul_mma_half_wide, encode_q4_matmul_mma_half_wide_f16, encode_q4_matmul_row,
-    encode_q4_matmul_rows, encode_q4_matmul_scalar, encode_q4_matmul_skinny,
-    encode_q4_matmul_skinny_f16, encode_q4_matmul_skinny_f16_fused2, encode_q4_matmul_tensor,
-    encode_q4_matmul_tensor_f16, encode_q4_matmul_tensor_w4a8, encode_q4_matmul_tensor_w4a8_i8,
+    encode_ggml_f32_to_f16, encode_ggml_linear, encode_ggml_linear_f16, encode_mma_f32_to_f16,
+    encode_q4_gemv_mxu, encode_q4_matmul_mma_half, encode_q4_matmul_mma_half_wide,
+    encode_q4_matmul_mma_half_wide_f16, encode_q4_matmul_row, encode_q4_matmul_rows,
+    encode_q4_matmul_scalar, encode_q4_matmul_skinny, encode_q4_matmul_skinny_f16,
+    encode_q4_matmul_skinny_f16_fused2, encode_q4_matmul_tensor, encode_q4_matmul_tensor_f16,
+    encode_q4_matmul_tensor_w4a8, encode_q4_matmul_tensor_w4a8_i8,
     encode_q4_matmul_tensor_w4a8_i8_bf16_out, encode_q4_matmul_w4a16_mxu,
     encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16, encode_q4_matmul_wide,
     encode_skinny_f32_to_f16_rowsums_into, encode_swiglu_bf16_to_i8_g64, encode_swiglu_f32_to_f16,
     encode_swiglu_f32_to_f16_rowsums, q4_row_consolidated, q4_row_serves, q4_tensor_padded_rows,
-    q4_wide_serves, repack_q4_slices_to_mxu, skinny_padded_rows, skinny_row_sums_bytes,
-    w4a8_codes_bytes, w4a8_scales_bytes, w4a8_storage_rows, Buffer, CommandTicket, Device, Encoder,
-    F32Act, GpuError, HalfMmaMatmulShape, HardwareTier, MxuEpilogue, MxuF16G64Act, MxuGroupSize,
-    MxuQ4Weight, RawBf16Act, RawF16Act, SkinnyF16Act, TensorMatmulShape, W4A8Int8Act, WeightFormat,
-    BF16_F16A_TENSOR_KERNEL, BF16_F16A_TENSOR_M64_KERNEL, BF16_F16A_TENSOR_SK4_M16_KERNEL,
+    q4_wide_serves, repack_q4_slices_to_mxu, required_embed_kernels, required_ggml_embed_kernels,
+    required_ggml_linear_kernels, required_linear_kernels, skinny_padded_rows,
+    skinny_row_sums_bytes, w4a8_codes_bytes, w4a8_scales_bytes, w4a8_storage_rows, Buffer,
+    CommandTicket, Device, EmbedWeightFormat, Encoder, F32Act, GgmlLinearScratch, GgmlLinearShape,
+    GgmlWeight, GgmlWeightFormat, GpuError, HalfMmaMatmulShape, HardwareTier, MxuEpilogue,
+    MxuF16G64Act, MxuGroupSize, MxuQ4Weight, RawBf16Act, RawF16Act, SkinnyF16Act,
+    TensorMatmulShape, W4A8Int8Act, WeightFormat, BF16_F16A_TENSOR_KERNEL,
+    BF16_F16A_TENSOR_M64_KERNEL, BF16_F16A_TENSOR_SK4_M16_KERNEL,
     BF16_F16A_TENSOR_SK4_N32_M16_KERNEL, BF16_F16A_TENSOR_SK4_R8_KERNEL,
     BF16_F16A_TENSOR_SK8_N32_M16_KERNEL, BF16_F16A_TENSOR_SK8_R8_KERNEL, F32_TO_BF16_KERNEL,
     F32_TO_F16_KERNEL, W4A8_MAX_EXACT_OUT_FEATURES, W4A8_MIN_IN_FEATURES,
@@ -234,6 +238,70 @@ pub const STANDALONE_DRAFTER_KERNELS: &[&str] = &[
     "q4_matmul_tensor_w4a8_m32",
     "q4_matmul_tensor_w4a8_bf16_m32",
 ];
+
+/// Return the deduplicated list of Metal kernels needed by `DFlash2`'s borrowed
+/// GGML (or `BF16`/`F32` fallback) target vocabulary (`embed_tokens` and
+/// `lm_head`) on `tier`.
+///
+/// Pass `None` when the corresponding GGUF target matrix is stored unquantized
+/// (`BF16`/`F32`). All returned GGML `lm_head` kernels across `_r1`, `skinny_r8`,
+/// `_m64`, and Apple10 `matmul2d` (`tensor_m*`) execute without `w_tiled`
+/// scratch on `M < 320` (`_m64` fallback handles `M >= 320` if ever reached).
+pub fn required_dflash2_ggml_vocab_kernels(
+    embed_fmt: Option<GgmlWeightFormat>,
+    head_fmt: Option<GgmlWeightFormat>,
+    tier: HardwareTier,
+) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    let mut push_unique = |name: &'static str| {
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    };
+    match embed_fmt {
+        Some(fmt) => {
+            for k in required_ggml_embed_kernels(&[fmt]) {
+                push_unique(k);
+            }
+        }
+        None => {
+            for k in required_embed_kernels(&[EmbedWeightFormat::Bf16, EmbedWeightFormat::F32]) {
+                push_unique(k);
+            }
+        }
+    }
+    match head_fmt {
+        Some(fmt) => {
+            for k in required_ggml_linear_kernels(&[fmt], tier) {
+                push_unique(k);
+            }
+        }
+        None => {
+            for k in required_linear_kernels(&[WeightFormat::Bf16, WeightFormat::F32], tier, false)
+            {
+                push_unique(k);
+            }
+        }
+    }
+    out
+}
+
+/// Return the deduplicated list of Metal kernels required to run [`Drafter`]
+/// standalone against a GGML/`BF16`/`F32` target vocabulary on `tier`.
+pub fn required_dflash2_kernels(
+    embed_fmt: Option<GgmlWeightFormat>,
+    head_fmt: Option<GgmlWeightFormat>,
+    tier: HardwareTier,
+) -> Vec<&'static str> {
+    let mut out = Vec::with_capacity(STANDALONE_DRAFTER_KERNELS.len() + 16);
+    out.extend_from_slice(STANDALONE_DRAFTER_KERNELS);
+    for k in required_dflash2_ggml_vocab_kernels(embed_fmt, head_fmt, tier) {
+        if !out.contains(&k) {
+            out.push(k);
+        }
+    }
+    out
+}
 
 /// Full vocabulary size of Qwen3.5 / Qwen3.8 checkpoints eligible for two-range
 /// active draft-vocabulary subset projection.
@@ -885,6 +953,11 @@ fn capture_slots_from_plan(plan: &qwen3_5::CapturePlan) -> CaptureSlotsRef<'_> {
 pub enum MetalVocabHead<'a> {
     Linear(metal::nn::LinearWeight<'a>),
     MxuQ4(&'a metal::nn::MxuQ4Weight),
+    Ggml {
+        format: GgmlWeightFormat,
+        weight: &'a Buffer,
+        weight_offset_bytes: u64,
+    },
 }
 
 /// Model-agnostic borrowed target vocabulary backed directly by `crates/metal`
@@ -992,7 +1065,7 @@ impl<'a> TargetVocabulary<'a> {
         match self.inner {
             TargetVocabInner::Metal(m) => match m.head {
                 MetalVocabHead::MxuQ4(mxu) => Some((mxu, m.linear_scratch, m.hidden_size)),
-                MetalVocabHead::Linear(_) => None,
+                MetalVocabHead::Linear(_) | MetalVocabHead::Ggml { .. } => None,
             },
             _ => None,
         }
@@ -1008,7 +1081,35 @@ impl<'a> TargetVocabulary<'a> {
         match self.inner {
             TargetVocabInner::Metal(m) => match m.head {
                 MetalVocabHead::Linear(head) => Some((head, m.linear_scratch, m.hidden_size)),
-                MetalVocabHead::MxuQ4(_) => None,
+                MetalVocabHead::MxuQ4(_) | MetalVocabHead::Ggml { .. } => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn ggml_head(
+        &self,
+    ) -> Option<(
+        GgmlWeightFormat,
+        &'a Buffer,
+        u64,
+        metal::nn::LinearScratch<'a>,
+        usize,
+    )> {
+        match self.inner {
+            TargetVocabInner::Metal(m) => match m.head {
+                MetalVocabHead::Ggml {
+                    format,
+                    weight,
+                    weight_offset_bytes,
+                } => Some((
+                    format,
+                    weight,
+                    weight_offset_bytes,
+                    m.linear_scratch,
+                    m.hidden_size,
+                )),
+                MetalVocabHead::Linear(_) | MetalVocabHead::MxuQ4(_) => None,
             },
             _ => None,
         }
@@ -1125,6 +1226,30 @@ impl<'a> TargetVocabulary<'a> {
                         m.linear_scratch,
                         partial,
                     )?;
+                    Ok(())
+                }
+                MetalVocabHead::Ggml {
+                    format,
+                    weight,
+                    weight_offset_bytes,
+                } => {
+                    if m.head_vocab_size == 0 || m.head_vocab_size > m.vocab_size {
+                        return Err(DrafterError::UnexpectedShape {
+                            name: "vocabulary head".to_string(),
+                            found: vec![m.head_vocab_size],
+                            wanted: vec![m.vocab_size],
+                        });
+                    }
+                    let x_half =
+                        select_ggml_x_half_scratch(rows, m.hidden_size, m.linear_scratch, partial)?;
+                    let shape =
+                        GgmlLinearShape::new(format, rows, m.head_vocab_size, m.hidden_size)?;
+                    let ggml_weight = GgmlWeight::new(format, weight, weight_offset_bytes);
+                    let ggml_scratch = GgmlLinearScratch {
+                        x_half,
+                        w_tiled: None,
+                    };
+                    encode_ggml_linear(encoder, shape, input, ggml_weight, out, ggml_scratch)?;
                     Ok(())
                 }
             },
@@ -1791,6 +1916,141 @@ fn encode_metal_linear_head_subset(
         }
         _ => Ok(false),
     }
+}
+
+fn select_ggml_x_half_scratch<'b>(
+    rows: usize,
+    hidden_size: usize,
+    linear_scratch: metal::nn::LinearScratch<'b>,
+    partial: &'b Buffer,
+) -> Result<Option<&'b Buffer>, DrafterError> {
+    let needed_x_half = rows
+        .checked_mul(hidden_size)
+        .and_then(|n| n.checked_mul(std::mem::size_of::<u16>()))
+        .ok_or_else(|| {
+            DrafterError::Gpu(GpuError::Encode(
+                "GGML vocabulary head activation byte size overflow".into(),
+            ))
+        })?;
+    let align = std::mem::size_of::<[u16; 8]>() as u64;
+    Ok(linear_scratch
+        .activation
+        .filter(|buf| buf.len() >= needed_x_half && buf.gpu_address().is_multiple_of(align))
+        .or_else(|| {
+            (partial.len() >= needed_x_half && partial.gpu_address().is_multiple_of(align))
+                .then_some(partial)
+        }))
+}
+
+/// Zero-copy two-range vocabulary subset projection over a GGML quantized
+/// `lm_head` (`MetalVocabHead::Ggml`), indexing `[0..leading_cols)` and
+/// `[trailing_start..trailing_start + trailing_cols)` via 64-bit `u64` offsets.
+#[allow(clippy::too_many_arguments)]
+fn encode_metal_ggml_head_subset(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    in_features: usize,
+    input: &Buffer,
+    format: GgmlWeightFormat,
+    weight: &Buffer,
+    weight_offset_bytes: u64,
+    subset: SelectVocabSubset,
+    out: &Buffer,
+    linear_scratch: metal::nn::LinearScratch<'_>,
+    workspace: &Buffer,
+) -> Result<bool, DrafterError> {
+    let lead_rows = subset.leading_cols;
+    let trail_start = subset.trailing_start;
+    let trail_rows = subset.trailing_cols;
+    if rows == 0
+        || in_features == 0
+        || lead_rows == 0
+        || trail_rows == 0
+        || trail_start < lead_rows
+        || !in_features.is_multiple_of(format.block_elems())
+    {
+        return Ok(false);
+    }
+    let Ok(row_bytes) = format.row_bytes(in_features) else {
+        return Ok(false);
+    };
+    if !weight_offset_bytes.is_multiple_of(format.min_alignment() as u64) {
+        return Ok(false);
+    }
+    let Some(trail_byte_off) = (trail_start as u64).checked_mul(row_bytes as u64) else {
+        return Ok(false);
+    };
+    let Some(trail_off) = weight_offset_bytes.checked_add(trail_byte_off) else {
+        return Ok(false);
+    };
+    let Some(trail_bytes_len) = (trail_rows as u64).checked_mul(row_bytes as u64) else {
+        return Ok(false);
+    };
+    let Some(trail_end) = trail_off.checked_add(trail_bytes_len) else {
+        return Ok(false);
+    };
+    if (weight.len() as u64) < trail_end {
+        return Ok(false);
+    }
+    let Some(lead_bytes) = rows.checked_mul(lead_rows).and_then(|n| n.checked_mul(4)) else {
+        return Ok(false);
+    };
+    let Some(trail_bytes) = rows.checked_mul(trail_rows).and_then(|n| n.checked_mul(4)) else {
+        return Ok(false);
+    };
+    let Some(total_out_bytes) = lead_bytes.checked_add(trail_bytes) else {
+        return Ok(false);
+    };
+    if !lead_bytes.is_multiple_of(16)
+        || !((out.gpu_address() as usize) + lead_bytes).is_multiple_of(16)
+        || out.len() < total_out_bytes
+    {
+        return Ok(false);
+    }
+
+    let device = encoder.device();
+    let out_lead = device.buffer_view(out, 0, lead_bytes)?;
+    let out_trail = device.buffer_view(out, lead_bytes, trail_bytes)?;
+    let lead_w = GgmlWeight::new(format, weight, weight_offset_bytes);
+    let trail_w = GgmlWeight::new(format, weight, trail_off);
+    let shape_lead = GgmlLinearShape::new(format, rows, lead_rows, in_features)?;
+    let shape_trail = GgmlLinearShape::new(format, rows, trail_rows, in_features)?;
+
+    let is_small_block = matches!(
+        format,
+        GgmlWeightFormat::Q8_0 | GgmlWeightFormat::Iq4Nl | GgmlWeightFormat::Q2_0
+    );
+    let x_half = if rows == 1 || (rows <= 4 && is_small_block) {
+        None
+    } else {
+        select_ggml_x_half_scratch(rows, in_features, linear_scratch, workspace)?
+    };
+
+    if let Some(x_half_buf) = x_half {
+        let needed_half = rows * in_features * std::mem::size_of::<u16>();
+        let x_half_view = device.buffer_view(x_half_buf, 0, needed_half)?;
+        encode_ggml_f32_to_f16(encoder, rows, in_features, input, &x_half_view)?;
+        encoder.memory_barrier_buffers();
+        encode_ggml_linear_f16(encoder, shape_lead, &x_half_view, lead_w, &out_lead, None)?;
+        encode_ggml_linear_f16(
+            encoder,
+            shape_trail,
+            &x_half_view,
+            trail_w,
+            &out_trail,
+            None,
+        )?;
+        return Ok(true);
+    }
+
+    if rows <= 4 {
+        let scratch = GgmlLinearScratch::default();
+        encode_ggml_linear(encoder, shape_lead, input, lead_w, &out_lead, scratch)?;
+        encode_ggml_linear(encoder, shape_trail, input, trail_w, &out_trail, scratch)?;
+        return Ok(true);
+    }
+
+    Ok(false)
 }
 
 /// The drafter's weights, uploaded once and held for the model's life.
@@ -2782,7 +3042,10 @@ impl ScratchLayout {
         let head_partial_bytes = if geometry.has_weaver_anchor {
             allocation(16)
         } else {
-            allocation(rows * geometry.vocab_size * few_row_tiles * 4)
+            allocation(
+                (rows * geometry.vocab_size * few_row_tiles * 4)
+                    .max(rows * hidden * std::mem::size_of::<u16>()),
+            )
         };
         Ok(Self {
             hidden: hidden_bytes,
@@ -4178,6 +4441,24 @@ impl Drafter {
     /// The checkpoint's configuration.
     pub fn config(&self) -> &DflashConfig {
         &self.config
+    }
+
+    /// Validate that this drafter is compatible with a standard non-MTP target
+    /// model (`target_num_hidden_layers`, `target_hidden_size`, and
+    /// `target_vocab_size`).
+    pub fn validate_against_target(
+        &self,
+        target_num_hidden_layers: usize,
+        target_hidden_size: usize,
+        target_vocab_size: usize,
+    ) -> Result<(), DrafterError> {
+        self.config
+            .validate_against_target(
+                target_num_hidden_layers,
+                target_hidden_size,
+                target_vocab_size,
+            )
+            .map_err(DrafterError::from)
     }
 
     /// Target hidden-state tap mode (`Default` or `BlockReadout`).
@@ -6880,6 +7161,14 @@ impl Drafter {
         out: &Buffer,
         validated_rows: Option<usize>,
     ) -> Result<(), DrafterError> {
+        let embed_vocab = vocabulary.vocab_size();
+        if embed_vocab != self.geometry.vocab_size {
+            return Err(DrafterError::UnexpectedShape {
+                name: "vocabulary embed".to_string(),
+                found: vec![embed_vocab],
+                wanted: vec![self.geometry.vocab_size],
+            });
+        }
         let embed_hidden = vocabulary.embed_hidden();
         let hidden = self.geometry.hidden;
         if hidden != embed_hidden {
@@ -7220,6 +7509,13 @@ impl Drafter {
                 wanted: vec![self.geometry.hidden],
             });
         }
+        if vocabulary.vocab_size() != self.geometry.vocab_size {
+            return Err(DrafterError::UnexpectedShape {
+                name: "vocabulary embed".to_string(),
+                found: vec![vocabulary.vocab_size()],
+                wanted: vec![self.geometry.vocab_size],
+            });
+        }
         let head_out = vocabulary.head_vocab_size();
         if head_out == 0 || head_out > self.geometry.vocab_size {
             return Err(DrafterError::UnexpectedShape {
@@ -7526,7 +7822,8 @@ impl Drafter {
         }
 
         // Generic `LinearWeight` (`Q8G64` / `Q6G64` / `Q5G64` / `Q4G64` / `Bf16`)
-        // two-range subset projection via zero-copy `Buffer::byte_slice` + `encode_linear_typed`.
+        // and GGML (`MetalVocabHead::Ggml`) two-range subset projection via
+        // zero-copy offsets without duplicating target weights.
         if let Some(sub) = subset {
             if let Some((head, linear_scratch, in_features)) = vocabulary.metal_linear_head() {
                 if in_features == self.geometry.hidden
@@ -7536,6 +7833,27 @@ impl Drafter {
                         in_features,
                         input,
                         head,
+                        sub,
+                        out,
+                        linear_scratch,
+                        workspace,
+                    )?
+                {
+                    return Ok(Some(sub));
+                }
+            }
+            if let Some((format, weight, weight_offset_bytes, linear_scratch, in_features)) =
+                vocabulary.ggml_head()
+            {
+                if in_features == self.geometry.hidden
+                    && encode_metal_ggml_head_subset(
+                        encoder,
+                        rows,
+                        in_features,
+                        input,
+                        format,
+                        weight,
+                        weight_offset_bytes,
                         sub,
                         out,
                         linear_scratch,
@@ -9531,6 +9849,13 @@ impl Drafter {
                 wanted: vec![hidden],
             });
         }
+        if vocabulary.vocab_size() != geometry.vocab_size {
+            return Err(DrafterError::UnexpectedShape {
+                name: "draft_ahead vocabulary embed".to_owned(),
+                found: vec![vocabulary.vocab_size()],
+                wanted: vec![geometry.vocab_size],
+            });
+        }
         let head_out = vocabulary.head_vocab_size();
         if head_out == 0 || head_out > geometry.vocab_size {
             return Err(DrafterError::UnexpectedShape {
@@ -10765,6 +11090,13 @@ impl Drafter {
             return Err(DrafterError::CaptureShape(format!(
                 "the drafter's hidden width is {hidden} and the target's embedding is {embed_hidden} wide",
             )));
+        }
+        if vocabulary.vocab_size() != geometry.vocab_size {
+            return Err(DrafterError::UnexpectedShape {
+                name: "vocabulary embed".to_string(),
+                found: vec![vocabulary.vocab_size()],
+                wanted: vec![geometry.vocab_size],
+            });
         }
         vocabulary.encode_embed(encoder, &batch.tokens, &batch.hidden[0], total_rows)?;
 
@@ -13794,5 +14126,96 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn scratch_layout_head_partial_covers_ggml_x_half_for_narrow_vocab() {
+        let mut cfg = config();
+        cfg.hidden_size = 5120;
+        cfg.vocab_size = 64;
+        cfg.mask_token_id = 63;
+        let geometry = DrafterGeometry::from_config_and_plan(&cfg, &plan()).unwrap();
+        let selector = SelectorGeometry::from_config(&cfg).unwrap();
+        let layout = ScratchLayout::new(&geometry, selector).unwrap();
+        let min_x_half_bytes = geometry.block_size * geometry.hidden * std::mem::size_of::<u16>();
+        assert!(
+            layout.head_partial >= min_x_half_bytes,
+            "head_partial={} must cover GgmlLinearScratch x_half={min_x_half_bytes}",
+            layout.head_partial
+        );
+    }
+
+    #[test]
+    fn select_ggml_x_half_scratch_checks_len_and_16_byte_alignment() {
+        let Ok(device) = Device::open(&[]) else {
+            return;
+        };
+        let rows = 8usize;
+        let hidden = 256usize;
+        let needed = rows * hidden * std::mem::size_of::<u16>();
+
+        let aligned_act = device.buffer(needed).unwrap();
+        let unaligned_parent = device.buffer(needed + 16).unwrap();
+        let unaligned_act = unaligned_parent.byte_slice(2, needed).unwrap();
+        let tiny_act = device.buffer(needed - 16).unwrap();
+        let partial = device.buffer(needed).unwrap();
+
+        let chosen = select_ggml_x_half_scratch(
+            rows,
+            hidden,
+            metal::nn::LinearScratch::new().with_activation(Some(&aligned_act)),
+            &partial,
+        )
+        .unwrap()
+        .expect("aligned activation should be selected");
+        assert_eq!(chosen.gpu_address(), aligned_act.gpu_address());
+
+        let fallback_unaligned = select_ggml_x_half_scratch(
+            rows,
+            hidden,
+            metal::nn::LinearScratch::new().with_activation(Some(&unaligned_act)),
+            &partial,
+        )
+        .unwrap()
+        .expect("unaligned activation must fall back to aligned partial");
+        assert_eq!(fallback_unaligned.gpu_address(), partial.gpu_address());
+
+        let fallback_tiny = select_ggml_x_half_scratch(
+            rows,
+            hidden,
+            metal::nn::LinearScratch::new().with_activation(Some(&tiny_act)),
+            &partial,
+        )
+        .unwrap()
+        .expect("undersized activation must fall back to aligned partial");
+        assert_eq!(fallback_tiny.gpu_address(), partial.gpu_address());
+
+        let tiny_partial = device.buffer(needed - 16).unwrap();
+        assert!(select_ggml_x_half_scratch(
+            rows,
+            hidden,
+            metal::nn::LinearScratch::new(),
+            &tiny_partial,
+        )
+        .unwrap()
+        .is_none());
+    }
+
+    #[test]
+    fn required_dflash2_kernels_bundles_standalone_and_ggml_vocab_kernels() {
+        let kernels = required_dflash2_kernels(
+            Some(GgmlWeightFormat::Q8_0),
+            Some(GgmlWeightFormat::Iq4Xs),
+            HardwareTier::BaselineMma,
+        );
+        for &standalone in STANDALONE_DRAFTER_KERNELS {
+            assert!(
+                kernels.contains(&standalone),
+                "missing standalone kernel {standalone}"
+            );
+        }
+        assert!(kernels.contains(&metal::nn::GGML_Q8_0_EMBED_GATHER_F32_KERNEL));
+        assert!(kernels.contains(&metal::nn::MMA_F32_TO_F16_KERNEL));
+        assert!(kernels.contains(&metal::nn::GGML_IQ4_XS_F16_SKINNY_R8_KERNEL));
     }
 }
