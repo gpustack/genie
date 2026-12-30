@@ -2579,6 +2579,7 @@ pub fn inspect_mmproj_gguf(path: impl AsRef<Path>) -> Result<MmprojHeaderMetadat
     let q8_block_elems = GgmlType::Q8_0.block_elements() as u64;
     let mut matrix_count = 0usize;
     let mut has_q8_0 = false;
+    let mut has_q8_0_non_merger_matrix = false;
     let mut first_unaligned_f16_matrix: Option<String> = None;
     for tensor in &file.tensors {
         if tensor.dims.len() == 2 && tensor.name.ends_with(".weight") {
@@ -2615,6 +2616,7 @@ pub fn inspect_mmproj_gguf(path: impl AsRef<Path>) -> Result<MmprojHeaderMetadat
                 GgmlType::Bf16 => {}
                 GgmlType::Q8_0 => {
                     has_q8_0 = true;
+                    has_q8_0_non_merger_matrix = true;
                 }
                 GgmlType::F16 if !tensor.dims[0].is_multiple_of(q8_block_elems) => {
                     // `llama-quantize` leaves 2D weights whose inner width `ne[0]`
@@ -2633,7 +2635,7 @@ pub fn inspect_mmproj_gguf(path: impl AsRef<Path>) -> Result<MmprojHeaderMetadat
             }
         }
     }
-    if !has_q8_0 {
+    if !has_q8_0_non_merger_matrix {
         if let Some(tensor) = first_unaligned_f16_matrix {
             return Err(GgufError::UnsupportedKernelType {
                 tensor,
@@ -3183,10 +3185,17 @@ pub fn inspect_dfly_gguf(path: impl AsRef<Path>) -> Result<DflyHeaderMetadata, G
     let has_confidence_head = opt_mmproj_bool(&file, DFLY_HAS_CONFIDENCE_HEAD_KEY, false)?;
 
     let mut has_q8_0 = false;
+    let mut has_bf16 = false;
     let mut has_matrix = false;
     for tensor in &file.tensors {
         match tensor.ggml_type {
-            GgmlType::Bf16 | GgmlType::F16 => {
+            GgmlType::Bf16 => {
+                if tensor.dims.len() == 2 && tensor.name.ends_with(".weight") {
+                    has_bf16 = true;
+                    has_matrix = true;
+                }
+            }
+            GgmlType::F16 => {
                 if tensor.dims.len() == 2 && tensor.name.ends_with(".weight") {
                     has_matrix = true;
                 }
@@ -3209,13 +3218,15 @@ pub fn inspect_dfly_gguf(path: impl AsRef<Path>) -> Result<DflyHeaderMetadata, G
     if !has_matrix {
         return Err(GgufError::InvalidMetadataValue {
             key: GENERAL_ARCHITECTURE_KEY.to_string(),
-            reason: "DFly GGUF contains no BF16/Q8_0 2D .weight matrix tensors".to_string(),
+            reason: "DFly GGUF contains no BF16/F16/Q8_0 2D .weight matrix tensors".to_string(),
         });
     }
     let weight_type = if has_q8_0 {
         GgmlType::Q8_0
-    } else {
+    } else if has_bf16 {
         GgmlType::Bf16
+    } else {
+        GgmlType::F16
     };
 
     Ok(DflyHeaderMetadata {
