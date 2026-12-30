@@ -7,15 +7,28 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use blocks::gguf::{
+    discover_compatible_mmproj, discover_gguf_shards_with_auxiliary, inspect_dfly_gguf,
+    inspect_mmproj_gguf, is_dfly_filename_hint, GgmlType, GgufError, GgufFile, GgufShardSet,
+    GgufShardTensor, GgufTensorInfo, MmprojDiscovery, PLE_TENSOR_NAME,
+};
+use metal::nn::ggml_linear::GgmlWeightFormat;
+use metal::nn::linear_dispatch::{
+    required_ggml_embed_kernels, required_ggml_linear_kernels, HardwareTier,
+};
+use metal::nn::moe::{required_ggml_moe_kernels, GgmlMoeFormat};
+use metal::nn::moe_pool::MoeSlotPrecision;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::config::{
     Dfly2Config, EngramStoreManifest, Hy4Config, Hy4ConfigError, Hy4LayerAttentionKind, Hy4MlpKind,
-    Hy4QuantizationConfig, QUANT_GROUP,
+    Hy4QuantizationConfig, Hy4VisionConfig, HY4_MMPROJ_PROJECTOR_TYPE, QUANT_GROUP,
 };
 
 /// Prefix of alignment-padding entries emitted by `tools/convert`.
@@ -1100,11 +1113,31 @@ pub enum WeightsError {
         index: usize,
         limit: usize,
     },
+    /// GGUF v3 container or metadata error.
+    Gguf(GgufError),
+    /// Load-time RMSNorm centering check failed (e.g. zero-centered `(1 + w)` weights).
+    InvalidNormCentering {
+        tensor: String,
+        signed_mean: f64,
+        positive_fraction: f64,
+        expected_class: &'static str,
+    },
+    /// Required companion GGUF sidecar (such as external `Hy4.1-flash-Engram-BF16.gguf`) is absent.
+    MissingCompanionFile {
+        kind: &'static str,
+        expected: String,
+    },
 }
 
 impl From<Hy4ConfigError> for WeightsError {
     fn from(err: Hy4ConfigError) -> Self {
         Self::Config(err)
+    }
+}
+
+impl From<GgufError> for WeightsError {
+    fn from(err: GgufError) -> Self {
+        Self::Gguf(err)
     }
 }
 
@@ -1146,6 +1179,20 @@ impl fmt::Display for WeightsError {
                     "index {index} out of bounds 0..{limit} on tensor '{key}'"
                 )
             }
+            Self::Gguf(err) => write!(formatter, "GGUF weight error: {err}"),
+            Self::InvalidNormCentering {
+                tensor,
+                signed_mean,
+                positive_fraction,
+                expected_class,
+            } => write!(
+                formatter,
+                "norm tensor '{tensor}' failed {expected_class} centering check (signed_mean={signed_mean:.5}, positive_fraction={positive_fraction:.4})"
+            ),
+            Self::MissingCompanionFile { kind, expected } => write!(
+                formatter,
+                "missing required {kind} companion file (expected '{expected}')"
+            ),
         }
     }
 }
@@ -4150,6 +4197,1404 @@ pub struct MappedDfly2Weights {
     pub final_norm: TensorMeta,
     pub confidence_head: Option<Linear2d>,
     pub layers: Vec<MappedDfly2LayerWeights>,
+}
+
+// ---------------------------------------------------------------------------
+// GGUF v3 Backbone, Norm Validation, Expert Disk Index, & Kernel Discovery
+// ---------------------------------------------------------------------------
+
+/// Version tag framing [`Hy4GgufWeights::weight_identity`].
+const GGUF_WEIGHT_IDENTITY_VERSION: &str = "hy4gguf-v1-";
+
+/// Payload sample window (`4 KiB`) hashed at head/mid/tail of GGUF shards for
+/// fast Cold Tier identity isolation without reading tens of gigabytes.
+const GGUF_IDENTITY_SAMPLE_BYTES: usize = 4096;
+
+/// Per-tensor-class RMSNorm centering expectation enforced at GGUF load time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GgufNormClass {
+    /// Damped pre-norms (`blk.*.attn_norm`, `blk.*.ffn_norm` including `blk.0.ffn_norm`
+    /// `mean = +0.01845`, `attn_{q,kv}_a_norm`, `indexer.*_norm`, `engram_lookup_norm`,
+    /// `engram_pre_gamma`): `signed_mean in [0.010, 4.0]` AND `positive_fraction >= 0.90`.
+    SmallPositivePreNorm,
+    /// Unit-scale post/output/fusion/correction RMSNorms (`output_norm`,
+    /// `blk.*.post_attention_norm`, `blk.*.post_ffw_norm`, `dfly_fusion_{e,h}norm`,
+    /// `dfly_correction_{e,h}norm`): `signed_mean in [0.35, 8.0]` AND `positive_fraction >= 0.95`.
+    UnitScalePositive,
+}
+
+impl GgufNormClass {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::SmallPositivePreNorm => "SmallPositivePreNorm",
+            Self::UnitScalePositive => "UnitScalePositive",
+        }
+    }
+}
+
+/// Validate a GGUF RMSNorm weight vector against its expected [`GgufNormClass`].
+pub fn validate_gguf_norm_values(
+    tensor: &str,
+    values: &[f32],
+    class: GgufNormClass,
+) -> Result<(), WeightsError> {
+    if values.is_empty() {
+        return Err(WeightsError::ShapeDisagreement {
+            key: tensor.to_string(),
+            reason: "RMSNorm weight tensor is empty".to_string(),
+        });
+    }
+    let mut sum = 0.0f64;
+    let mut positive = 0usize;
+    for &v in values {
+        if !v.is_finite() {
+            return Err(WeightsError::InvalidNormCentering {
+                tensor: tensor.to_string(),
+                signed_mean: f64::NAN,
+                positive_fraction: 0.0,
+                expected_class: class.label(),
+            });
+        }
+        sum += f64::from(v);
+        if v > 0.0 {
+            positive += 1;
+        }
+    }
+    let mean = sum / (values.len() as f64);
+    let pos_frac = (positive as f64) / (values.len() as f64);
+    let ok = match class {
+        GgufNormClass::SmallPositivePreNorm => (0.010..=4.0).contains(&mean) && pos_frac >= 0.90,
+        GgufNormClass::UnitScalePositive => (0.35..=8.0).contains(&mean) && pos_frac >= 0.95,
+    };
+    if !ok {
+        return Err(WeightsError::InvalidNormCentering {
+            tensor: tensor.to_string(),
+            signed_mean: mean,
+            positive_fraction: pos_frac,
+            expected_class: class.label(),
+        });
+    }
+    Ok(())
+}
+
+/// Map a dense GGML weight dtype to [`GgmlWeightFormat`] when supported by
+/// `metal::nn::ggml_linear`.
+pub const fn ggml_type_to_weight_format(ty: GgmlType) -> Option<GgmlWeightFormat> {
+    match ty {
+        GgmlType::Q8_0 => Some(GgmlWeightFormat::Q8_0),
+        GgmlType::Q5_K => Some(GgmlWeightFormat::Q5K),
+        GgmlType::Q6_K => Some(GgmlWeightFormat::Q6K),
+        GgmlType::Q4_K => Some(GgmlWeightFormat::Q4K),
+        GgmlType::Iq4Xs => Some(GgmlWeightFormat::Iq4Xs),
+        GgmlType::Iq4Nl => Some(GgmlWeightFormat::Iq4Nl),
+        GgmlType::Iq3S => Some(GgmlWeightFormat::Iq3S),
+        GgmlType::Q2_0 => Some(GgmlWeightFormat::Q2_0),
+        _ => None,
+    }
+}
+
+/// Map a routed-expert 3D GGML dtype to [`GgmlMoeFormat`] (including T4 `Q1_0`).
+pub const fn ggml_type_to_moe_format(ty: GgmlType) -> Option<GgmlMoeFormat> {
+    match ty {
+        GgmlType::Q1_0 => Some(GgmlMoeFormat::Q1_0),
+        GgmlType::Iq1S => Some(GgmlMoeFormat::Iq1S),
+        GgmlType::Iq1M => Some(GgmlMoeFormat::Iq1M),
+        GgmlType::Iq2Xxs => Some(GgmlMoeFormat::Iq2Xxs),
+        GgmlType::Iq2Xs => Some(GgmlMoeFormat::Iq2Xs),
+        GgmlType::Iq2S => Some(GgmlMoeFormat::Iq2S),
+        GgmlType::Iq3Xxs => Some(GgmlMoeFormat::Iq3Xxs),
+        GgmlType::Iq3S => Some(GgmlMoeFormat::Iq3S),
+        GgmlType::Iq4Xs => Some(GgmlMoeFormat::Iq4Xs),
+        GgmlType::Iq4Nl => Some(GgmlMoeFormat::Iq4Nl),
+        GgmlType::Q2_0 => Some(GgmlMoeFormat::Q2_0),
+        GgmlType::Mxfp4 => Some(GgmlMoeFormat::Mxfp4),
+        _ => None,
+    }
+}
+
+/// Decode one IEEE-754 half-precision (`F16`) bit pattern to `f32` losslessly.
+#[inline]
+pub(crate) fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let frac = u32::from(bits & 0x03FF);
+    if exp == 0 {
+        if frac == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut f = frac;
+        let mut e = 127u32 - 14;
+        while (f & 0x0400) == 0 {
+            f <<= 1;
+            e -= 1;
+        }
+        f &= 0x03FF;
+        return f32::from_bits(sign | (e << 23) | (f << 13));
+    }
+    if exp == 0x1F {
+        return f32::from_bits(sign | 0x7F80_0000 | (frac << 13));
+    }
+    let e = exp + (127 - 15);
+    f32::from_bits(sign | (e << 23) | (frac << 13))
+}
+
+/// Read exact bytes at `offset` from `file` without moving its seek cursor on Unix.
+pub(crate) fn read_exact_at_file(
+    file: &File,
+    path: &Path,
+    offset: u64,
+    dst: &mut [u8],
+) -> Result<(), WeightsError> {
+    #[cfg(unix)]
+    {
+        file.read_exact_at(dst, offset)
+            .map_err(|source| WeightsError::Io {
+                path: path.to_path_buf(),
+                source,
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        let mut f = file.try_clone().map_err(|source| WeightsError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        f.seek(SeekFrom::Start(offset))
+            .map_err(|source| WeightsError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        f.read_exact(dst).map_err(|source| WeightsError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+}
+
+/// Read a float GGUF tensor (`F32`, `BF16`, or `F16`) as `Vec<f32>` via `F_NOCACHE` `pread`
+/// (zero `MAP_PRIVATE` page faults).
+pub(crate) fn read_gguf_tensor_f32_from_path(
+    path: &Path,
+    info: &GgufTensorInfo,
+) -> Result<Vec<f32>, WeightsError> {
+    let file = crate::mmap::open_nocache_readonly(path).map_err(|source| WeightsError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let byte_len = usize::try_from(info.byte_len).map_err(|_| WeightsError::CorruptSpan {
+        path: path.to_path_buf(),
+        key: info.name.clone(),
+    })?;
+    let mut raw = vec![0u8; byte_len];
+    read_exact_at_file(&file, path, info.data_offset, &mut raw)?;
+    match info.ggml_type {
+        GgmlType::F32 => Ok(raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect()),
+        GgmlType::Bf16 => Ok(raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16))
+            .collect()),
+        GgmlType::F16 => Ok(raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| f16_bits_to_f32(u16::from_le_bytes(*c)))
+            .collect()),
+        other => Err(WeightsError::ShapeDisagreement {
+            key: info.name.clone(),
+            reason: format!("expected F32/BF16/F16 tensor, got {other}"),
+        }),
+    }
+}
+
+/// Read raw bytes of a GGUF tensor via `F_NOCACHE` `pread`.
+pub(crate) fn read_gguf_tensor_raw_from_path(
+    path: &Path,
+    info: &GgufTensorInfo,
+) -> Result<Vec<u8>, WeightsError> {
+    let file = crate::mmap::open_nocache_readonly(path).map_err(|source| WeightsError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let byte_len = usize::try_from(info.byte_len).map_err(|_| WeightsError::CorruptSpan {
+        path: path.to_path_buf(),
+        key: info.name.clone(),
+    })?;
+    let mut raw = vec![0u8; byte_len];
+    read_exact_at_file(&file, path, info.data_offset, &mut raw)?;
+    Ok(raw)
+}
+
+/// Map a GGUF file read-only via page-aligned `MAP_PRIVATE` and wrap it in a
+/// single zero-copy Metal [`metal::nn::Buffer`] when within `device.max_buffer_length()`.
+pub(crate) fn map_gguf_shard_zero_copy(
+    device: &metal::nn::Device,
+    path: &Path,
+) -> Option<metal::nn::Buffer> {
+    let shard = crate::mmap::MappedShard::open(path).ok()?;
+    let aligned_len = shard.aligned_mapping_len();
+    if aligned_len == 0 || aligned_len > device.max_buffer_length() {
+        return None;
+    }
+    let mapping = shard.mapping_clone();
+    let ptr = std::ptr::NonNull::new(mapping.as_ptr() as *mut std::ffi::c_void)?;
+    let slot = std::sync::Mutex::new(Some(mapping));
+    device
+        .buffer_zero_copy_readonly(ptr, aligned_len, move |_, _| {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = None;
+            }
+        })
+        .ok()
+}
+
+/// Dequantize a contiguous GGML `Q8_0` byte slice (`34 B` per `32` elements: `f16` scale +
+/// `32 × i8` quants) into `Vec<f32>`.
+pub(crate) fn dequantize_ggml_q8_0_to_f32(
+    raw: &[u8],
+    expected_elems: usize,
+    tensor_name: &str,
+) -> Result<Vec<f32>, WeightsError> {
+    if !expected_elems.is_multiple_of(32) {
+        return Err(WeightsError::ShapeDisagreement {
+            key: tensor_name.to_string(),
+            reason: format!("Q8_0 element count {expected_elems} is not divisible by 32"),
+        });
+    }
+    let blocks = expected_elems / 32;
+    let expected_bytes = blocks * 34;
+    if raw.len() != expected_bytes {
+        return Err(WeightsError::ShapeDisagreement {
+            key: tensor_name.to_string(),
+            reason: format!(
+                "Q8_0 byte length {} disagrees with expected {expected_bytes}",
+                raw.len()
+            ),
+        });
+    }
+    let mut out = Vec::with_capacity(expected_elems);
+    for b in 0..blocks {
+        let block = &raw[b * 34..(b + 1) * 34];
+        let d = f16_bits_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        for &q in &block[2..34] {
+            out.push(d * f32::from(q as i8));
+        }
+    }
+    Ok(out)
+}
+
+fn is_trailing_mtp_tensor(name: &str, num_layers: usize) -> bool {
+    let Some(rest) = name.strip_prefix("blk.") else {
+        return false;
+    };
+    let Some((idx_str, _)) = rest.split_once('.') else {
+        return false;
+    };
+    idx_str.parse::<usize>().is_ok_and(|l| l >= num_layers)
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hash_file_samples(hasher: &mut Sha256, path: &Path, file_len: u64) -> Result<(), WeightsError> {
+    let file = crate::mmap::open_nocache_readonly(path).map_err(|source| WeightsError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut buf = [0u8; GGUF_IDENTITY_SAMPLE_BYTES];
+    let offsets = [
+        0u64,
+        file_len / 2,
+        file_len.saturating_sub(GGUF_IDENTITY_SAMPLE_BYTES as u64),
+    ];
+    for off in offsets {
+        let take = (file_len.saturating_sub(off) as usize).min(GGUF_IDENTITY_SAMPLE_BYTES);
+        if take > 0 {
+            read_exact_at_file(&file, path, off, &mut buf[..take])?;
+            hasher.update((take as u64).to_le_bytes());
+            hasher.update(&buf[..take]);
+        }
+    }
+    Ok(())
+}
+
+/// Summary of GGML dense, embedding, and MoE kernel formats present in a
+/// [`Hy4GgufWeights`] checkpoint.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Hy4GgufFormatSummary {
+    pub embed_formats: Vec<GgmlWeightFormat>,
+    pub linear_formats: Vec<GgmlWeightFormat>,
+    pub moe_formats: Vec<GgmlMoeFormat>,
+}
+
+/// Per-layer on-disk byte-span descriptor for `RawSplit` GGUF routed MoE streaming.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GgufLayerExpertDiskIndex {
+    pub layer_idx: usize,
+    pub num_experts: usize,
+    pub latent_dim: usize,
+    pub moe_intermediate_size: usize,
+    pub gate_up_format: GgmlMoeFormat,
+    pub down_format: GgmlMoeFormat,
+    pub gate_shard_index: usize,
+    pub gate_base_offset: u64,
+    pub gate_row_stride_bytes: usize,
+    pub gate_expert_bytes: usize,
+    pub up_shard_index: usize,
+    pub up_base_offset: u64,
+    pub up_row_stride_bytes: usize,
+    pub up_expert_bytes: usize,
+    pub down_shard_index: usize,
+    pub down_base_offset: u64,
+    pub down_row_stride_bytes: usize,
+    pub down_expert_bytes: usize,
+    pub gate_slot_stride: usize,
+    pub up_slot_stride: usize,
+    pub down_slot_stride: usize,
+    pub bytes_per_expert: usize,
+}
+
+impl GgufLayerExpertDiskIndex {
+    /// Compute [`MoeSlotPrecision::RawSplit`] for this layer's `(gate, up, down)` slots.
+    pub const fn slot_precision(&self) -> MoeSlotPrecision {
+        MoeSlotPrecision::RawSplit {
+            gate_stride: self.gate_slot_stride,
+            up_stride: self.up_slot_stride,
+            down_stride: self.down_slot_stride,
+        }
+    }
+
+    /// Validated on-disk span for expert `eid`'s `ffn_gate_exps` matrix.
+    pub fn gate_span(&self, eid: usize) -> Result<DiskByteSpan, WeightsError> {
+        if eid >= self.num_experts {
+            return Err(WeightsError::IndexOutOfBounds {
+                key: format!("blk.{}.ffn_gate_exps.weight", self.layer_idx),
+                index: eid,
+                limit: self.num_experts,
+            });
+        }
+        Ok(DiskByteSpan {
+            shard_index: self.gate_shard_index,
+            file_offset: self.gate_base_offset + (eid as u64) * (self.gate_expert_bytes as u64),
+            byte_len: self.gate_expert_bytes,
+        })
+    }
+
+    /// Validated on-disk span for expert `eid`'s `ffn_up_exps` matrix.
+    pub fn up_span(&self, eid: usize) -> Result<DiskByteSpan, WeightsError> {
+        if eid >= self.num_experts {
+            return Err(WeightsError::IndexOutOfBounds {
+                key: format!("blk.{}.ffn_up_exps.weight", self.layer_idx),
+                index: eid,
+                limit: self.num_experts,
+            });
+        }
+        Ok(DiskByteSpan {
+            shard_index: self.up_shard_index,
+            file_offset: self.up_base_offset + (eid as u64) * (self.up_expert_bytes as u64),
+            byte_len: self.up_expert_bytes,
+        })
+    }
+
+    /// Validated on-disk span for expert `eid`'s `ffn_down_exps` matrix.
+    pub fn down_span(&self, eid: usize) -> Result<DiskByteSpan, WeightsError> {
+        if eid >= self.num_experts {
+            return Err(WeightsError::IndexOutOfBounds {
+                key: format!("blk.{}.ffn_down_exps.weight", self.layer_idx),
+                index: eid,
+                limit: self.num_experts,
+            });
+        }
+        Ok(DiskByteSpan {
+            shard_index: self.down_shard_index,
+            file_offset: self.down_base_offset + (eid as u64) * (self.down_expert_bytes as u64),
+            byte_len: self.down_expert_bytes,
+        })
+    }
+}
+
+/// Validated zero-copy `hy_v4_flash` GGUF v3 checkpoint handle separating
+/// GPU-resident backbone shards from external NVMe-only `BF16` Engram,
+/// `mmproj`, and `DFly2.1` companions.
+pub struct Hy4GgufWeights {
+    source_path: PathBuf,
+    shards: GgufShardSet,
+    config: Hy4Config,
+    backbone_shard_paths: Vec<PathBuf>,
+    engram_gguf_path: Option<PathBuf>,
+    mmproj_gguf_path: Option<PathBuf>,
+    dfly_gguf_path: Option<PathBuf>,
+    non_expert_weight_bytes: u64,
+    routed_expert_weight_bytes: u64,
+    mmproj_weight_bytes: u64,
+    engram_disk_bytes: u64,
+    formats: Hy4GgufFormatSummary,
+    weight_identity: String,
+}
+
+impl fmt::Debug for Hy4GgufWeights {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Hy4GgufWeights")
+            .field("source_path", &self.source_path)
+            .field("backbone_shards", &self.backbone_shard_paths.len())
+            .field("engram_gguf_path", &self.engram_gguf_path)
+            .field("mmproj_gguf_path", &self.mmproj_gguf_path)
+            .field("dfly_gguf_path", &self.dfly_gguf_path)
+            .field("non_expert_weight_bytes", &self.non_expert_weight_bytes)
+            .field(
+                "routed_expert_weight_bytes",
+                &self.routed_expert_weight_bytes,
+            )
+            .field("mmproj_weight_bytes", &self.mmproj_weight_bytes)
+            .field("engram_disk_bytes", &self.engram_disk_bytes)
+            .finish()
+    }
+}
+
+struct ClassifiedAuxiliaryPaths {
+    explicit_engram: Option<PathBuf>,
+    explicit_mmproj: Option<PathBuf>,
+    explicit_dfly: Option<PathBuf>,
+    other_aux: Vec<PathBuf>,
+}
+
+fn classify_auxiliary_paths(
+    auxiliary_paths: &[PathBuf],
+) -> Result<ClassifiedAuxiliaryPaths, WeightsError> {
+    let mut explicit_engram: Option<PathBuf> = None;
+    let mut explicit_mmproj: Option<PathBuf> = None;
+    let mut explicit_dfly: Option<PathBuf> = None;
+    let mut other_aux: Vec<PathBuf> = Vec::new();
+    for aux in auxiliary_paths {
+        let parsed = GgufFile::open(aux)?;
+        if parsed.is_ple_only() {
+            if let Some(prev) = &explicit_engram {
+                return Err(WeightsError::Index {
+                    path: aux.clone(),
+                    reason: format!(
+                        "duplicate Engram GGUF auxiliary paths: '{}' and '{}'",
+                        prev.display(),
+                        aux.display()
+                    ),
+                });
+            }
+            explicit_engram = Some(aux.clone());
+        } else if parsed.is_mmproj() {
+            if let Some(prev) = &explicit_mmproj {
+                return Err(WeightsError::Index {
+                    path: aux.clone(),
+                    reason: format!(
+                        "duplicate mmproj GGUF auxiliary paths: '{}' and '{}'",
+                        prev.display(),
+                        aux.display()
+                    ),
+                });
+            }
+            explicit_mmproj = Some(aux.clone());
+        } else if parsed.is_speculator_draft()
+            || parsed
+                .metadata("general.architecture")
+                .and_then(|v| v.as_str())
+                == Some(crate::config::HY4_DFLY_GGUF_ARCHITECTURE)
+        {
+            if let Some(prev) = &explicit_dfly {
+                return Err(WeightsError::Index {
+                    path: aux.clone(),
+                    reason: format!(
+                        "duplicate DFly GGUF auxiliary paths: '{}' and '{}'",
+                        prev.display(),
+                        aux.display()
+                    ),
+                });
+            }
+            explicit_dfly = Some(aux.clone());
+        } else {
+            other_aux.push(aux.clone());
+        }
+    }
+    Ok(ClassifiedAuxiliaryPaths {
+        explicit_engram,
+        explicit_mmproj,
+        explicit_dfly,
+        other_aux,
+    })
+}
+
+fn find_sibling_engram_gguf(base_dir: &Path, hint_filename: Option<&str>) -> Option<PathBuf> {
+    if let Some(name) = hint_filename {
+        let hinted = base_dir.join(name);
+        if hinted.is_file() {
+            if let Ok(parsed) = GgufFile::open(&hinted) {
+                if parsed.tensor(PLE_TENSOR_NAME).is_some() {
+                    return Some(hinted);
+                }
+            }
+        }
+    }
+    let entries = std::fs::read_dir(base_dir).ok()?;
+    let mut candidates: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+        })
+        .collect();
+    candidates.sort();
+    for cand in candidates {
+        if let Ok(parsed) = GgufFile::open(&cand) {
+            if parsed.is_ple_only() && parsed.tensor(PLE_TENSOR_NAME).is_some() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn discover_sibling_dfly_gguf(base_dir: &Path, target_cfg: &Hy4Config) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(base_dir).ok()?;
+    let mut candidates: Vec<(bool, PathBuf)> = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !path.is_file()
+            || !name.to_ascii_lowercase().ends_with(".gguf")
+            || !is_dfly_filename_hint(name)
+        {
+            continue;
+        }
+        let Ok(meta) = inspect_dfly_gguf(&path) else {
+            continue;
+        };
+        let Ok(file) = GgufFile::open(&path) else {
+            continue;
+        };
+        let Ok(dfly_cfg) = Dfly2Config::from_dfly_metadata(&meta, &file) else {
+            continue;
+        };
+        if dfly_cfg.validate_against_target(target_cfg).is_ok() {
+            let prefer_bf16 = meta.weight_type == GgmlType::Bf16;
+            candidates.push((prefer_bf16, path));
+        }
+    }
+    // Prefer BF16 over Q8_0, then deterministic lexical path order.
+    candidates.sort_by(|(bf_a, p_a), (bf_b, p_b)| bf_b.cmp(bf_a).then_with(|| p_a.cmp(p_b)));
+    candidates.into_iter().next().map(|(_, p)| p)
+}
+
+impl Hy4GgufWeights {
+    /// Discover and open a `hy_v4_flash` GGUF checkpoint from a `.gguf` file or directory.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, WeightsError> {
+        Self::open_with_auxiliary(path, &[])
+    }
+
+    /// Discover and open a `hy_v4_flash` GGUF checkpoint with optional explicit
+    /// auxiliary GGUF paths (external Engram, `mmproj`, or `DFly2.1` sidecars).
+    pub fn open_with_auxiliary(
+        path: impl AsRef<Path>,
+        auxiliary_paths: &[PathBuf],
+    ) -> Result<Self, WeightsError> {
+        let source_path = path.as_ref().to_path_buf();
+        let ClassifiedAuxiliaryPaths {
+            explicit_engram,
+            explicit_mmproj,
+            explicit_dfly,
+            other_aux,
+        } = classify_auxiliary_paths(auxiliary_paths)?;
+
+        let discovered = discover_gguf_shards_with_auxiliary(&source_path, &other_aux)?;
+        let shards = GgufShardSet::open_explicit(&discovered.backbone_shards, &other_aux)?;
+        if shards.primary().is_ple_only() {
+            return Err(WeightsError::Index {
+                path: source_path,
+                reason: "primary GGUF shard cannot be an Engram/PLE-only shard".to_string(),
+            });
+        }
+
+        let mut config = Hy4Config::from_gguf(&shards)?;
+        let num_layers = config.text.num_hidden_layers;
+
+        let mut backbone_shard_paths = Vec::with_capacity(shards.backbone_shards().len());
+        for (idx, shard) in shards.backbone_shards().iter().enumerate() {
+            let p = shard
+                .path
+                .as_ref()
+                .ok_or_else(|| WeightsError::Index {
+                    path: source_path.clone(),
+                    reason: format!("GGUF backbone shard {idx} has no backing path"),
+                })?
+                .clone();
+            backbone_shard_paths.push(p);
+        }
+
+        let anchor_path = backbone_shard_paths
+            .first()
+            .cloned()
+            .unwrap_or_else(|| source_path.clone());
+        let base_dir = if anchor_path.is_dir() {
+            anchor_path.clone()
+        } else {
+            anchor_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+        };
+
+        // Resolve and validate external NVMe Engram GGUF (header-only inspection; NEVER mmap!).
+        let (engram_gguf_path, engram_disk_bytes, engram_header_info) = if let Some(eng_cfg) =
+            &config.gguf_engram
+        {
+            let resolved = explicit_engram
+                .or(discovered.ple_shard)
+                .or_else(|| {
+                    find_sibling_engram_gguf(&base_dir, eng_cfg.default_engram_filename.as_deref())
+                })
+                .ok_or_else(|| WeightsError::MissingCompanionFile {
+                    kind: "engram",
+                    expected: eng_cfg
+                        .default_engram_filename
+                        .clone()
+                        .unwrap_or_else(|| "Hy4.1-flash-Engram-BF16.gguf".to_string()),
+                })?;
+            let eng_file = GgufFile::open(&resolved)?;
+            let eng_tensor = eng_file
+                .tensor(PLE_TENSOR_NAME)
+                .ok_or_else(|| WeightsError::MissingTensor(PLE_TENSOR_NAME.to_string()))?;
+            if eng_tensor.ggml_type != GgmlType::Bf16 {
+                return Err(WeightsError::ShapeDisagreement {
+                    key: PLE_TENSOR_NAME.to_string(),
+                    reason: format!(
+                        "expected BF16 external Engram table, got {}",
+                        eng_tensor.ggml_type
+                    ),
+                });
+            }
+            if eng_tensor.dims.len() != 2
+                || eng_tensor.dims[0] != eng_cfg.row_dim as u64
+                || eng_tensor.dims[1] < eng_cfg.required_rows
+            {
+                return Err(WeightsError::ShapeDisagreement {
+                    key: PLE_TENSOR_NAME.to_string(),
+                    reason: format!(
+                        "expected dims [{}, >= {}], got {:?}",
+                        eng_cfg.row_dim, eng_cfg.required_rows, eng_tensor.dims
+                    ),
+                });
+            }
+            let expected_bytes = eng_tensor.dims[1]
+                .checked_mul(eng_tensor.dims[0])
+                .and_then(|e| e.checked_mul(2))
+                .ok_or_else(|| WeightsError::CorruptSpan {
+                    path: resolved.clone(),
+                    key: PLE_TENSOR_NAME.to_string(),
+                })?;
+            let required_end = eng_tensor
+                .data_offset
+                .checked_add(expected_bytes)
+                .ok_or_else(|| WeightsError::CorruptSpan {
+                    path: resolved.clone(),
+                    key: PLE_TENSOR_NAME.to_string(),
+                })?;
+            if eng_file.file_len < required_end {
+                return Err(WeightsError::CorruptSpan {
+                    path: resolved.clone(),
+                    key: PLE_TENSOR_NAME.to_string(),
+                });
+            }
+            (
+                Some(resolved),
+                expected_bytes,
+                Some((eng_file.file_len, eng_tensor.clone())),
+            )
+        } else {
+            (None, 0, None)
+        };
+
+        // Resolve optional companion `mmproj` GGUF (fail-closed if explicit, fail-open if auto).
+        let (mmproj_gguf_path, mmproj_weight_bytes, mmproj_file_opt) =
+            if let Some(mm_path) = explicit_mmproj {
+                let mm_meta = inspect_mmproj_gguf(&mm_path)?;
+                let mm_file = GgufFile::open(&mm_path)?;
+                let vcfg =
+                    Hy4VisionConfig::from_mmproj_gguf(&mm_file, &mm_meta, config.text.hidden_size)?;
+                let bytes: u64 = mm_file.tensors.iter().map(|t| t.byte_len).sum();
+                config.vision = Some(vcfg);
+                (Some(mm_path), bytes, Some(mm_file))
+            } else {
+                match discover_compatible_mmproj(
+                    &anchor_path,
+                    HY4_MMPROJ_PROJECTOR_TYPE,
+                    config.text.hidden_size,
+                ) {
+                    Ok(MmprojDiscovery::Selected { path: mm_path, .. }) => {
+                        if let (Ok(mm_meta), Ok(mm_file)) =
+                            (inspect_mmproj_gguf(&mm_path), GgufFile::open(&mm_path))
+                        {
+                            if let Ok(vcfg) = Hy4VisionConfig::from_mmproj_gguf(
+                                &mm_file,
+                                &mm_meta,
+                                config.text.hidden_size,
+                            ) {
+                                let bytes: u64 = mm_file.tensors.iter().map(|t| t.byte_len).sum();
+                                config.vision = Some(vcfg);
+                                (Some(mm_path), bytes, Some(mm_file))
+                            } else {
+                                (None, 0, None)
+                            }
+                        } else {
+                            (None, 0, None)
+                        }
+                    }
+                    _ => (None, 0, None),
+                }
+            };
+
+        // Resolve optional companion `DFly2.1` GGUF (fail-closed if explicit, fail-open if auto).
+        let dfly_gguf_path = if let Some(dfly_path) = explicit_dfly {
+            let meta = inspect_dfly_gguf(&dfly_path)?;
+            let file = GgufFile::open(&dfly_path)?;
+            let dfly_cfg = Dfly2Config::from_dfly_metadata(&meta, &file)?;
+            dfly_cfg.validate_against_target(&config)?;
+            Some(dfly_path)
+        } else {
+            discover_sibling_dfly_gguf(&base_dir, &config)
+        };
+
+        // Byte accounting & kernel format summary across backbone tensors.
+        let mut non_expert_weight_bytes = 0u64;
+        let mut routed_expert_weight_bytes = 0u64;
+        let mut formats = Hy4GgufFormatSummary::default();
+        let push_w = |v: &mut Vec<GgmlWeightFormat>, f: GgmlWeightFormat| {
+            if !v.contains(&f) {
+                v.push(f);
+            }
+        };
+        let push_m = |v: &mut Vec<GgmlMoeFormat>, f: GgmlMoeFormat| {
+            if !v.contains(&f) {
+                v.push(f);
+            }
+        };
+
+        for shard in shards.backbone_shards() {
+            for tensor in &shard.tensors {
+                if tensor.name == PLE_TENSOR_NAME
+                    || is_trailing_mtp_tensor(&tensor.name, num_layers)
+                {
+                    continue;
+                }
+                if tensor.name.ends_with(".ffn_gate_exps.weight")
+                    || tensor.name.ends_with(".ffn_up_exps.weight")
+                    || tensor.name.ends_with(".ffn_down_exps.weight")
+                {
+                    routed_expert_weight_bytes =
+                        routed_expert_weight_bytes.saturating_add(tensor.byte_len);
+                    let mf = ggml_type_to_moe_format(tensor.ggml_type).ok_or_else(|| {
+                        WeightsError::UnsupportedQuantization(format!(
+                            "unsupported GGML MoE dtype {} on '{}'",
+                            tensor.ggml_type, tensor.name
+                        ))
+                    })?;
+                    push_m(&mut formats.moe_formats, mf);
+                } else {
+                    non_expert_weight_bytes =
+                        non_expert_weight_bytes.saturating_add(tensor.byte_len);
+                    if tensor.name == "token_embd.weight" {
+                        if let Some(wf) = ggml_type_to_weight_format(tensor.ggml_type) {
+                            push_w(&mut formats.embed_formats, wf);
+                        }
+                    } else if tensor.dims.len() == 2 {
+                        if let Some(wf) = ggml_type_to_weight_format(tensor.ggml_type) {
+                            push_w(&mut formats.linear_formats, wf);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compute deterministic Cold Tier weight identity covering backbone + Engram + mmproj.
+        let mut hasher = Sha256::new();
+        hasher.update(GGUF_WEIGHT_IDENTITY_VERSION.as_bytes());
+        hasher.update(b"backbone:");
+        for (shard_idx, shard) in shards.backbone_shards().iter().enumerate() {
+            let p = &backbone_shard_paths[shard_idx];
+            let fname = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("backbone.gguf");
+            hasher.update((fname.len() as u64).to_le_bytes());
+            hasher.update(fname.as_bytes());
+            hasher.update(shard.file_len.to_le_bytes());
+            hasher.update(shard.data_offset.to_le_bytes());
+            hasher.update((shard.tensor_count() as u64).to_le_bytes());
+            hash_file_samples(&mut hasher, p, shard.file_len)?;
+        }
+        let mut sorted_names: Vec<&str> = shards
+            .tensor_names()
+            .iter()
+            .map(String::as_str)
+            .filter(|n| *n != PLE_TENSOR_NAME && !is_trailing_mtp_tensor(n, num_layers))
+            .collect();
+        sorted_names.sort_unstable();
+        for name in sorted_names {
+            if let Some(st) = shards.tensor(name) {
+                hasher.update((name.len() as u64).to_le_bytes());
+                hasher.update(name.as_bytes());
+                hasher.update((st.shard_index as u64).to_le_bytes());
+                hasher.update(st.info.ggml_type.as_u32().to_le_bytes());
+                hasher.update(st.info.data_offset.to_le_bytes());
+                hasher.update(st.info.byte_len.to_le_bytes());
+                for &d in &st.info.dims {
+                    hasher.update(d.to_le_bytes());
+                }
+            }
+        }
+        hasher.update(b"engram:");
+        if let (Some(ep), Some((ef_len, et))) = (&engram_gguf_path, &engram_header_info) {
+            hasher.update([1u8]);
+            let fname = ep
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("engram.gguf");
+            hasher.update((fname.len() as u64).to_le_bytes());
+            hasher.update(fname.as_bytes());
+            hasher.update(ef_len.to_le_bytes());
+            hasher.update(et.ggml_type.as_u32().to_le_bytes());
+            hasher.update(et.data_offset.to_le_bytes());
+            for &d in &et.dims {
+                hasher.update(d.to_le_bytes());
+            }
+            hash_file_samples(&mut hasher, ep, *ef_len)?;
+        } else {
+            hasher.update([0u8]);
+        }
+        hasher.update(b"mmproj:");
+        if let (Some(mp), Some(mf)) = (&mmproj_gguf_path, &mmproj_file_opt) {
+            hasher.update([1u8]);
+            let fname = mp
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("mmproj.gguf");
+            hasher.update((fname.len() as u64).to_le_bytes());
+            hasher.update(fname.as_bytes());
+            hasher.update(mf.file_len.to_le_bytes());
+            hasher.update((mf.tensor_count() as u64).to_le_bytes());
+            for t in &mf.tensors {
+                hasher.update((t.name.len() as u64).to_le_bytes());
+                hasher.update(t.name.as_bytes());
+                hasher.update(t.ggml_type.as_u32().to_le_bytes());
+                hasher.update(t.data_offset.to_le_bytes());
+                for &d in &t.dims {
+                    hasher.update(d.to_le_bytes());
+                }
+            }
+            hash_file_samples(&mut hasher, mp, mf.file_len)?;
+        } else {
+            hasher.update([0u8]);
+        }
+        let weight_identity = format!(
+            "{GGUF_WEIGHT_IDENTITY_VERSION}{}",
+            hex_lower(&hasher.finalize())
+        );
+
+        let weights = Self {
+            source_path,
+            shards,
+            config,
+            backbone_shard_paths,
+            engram_gguf_path,
+            mmproj_gguf_path,
+            dfly_gguf_path,
+            non_expert_weight_bytes,
+            routed_expert_weight_bytes,
+            mmproj_weight_bytes,
+            engram_disk_bytes,
+            formats,
+            weight_identity,
+        };
+        weights.validate_backbone_structure_and_norms()?;
+        Ok(weights)
+    }
+
+    /// Original source path passed to [`Self::open`].
+    pub fn source_path(&self) -> &Path {
+        &self.source_path
+    }
+
+    /// Parsed and validated [`Hy4Config`].
+    pub const fn config(&self) -> &Hy4Config {
+        &self.config
+    }
+
+    /// Underlying validated [`GgufShardSet`] (backbone shards only).
+    pub const fn shards(&self) -> &GgufShardSet {
+        &self.shards
+    }
+
+    /// Ordered backbone GGUF shard file paths (strictly excludes external Engram GGUF).
+    pub fn backbone_shard_paths(&self) -> &[PathBuf] {
+        &self.backbone_shard_paths
+    }
+
+    /// Deterministic Cold Tier identity covering backbone + Engram + mmproj.
+    pub fn weight_identity(&self) -> &str {
+        &self.weight_identity
+    }
+
+    /// Non-expert backbone weight bytes (`token_embd`, attention, dense MLP, iHC, indexer, `output`).
+    pub const fn non_expert_weight_bytes(&self) -> u64 {
+        self.non_expert_weight_bytes
+    }
+
+    /// Routed MoE expert weight bytes (`blk.{1..41}.ffn_{gate,up,down}_exps.weight`).
+    pub const fn routed_expert_weight_bytes(&self) -> u64 {
+        self.routed_expert_weight_bytes
+    }
+
+    /// Total GPU-resident backbone bytes (`non_expert + routed_expert`, excluding NVMe Engram).
+    pub const fn gpu_weight_bytes(&self) -> u64 {
+        self.non_expert_weight_bytes
+            .saturating_add(self.routed_expert_weight_bytes)
+    }
+
+    /// Companion `mmproj` tensor bytes (`0` if no `mmproj` is present).
+    pub const fn mmproj_weight_bytes(&self) -> u64 {
+        self.mmproj_weight_bytes
+    }
+
+    /// External NVMe-only Engram table bytes (`0 B` GPU UMA).
+    pub const fn engram_disk_bytes(&self) -> u64 {
+        self.engram_disk_bytes
+    }
+
+    /// Resolved companion external `BF16` Engram GGUF path, if Engram is enabled.
+    pub fn engram_gguf_path(&self) -> Option<&Path> {
+        self.engram_gguf_path.as_deref()
+    }
+
+    /// Resolved companion `mmproj` GGUF path, if discovered or explicitly supplied.
+    pub fn mmproj_gguf_path(&self) -> Option<&Path> {
+        self.mmproj_gguf_path.as_deref()
+    }
+
+    /// Resolved companion `DFly2.1` GGUF path, if discovered or explicitly supplied.
+    pub fn dfly_gguf_path(&self) -> Option<&Path> {
+        self.dfly_gguf_path.as_deref()
+    }
+
+    /// Collected GGML linear/embed/MoE formats present in backbone tensors.
+    pub const fn formats(&self) -> &Hy4GgufFormatSummary {
+        &self.formats
+    }
+
+    /// Collect all Metal kernel names needed for this GGUF checkpoint (plus optional
+    /// `mmproj` and `DFly2.1` GGML linear formats).
+    pub fn required_kernels(&self) -> Vec<&'static str> {
+        let dfly_formats = [GgmlWeightFormat::Q8_0];
+        required_hy4_flash_gguf_kernels(
+            &self.formats,
+            self.mmproj_gguf_path.is_some(),
+            &dfly_formats,
+        )
+    }
+
+    /// Require a backbone tensor by exact GGUF name.
+    pub fn require_tensor(&self, name: &str) -> Result<&GgufShardTensor, WeightsError> {
+        let st = self
+            .shards
+            .tensor(name)
+            .ok_or_else(|| WeightsError::MissingTensor(name.to_string()))?;
+        if st.shard_index >= self.backbone_shard_paths.len() {
+            return Err(WeightsError::MissingTensor(name.to_string()));
+        }
+        Ok(st)
+    }
+
+    /// Read a float backbone tensor (`F32`, `BF16`, or `F16`) as `Vec<f32>` via `F_NOCACHE`.
+    pub fn read_tensor_f32(&self, name: &str) -> Result<Vec<f32>, WeightsError> {
+        let st = self.require_tensor(name)?;
+        let path = &self.backbone_shard_paths[st.shard_index];
+        read_gguf_tensor_f32_from_path(path, &st.info)
+    }
+
+    /// Validate all required backbone tensor shapes, dtypes, and load-time per-class
+    /// RMSNorm centering invariants.
+    fn validate_backbone_structure_and_norms(&self) -> Result<(), WeightsError> {
+        let tc = &self.config.text;
+        let h = tc.hidden_size as u64;
+        let hc = tc.hc_mult as u64;
+        let vocab = tc.vocab_size as u64;
+
+        self.check_dims("token_embd.weight", &[h, vocab])?;
+        self.check_dims("output.weight", &[h, vocab])?;
+        self.check_norm("output_norm.weight", &[h], GgufNormClass::UnitScalePositive)?;
+        if tc.enable_ihc {
+            self.check_dims("output_hc_fn.weight", &[hc * h, hc])?;
+            self.check_dims("output_hc_scale.weight", &[1])?;
+            self.check_dims("output_hc_base.weight", &[hc])?;
+        }
+
+        let engram_layers: &[usize] = self
+            .config
+            .gguf_engram
+            .as_ref()
+            .map_or(&[], |e| e.layers_0based.as_slice());
+
+        for l in 0..tc.num_hidden_layers {
+            let nh = tc.layer_num_heads(l) as u64;
+            let qk_dim = (tc.qk_nope_head_dim + tc.qk_rope_head_dim) as u64;
+            let q_lora = tc.q_lora_rank as u64;
+            let kv_lora = tc.kv_lora_rank as u64;
+            let qk_nope = tc.qk_nope_head_dim as u64;
+            let qk_rope = tc.qk_rope_head_dim as u64;
+            let v_dim = tc.v_head_dim as u64;
+
+            self.check_norm(
+                &format!("blk.{l}.attn_norm.weight"),
+                &[h],
+                GgufNormClass::SmallPositivePreNorm,
+            )?;
+            self.check_dims(&format!("blk.{l}.attn_q_a.weight"), &[h, q_lora])?;
+            self.check_norm(
+                &format!("blk.{l}.attn_q_a_norm.weight"),
+                &[q_lora],
+                GgufNormClass::SmallPositivePreNorm,
+            )?;
+            self.check_dims(&format!("blk.{l}.attn_q_b.weight"), &[q_lora, nh * qk_dim])?;
+            self.check_dims(
+                &format!("blk.{l}.attn_kv_a_mqa.weight"),
+                &[h, kv_lora + qk_rope],
+            )?;
+            self.check_norm(
+                &format!("blk.{l}.attn_kv_a_norm.weight"),
+                &[kv_lora],
+                GgufNormClass::SmallPositivePreNorm,
+            )?;
+            self.check_dims(&format!("blk.{l}.attn_k_b.weight"), &[qk_nope, kv_lora, nh])?;
+            self.check_dims(&format!("blk.{l}.attn_v_b.weight"), &[kv_lora, v_dim, nh])?;
+            self.check_dims(&format!("blk.{l}.attn_gate.weight"), &[h, nh * v_dim])?;
+            self.check_dims(&format!("blk.{l}.attn_output.weight"), &[nh * v_dim, h])?;
+            self.check_norm(
+                &format!("blk.{l}.post_attention_norm.weight"),
+                &[h],
+                GgufNormClass::UnitScalePositive,
+            )?;
+            self.check_dims(&format!("blk.{l}.attn_sinks.weight"), &[nh])?;
+            self.check_norm(
+                &format!("blk.{l}.ffn_norm.weight"),
+                &[h],
+                GgufNormClass::SmallPositivePreNorm,
+            )?;
+            self.check_norm(
+                &format!("blk.{l}.post_ffw_norm.weight"),
+                &[h],
+                GgufNormClass::UnitScalePositive,
+            )?;
+
+            if tc.enable_ihc {
+                for kind in ["attn", "ffn"] {
+                    self.check_dims(&format!("blk.{l}.hc_{kind}_fn.weight"), &[hc * h, 2 * hc])?;
+                    self.check_dims(&format!("blk.{l}.hc_{kind}_scale.weight"), &[2])?;
+                    self.check_dims(&format!("blk.{l}.hc_{kind}_base.weight"), &[2 * hc])?;
+                }
+            }
+
+            if !tc.is_swa_layer(l) && tc.use_dsa && tc.use_compressed_indexer {
+                let idx_h = tc.indexer_head_dim() as u64;
+                let idx_nh = tc.indexer_num_heads() as u64;
+                let kpool = tc.indexer_compress_ratio() as u64;
+                self.check_dims(
+                    &format!("blk.{l}.indexer.attn_q_b.weight"),
+                    &[q_lora, idx_nh * idx_h],
+                )?;
+                self.check_dims(&format!("blk.{l}.indexer.proj.weight"), &[h, idx_nh])?;
+                self.check_dims(&format!("blk.{l}.indexer.attn_k.weight"), &[h, idx_h])?;
+                self.check_norm(
+                    &format!("blk.{l}.indexer.k_norm.weight"),
+                    &[idx_h],
+                    GgufNormClass::SmallPositivePreNorm,
+                )?;
+                self.check_dims(
+                    &format!("blk.{l}.indexer_compressor_value.weight"),
+                    &[idx_h, idx_h],
+                )?;
+                self.check_dims(
+                    &format!("blk.{l}.indexer_compressor_gate.weight"),
+                    &[idx_h, idx_h],
+                )?;
+                self.check_dims(
+                    &format!("blk.{l}.indexer_compressor_ape.weight"),
+                    &[idx_h, kpool],
+                )?;
+                self.check_norm(
+                    &format!("blk.{l}.indexer_compressor_norm.weight"),
+                    &[idx_h],
+                    GgufNormClass::SmallPositivePreNorm,
+                )?;
+            }
+
+            if engram_layers.contains(&l) {
+                let eng_cfg = self.config.gguf_engram.as_ref().expect("checked");
+                let num_heads = (eng_cfg.heads_per_ngram * 2) as u64;
+                let row_dim = eng_cfg.row_dim as u64;
+                let in_dim = num_heads * row_dim;
+                self.check_dims(
+                    &format!("blk.{l}.engram_kv.weight"),
+                    &[in_dim, (hc + 1) * h],
+                )?;
+                self.check_dims(&format!("blk.{l}.engram_kv_b.weight"), &[h, hc + 1])?;
+                self.check_dims(&format!("blk.{l}.engram_gate.weight"), &[h, hc])?;
+                self.check_norm(
+                    &format!("blk.{l}.engram_lookup_norm.weight"),
+                    &[row_dim, num_heads],
+                    GgufNormClass::SmallPositivePreNorm,
+                )?;
+                self.check_norm(
+                    &format!("blk.{l}.engram_pre_gamma.weight"),
+                    &[h],
+                    GgufNormClass::SmallPositivePreNorm,
+                )?;
+                self.check_dims(&format!("blk.{l}.engram_hc_scale.weight"), &[h, hc])?;
+            }
+
+            match tc.layer_mlp_kind(l) {
+                Some(Hy4MlpKind::Dense) => {
+                    let inter = tc.intermediate_size as u64;
+                    self.check_dims(&format!("blk.{l}.ffn_gate.weight"), &[h, inter])?;
+                    self.check_dims(&format!("blk.{l}.ffn_up.weight"), &[h, inter])?;
+                    self.check_dims(&format!("blk.{l}.ffn_down.weight"), &[inter, h])?;
+                }
+                Some(Hy4MlpKind::Sparse) => {
+                    let n_exp = tc.n_routed_experts as u64;
+                    let lat = tc.latent_expert_dim() as u64;
+                    let moe_inter = tc.moe_intermediate_size as u64;
+                    self.check_dims(&format!("blk.{l}.ffn_gate_inp.weight"), &[h, n_exp])?;
+                    if self
+                        .shards
+                        .tensor(&format!("blk.{l}.exp_probs_b.bias"))
+                        .is_some()
+                    {
+                        self.check_dims(&format!("blk.{l}.exp_probs_b.bias"), &[n_exp])?;
+                    }
+                    self.check_dims(&format!("blk.{l}.ffn_routed_down.weight"), &[h, lat])?;
+                    self.check_dims(&format!("blk.{l}.ffn_routed_up.weight"), &[lat, h])?;
+                    let g_st = self.check_dims(
+                        &format!("blk.{l}.ffn_gate_exps.weight"),
+                        &[lat, moe_inter, n_exp],
+                    )?;
+                    let u_st = self.check_dims(
+                        &format!("blk.{l}.ffn_up_exps.weight"),
+                        &[lat, moe_inter, n_exp],
+                    )?;
+                    if g_st.info.ggml_type != u_st.info.ggml_type {
+                        return Err(WeightsError::UnsupportedQuantization(format!(
+                            "blk.{l}.ffn_gate_exps ({}) and ffn_up_exps ({}) must share GGML format",
+                            g_st.info.ggml_type, u_st.info.ggml_type
+                        )));
+                    }
+                    self.check_dims(
+                        &format!("blk.{l}.ffn_down_exps.weight"),
+                        &[moe_inter, lat, n_exp],
+                    )?;
+                    if tc.n_shared_experts > 0 {
+                        let sh_inter = (tc.moe_intermediate_size * tc.n_shared_experts) as u64;
+                        self.check_dims(&format!("blk.{l}.ffn_gate_shexp.weight"), &[h, sh_inter])?;
+                        self.check_dims(&format!("blk.{l}.ffn_up_shexp.weight"), &[h, sh_inter])?;
+                        self.check_dims(&format!("blk.{l}.ffn_down_shexp.weight"), &[sh_inter, h])?;
+                    }
+                }
+                None => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn check_dims(&self, name: &str, expected: &[u64]) -> Result<&GgufShardTensor, WeightsError> {
+        let st = self.require_tensor(name)?;
+        if st.info.dims.as_slice() != expected {
+            return Err(WeightsError::ShapeDisagreement {
+                key: name.to_string(),
+                reason: format!("expected dims {expected:?}, got {:?}", st.info.dims),
+            });
+        }
+        Ok(st)
+    }
+
+    fn check_norm(
+        &self,
+        name: &str,
+        expected: &[u64],
+        class: GgufNormClass,
+    ) -> Result<(), WeightsError> {
+        let st = self.check_dims(name, expected)?;
+        let path = &self.backbone_shard_paths[st.shard_index];
+        let vals = read_gguf_tensor_f32_from_path(path, &st.info)?;
+        validate_gguf_norm_values(name, &vals, class)
+    }
+
+    /// Build a validated per-layer GGUF MoE disk-span index for `RawSplit` streaming.
+    pub fn build_gguf_expert_disk_index(
+        &self,
+    ) -> Result<Vec<Option<GgufLayerExpertDiskIndex>>, WeightsError> {
+        let tc = &self.config.text;
+        let num_experts = tc.n_routed_experts;
+        let latent_dim = tc.latent_expert_dim();
+        let moe_inter = tc.moe_intermediate_size;
+        let mut out = Vec::with_capacity(tc.num_hidden_layers);
+        for l in 0..tc.num_hidden_layers {
+            if tc.layer_mlp_kind(l) != Some(Hy4MlpKind::Sparse) {
+                out.push(None);
+                continue;
+            }
+            let g_st = self.require_tensor(&format!("blk.{l}.ffn_gate_exps.weight"))?;
+            let u_st = self.require_tensor(&format!("blk.{l}.ffn_up_exps.weight"))?;
+            let d_st = self.require_tensor(&format!("blk.{l}.ffn_down_exps.weight"))?;
+            let gate_up_format = ggml_type_to_moe_format(g_st.info.ggml_type).ok_or_else(|| {
+                WeightsError::UnsupportedQuantization(format!(
+                    "unsupported MoE format {} on blk.{l}.ffn_gate_exps.weight",
+                    g_st.info.ggml_type
+                ))
+            })?;
+            let down_format = ggml_type_to_moe_format(d_st.info.ggml_type).ok_or_else(|| {
+                WeightsError::UnsupportedQuantization(format!(
+                    "unsupported MoE format {} on blk.{l}.ffn_down_exps.weight",
+                    d_st.info.ggml_type
+                ))
+            })?;
+            if u_st.info.ggml_type != g_st.info.ggml_type {
+                return Err(WeightsError::UnsupportedQuantization(format!(
+                    "blk.{l}.ffn_up_exps.weight dtype {} disagrees with blk.{l}.ffn_gate_exps.weight dtype {}",
+                    u_st.info.ggml_type, g_st.info.ggml_type
+                )));
+            }
+            let gate_row_stride_bytes =
+                gate_up_format.row_stride_bytes(latent_dim).map_err(|e| {
+                    WeightsError::UnsupportedQuantization(format!(
+                        "blk.{l}.ffn_gate_exps row stride error: {e}"
+                    ))
+                })?;
+            let down_row_stride_bytes = down_format.row_stride_bytes(moe_inter).map_err(|e| {
+                WeightsError::UnsupportedQuantization(format!(
+                    "blk.{l}.ffn_down_exps row stride error: {e}"
+                ))
+            })?;
+            let gate_expert_bytes = moe_inter * gate_row_stride_bytes;
+            let up_expert_bytes = moe_inter * gate_row_stride_bytes;
+            let down_expert_bytes = latent_dim * down_row_stride_bytes;
+            for (name, actual, exp_bytes) in [
+                (
+                    format!("blk.{l}.ffn_gate_exps.weight"),
+                    g_st.info.byte_len,
+                    gate_expert_bytes,
+                ),
+                (
+                    format!("blk.{l}.ffn_up_exps.weight"),
+                    u_st.info.byte_len,
+                    up_expert_bytes,
+                ),
+                (
+                    format!("blk.{l}.ffn_down_exps.weight"),
+                    d_st.info.byte_len,
+                    down_expert_bytes,
+                ),
+            ] {
+                let expected = (num_experts as u64)
+                    .checked_mul(exp_bytes as u64)
+                    .ok_or_else(|| WeightsError::ShapeDisagreement {
+                        key: name.clone(),
+                        reason: format!(
+                            "expert matrix byte size overflow ({num_experts} experts * {exp_bytes} B)"
+                        ),
+                    })?;
+                if actual != expected {
+                    return Err(WeightsError::ShapeDisagreement {
+                        key: name,
+                        reason: format!(
+                            "expected {expected} bytes for {num_experts} experts, got {actual}"
+                        ),
+                    });
+                }
+            }
+            let gate_slot_stride = gate_expert_bytes.next_multiple_of(16);
+            let up_slot_stride = up_expert_bytes.next_multiple_of(16);
+            let down_slot_stride = down_expert_bytes.next_multiple_of(16);
+            let bytes_per_expert = gate_slot_stride + up_slot_stride + down_slot_stride;
+            out.push(Some(GgufLayerExpertDiskIndex {
+                layer_idx: l,
+                num_experts,
+                latent_dim,
+                moe_intermediate_size: moe_inter,
+                gate_up_format,
+                down_format,
+                gate_shard_index: g_st.shard_index,
+                gate_base_offset: g_st.info.data_offset,
+                gate_row_stride_bytes,
+                gate_expert_bytes,
+                up_shard_index: u_st.shard_index,
+                up_base_offset: u_st.info.data_offset,
+                up_row_stride_bytes: gate_row_stride_bytes,
+                up_expert_bytes,
+                down_shard_index: d_st.shard_index,
+                down_base_offset: d_st.info.data_offset,
+                down_row_stride_bytes,
+                down_expert_bytes,
+                gate_slot_stride,
+                up_slot_stride,
+                down_slot_stride,
+                bytes_per_expert,
+            }));
+        }
+        Ok(out)
+    }
+}
+
+/// Collect the deduplicated Metal kernel list required to run a `Hy4.1-Flash` GGUF
+/// checkpoint (backbone + optional `mmproj` + optional `DFly2.1` GGML formats).
+pub fn required_hy4_flash_gguf_kernels(
+    formats: &Hy4GgufFormatSummary,
+    has_mmproj: bool,
+    dfly_formats: &[GgmlWeightFormat],
+) -> Vec<&'static str> {
+    let mut kernels = crate::model::required_hy4_kernels();
+    let mut lin_fmts = formats.linear_formats.clone();
+    if has_mmproj && !lin_fmts.contains(&GgmlWeightFormat::Q8_0) {
+        lin_fmts.push(GgmlWeightFormat::Q8_0);
+    }
+    for &f in dfly_formats {
+        if !lin_fmts.contains(&f) {
+            lin_fmts.push(f);
+        }
+    }
+    for tier in [
+        HardwareTier::BaselineMma,
+        HardwareTier::HalfMma,
+        HardwareTier::TensorOps,
+    ] {
+        kernels.extend(required_ggml_linear_kernels(&lin_fmts, tier));
+    }
+    kernels.extend(required_ggml_embed_kernels(&formats.embed_formats));
+    if !formats.moe_formats.is_empty() {
+        kernels.extend(required_ggml_moe_kernels());
+    }
+    kernels.sort_unstable();
+    kernels.dedup();
+    kernels
 }
 
 #[cfg(test)]

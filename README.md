@@ -103,7 +103,7 @@ Point your agent at any attached `--served-model-name` (or `genie` in single-mod
   }
   ```
 
-See [docs/serve.md](./docs/serve.md) for full CLI flags, environment variables, and HTTP/Audio/SystemOne APIs.
+See [docs/models.md](./docs/models.md) to pick models by Apple Silicon UMA tier (`16`–`192+ GiB`), and [docs/serve.md](./docs/serve.md) for full CLI flags, environment variables, and HTTP/Audio/SystemOne APIs.
 
 </details>
 
@@ -118,24 +118,48 @@ See [docs/serve.md](./docs/serve.md) for full CLI flags, environment variables, 
 
 ## Supported Models
 
-| Model | Type | 4-bit Size | Min / Rec UMA | Modalities & Speculation |
-| --- | --- | --- | --- | --- |
-| [**NemoChonk-Nano-95B-A7B**](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | 95B/7B Hybrid MoE | ~47–54 GiB | 48 / 64–128 GiB | Text, Vision · Native MTP / DFlash2 |
-| [**DeepSeek-V4.1-Flash-1214**](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) | 763B Sparse MoE *(GGUF)* | ~113 GiB (+103 GiB SSD) | 64 / 192 GiB+ | Text, Image (`mmproj`) |
-| [**Qwen3.8-Flash-Next**](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF) | Hybrid MoE *(GGUF)* | ~28–51 GiB (+27 GiB SSD) | 48 (Coder IQ1_M / IQ2_XS) / 96–192 GiB+ (IQ3_XXS / IQ3_S) | Text, Image (`mmproj`) |
-| [**Muse-Glimmer-1.5-30B**](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) | 30B Dense Split-KV | ~16–18 GiB | 36 / 64 GiB+ | Text, Image, Video · DFlash2 |
-| [**Qwen4-35B-A3B**](https://huggingface.co/Qwen/Qwen4-35B-A3B) | 35B/3B Hybrid MoE | ~30 GiB (+11 GiB SSD) | 24 / 48–64 GiB+ | Text, Vision · DFlash2 |
-| [**Clover-35B-A3B-Preview**](https://huggingface.co/Diffuspace/Clover-35B-A3B-Preview) | 35B/3B Block-Diffusion MoE | ~19 GiB | 24 / 32–48 GiB+ | Text · Native Self-Speculative |
-| [**Hy4-Flash**](https://huggingface.co/tencent/Hy4-flash) | Sparse LatentMoE + MLA | ~86 GiB (+118 GiB SSD) | 64 / 128–192 GiB | Text, Vision · DFly2 |
-| [**Inkling-2-Mini**](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | Looped Sparse MoE | ~15.7 GiB | 16 / 24–32 GiB+ | Text, Vision · DFlash2 |
-| [**MiniCPM5-15B-A2.5B**](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B) | 15B/2.5B Sparse MoE | ~8.6 GiB | 16 / 24–32 GiB+ | Text |
-| [**Qwen3.8-27B**](https://huggingface.co/Qwen/Qwen3.8-27B) | 27B Dense Hybrid GDN | ~19.2 GiB | 32 / 48–64 GiB+ | Text, Vision · DFlash2 |
-| [**Clef-2**](https://huggingface.co/Cloudflare/clef-2) / [**Clef-Flash**](https://huggingface.co/Cloudflare/clef-flash) | Decision Models | ~31 / 7.0 GiB | 24 / 16 GiB min | Text, Vision (`POST /v1/systemone`) |
-| [**Cohere Transcribe 2.0**](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) / [**Nano**](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) | 2B / 450M ASR | 1.24 GiB / 362 MiB | 16 GiB | Speech ASR & Word Alignment |
+### Language & Multimodal (LLM / VLM)
 
-Ready-to-run dynamic checkpoints (with bundled drafters) live in the [`gpustack/genie` Hugging Face collection](https://huggingface.co/collections/gpustack/genie). Standard `mlx-community` group-64 checkpoints work directly; run `genie plan --model-hf <repo>` to check fit on your Mac.
+Served on `/v1/chat/completions`, `/v1/responses`, and `/v1/messages`:
+
+| Model | Type | Checkpoints | 4-bit Size | Min / Rec UMA | Best For & Modalities / Speculation |
+| --- | --- | --- | --- | --- | --- |
+| [**NemoChonk-Nano-95B-A7B**](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | 95B/7B Hybrid MoE | [4bit](https://huggingface.co/gpustack/NemoChonk-Nano-95B-A7B-Preview-MLX-4bit-dynamic) / [5bit](https://huggingface.co/gpustack/NemoChonk-Nano-95B-A7B-Preview-MLX-5bit-dynamic) / [8bit](https://huggingface.co/gpustack/NemoChonk-Nano-95B-A7B-Preview-MLX-8bit-dynamic) · [GGUF](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) | ~53.6 GiB (`MLX`) / ~32–37 GiB (`GGUF`) | 48 / 64–128 GiB | Frontier reasoning & long-horizon coding (`1M` ctx) · Text, Vision (`pixtral`) · Native MTP / DFlash2 |
+| [**DeepSeek-V4.1-Flash-1214**](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | 763B Sparse MoE *(GGUF)* | [GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) | ~113 GiB (+103 GiB SSD) | 64 / 192 GiB+ | Heavyweight frontier reasoning & DSML tool use · Text, Image (`mmproj`) · DSpark |
+| [**Hy4.1-Flash**](https://huggingface.co/ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF) / [**Hy4-Flash**](https://huggingface.co/tencent/Hy4-flash) | Sparse LatentMoE + MLA | [GGUF](https://huggingface.co/ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF) | ~41–50 GiB (`GGUF`) / ~86 GiB (`MLX`) (+118 GiB SSD) | 64 (`GGUF`) / 128–192 GiB | Long-context math, coding & Chinese/knowledge · Text, Vision · DFly2.1 / DFly2 |
+| [**Qwen3.8-Flash-Next**](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) | Hybrid MoE *(GGUF)* | [Coder GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF) · [GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF) | ~28–51 GiB (+27 GiB SSD) | 48 (Coder IQ1_M / IQ2_XS) / 96–192 GiB+ | High-capacity coding & hybrid GDN agent loops · Text, Image (`mmproj`) |
+| [**Muse-Glimmer-1.5-30B**](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) | 30B Dense Split-KV | [4bit](https://huggingface.co/gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic) / [5bit](https://huggingface.co/gpustack/Muse-Glimmer-1.5-30B-MLX-5bit-dynamic) / [8bit](https://huggingface.co/gpustack/Muse-Glimmer-1.5-30B-MLX-8bit-dynamic) · [GGUF](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) | ~17–18 GiB (`MLX`) / ~11.8–15.3 GiB (`GGUF`) | 24 (`GGUF`) / 32–64 GiB+ | Video + Image + Coding/Math (`1M+` ctx, `HqK4V3` KV) · Text, Image, Video · DFlash2 |
+| [**Qwen4-35B-A3B**](https://huggingface.co/Qwen/Qwen4-35B-A3B) | 35B/3B Hybrid MoE | [4bit](https://huggingface.co/gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic) / [5bit](https://huggingface.co/gpustack/Qwen4-35B-A3B-MLX-5bit-dynamic) / [8bit](https://huggingface.co/gpustack/Qwen4-35B-A3B-MLX-8bit-dynamic) · [GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | ~20–30 GiB (`MLX`) / ~14–15.5 GiB (`GGUF` + SSD PLE) | 24 / 48–64 GiB+ | Balanced daily coding & tool calling (`262K` ctx) · Text, Vision · DFlash2 |
+| [**Swift-Qwen4-35B-A3B**](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) | 35B/3B Hybrid MoE | [4bit](https://huggingface.co/gpustack/Swift-Qwen4-35B-A3B-MLX-4bit-dynamic) / [5bit](https://huggingface.co/gpustack/Swift-Qwen4-35B-A3B-MLX-5bit-dynamic) / [8bit](https://huggingface.co/gpustack/Swift-Qwen4-35B-A3B-MLX-8bit-dynamic) · [GGUF](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF) | ~20.2 GiB (`MLX`) / ~14.0 GiB (`GGUF` + SSD PLE) | 24 / 48–64 GiB+ | Concise thinking (`-54%` thinking tokens) & stronger terminal/agentic coding · Text, Vision · DFlash2 |
+| [**Cyber-Frost-35B**](https://huggingface.co/Blackfrost-AI/Cyber-Frost-35B) | 35B/3B Hybrid MoE | [4bit](https://huggingface.co/gpustack/Cyber-Frost-35B-MLX-4bit-dynamic) / [5bit](https://huggingface.co/gpustack/Cyber-Frost-35B-MLX-5bit-dynamic) / [8bit](https://huggingface.co/gpustack/Cyber-Frost-35B-MLX-8bit-dynamic) | ~20.2 GiB (+11 GiB SSD) | 24 / 48–64 GiB+ | Cybersecurity auditing, vulnerability analysis & security engineering · Text, Vision · DFlash2 |
+| [**Clover-35B-A3B-Preview**](https://huggingface.co/Diffuspace/Clover-35B-A3B-Preview) | 35B/3B Block-Diffusion MoE | [4bit](https://huggingface.co/gpustack/Clover-35B-A3B-Preview-MLX-4bit-dynamic) / [5bit](https://huggingface.co/gpustack/Clover-35B-A3B-Preview-MLX-5bit-dynamic) / [8bit](https://huggingface.co/gpustack/Clover-35B-A3B-Preview-MLX-8bit-dynamic) | ~19 GiB | 24 / 32–48 GiB+ | Fast zero-drafter self-speculative generation (`128K` ctx) · Text · Native Block-Diffusion |
+| [**Qwen3.8-27B**](https://huggingface.co/Qwen/Qwen3.8-27B) | 27B Dense Hybrid GDN | MLX | ~19.2 GiB | 32 / 48–64 GiB+ | Dense reasoning, ANE prefill & `HqK4V3` long context · Text, Vision · DFlash2 |
+| [**Qwen3.8-27B-Coder390**](https://huggingface.co/gpustack/Qwen3.8-27B-Coder390-MLX-4bit-dynamic) | 27B Dense Hybrid GDN | [4bit](https://huggingface.co/gpustack/Qwen3.8-27B-Coder390-MLX-4bit-dynamic) / [5bit](https://huggingface.co/gpustack/Qwen3.8-27B-Coder390-MLX-5bit-dynamic) / [8bit](https://huggingface.co/gpustack/Qwen3.8-27B-Coder390-MLX-8bit-dynamic) | ~19.2 GiB | 32 / 48–64 GiB+ | Efficient-thinking coding & software engineering · Text, Vision · Bundled DFlash2-FP8 |
+| [**DaisyRose-27B**](https://huggingface.co/RadixArk/DaisyRose-27B) | 27B Dense Hybrid GDN | [4bit](https://huggingface.co/gpustack/DaisyRose-27B-MLX-4bit-dynamic) / [5bit](https://huggingface.co/gpustack/DaisyRose-27B-MLX-5bit-dynamic) / [8bit](https://huggingface.co/gpustack/DaisyRose-27B-MLX-8bit-dynamic) | ~19.2 GiB | 32 / 48–64 GiB+ | Agentic multi-turn tool use & task execution · Text, Vision · Native 1-layer MTP |
+| [**Inkling-2-Mini**](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | Looped Sparse MoE | [4bit](https://huggingface.co/gpustack/Inkling-2-Mini-MLX-4bit-dynamic) / [5bit](https://huggingface.co/gpustack/Inkling-2-Mini-MLX-5bit-dynamic) / [8bit](https://huggingface.co/gpustack/Inkling-2-Mini-MLX-8bit-dynamic) | ~15.7 GiB | 16 / 24–32 GiB+ | Compact `16 GiB+` looped reasoning & light VLM · Text, Vision · DFlash2 |
+| [**MiniCPM5-15B-A2.5B**](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B) | 15B/2.5B Sparse MoE | [4bit](https://huggingface.co/gpustack/MiniCPM5-15B-A2.5B-MLX-4bit-dynamic) / [5bit](https://huggingface.co/gpustack/MiniCPM5-15B-A2.5B-MLX-5bit-dynamic) / [8bit](https://huggingface.co/gpustack/MiniCPM5-15B-A2.5B-MLX-8bit-dynamic) | ~8.6 GiB | 16 / 24–32 GiB+ | Snappy `16 GiB` daily chat & low-UMA coding · Text |
+
+### Decision Models (SystemOne)
+
+Served on `POST /v1/systemone`:
+
+| Model | Type | Checkpoints | 4-bit Size | Min / Rec UMA | Best For & Capabilities |
+| --- | --- | --- | --- | --- | --- |
+| [**Clef-2**](https://huggingface.co/Cloudflare/clef-2) | `qwen4_moe` Decision | [4bit](https://huggingface.co/gpustack/Clef-2-MLX-4bit-dynamic) / [5bit](https://huggingface.co/gpustack/Clef-2-MLX-5bit-dynamic) / [8bit](https://huggingface.co/gpustack/Clef-2-MLX-8bit-dynamic) | ~31 GiB | 24 / 32–48 GiB+ | Single-pass calibrated `choice`/`score`/`noul` routing & diff linting (`4-track` prefix cache) · Text, Vision |
+| [**Clef-Flash**](https://huggingface.co/Cloudflare/clef-flash) | `qwen3_5` Decision | [4bit](https://huggingface.co/gpustack/Clef-Flash-MLX-4bit-dynamic) / [5bit](https://huggingface.co/gpustack/Clef-Flash-MLX-5bit-dynamic) / [8bit](https://huggingface.co/gpustack/Clef-Flash-MLX-8bit-dynamic) | ~7.0 GiB | 16 GiB min | Fast low-UMA SystemOne decision routing & bulk classification · Text, Vision |
+
+### Speech Recognition (ASR)
+
+Served on `POST /v1/audio/transcriptions` and `POST /v1/audio/alignments` (pure-Rust decoding, zero `ffmpeg`):
+
+| Model | Type | Checkpoints | 4-bit Size | Min / Rec UMA | Best For & Capabilities |
+| --- | --- | --- | --- | --- | --- |
+| [**Cohere Transcribe 2.0**](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) | 2B ASR | [4bit](https://huggingface.co/gpustack/Cohere-Transcribe-2.0-MLX-4bit-dynamic) / [5bit](https://huggingface.co/gpustack/Cohere-Transcribe-2.0-MLX-5bit-dynamic) / [8bit](https://huggingface.co/gpustack/Cohere-Transcribe-2.0-MLX-8bit-dynamic) | 1.24 GiB | 16 GiB | Local multilingual ASR (`14` langs) & `10ms`/`80ms` forced word alignment (`WAV`/`FLAC`/`MP3`/`M4A`/`OGG`) |
+| [**Cohere Transcribe 2.0 Nano**](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) | 450M ASR | [4bit](https://huggingface.co/gpustack/Cohere-Transcribe-2.0-Nano-MLX-4bit-dynamic) / [5bit](https://huggingface.co/gpustack/Cohere-Transcribe-2.0-Nano-MLX-5bit-dynamic) / [8bit](https://huggingface.co/gpustack/Cohere-Transcribe-2.0-Nano-MLX-8bit-dynamic) | 362 MiB | 16 GiB | Ultra-lightweight ASR co-resident alongside any LLM under `--max-loaded-models 2` |
+
+Standard `mlx-community` group-64 and `GSQ-RCO` GGUF checkpoints also work directly; see the [Apple Silicon Model Selection & Execution Guide](./docs/models.md) or run `genie plan --model-hf <repo>` to check fit on your Mac.
 
 ## Documentation & License
 
-- [Serving, CLI & HTTP APIs](./docs/serve.md) · [Benchmarking & Fairness](./docs/bench.md) · [Model Conversion](./docs/convert.md) · [Docs Index](./docs/README.md)
+- [Model Selection (UMA Tiers)](./docs/models.md) · [Serving, CLI & HTTP APIs](./docs/serve.md) · [Benchmarking & Fairness](./docs/bench.md) · [Model Conversion](./docs/convert.md) · [Docs Index](./docs/README.md)
 - Licensed under the [MIT License](./LICENSE).

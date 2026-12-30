@@ -23,17 +23,21 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
+use blocks::gguf::{GgmlType, GgufError, GgufFile, GgufShardSet, GgufShardTensor, GgufTensorInfo};
 use blocks::{norm_weight_centering_warning, NormWeightCentering};
 use metal::ane_ffn::QuantizedTriple;
 use metal::io::{
     AnyIoTransport, ExpertIoTransport, IoBatchOp, IoError, PreadTransport, ShardReadSpan,
 };
+use metal::nn::ggml_linear::{GgmlWeight, GgmlWeightFormat};
 use metal::nn::{
     Buffer, Device, EmbedWeight, EmbedWeightFormat, GpuError, LinearWeight, WeightFormat,
 };
 use serde_json::Value as JsonValue;
+use sha2::{Digest, Sha256};
 
-use crate::config::{MuseGlimmerConfig, QUANT_GROUP_64};
+use crate::config::{MuseGlimmerConfig, MuseGlimmerConfigError, QUANT_GROUP_64};
+use crate::mmap::{MappedShard, MmapError};
 
 /// Required byte alignment for packed/vectorized GPU weight buffers.
 pub const WEIGHT_BUFFER_ALIGNMENT: usize = 16;
@@ -132,12 +136,20 @@ pub enum MuseGlimmerWeightError {
         path: PathBuf,
         source: serde_json::Error,
     },
+    Gguf(GgufError),
+    Config(MuseGlimmerConfigError),
+    Mmap(MmapError),
     InvalidSafetensors(String),
     MissingTensor(String),
     ShapeMismatch {
         tensor: String,
         expected: Vec<usize>,
         actual: Vec<usize>,
+    },
+    InvalidNormStatistics {
+        tensor: String,
+        class: &'static str,
+        detail: String,
     },
     UnsupportedDtype(String),
     UnsupportedQuantization(String),
@@ -154,6 +166,9 @@ impl fmt::Display for MuseGlimmerWeightError {
             Self::Json { path, source } => {
                 write!(f, "weight JSON error on '{}': {source}", path.display())
             }
+            Self::Gguf(err) => write!(f, "GGUF weight error: {err}"),
+            Self::Config(err) => write!(f, "GGUF weight config error: {err}"),
+            Self::Mmap(err) => write!(f, "weight mmap error: {err}"),
             Self::InvalidSafetensors(msg) => write!(f, "invalid safetensors file: {msg}"),
             Self::MissingTensor(name) => write!(f, "missing required tensor '{name}'"),
             Self::ShapeMismatch {
@@ -163,6 +178,14 @@ impl fmt::Display for MuseGlimmerWeightError {
             } => write!(
                 f,
                 "tensor '{tensor}' shape mismatch: expected {expected:?}, got {actual:?}"
+            ),
+            Self::InvalidNormStatistics {
+                tensor,
+                class,
+                detail,
+            } => write!(
+                f,
+                "GGUF norm tensor '{tensor}' failed {class} validation: {detail}"
             ),
             Self::UnsupportedDtype(dtype) => write!(f, "unsupported tensor dtype '{dtype}'"),
             Self::UnsupportedQuantization(msg) => write!(f, "unsupported quantization: {msg}"),
@@ -177,10 +200,31 @@ impl std::error::Error for MuseGlimmerWeightError {
         match self {
             Self::Io { source, .. } => Some(source),
             Self::Json { source, .. } => Some(source),
+            Self::Gguf(err) => Some(err),
+            Self::Config(err) => Some(err),
+            Self::Mmap(err) => Some(err),
             Self::Transport(err) => Some(err),
             Self::Gpu(err) => Some(err),
             _ => None,
         }
+    }
+}
+
+impl From<GgufError> for MuseGlimmerWeightError {
+    fn from(err: GgufError) -> Self {
+        Self::Gguf(err)
+    }
+}
+
+impl From<MuseGlimmerConfigError> for MuseGlimmerWeightError {
+    fn from(err: MuseGlimmerConfigError) -> Self {
+        Self::Config(err)
+    }
+}
+
+impl From<MmapError> for MuseGlimmerWeightError {
+    fn from(err: MmapError) -> Self {
+        Self::Mmap(err)
     }
 }
 
@@ -693,7 +737,7 @@ impl MuseGlimmerWeights {
     }
 }
 
-/// Owned GPU linear projection weight (affine `Q{4,5,6,8}G64`, `BF16`, or `F32`).
+/// Owned GPU linear projection weight (affine `Q{4,5,6,8}G64`, `BF16`, `F32`, or GGML dense).
 #[derive(Clone)]
 pub enum GpuLinearWeight {
     Affine {
@@ -714,6 +758,14 @@ pub enum GpuLinearWeight {
         out_features: usize,
         in_features: usize,
     },
+    Ggml {
+        format: GgmlWeightFormat,
+        shard_index: usize,
+        byte_offset: u64,
+        weight: Buffer,
+        out_features: usize,
+        in_features: usize,
+    },
 }
 
 impl GpuLinearWeight {
@@ -721,7 +773,8 @@ impl GpuLinearWeight {
         match self {
             Self::Affine { out_features, .. }
             | Self::Bf16 { out_features, .. }
-            | Self::F32 { out_features, .. } => *out_features,
+            | Self::F32 { out_features, .. }
+            | Self::Ggml { out_features, .. } => *out_features,
         }
     }
 
@@ -729,7 +782,28 @@ impl GpuLinearWeight {
         match self {
             Self::Affine { in_features, .. }
             | Self::Bf16 { in_features, .. }
-            | Self::F32 { in_features, .. } => *in_features,
+            | Self::F32 { in_features, .. }
+            | Self::Ggml { in_features, .. } => *in_features,
+        }
+    }
+
+    pub const fn is_ggml(&self) -> bool {
+        matches!(self, Self::Ggml { .. })
+    }
+
+    pub const fn ggml_format(&self) -> Option<GgmlWeightFormat> {
+        match self {
+            Self::Ggml { format, .. } => Some(*format),
+            _ => None,
+        }
+    }
+
+    pub const fn try_weight_format(&self) -> Option<WeightFormat> {
+        match self {
+            Self::Affine { bits, .. } => Some(bits.weight_format()),
+            Self::Bf16 { .. } => Some(WeightFormat::Bf16),
+            Self::F32 { .. } => Some(WeightFormat::F32),
+            Self::Ggml { .. } => None,
         }
     }
 
@@ -738,10 +812,25 @@ impl GpuLinearWeight {
             Self::Affine { bits, .. } => bits.weight_format(),
             Self::Bf16 { .. } => WeightFormat::Bf16,
             Self::F32 { .. } => WeightFormat::F32,
+            Self::Ggml { .. } => {
+                panic!("Ggml weight has no affine/dense WeightFormat; use ggml_format()")
+            }
         }
     }
 
-    pub fn as_linear_weight(&self) -> LinearWeight<'_> {
+    pub fn as_ggml_weight(&self) -> Option<GgmlWeight<'_>> {
+        match self {
+            Self::Ggml {
+                format,
+                byte_offset,
+                weight,
+                ..
+            } => Some(GgmlWeight::new(*format, weight, *byte_offset)),
+            _ => None,
+        }
+    }
+
+    pub fn try_as_linear_weight(&self) -> Option<LinearWeight<'_>> {
         match self {
             Self::Affine {
                 bits: QuantBits::Q4,
@@ -749,47 +838,53 @@ impl GpuLinearWeight {
                 scales,
                 biases,
                 ..
-            } => LinearWeight::Q4G64 {
+            } => Some(LinearWeight::Q4G64 {
                 packed,
                 scales,
                 biases,
-            },
+            }),
             Self::Affine {
                 bits: QuantBits::Q5,
                 packed,
                 scales,
                 biases,
                 ..
-            } => LinearWeight::Q5G64 {
+            } => Some(LinearWeight::Q5G64 {
                 packed,
                 scales,
                 biases,
-            },
+            }),
             Self::Affine {
                 bits: QuantBits::Q6,
                 packed,
                 scales,
                 biases,
                 ..
-            } => LinearWeight::Q6G64 {
+            } => Some(LinearWeight::Q6G64 {
                 packed,
                 scales,
                 biases,
-            },
+            }),
             Self::Affine {
                 bits: QuantBits::Q8,
                 packed,
                 scales,
                 biases,
                 ..
-            } => LinearWeight::Q8G64 {
+            } => Some(LinearWeight::Q8G64 {
                 packed,
                 scales,
                 biases,
-            },
-            Self::Bf16 { weight, .. } => LinearWeight::Bf16 { weight },
-            Self::F32 { weight, .. } => LinearWeight::F32 { weight },
+            }),
+            Self::Bf16 { weight, .. } => Some(LinearWeight::Bf16 { weight }),
+            Self::F32 { weight, .. } => Some(LinearWeight::F32 { weight }),
+            Self::Ggml { .. } => None,
         }
+    }
+
+    pub fn as_linear_weight(&self) -> LinearWeight<'_> {
+        self.try_as_linear_weight()
+            .expect("as_linear_weight() called on Ggml weight; use as_ggml_weight() or try_as_linear_weight()")
     }
 
     pub fn as_embed_weight(&self) -> EmbedWeight<'_> {
@@ -840,6 +935,16 @@ impl GpuLinearWeight {
             },
             Self::Bf16 { weight, .. } => EmbedWeight::Bf16 { table: weight },
             Self::F32 { weight, .. } => EmbedWeight::F32 { table: weight },
+            Self::Ggml {
+                format,
+                byte_offset,
+                weight,
+                ..
+            } => EmbedWeight::Ggml {
+                format: *format,
+                table: weight,
+                table_offset_bytes: *byte_offset,
+            },
         }
     }
 
@@ -864,7 +969,7 @@ impl GpuLinearWeight {
         }
     }
 
-    /// Total GPU buffer bytes owned by this projection.
+    /// Total GPU buffer bytes spanned by this projection.
     pub fn gpu_bytes(&self) -> usize {
         match self {
             Self::Affine {
@@ -874,6 +979,14 @@ impl GpuLinearWeight {
                 ..
             } => packed.len() + scales.len() + biases.len(),
             Self::Bf16 { weight, .. } | Self::F32 { weight, .. } => weight.len(),
+            Self::Ggml {
+                format,
+                out_features,
+                in_features,
+                ..
+            } => format
+                .tensor_bytes(*out_features, *in_features)
+                .unwrap_or(0),
         }
     }
 }
@@ -1261,6 +1374,720 @@ pub fn check_layer_norm_centering(
         eprintln!("{msg}");
     }
     warning
+}
+
+// ---------------------------------------------------------------------------
+// GGUF v3 Backbone Indexer, Per-Class Norm Validation, & Cold-Tier Identity
+// ---------------------------------------------------------------------------
+
+const GGUF_WEIGHT_IDENTITY_DOMAIN: &str = "genie.muse-glimmer-gguf-weight-identity/1";
+
+/// Map a [`GgmlType`] to one of the 16 dense [`GgmlWeightFormat`]s supported
+/// by `crates/metal`'s `ggml_linear` & `embed_gather` dispatchers.
+pub const fn ggml_type_to_weight_format(ggml_type: GgmlType) -> Option<GgmlWeightFormat> {
+    match ggml_type {
+        GgmlType::Q8_0 => Some(GgmlWeightFormat::Q8_0),
+        GgmlType::Q2_K => Some(GgmlWeightFormat::Q2K),
+        GgmlType::Q3_K => Some(GgmlWeightFormat::Q3K),
+        GgmlType::Q4_K => Some(GgmlWeightFormat::Q4K),
+        GgmlType::Q5_K => Some(GgmlWeightFormat::Q5K),
+        GgmlType::Q6_K => Some(GgmlWeightFormat::Q6K),
+        GgmlType::Iq2Xxs => Some(GgmlWeightFormat::Iq2Xxs),
+        GgmlType::Iq2Xs => Some(GgmlWeightFormat::Iq2Xs),
+        GgmlType::Iq3Xxs => Some(GgmlWeightFormat::Iq3Xxs),
+        GgmlType::Iq1S => Some(GgmlWeightFormat::Iq1S),
+        GgmlType::Iq4Nl => Some(GgmlWeightFormat::Iq4Nl),
+        GgmlType::Iq3S => Some(GgmlWeightFormat::Iq3S),
+        GgmlType::Iq2S => Some(GgmlWeightFormat::Iq2S),
+        GgmlType::Iq4Xs => Some(GgmlWeightFormat::Iq4Xs),
+        GgmlType::Iq1M => Some(GgmlWeightFormat::Iq1M),
+        GgmlType::Q2_0 => Some(GgmlWeightFormat::Q2_0),
+        _ => None,
+    }
+}
+
+/// Statistical validation class for GGUF 1D norm weight tensors in `muse-glimmer`.
+///
+/// All GGUF `muse-glimmer` norm tensors are stored one-centered (`load_shift == 0.0`),
+/// but `output_norm.weight` has signed mean `-0.0112` with `|mean| = 2.977` while
+/// the 4 per-layer sandwich norms and synthesized Q/K norms are strictly positive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GgufNormClass {
+    /// Per-layer sandwich norms (`attn_norm`, `post_attention_norm`, `ffn_norm`,
+    /// `post_ffw_norm`) and synthesized Q/K norms (`attn_q_norm`, `attn_k_norm`):
+    /// all finite, `mean in [0.35, 8.0]`, `positive_fraction >= 0.90`.
+    UnitScalePositive,
+    /// Final `output_norm.weight`: all finite, `mean(|w|) in [0.50, 10.0]`.
+    /// NEVER checks `signed_mean > 0.25` (real checkpoint has `signed_mean = -0.0112`).
+    SignedHighMagnitude,
+}
+
+impl GgufNormClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnitScalePositive => "UnitScalePositive",
+            Self::SignedHighMagnitude => "SignedHighMagnitude",
+        }
+    }
+}
+
+/// Fail-closed statistical validator for a GGUF 1D norm vector.
+pub fn validate_gguf_norm_values(
+    tensor: &str,
+    class: GgufNormClass,
+    values: &[f32],
+) -> Result<(), MuseGlimmerWeightError> {
+    if values.is_empty() {
+        return Err(MuseGlimmerWeightError::InvalidNormStatistics {
+            tensor: tensor.to_string(),
+            class: class.as_str(),
+            detail: "norm tensor is empty".to_string(),
+        });
+    }
+    let mut sum = 0.0f64;
+    let mut abs_sum = 0.0f64;
+    let mut pos_count = 0usize;
+    for (idx, &v) in values.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(MuseGlimmerWeightError::InvalidNormStatistics {
+                tensor: tensor.to_string(),
+                class: class.as_str(),
+                detail: format!("non-finite value {v} at index {idx}"),
+            });
+        }
+        let vf = f64::from(v);
+        sum += vf;
+        abs_sum += vf.abs();
+        if v > 0.0 {
+            pos_count += 1;
+        }
+    }
+    let n = values.len() as f64;
+    let mean = sum / n;
+    let abs_mean = abs_sum / n;
+    let pos_frac = (pos_count as f64) / n;
+
+    match class {
+        GgufNormClass::UnitScalePositive => {
+            if !(0.35..=8.0).contains(&mean) || pos_frac < 0.90 {
+                return Err(MuseGlimmerWeightError::InvalidNormStatistics {
+                    tensor: tensor.to_string(),
+                    class: class.as_str(),
+                    detail: format!(
+                        "expected mean in [0.35, 8.0] and positive_fraction >= 0.90, got mean={mean:.5}, positive_fraction={pos_frac:.4}"
+                    ),
+                });
+            }
+        }
+        GgufNormClass::SignedHighMagnitude => {
+            if !(0.50..=10.0).contains(&abs_mean) {
+                return Err(MuseGlimmerWeightError::InvalidNormStatistics {
+                    tensor: tensor.to_string(),
+                    class: class.as_str(),
+                    detail: format!(
+                        "expected abs_mean in [0.50, 10.0], got abs_mean={abs_mean:.5} (signed_mean={mean:.5})"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Storage dtype of a GGUF vocabulary tensor (`token_embd.weight` or `output.weight`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MuseGlimmerGgufVocabDtype {
+    F32,
+    F16,
+    Bf16,
+    Ggml(GgmlWeightFormat),
+}
+
+impl MuseGlimmerGgufVocabDtype {
+    fn from_ggml_type(tensor: &str, ggml_type: GgmlType) -> Result<Self, MuseGlimmerWeightError> {
+        match ggml_type {
+            GgmlType::F32 => Ok(Self::F32),
+            GgmlType::F16 => Ok(Self::F16),
+            GgmlType::Bf16 => Ok(Self::Bf16),
+            other => ggml_type_to_weight_format(other)
+                .map(Self::Ggml)
+                .ok_or_else(|| {
+                    MuseGlimmerWeightError::UnsupportedQuantization(format!(
+                        "unsupported GGUF vocab dtype {other:?} on '{tensor}'"
+                    ))
+                }),
+        }
+    }
+}
+
+/// Header-level descriptor for one vocabulary matrix (`token_embd.weight` or `output.weight`),
+/// preserving 64-bit file offsets (`> 4 GiB` safe) for `T9`/`T10` `DFlash2` integration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MuseGlimmerGgufVocabTensorDesc {
+    pub name: String,
+    pub shard_index: usize,
+    pub byte_offset: u64,
+    pub byte_len: u64,
+    pub vocab_size: usize,
+    pub hidden_size: usize,
+    pub dtype: MuseGlimmerGgufVocabDtype,
+}
+
+/// Header-level vocabulary descriptor exported by [`MuseGlimmerGgufWeights`].
+///
+/// Both tensors are RAW (`draftEmbeddingNorm = false`, `draftSoftcap = false`,
+/// `tied_word_embeddings = false`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MuseGlimmerGgufVocabularyDescriptor {
+    pub embed_tokens: MuseGlimmerGgufVocabTensorDesc,
+    pub lm_head: Option<MuseGlimmerGgufVocabTensorDesc>,
+    pub tied_word_embeddings: bool,
+}
+
+/// Summary of tensor formats discovered inside a `muse-glimmer` GGUF backbone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MuseGlimmerGgufFormatSummary {
+    pub ggml_linear_formats: Vec<GgmlWeightFormat>,
+    pub dense_linear_formats: Vec<WeightFormat>,
+    pub embed_ggml_format: Option<GgmlWeightFormat>,
+    pub embed_dense_format: Option<EmbedWeightFormat>,
+    pub backbone_tensor_bytes: u64,
+}
+
+/// Header-only GGUF v3 backbone indexer, format validator, vocabulary descriptor,
+/// and Cold-Tier `weight_identity()` generator for `muse-glimmer`.
+#[derive(Debug)]
+pub struct MuseGlimmerGgufWeights {
+    shards: GgufShardSet,
+    config: MuseGlimmerConfig,
+    format_summary: MuseGlimmerGgufFormatSummary,
+    vocab_desc: MuseGlimmerGgufVocabularyDescriptor,
+    weight_identity: String,
+}
+
+impl MuseGlimmerGgufWeights {
+    /// Open and validate a `muse-glimmer` GGUF file or directory (auto-discovering split shards).
+    pub fn open(path: &Path) -> Result<Self, MuseGlimmerWeightError> {
+        let discovered = blocks::gguf::discover_gguf_shards(path)?;
+        let shards = GgufShardSet::open_explicit(&discovered.backbone_shards, &[])?;
+        Self::from_shard_set(shards)
+    }
+
+    /// Validate all `3 + 14 * num_layers` backbone tensors in `shards` without
+    /// reading weight payloads.
+    pub fn from_shard_set(shards: GgufShardSet) -> Result<Self, MuseGlimmerWeightError> {
+        let config = MuseGlimmerConfig::from_gguf_shard_set(&shards)?;
+        let tc = &config.text_config;
+
+        let mut ggml_linear_formats: Vec<GgmlWeightFormat> = Vec::new();
+        let mut dense_linear_formats: Vec<WeightFormat> = Vec::new();
+        let mut push_ggml = |fmt: GgmlWeightFormat| {
+            if !ggml_linear_formats.contains(&fmt) {
+                ggml_linear_formats.push(fmt);
+            }
+        };
+        let mut push_dense = |fmt: WeightFormat| {
+            if !dense_linear_formats.contains(&fmt) {
+                dense_linear_formats.push(fmt);
+            }
+        };
+
+        let check_matrix = |name: &str,
+                            in_features: usize,
+                            out_features: usize|
+         -> Result<&GgufShardTensor, MuseGlimmerWeightError> {
+            let t = shards
+                .tensor(name)
+                .ok_or_else(|| MuseGlimmerWeightError::MissingTensor(name.to_string()))?;
+            let expected = [in_features as u64, out_features as u64];
+            if t.info.dims.as_slice() != expected {
+                return Err(MuseGlimmerWeightError::ShapeMismatch {
+                    tensor: name.to_string(),
+                    expected: vec![in_features, out_features],
+                    actual: t.info.dims.iter().map(|&d| d as usize).collect(),
+                });
+            }
+            if !matches!(t.info.ggml_type, GgmlType::F32 | GgmlType::Bf16)
+                && ggml_type_to_weight_format(t.info.ggml_type).is_none()
+            {
+                return Err(MuseGlimmerWeightError::UnsupportedQuantization(format!(
+                    "tensor '{name}' uses unsupported GGUF matrix type {:?}",
+                    t.info.ggml_type
+                )));
+            }
+            if let Some(fmt) = ggml_type_to_weight_format(t.info.ggml_type) {
+                let _ = fmt.tensor_bytes(out_features, in_features)?;
+            }
+            Ok(t)
+        };
+
+        let check_1d_norm =
+            |name: &str, expected_len: usize| -> Result<(), MuseGlimmerWeightError> {
+                let t = shards
+                    .tensor(name)
+                    .ok_or_else(|| MuseGlimmerWeightError::MissingTensor(name.to_string()))?;
+                if t.info.dims.as_slice() != [expected_len as u64] {
+                    return Err(MuseGlimmerWeightError::ShapeMismatch {
+                        tensor: name.to_string(),
+                        expected: vec![expected_len],
+                        actual: t.info.dims.iter().map(|&d| d as usize).collect(),
+                    });
+                }
+                if !matches!(
+                    t.info.ggml_type,
+                    GgmlType::F32 | GgmlType::Bf16 | GgmlType::F16
+                ) {
+                    return Err(MuseGlimmerWeightError::UnsupportedDtype(format!(
+                        "{name}: {:?}",
+                        t.info.ggml_type
+                    )));
+                }
+                Ok(())
+            };
+
+        // 1. Global tensors: `token_embd.weight`, `output_norm.weight`, `output.weight`.
+        let embed_t = check_matrix("token_embd.weight", tc.hidden_size, tc.vocab_size)?;
+        let (embed_ggml_format, embed_dense_format) = match embed_t.info.ggml_type {
+            GgmlType::Bf16 => (None, Some(EmbedWeightFormat::Bf16)),
+            GgmlType::F32 => (None, Some(EmbedWeightFormat::F32)),
+            other => {
+                let fmt = ggml_type_to_weight_format(other).ok_or_else(|| {
+                    MuseGlimmerWeightError::UnsupportedQuantization(format!(
+                        "token_embd.weight unsupported type {other:?}"
+                    ))
+                })?;
+                (Some(fmt), None)
+            }
+        };
+
+        check_1d_norm("output_norm.weight", tc.hidden_size)?;
+
+        let out_t = check_matrix("output.weight", tc.hidden_size, tc.vocab_size)?;
+        match out_t.info.ggml_type {
+            GgmlType::Bf16 => push_dense(WeightFormat::Bf16),
+            GgmlType::F32 => push_dense(WeightFormat::F32),
+            other => {
+                if let Some(fmt) = ggml_type_to_weight_format(other) {
+                    push_ggml(fmt);
+                }
+            }
+        }
+
+        // 2. Per-layer tensors (`14` per layer).
+        for i in 0..tc.num_hidden_layers {
+            check_1d_norm(&format!("blk.{i}.attn_norm.weight"), tc.hidden_size)?;
+            check_1d_norm(
+                &format!("blk.{i}.post_attention_norm.weight"),
+                tc.hidden_size,
+            )?;
+            check_1d_norm(&format!("blk.{i}.ffn_norm.weight"), tc.hidden_size)?;
+            check_1d_norm(&format!("blk.{i}.post_ffw_norm.weight"), tc.hidden_size)?;
+            check_1d_norm(&format!("blk.{i}.attn_q_norm.weight"), tc.head_dim)?;
+            check_1d_norm(&format!("blk.{i}.attn_k_norm.weight"), tc.head_dim)?;
+
+            for (suffix, in_f, out_f) in [
+                ("attn_q.weight", tc.hidden_size, tc.q_dim()),
+                ("attn_k.weight", tc.hidden_size, tc.kv_dim()),
+                ("attn_v.weight", tc.hidden_size, tc.kv_dim()),
+                ("attn_gate.weight", tc.hidden_size, tc.q_dim()),
+                ("attn_output.weight", tc.q_dim(), tc.hidden_size),
+                ("ffn_gate.weight", tc.hidden_size, tc.intermediate_size),
+                ("ffn_up.weight", tc.hidden_size, tc.intermediate_size),
+                ("ffn_down.weight", tc.intermediate_size, tc.hidden_size),
+            ] {
+                let name = format!("blk.{i}.{suffix}");
+                let t = check_matrix(&name, in_f, out_f)?;
+                match t.info.ggml_type {
+                    GgmlType::Bf16 => push_dense(WeightFormat::Bf16),
+                    GgmlType::F32 => push_dense(WeightFormat::F32),
+                    other => {
+                        if let Some(fmt) = ggml_type_to_weight_format(other) {
+                            push_ggml(fmt);
+                        }
+                    }
+                }
+            }
+        }
+
+        let embed_desc = MuseGlimmerGgufVocabTensorDesc {
+            name: "token_embd.weight".to_string(),
+            shard_index: embed_t.shard_index,
+            byte_offset: embed_t.info.data_offset,
+            byte_len: embed_t.info.byte_len,
+            vocab_size: tc.vocab_size,
+            hidden_size: tc.hidden_size,
+            dtype: MuseGlimmerGgufVocabDtype::from_ggml_type(
+                "token_embd.weight",
+                embed_t.info.ggml_type,
+            )?,
+        };
+        let lm_head_desc = MuseGlimmerGgufVocabTensorDesc {
+            name: "output.weight".to_string(),
+            shard_index: out_t.shard_index,
+            byte_offset: out_t.info.data_offset,
+            byte_len: out_t.info.byte_len,
+            vocab_size: tc.vocab_size,
+            hidden_size: tc.hidden_size,
+            dtype: MuseGlimmerGgufVocabDtype::from_ggml_type(
+                "output.weight",
+                out_t.info.ggml_type,
+            )?,
+        };
+
+        let format_summary = MuseGlimmerGgufFormatSummary {
+            ggml_linear_formats,
+            dense_linear_formats,
+            embed_ggml_format,
+            embed_dense_format,
+            backbone_tensor_bytes: shards.backbone_tensor_bytes(),
+        };
+        let vocab_desc = MuseGlimmerGgufVocabularyDescriptor {
+            embed_tokens: embed_desc,
+            lm_head: Some(lm_head_desc),
+            tied_word_embeddings: false,
+        };
+        let weight_identity = compute_gguf_weight_identity(&shards, None)?;
+
+        Ok(Self {
+            shards,
+            config,
+            format_summary,
+            vocab_desc,
+            weight_identity,
+        })
+    }
+
+    /// Recompute Cold-Tier `weight_identity()` incorporating an active `mmproj`
+    /// GGUF file (or `None` for text-only mode).
+    pub fn attach_mmproj(
+        &mut self,
+        mmproj: Option<&GgufFile>,
+    ) -> Result<(), MuseGlimmerWeightError> {
+        if let Some(mm) = mmproj {
+            self.config.apply_mmproj_file(mm)?;
+        }
+        self.weight_identity = compute_gguf_weight_identity(&self.shards, mmproj)?;
+        Ok(())
+    }
+
+    /// Builder variant of [`Self::attach_mmproj`].
+    pub fn with_mmproj_path(
+        mut self,
+        mmproj_path: Option<&Path>,
+    ) -> Result<Self, MuseGlimmerWeightError> {
+        if let Some(path) = mmproj_path {
+            let mm = GgufFile::open(path)?;
+            self.attach_mmproj(Some(&mm))?;
+        } else {
+            self.attach_mmproj(None)?;
+        }
+        Ok(self)
+    }
+
+    pub const fn shards(&self) -> &GgufShardSet {
+        &self.shards
+    }
+
+    pub const fn config(&self) -> &MuseGlimmerConfig {
+        &self.config
+    }
+
+    pub const fn format_summary(&self) -> &MuseGlimmerGgufFormatSummary {
+        &self.format_summary
+    }
+
+    pub const fn vocabulary_descriptor(&self) -> &MuseGlimmerGgufVocabularyDescriptor {
+        &self.vocab_desc
+    }
+
+    /// Deterministic SHA-256 hex digest covering backbone shards/tensors AND
+    /// active `mmproj` identity for SSD Cold-Tier namespace isolation.
+    pub fn weight_identity(&self) -> &str {
+        &self.weight_identity
+    }
+}
+
+const GGUF_IDENTITY_SAMPLE_BYTES: usize = 4096;
+
+fn read_gguf_head_mid_tail_samples(
+    path: &Path,
+    file_len: u64,
+) -> Result<[Vec<u8>; 3], MuseGlimmerWeightError> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path).map_err(|source| MuseGlimmerWeightError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let sample_len = usize::try_from(file_len.min(GGUF_IDENTITY_SAMPLE_BYTES as u64)).unwrap_or(0);
+    let mut head = vec![0u8; sample_len];
+    file.read_exact(&mut head)
+        .map_err(|source| MuseGlimmerWeightError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mid_start = (file_len / 2).min(file_len.saturating_sub(sample_len as u64));
+    file.seek(SeekFrom::Start(mid_start))
+        .map_err(|source| MuseGlimmerWeightError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mut mid = vec![0u8; sample_len];
+    file.read_exact(&mut mid)
+        .map_err(|source| MuseGlimmerWeightError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let tail_start = file_len.saturating_sub(sample_len as u64);
+    file.seek(SeekFrom::Start(tail_start))
+        .map_err(|source| MuseGlimmerWeightError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mut tail = vec![0u8; sample_len];
+    file.read_exact(&mut tail)
+        .map_err(|source| MuseGlimmerWeightError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    Ok([head, mid, tail])
+}
+
+fn compute_gguf_weight_identity(
+    shards: &GgufShardSet,
+    mmproj: Option<&GgufFile>,
+) -> Result<String, MuseGlimmerWeightError> {
+    let mut hasher = Sha256::new();
+    hasher.update(GGUF_WEIGHT_IDENTITY_DOMAIN.as_bytes());
+    hasher.update([0u8]);
+
+    let backbone = shards.backbone_shards();
+    hasher.update((backbone.len() as u64).to_le_bytes());
+    let mut shard_entries: Vec<(String, u64, Option<&Path>)> = backbone
+        .iter()
+        .map(|s| {
+            let name = s
+                .path
+                .as_deref()
+                .and_then(Path::file_name)
+                .and_then(|n| n.to_str())
+                .unwrap_or("<shard>")
+                .to_string();
+            (name, s.file_len, s.path.as_deref())
+        })
+        .collect();
+    shard_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (name, len, path) in shard_entries {
+        hasher.update((name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update(len.to_le_bytes());
+        if let Some(p) = path {
+            let [head, mid, tail] = read_gguf_head_mid_tail_samples(p, len)?;
+            hasher.update(&head);
+            hasher.update(&mid);
+            hasher.update(&tail);
+        }
+    }
+
+    let mut tensor_names: Vec<&str> = shards.tensor_names().iter().map(String::as_str).collect();
+    tensor_names.sort_unstable();
+    hasher.update((tensor_names.len() as u64).to_le_bytes());
+    for name in tensor_names {
+        if let Some(t) = shards.tensor(name) {
+            hasher.update((name.len() as u64).to_le_bytes());
+            hasher.update(name.as_bytes());
+            hasher.update((t.shard_index as u64).to_le_bytes());
+            hasher.update(t.info.ggml_type.as_u32().to_le_bytes());
+            hasher.update(t.info.data_offset.to_le_bytes());
+            hasher.update(t.info.byte_len.to_le_bytes());
+            hasher.update((t.info.dims.len() as u64).to_le_bytes());
+            for &d in &t.info.dims {
+                hasher.update(d.to_le_bytes());
+            }
+        }
+    }
+
+    if let Some(mm) = mmproj {
+        hasher.update([1u8]);
+        let mm_name = mm
+            .path
+            .as_deref()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .unwrap_or("<mmproj>");
+        hasher.update((mm_name.len() as u64).to_le_bytes());
+        hasher.update(mm_name.as_bytes());
+        hasher.update(mm.file_len.to_le_bytes());
+        if let Some(p) = mm.path.as_deref() {
+            let [head, mid, tail] = read_gguf_head_mid_tail_samples(p, mm.file_len)?;
+            hasher.update(&head);
+            hasher.update(&mid);
+            hasher.update(&tail);
+        }
+        let proj_type = mm
+            .metadata_str("clip.vision.projector_type")
+            .or_else(|| mm.metadata_str("clip.projector_type"))
+            .unwrap_or("");
+        hasher.update((proj_type.len() as u64).to_le_bytes());
+        hasher.update(proj_type.as_bytes());
+
+        let mut mm_tensors: Vec<&GgufTensorInfo> = mm.tensors.iter().collect();
+        mm_tensors.sort_by(|a, b| a.name.cmp(&b.name));
+        hasher.update((mm_tensors.len() as u64).to_le_bytes());
+        for t in mm_tensors {
+            hasher.update((t.name.len() as u64).to_le_bytes());
+            hasher.update(t.name.as_bytes());
+            hasher.update(t.ggml_type.as_u32().to_le_bytes());
+            hasher.update(t.data_offset.to_le_bytes());
+            hasher.update(t.byte_len.to_le_bytes());
+            hasher.update((t.dims.len() as u64).to_le_bytes());
+            for &d in &t.dims {
+                hasher.update(d.to_le_bytes());
+            }
+        }
+    } else {
+        hasher.update([0u8]);
+    }
+
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+/// Decode a 1D `F32`/`BF16`/`F16` tensor directly from a read-only `MappedShard` slice (`0` COW writes).
+pub(crate) fn decode_gguf_1d_f32_from_shard(
+    shard: &MappedShard,
+    tensor_name: &str,
+    ggml_type: GgmlType,
+    data_offset: u64,
+    byte_len: u64,
+    expected_len: usize,
+) -> Result<Vec<f32>, MuseGlimmerWeightError> {
+    let byte_len_usize = usize::try_from(byte_len).map_err(|_| {
+        MuseGlimmerWeightError::UnsupportedQuantization(format!(
+            "tensor '{tensor_name}' byte length {byte_len} overflows usize"
+        ))
+    })?;
+    let raw = shard.slice(data_offset, byte_len_usize)?;
+    let dtype = match ggml_type {
+        GgmlType::F32 => Dtype::F32,
+        GgmlType::Bf16 => Dtype::Bf16,
+        GgmlType::F16 => Dtype::F16,
+        other => {
+            return Err(MuseGlimmerWeightError::UnsupportedDtype(format!(
+                "{tensor_name}: {other:?}"
+            )));
+        }
+    };
+    let vals = decode_bytes_to_f32(dtype, raw)?;
+    if vals.len() != expected_len {
+        return Err(MuseGlimmerWeightError::ShapeMismatch {
+            tensor: tensor_name.to_string(),
+            expected: vec![expected_len],
+            actual: vec![vals.len()],
+        });
+    }
+    Ok(vals)
+}
+
+/// Build a zero-copy [`GpuLinearWeight`] referencing a whole-shard `MAP_PRIVATE` Metal [`Buffer`].
+///
+/// - GGML quantized tensors bind directly at `data_offset: u64` (`0` copy, `0` dirty pages).
+/// - `BF16`/`F32` tensors use `device.buffer_view(...)` when 16-byte aligned (`0` copy, `0` dirty pages),
+///   falling back to an aligned copy only if a synthetic file has `< 16 B` alignment.
+/// - `F16` tensors (if encountered in an `mmproj`) convert to `BF16` in a fresh aligned buffer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bind_gguf_linear_zero_copy(
+    device: &Device,
+    shard: &MappedShard,
+    shard_buffer: &Buffer,
+    shard_index: usize,
+    tensor_name: &str,
+    ggml_type: GgmlType,
+    data_offset: u64,
+    byte_len: u64,
+    out_features: usize,
+    in_features: usize,
+) -> Result<GpuLinearWeight, MuseGlimmerWeightError> {
+    if let Some(format) = ggml_type_to_weight_format(ggml_type) {
+        let expected_bytes = format.tensor_bytes(out_features, in_features)? as u64;
+        if byte_len != expected_bytes {
+            return Err(MuseGlimmerWeightError::UnsupportedQuantization(format!(
+                "GGUF tensor '{tensor_name}' byte_len {byte_len} != expected {expected_bytes} for {}",
+                format.as_str()
+            )));
+        }
+        return Ok(GpuLinearWeight::Ggml {
+            format,
+            shard_index,
+            byte_offset: data_offset,
+            weight: shard_buffer.clone(),
+            out_features,
+            in_features,
+        });
+    }
+
+    let byte_len_usize = usize::try_from(byte_len).map_err(|_| {
+        MuseGlimmerWeightError::UnsupportedQuantization(format!(
+            "tensor '{tensor_name}' byte_len {byte_len} overflows usize"
+        ))
+    })?;
+    match ggml_type {
+        GgmlType::Bf16 => {
+            let weight = if data_offset.is_multiple_of(WEIGHT_BUFFER_ALIGNMENT as u64) {
+                let off_usize = usize::try_from(data_offset).map_err(|_| {
+                    MuseGlimmerWeightError::UnsupportedQuantization(format!(
+                        "tensor '{tensor_name}' offset {data_offset} overflows usize"
+                    ))
+                })?;
+                device.buffer_view(shard_buffer, off_usize, byte_len_usize)?
+            } else {
+                device.buffer_from_bytes(shard.slice(data_offset, byte_len_usize)?)?
+            };
+            Ok(GpuLinearWeight::Bf16 {
+                weight,
+                out_features,
+                in_features,
+            })
+        }
+        GgmlType::F32 => {
+            let weight = if data_offset.is_multiple_of(WEIGHT_BUFFER_ALIGNMENT as u64) {
+                let off_usize = usize::try_from(data_offset).map_err(|_| {
+                    MuseGlimmerWeightError::UnsupportedQuantization(format!(
+                        "tensor '{tensor_name}' offset {data_offset} overflows usize"
+                    ))
+                })?;
+                device.buffer_view(shard_buffer, off_usize, byte_len_usize)?
+            } else {
+                device.buffer_from_bytes(shard.slice(data_offset, byte_len_usize)?)?
+            };
+            Ok(GpuLinearWeight::F32 {
+                weight,
+                out_features,
+                in_features,
+            })
+        }
+        GgmlType::F16 => {
+            let vals = decode_bytes_to_f32(Dtype::F16, shard.slice(data_offset, byte_len_usize)?)?;
+            let mut bf16_bytes = Vec::with_capacity(vals.len() * 2);
+            for v in vals {
+                bf16_bytes.extend_from_slice(&f32_to_bf16_rne(v).to_le_bytes());
+            }
+            let weight = device.buffer_from_bytes(&bf16_bytes)?;
+            Ok(GpuLinearWeight::Bf16 {
+                weight,
+                out_features,
+                in_features,
+            })
+        }
+        other => Err(MuseGlimmerWeightError::UnsupportedQuantization(format!(
+            "unsupported GGUF matrix type {other:?} on '{tensor_name}'"
+        ))),
+    }
 }
 
 // ---------------------------------------------------------------------------

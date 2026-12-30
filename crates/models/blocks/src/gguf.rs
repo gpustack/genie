@@ -28,6 +28,7 @@ pub const PLE_TENSOR_NAME: &str = "per_layer_token_embd.weight";
 const GENERAL_ALIGNMENT_KEY: &str = "general.alignment";
 const GENERAL_ARCHITECTURE_KEY: &str = "general.architecture";
 const GENERAL_ARCHITECTURE_DFLASH: &str = "dflash";
+const GENERAL_ARCHITECTURE_DFLY: &str = "hy_v4_next_dfly";
 const GENERAL_TYPE_KEY: &str = "general.type";
 const GENERAL_TYPE_MMPROJ: &str = "mmproj";
 const DFLASH_EMBEDDING_LENGTH_KEY: &str = "dflash.embedding_length";
@@ -40,7 +41,18 @@ const DFLASH_EXPERT_GATING_FUNC_KEY: &str = "dflash.expert_gating_func";
 const DFLASH_HC_SINGLE_PASS_KEY: &str = "dflash.hyper_connection.single_pass";
 const DFLASH_EXPERT_GATING_SQRTSOFTPLUS: u32 = 4;
 const MAX_DSPARK_BLOCK_SIZE: usize = 16;
+const DFLY_SCHEMA_VERSION_KEY: &str = "hy_v4_next_dfly.schema_version";
+const DFLY_EMBEDDING_LENGTH_KEY: &str = "hy_v4_next_dfly.embedding_length";
+const DFLY_BLOCK_COUNT_KEY: &str = "hy_v4_next_dfly.block_count";
+const DFLY_BLOCK_SIZE_KEY: &str = "hy_v4_next_dfly.block_size";
+const DFLY_TARGET_KV_LAYERS_KEY: &str = "hy_v4_next_dfly.target_kv_layers";
+const DFLY_TARGET_INDEX_LAYERS_KEY: &str = "hy_v4_next_dfly.target_index_layers";
+const DFLY_MTP_FUSION_KEY: &str = "hy_v4_next_dfly.mtp_fusion";
+const DFLY_LOGIT_CORRECTION_RANK_KEY: &str = "hy_v4_next_dfly.logit_correction_rank";
+const DFLY_HAS_CONFIDENCE_HEAD_KEY: &str = "hy_v4_next_dfly.has_confidence_head";
+const MAX_DFLY_BLOCK_SIZE: usize = 16;
 const CLIP_PROJECTOR_TYPE_KEY: &str = "clip.projector_type";
+const CLIP_VISION_PROJECTOR_TYPE_KEY: &str = "clip.vision.projector_type";
 const CLIP_HAS_VISION_ENCODER_KEY: &str = "clip.has_vision_encoder";
 const CLIP_VISION_EMBEDDING_LENGTH_KEY: &str = "clip.vision.embedding_length";
 const CLIP_VISION_BLOCK_COUNT_KEY: &str = "clip.vision.block_count";
@@ -1369,9 +1381,13 @@ impl GgufFile {
         self.metadata_str(GENERAL_TYPE_KEY) == Some(GENERAL_TYPE_MMPROJ)
     }
 
-    /// Whether this file is a speculative drafter sidecar (`general.architecture = "dflash"`).
+    /// Whether this file is a speculative drafter sidecar
+    /// (`general.architecture = "dflash"` or `"hy_v4_next_dfly"`).
     pub fn is_speculator_draft(&self) -> bool {
-        self.metadata_str(GENERAL_ARCHITECTURE_KEY) == Some(GENERAL_ARCHITECTURE_DFLASH)
+        matches!(
+            self.metadata_str(GENERAL_ARCHITECTURE_KEY),
+            Some(GENERAL_ARCHITECTURE_DFLASH | GENERAL_ARCHITECTURE_DFLY)
+        )
     }
 }
 
@@ -1752,6 +1768,16 @@ pub fn is_dspark_filename_hint(name: &str) -> bool {
             .any(|tok| tok == "dspark" || tok == "dflash")
 }
 
+/// Return whether a GGUF filename looks like a DFly speculative drafter sidecar
+/// (matching a leading `dfly*` prefix or delimiter-bounded `dfly` token).
+pub fn is_dfly_filename_hint(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("dfly")
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == "dfly")
+}
+
 /// Discover all shards of a GGUF model (backbone split shards plus optional
 /// parent-root PLE-only shard) starting from either a `.gguf` file or a directory.
 pub fn discover_gguf_shards(path: impl AsRef<Path>) -> Result<DiscoveredGgufShards, GgufError> {
@@ -1779,7 +1805,11 @@ pub fn discover_gguf_shards_with_auxiliary(
                     let is_sidecar_name = candidate
                         .file_name()
                         .and_then(|n| n.to_str())
-                        .is_some_and(|n| is_mmproj_filename_hint(n) || is_dspark_filename_hint(n));
+                        .is_some_and(|n| {
+                            is_mmproj_filename_hint(n)
+                                || is_dspark_filename_hint(n)
+                                || is_dfly_filename_hint(n)
+                        });
                     if is_sidecar_name {
                         continue;
                     }
@@ -2379,7 +2409,9 @@ pub struct MmprojHeaderMetadata {
     pub general_architecture: String,
     /// `general.type` (always `"mmproj"`).
     pub general_type: String,
-    /// `clip.projector_type` (for example `"deepseek41v"`).
+    /// `clip.projector_type` (or fallback `clip.vision.projector_type`, for
+    /// example `"deepseek41v"`, `"qwen3vl_merger"`, `"hy_v4_flash"`, `"pixtral"`,
+    /// or `"muse-glimmer-1.5"`).
     pub projector_type: String,
     /// `clip.has_vision_encoder` (always `true`).
     pub has_vision_encoder: bool,
@@ -2395,17 +2427,19 @@ pub struct MmprojHeaderMetadata {
     pub patch_size: usize,
     /// `clip.vision.image_size` (for example `672`).
     pub image_size: usize,
-    /// `clip.vision.image_min_pixels` (for example `295936`, falling back to
-    /// `image_size * image_size` when absent).
-    pub image_min_pixels: usize,
+    /// Optional `clip.vision.image_min_pixels` (`None` when absent from GGUF metadata).
+    pub image_min_pixels: Option<u32>,
     /// `clip.vision.image_mean` RGB normalization means.
     pub image_mean: [f32; 3],
     /// `clip.vision.image_std` RGB normalization standard deviations (finite, `> 0`).
     pub image_std: [f32; 3],
     /// `clip.vision.attention.layer_norm_epsilon` (finite, `> 0`).
     pub layer_norm_epsilon: f32,
-    /// `clip.vision.projector.scale_factor` (for example `3`).
+    /// Resolved spatial merge / projector scale factor (`clip.vision.projector.scale_factor`
+    /// with fallback to `clip.vision.spatial_merge_size`).
     pub projector_scale_factor: usize,
+    /// Explicit `clip.vision.spatial_merge_size` when declared in GGUF metadata.
+    pub spatial_merge_size: Option<usize>,
     /// `clip.vision.projection_dim` (for example `5120`).
     pub projection_dim: usize,
     /// `clip.use_silu` (defaults to `false` when absent).
@@ -2416,6 +2450,17 @@ pub struct MmprojHeaderMetadata {
     pub file_size_bytes: u64,
     /// Total tensor count declared in the GGUF header.
     pub tensor_count: usize,
+}
+
+impl MmprojHeaderMetadata {
+    /// Effective minimum pixel area threshold, falling back to
+    /// `image_size * image_size` when `clip.vision.image_min_pixels` is absent.
+    pub fn effective_image_min_pixels(&self) -> usize {
+        self.image_min_pixels.map_or_else(
+            || self.image_size.saturating_mul(self.image_size),
+            |v| v as usize,
+        )
+    }
 }
 
 /// Result of header-verified `mmproj` candidate discovery.
@@ -2456,7 +2501,31 @@ pub fn inspect_mmproj_gguf(path: impl AsRef<Path>) -> Result<MmprojHeaderMetadat
         });
     }
 
-    let projector_type = req_mmproj_str(&file, CLIP_PROJECTOR_TYPE_KEY)?.to_string();
+    let projector_type = match (
+        file.metadata(CLIP_PROJECTOR_TYPE_KEY),
+        file.metadata(CLIP_VISION_PROJECTOR_TYPE_KEY),
+    ) {
+        (Some(_), Some(_)) => {
+            let primary = req_mmproj_str(&file, CLIP_PROJECTOR_TYPE_KEY)?;
+            let vision = req_mmproj_str(&file, CLIP_VISION_PROJECTOR_TYPE_KEY)?;
+            if primary != vision {
+                return Err(GgufError::InvalidMetadataValue {
+                    key: CLIP_VISION_PROJECTOR_TYPE_KEY.to_string(),
+                    reason: format!(
+                        "conflicts with {CLIP_PROJECTOR_TYPE_KEY} ('{primary}' vs '{vision}')"
+                    ),
+                });
+            }
+            primary.to_string()
+        }
+        (Some(_), None) => req_mmproj_str(&file, CLIP_PROJECTOR_TYPE_KEY)?.to_string(),
+        (None, Some(_)) => req_mmproj_str(&file, CLIP_VISION_PROJECTOR_TYPE_KEY)?.to_string(),
+        (None, None) => {
+            return Err(GgufError::MissingMetadataKey(
+                CLIP_PROJECTOR_TYPE_KEY.to_string(),
+            ));
+        }
+    };
     let has_vision_encoder = req_mmproj_bool(&file, CLIP_HAS_VISION_ENCODER_KEY)?;
     if !has_vision_encoder {
         return Err(GgufError::InvalidMetadataValue {
@@ -2480,25 +2549,25 @@ pub fn inspect_mmproj_gguf(path: impl AsRef<Path>) -> Result<MmprojHeaderMetadat
         req_mmproj_positive_usize(&file, CLIP_VISION_FEED_FORWARD_LENGTH_KEY)?;
     let patch_size = req_mmproj_positive_usize(&file, CLIP_VISION_PATCH_SIZE_KEY)?;
     let image_size = req_mmproj_positive_usize(&file, CLIP_VISION_IMAGE_SIZE_KEY)?;
-    let image_min_pixels =
-        match opt_mmproj_non_negative_usize(&file, CLIP_VISION_IMAGE_MIN_PIXELS_KEY)? {
-            Some(v) => v,
-            None => image_size
-                .checked_mul(image_size)
-                .ok_or(GgufError::SizeOverflow {
-                    context: "mmproj image_min_pixels fallback",
-                })?,
-        };
+    let image_min_pixels = opt_mmproj_u32(&file, CLIP_VISION_IMAGE_MIN_PIXELS_KEY)?;
     let image_mean = req_mmproj_rgb_f32(&file, CLIP_VISION_IMAGE_MEAN_KEY, false)?;
     let image_std = req_mmproj_rgb_f32(&file, CLIP_VISION_IMAGE_STD_KEY, true)?;
     let layer_norm_epsilon = req_mmproj_positive_f32(&file, CLIP_VISION_LAYER_NORM_EPSILON_KEY)?;
+    let spatial_merge_size = if file.metadata(CLIP_VISION_SPATIAL_MERGE_SIZE_KEY).is_some() {
+        Some(req_mmproj_positive_usize(
+            &file,
+            CLIP_VISION_SPATIAL_MERGE_SIZE_KEY,
+        )?)
+    } else {
+        None
+    };
     let projector_scale_factor = if file
         .metadata(CLIP_VISION_PROJECTOR_SCALE_FACTOR_KEY)
         .is_some()
     {
         req_mmproj_positive_usize(&file, CLIP_VISION_PROJECTOR_SCALE_FACTOR_KEY)?
-    } else if file.metadata(CLIP_VISION_SPATIAL_MERGE_SIZE_KEY).is_some() {
-        req_mmproj_positive_usize(&file, CLIP_VISION_SPATIAL_MERGE_SIZE_KEY)?
+    } else if let Some(merge) = spatial_merge_size {
+        merge
     } else {
         return Err(GgufError::MissingMetadataKey(
             CLIP_VISION_PROJECTOR_SCALE_FACTOR_KEY.to_string(),
@@ -2507,8 +2576,11 @@ pub fn inspect_mmproj_gguf(path: impl AsRef<Path>) -> Result<MmprojHeaderMetadat
     let projection_dim = req_mmproj_positive_usize(&file, CLIP_VISION_PROJECTION_DIM_KEY)?;
     let use_silu = opt_mmproj_bool(&file, CLIP_USE_SILU_KEY, false)?;
 
+    let q8_block_elems = GgmlType::Q8_0.block_elements() as u64;
     let mut matrix_count = 0usize;
     let mut has_q8_0 = false;
+    let mut has_q8_0_non_merger_matrix = false;
+    let mut first_unaligned_f16_matrix: Option<String> = None;
     for tensor in &file.tensors {
         if tensor.dims.len() == 2 && tensor.name.ends_with(".weight") {
             if is_mmproj_non_matrix_2d_tensor(&tensor.name) {
@@ -2523,11 +2595,36 @@ pub fn inspect_mmproj_gguf(path: impl AsRef<Path>) -> Result<MmprojHeaderMetadat
                 }
                 continue;
             }
+            if is_mmproj_f32_capable_merger_tensor(&tensor.name) {
+                matrix_count += 1;
+                match tensor.ggml_type {
+                    GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 => {}
+                    GgmlType::Q8_0 => {
+                        has_q8_0 = true;
+                    }
+                    other => {
+                        return Err(GgufError::UnsupportedKernelType {
+                            tensor: tensor.name.clone(),
+                            ggml_type: other,
+                        });
+                    }
+                }
+                continue;
+            }
             matrix_count += 1;
             match tensor.ggml_type {
                 GgmlType::Bf16 => {}
                 GgmlType::Q8_0 => {
                     has_q8_0 = true;
+                    has_q8_0_non_merger_matrix = true;
+                }
+                GgmlType::F16 if !tensor.dims[0].is_multiple_of(q8_block_elems) => {
+                    // `llama-quantize` leaves 2D weights whose inner width `ne[0]`
+                    // is not divisible by `Q8_0`'s 32-element block size (e.g.
+                    // `4304 % 32 == 16`) as `F16` inside `Q8_0` mmproj checkpoints.
+                    if first_unaligned_f16_matrix.is_none() {
+                        first_unaligned_f16_matrix = Some(tensor.name.clone());
+                    }
                 }
                 other => {
                     return Err(GgufError::UnsupportedKernelType {
@@ -2536,6 +2633,14 @@ pub fn inspect_mmproj_gguf(path: impl AsRef<Path>) -> Result<MmprojHeaderMetadat
                     });
                 }
             }
+        }
+    }
+    if !has_q8_0_non_merger_matrix {
+        if let Some(tensor) = first_unaligned_f16_matrix {
+            return Err(GgufError::UnsupportedKernelType {
+                tensor,
+                ggml_type: GgmlType::F16,
+            });
         }
     }
     if matrix_count == 0 {
@@ -2565,6 +2670,7 @@ pub fn inspect_mmproj_gguf(path: impl AsRef<Path>) -> Result<MmprojHeaderMetadat
         image_std,
         layer_norm_epsilon,
         projector_scale_factor,
+        spatial_merge_size,
         projection_dim,
         use_silu,
         precision,
@@ -2959,6 +3065,187 @@ pub fn discover_compatible_dspark(
     Ok(DsparkDiscovery::None)
 }
 
+/// Header-validated metadata for a `DFly` (`general.architecture = "hy_v4_next_dfly"`)
+/// GGUF speculative drafter parsed without loading tensor payload bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DflyHeaderMetadata {
+    /// `general.architecture` (always `"hy_v4_next_dfly"`).
+    pub general_architecture: String,
+    /// `hy_v4_next_dfly.schema_version` (positive integer, canonical `2`).
+    pub schema_version: u32,
+    /// `hy_v4_next_dfly.embedding_length` (must match backbone `hidden_size`).
+    pub embedding_length: usize,
+    /// `hy_v4_next_dfly.block_count` (canonical `5`).
+    pub block_count: usize,
+    /// `hy_v4_next_dfly.block_size` (canonical `8`, `<= 16`).
+    pub block_size: usize,
+    /// `hy_v4_next_dfly.target_kv_layers` tapped on the backbone.
+    pub target_kv_layers: Vec<usize>,
+    /// `hy_v4_next_dfly.target_index_layers` tapped on the backbone (empty when absent).
+    pub target_index_layers: Vec<usize>,
+    /// `hy_v4_next_dfly.mtp_fusion` (for example `"fuse012"`).
+    pub mtp_fusion: String,
+    /// `hy_v4_next_dfly.logit_correction_rank` (canonical `128`, `0` when absent).
+    pub logit_correction_rank: usize,
+    /// `hy_v4_next_dfly.has_confidence_head` (`false` when absent).
+    pub has_confidence_head: bool,
+    /// Inferred 2D matrix weight type (`GgmlType::Bf16` or `GgmlType::Q8_0`).
+    pub weight_type: GgmlType,
+    /// File length in bytes.
+    pub file_size_bytes: u64,
+    /// Total tensor count declared in the GGUF header.
+    pub tensor_count: usize,
+}
+
+/// Parse and validate a `DFly` (`general.architecture = "hy_v4_next_dfly"`) GGUF v3
+/// header and tensor descriptor table without loading tensor payload bytes.
+pub fn inspect_dfly_gguf(path: impl AsRef<Path>) -> Result<DflyHeaderMetadata, GgufError> {
+    let path = path.as_ref();
+    if !path.is_file() {
+        return Err(GgufError::Io {
+            path: Some(path.to_path_buf()),
+            message: "dfly path does not exist or is not a regular file".to_string(),
+        });
+    }
+
+    let file = GgufFile::open(path)?;
+    let general_architecture = req_mmproj_str(&file, GENERAL_ARCHITECTURE_KEY)?.to_string();
+    if general_architecture != GENERAL_ARCHITECTURE_DFLY {
+        return Err(GgufError::InvalidMetadataValue {
+            key: GENERAL_ARCHITECTURE_KEY.to_string(),
+            reason: format!("expected '{GENERAL_ARCHITECTURE_DFLY}', got '{general_architecture}'"),
+        });
+    }
+
+    let schema_raw = req_mmproj_positive_usize(&file, DFLY_SCHEMA_VERSION_KEY)?;
+    let schema_version =
+        u32::try_from(schema_raw).map_err(|_| GgufError::InvalidMetadataValue {
+            key: DFLY_SCHEMA_VERSION_KEY.to_string(),
+            reason: format!("schema_version {schema_raw} exceeds u32"),
+        })?;
+
+    let embedding_length = req_mmproj_positive_usize(&file, DFLY_EMBEDDING_LENGTH_KEY)?;
+    let block_count = req_mmproj_positive_usize(&file, DFLY_BLOCK_COUNT_KEY)?;
+    let block_size = req_mmproj_positive_usize(&file, DFLY_BLOCK_SIZE_KEY)?;
+    if block_size > MAX_DFLY_BLOCK_SIZE {
+        return Err(GgufError::InvalidMetadataValue {
+            key: DFLY_BLOCK_SIZE_KEY.to_string(),
+            reason: format!("DFly block_size {block_size} exceeds limit {MAX_DFLY_BLOCK_SIZE}"),
+        });
+    }
+
+    let target_kv_layers = req_non_negative_usize_array(&file, DFLY_TARGET_KV_LAYERS_KEY)?;
+    if target_kv_layers.len() != block_count {
+        return Err(GgufError::InvalidMetadataValue {
+            key: DFLY_TARGET_KV_LAYERS_KEY.to_string(),
+            reason: format!(
+                "expected {block_count} target_kv_layers entries matching block_count, got {}",
+                target_kv_layers.len()
+            ),
+        });
+    }
+    let mut seen_kv = HashSet::with_capacity(target_kv_layers.len());
+    for &layer in &target_kv_layers {
+        if !seen_kv.insert(layer) {
+            return Err(GgufError::InvalidMetadataValue {
+                key: DFLY_TARGET_KV_LAYERS_KEY.to_string(),
+                reason: format!("target_kv_layers contains duplicate layer index {layer}"),
+            });
+        }
+    }
+
+    let target_index_layers = if file.metadata(DFLY_TARGET_INDEX_LAYERS_KEY).is_some() {
+        let layers = req_non_negative_usize_array(&file, DFLY_TARGET_INDEX_LAYERS_KEY)?;
+        if layers.len() != block_count {
+            return Err(GgufError::InvalidMetadataValue {
+                key: DFLY_TARGET_INDEX_LAYERS_KEY.to_string(),
+                reason: format!(
+                    "expected {block_count} target_index_layers entries matching block_count, got {}",
+                    layers.len()
+                ),
+            });
+        }
+        let mut seen_idx = HashSet::with_capacity(layers.len());
+        for &layer in &layers {
+            if !seen_idx.insert(layer) {
+                return Err(GgufError::InvalidMetadataValue {
+                    key: DFLY_TARGET_INDEX_LAYERS_KEY.to_string(),
+                    reason: format!("target_index_layers contains duplicate layer index {layer}"),
+                });
+            }
+        }
+        layers
+    } else {
+        Vec::new()
+    };
+
+    let mtp_fusion = req_mmproj_str(&file, DFLY_MTP_FUSION_KEY)?.to_string();
+    let logit_correction_rank =
+        opt_mmproj_non_negative_usize(&file, DFLY_LOGIT_CORRECTION_RANK_KEY)?.unwrap_or(0);
+    let has_confidence_head = opt_mmproj_bool(&file, DFLY_HAS_CONFIDENCE_HEAD_KEY, false)?;
+
+    let mut has_q8_0 = false;
+    let mut has_bf16 = false;
+    let mut has_matrix = false;
+    for tensor in &file.tensors {
+        match tensor.ggml_type {
+            GgmlType::Bf16 => {
+                if tensor.dims.len() == 2 && tensor.name.ends_with(".weight") {
+                    has_bf16 = true;
+                    has_matrix = true;
+                }
+            }
+            GgmlType::F16 => {
+                if tensor.dims.len() == 2 && tensor.name.ends_with(".weight") {
+                    has_matrix = true;
+                }
+            }
+            GgmlType::Q8_0 => {
+                has_q8_0 = true;
+                if tensor.dims.len() == 2 && tensor.name.ends_with(".weight") {
+                    has_matrix = true;
+                }
+            }
+            GgmlType::F32 => {}
+            other => {
+                return Err(GgufError::UnsupportedKernelType {
+                    tensor: tensor.name.clone(),
+                    ggml_type: other,
+                });
+            }
+        }
+    }
+    if !has_matrix {
+        return Err(GgufError::InvalidMetadataValue {
+            key: GENERAL_ARCHITECTURE_KEY.to_string(),
+            reason: "DFly GGUF contains no BF16/F16/Q8_0 2D .weight matrix tensors".to_string(),
+        });
+    }
+    let weight_type = if has_q8_0 {
+        GgmlType::Q8_0
+    } else if has_bf16 {
+        GgmlType::Bf16
+    } else {
+        GgmlType::F16
+    };
+
+    Ok(DflyHeaderMetadata {
+        general_architecture,
+        schema_version,
+        embedding_length,
+        block_count,
+        block_size,
+        target_kv_layers,
+        target_index_layers,
+        mtp_fusion,
+        logit_correction_rank,
+        has_confidence_head,
+        weight_type,
+        file_size_bytes: file.file_len,
+        tensor_count: file.tensor_count(),
+    })
+}
+
 fn req_non_negative_usize_array(file: &GgufFile, key: &str) -> Result<Vec<usize>, GgufError> {
     let val = file
         .metadata(key)
@@ -3029,6 +3316,10 @@ fn is_mmproj_non_matrix_2d_tensor(name: &str) -> bool {
         name,
         "v.position_embd.weight" | "v.class_position_embd.weight" | "v.rope_freqs.weight"
     )
+}
+
+fn is_mmproj_f32_capable_merger_tensor(name: &str) -> bool {
+    name == "mm.patch_merger.weight"
 }
 
 fn req_mmproj_str<'a>(file: &'a GgufFile, key: &str) -> Result<&'a str, GgufError> {
@@ -3126,6 +3417,17 @@ fn opt_mmproj_non_negative_usize(file: &GgufFile, key: &str) -> Result<Option<us
         return Ok(None);
     };
     parse_mmproj_usize(val, key, false).map(Some)
+}
+
+fn opt_mmproj_u32(file: &GgufFile, key: &str) -> Result<Option<u32>, GgufError> {
+    let Some(raw) = opt_mmproj_non_negative_usize(file, key)? else {
+        return Ok(None);
+    };
+    u32::try_from(raw)
+        .map(Some)
+        .map_err(|_| GgufError::SizeOverflow {
+            context: "mmproj metadata u32",
+        })
 }
 
 fn req_mmproj_positive_f32(file: &GgufFile, key: &str) -> Result<f32, GgufError> {
@@ -3450,11 +3752,13 @@ mod tests {
         assert_eq!(bf16_meta.feed_forward_length, 2816);
         assert_eq!(bf16_meta.patch_size, 14);
         assert_eq!(bf16_meta.image_size, 672);
-        assert_eq!(bf16_meta.image_min_pixels, 295_936);
+        assert_eq!(bf16_meta.image_min_pixels, Some(295_936));
+        assert_eq!(bf16_meta.effective_image_min_pixels(), 295_936);
         assert_eq!(bf16_meta.image_mean, [0.5, 0.5, 0.5]);
         assert_eq!(bf16_meta.image_std, [0.5, 0.5, 0.5]);
         assert_eq!(bf16_meta.layer_norm_epsilon, 1e-6);
         assert_eq!(bf16_meta.projector_scale_factor, 3);
+        assert_eq!(bf16_meta.spatial_merge_size, None);
         assert_eq!(bf16_meta.projection_dim, 5120);
         assert!(bf16_meta.use_silu);
         assert_eq!(bf16_meta.precision, MmprojPrecision::Bf16);
@@ -3486,7 +3790,7 @@ mod tests {
         assert_eq!(mixed_meta.precision, MmprojPrecision::Q8_0);
         assert_eq!(mixed_meta.tensor_count, 13);
 
-        // Optional defaults: clip.use_silu absent -> false, clip.vision.image_min_pixels absent -> image_size^2.
+        // Optional defaults: clip.use_silu absent -> false, clip.vision.image_min_pixels absent -> None (effective image_size^2).
         let defaults_path = dir.path().join("mmproj-defaults.gguf");
         let defaults_bytes = base_deepseek41v_mmproj_builder(GgmlType::Bf16, 0)
             .remove_kv(CLIP_USE_SILU_KEY)
@@ -3495,7 +3799,8 @@ mod tests {
         write_bytes(&defaults_path, &defaults_bytes);
         let defaults_meta = inspect_mmproj_gguf(&defaults_path).expect("inspect defaults mmproj");
         assert!(!defaults_meta.use_silu);
-        assert_eq!(defaults_meta.image_min_pixels, 672 * 672);
+        assert_eq!(defaults_meta.image_min_pixels, None);
+        assert_eq!(defaults_meta.effective_image_min_pixels(), 672 * 672);
     }
 
     #[test]

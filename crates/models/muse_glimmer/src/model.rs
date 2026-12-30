@@ -29,6 +29,7 @@ use std::mem::size_of;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use blocks::gguf::{discover_compatible_mmproj, GgufError, GgufFile, MmprojDiscovery};
 use blocks::{rms_norm_f64, NormWeightCentering};
 use metal::ane_ffn::{
     encode_ane_ffn_join_epilogue, encode_down_gpu, run_ane_block_retryable,
@@ -47,7 +48,21 @@ use metal::nn::gated_hc::{
     encode_capture_compact_tree_rows_batched8, CaptureCompactTreeLane,
     CAPTURE_COMPACT_TREE_ROWS_BATCHED8_KERNEL,
 };
-use metal::nn::loop_ops::{encode_slice_cols_f32, SPLIT_ROWS_5WAY_F32_KERNEL};
+use metal::nn::ggml_linear::{
+    encode_ggml_gate_up_swiglu, encode_ggml_gate_up_swiglu_f16, encode_ggml_linear,
+    encode_ggml_linear_f16, required_ggml_gate_up_swiglu_kernels,
+    supports_ggml_gate_up_swiglu_pair, GgmlLinearScratch, GgmlLinearShape, GgmlWeight,
+    GgmlWeightFormat, GGML_GATE_UP_SWIGLU_ACT_SWIGLU, GGML_MAX_PANEL_BYTES,
+    GGML_TILED_DEQUANT_MIN_ROWS,
+};
+use metal::nn::loop_ops::{
+    encode_slice_cols_f32, encode_swa_ring_update, encode_swa_ring_update_bf16,
+    SPLIT_ROWS_5WAY_F32_KERNEL,
+};
+use metal::nn::mla::{
+    encode_mrope_trailing_interleaved_f32, encode_rope_trailing_interleaved_f32, TrailingRopeShape,
+    MROPE_TRAILING_INTERLEAVED_F32_KERNEL, ROPE_TRAILING_INTERLEAVED_F32_KERNEL,
+};
 use metal::nn::norm_qk::{
     encode_k_rmsnorm_unit_scale_rope_paged, encode_logit_scale_softcap_f32,
     encode_mul_sigmoid_strided_f32, encode_mul_sigmoid_strided_to_f16,
@@ -87,22 +102,34 @@ use metal::nn::{
     encode_attention_combine, encode_attention_multirow_paged_tree, encode_attention_paged_tree,
     encode_embed_gather, encode_kv_compact_tree_paged, encode_linear, encode_linear_typed,
     encode_q4_decode_g64_f32, encode_q4_decode_g64_gate_up_swiglu_f32, encode_rmsnorm,
-    encode_rmsnorm_to_f16, q4_tensor_padded_rows, required_embed_kernels, required_linear_kernels,
+    encode_rmsnorm_to_f16, q4_tensor_padded_rows, required_embed_kernels,
+    required_ggml_embed_kernels, required_ggml_linear_kernels, required_linear_kernels,
     w4a8_codes_bytes, w4a8_scales_bytes, ActivationFormat, AttentionShape, AttentionSplitShape,
     Buffer, Device, EmbedWeight, EmbedWeightFormat, Encoder, GpuError, HardwareTier, LinearInput,
     LinearParams, LinearScratch, LinearWeight, RawF16Act, WeightFormat, ATTENTION_COMBINE_KERNEL,
     PAGED_TREE_ATTN_KERNELS, Q4_DECODE_G64_KERNELS, RMSNORM_KERNEL, RMSNORM_TO_F16_KERNEL,
 };
 
-use crate::config::{MuseGlimmerConfig, MuseGlimmerConfigError, MuseGlimmerLayerType};
-use crate::vision::{required_vision_kernels, MuseGlimmerVisionError, MuseGlimmerVisionTower};
+use crate::config::{
+    MuseGlimmerConfig, MuseGlimmerConfigError, MuseGlimmerLayerType, GGUF_VISION_PROJECTOR_TYPE,
+};
+use crate::ggml_dequant::dequantize_ggml_matrix_to_f32;
+use crate::mmap::MappedShard;
+use crate::vision::{
+    mmproj_ggml_formats, required_vision_ggml_kernels, required_vision_kernels,
+    MuseGlimmerVisionError, MuseGlimmerVisionTower,
+};
 use crate::weights::{
-    bytes_to_f32_vec, check_layer_norm_centering, dequantize_affine_g64_to_f32, f32_slice_to_bytes,
-    round_f32_to_bf16_f32, Dtype, GpuLinearWeight, MuseGlimmerUploader, MuseGlimmerWeightError,
-    MuseGlimmerWeights, QuantBits,
+    bind_gguf_linear_zero_copy, bytes_to_f32_vec, check_layer_norm_centering,
+    decode_gguf_1d_f32_from_shard, dequantize_affine_g64_to_f32, f32_slice_to_bytes,
+    round_f32_to_bf16_f32, validate_gguf_norm_values, Dtype, GgufNormClass, GpuLinearWeight,
+    MuseGlimmerGgufWeights, MuseGlimmerUploader, MuseGlimmerWeightError, MuseGlimmerWeights,
+    QuantBits,
 };
 
 const MUL_SIGMOID_KERNEL: &str = "mul_sigmoid";
+const SWA_RING_UPDATE_F32_KERNEL: &str = "swa_ring_update_f32";
+const SWA_RING_UPDATE_BF16_KERNEL: &str = "swa_ring_update_bf16";
 
 /// Default maximum tokens per prefill chunk (`1024`, matching `DEFAULT_ANE_BLOCK_ROWS_LIMIT`).
 pub const DEFAULT_MAX_BATCH_TOKENS: usize = DEFAULT_ANE_BLOCK_ROWS_LIMIT;
@@ -211,6 +238,12 @@ impl From<GpuError> for MuseGlimmerModelError {
     }
 }
 
+impl From<GgufError> for MuseGlimmerModelError {
+    fn from(err: GgufError) -> Self {
+        Self::Weight(MuseGlimmerWeightError::from(err))
+    }
+}
+
 /// Return `true` when `kept_indices` is already a contiguous identity prefix `[0, 1, ..., n - 1]`.
 pub fn is_identity_prefix(kept_indices: &[u32]) -> bool {
     kept_indices
@@ -294,6 +327,100 @@ pub fn required_muse_glimmer_kernels(
     kernels
 }
 
+/// Collect every Metal kernel required by a GGUF-backed [`MuseGlimmerModel`]
+/// across all dense GGML formats (`Q8_0`, `Q2_0`, `Q2_K`, `Q3_K`, `Q4_K`,
+/// `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`,
+/// `IQ2_XXS`, `IQ1_M`, `IQ1_S`), dense `BF16`/`F32` projections, zero-COW
+/// interleaved `NORM` 1D RoPE + SWA ring updates, paged global NoPE KV,
+/// optional `mmproj` (`BF16`/`Q8_0` + `NORM` 2D axial RoPE), and caller extras.
+#[allow(clippy::too_many_arguments)]
+pub fn required_muse_glimmer_gguf_kernels(
+    ggml_linear_formats: &[GgmlWeightFormat],
+    dense_linear_formats: &[WeightFormat],
+    embed_ggml_format: Option<GgmlWeightFormat>,
+    embed_dense_format: Option<EmbedWeightFormat>,
+    _tier: HardwareTier,
+    include_vision: bool,
+    mmproj_ggml_formats: &[GgmlWeightFormat],
+    extra: &[&'static str],
+) -> Vec<&'static str> {
+    let mut kernels = Vec::new();
+    let mut push_unique = |k: &'static str| {
+        if !kernels.contains(&k) {
+            kernels.push(k);
+        }
+    };
+
+    for t in HardwareTier::ALL {
+        for k in required_ggml_linear_kernels(ggml_linear_formats, t) {
+            push_unique(k);
+        }
+        for k in required_linear_kernels(dense_linear_formats, t, true) {
+            push_unique(k);
+        }
+    }
+    for k in required_ggml_gate_up_swiglu_kernels(ggml_linear_formats) {
+        push_unique(k);
+    }
+    if let Some(fmt) = embed_ggml_format {
+        for k in required_ggml_embed_kernels(&[fmt]) {
+            push_unique(k);
+        }
+    }
+    if let Some(fmt) = embed_dense_format {
+        for k in required_embed_kernels(&[fmt]) {
+            push_unique(k);
+        }
+    }
+    for &k in QUANT_TENSOR_KERNELS {
+        push_unique(k);
+    }
+    for k in required_norm_qk_kernels() {
+        push_unique(k);
+    }
+    for k in required_swa_attn_kernels() {
+        push_unique(k);
+    }
+    for &k in PAGED_KV_KERNELS {
+        push_unique(k);
+    }
+    for &k in PAGED_TREE_ATTN_KERNELS {
+        push_unique(k);
+    }
+    for k in [
+        RMSNORM_KERNEL,
+        RMSNORM_TO_F16_KERNEL,
+        MUL_SIGMOID_KERNEL,
+        SWIGLU_KERNEL,
+        SWIGLU_CONCAT_F32_KERNEL,
+        ATTENTION_COMBINE_KERNEL,
+        SPLIT_ROWS_5WAY_F32_KERNEL,
+        CAPTURE_COMPACT_TREE_ROWS_BATCHED8_KERNEL,
+        STATE_CODEC_ENCODE_BF16_KERNEL,
+        STATE_CODEC_DECODE_BF16_KERNEL,
+        ROPE_TRAILING_INTERLEAVED_F32_KERNEL,
+        MROPE_TRAILING_INTERLEAVED_F32_KERNEL,
+        SWA_RING_UPDATE_F32_KERNEL,
+        SWA_RING_UPDATE_BF16_KERNEL,
+    ] {
+        push_unique(k);
+    }
+    if include_vision {
+        for t in HardwareTier::ALL {
+            for k in required_vision_kernels(t) {
+                push_unique(k);
+            }
+            for k in required_vision_ggml_kernels(mmproj_ggml_formats, t) {
+                push_unique(k);
+            }
+        }
+    }
+    for &k in extra {
+        push_unique(k);
+    }
+    kernels
+}
+
 /// Output logit mode for [`MuseGlimmerModel::forward_chunk`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogitMode {
@@ -329,6 +456,211 @@ pub struct MuseGlimmerVocabParts<'a> {
     /// Raw un-softcapped `lm_head` projection (`draftSoftcap = false`).
     pub head: LinearWeight<'a>,
     pub linear_scratch: LinearScratch<'a>,
+}
+
+/// Borrowed GGML-capable target vocabulary matrix (`token_embd.weight` or `output.weight`)
+/// preserving 64-bit `weight_offset_bytes` (`> 4 GiB` safe) for `T9`/`T10` `DFlash2`
+/// cross-format speculative decoding.
+#[derive(Clone, Copy)]
+pub enum MuseGlimmerGgmlVocabWeight<'a> {
+    Ggml {
+        format: GgmlWeightFormat,
+        weight: &'a Buffer,
+        weight_offset_bytes: u64,
+        out_features: usize,
+        in_features: usize,
+    },
+    Bf16 {
+        weight: &'a Buffer,
+        out_features: usize,
+        in_features: usize,
+    },
+    F32 {
+        weight: &'a Buffer,
+        out_features: usize,
+        in_features: usize,
+    },
+}
+
+impl<'a> MuseGlimmerGgmlVocabWeight<'a> {
+    /// 64-bit byte offset inside `weight` (`0` for standalone dense buffers).
+    pub const fn weight_offset_bytes(&self) -> u64 {
+        match *self {
+            Self::Ggml {
+                weight_offset_bytes,
+                ..
+            } => weight_offset_bytes,
+            Self::Bf16 { .. } | Self::F32 { .. } => 0,
+        }
+    }
+
+    /// Underlying [`GgmlWeightFormat`] when backed by a GGML quantized matrix.
+    pub const fn ggml_format(&self) -> Option<GgmlWeightFormat> {
+        match *self {
+            Self::Ggml { format, .. } => Some(format),
+            Self::Bf16 { .. } | Self::F32 { .. } => None,
+        }
+    }
+
+    /// Logical `(out_features, in_features)` dimensions of this matrix.
+    pub const fn shape(&self) -> (usize, usize) {
+        match *self {
+            Self::Ggml {
+                out_features,
+                in_features,
+                ..
+            }
+            | Self::Bf16 {
+                out_features,
+                in_features,
+                ..
+            }
+            | Self::F32 {
+                out_features,
+                in_features,
+                ..
+            } => (out_features, in_features),
+        }
+    }
+
+    /// Borrow a [`GgmlWeight`] handle when backed by a GGML quantized matrix.
+    pub fn as_ggml_weight(&self) -> Option<GgmlWeight<'a>> {
+        match *self {
+            Self::Ggml {
+                format,
+                weight,
+                weight_offset_bytes,
+                ..
+            } => Some(GgmlWeight::new(format, weight, weight_offset_bytes)),
+            Self::Bf16 { .. } | Self::F32 { .. } => None,
+        }
+    }
+
+    /// Borrow a unified [`EmbedWeight`] across `Ggml`, `Bf16`, and `F32`.
+    pub const fn as_embed_weight(&self) -> EmbedWeight<'a> {
+        match *self {
+            Self::Ggml {
+                format,
+                weight,
+                weight_offset_bytes,
+                ..
+            } => EmbedWeight::Ggml {
+                format,
+                table: weight,
+                table_offset_bytes: weight_offset_bytes,
+            },
+            Self::Bf16 { weight, .. } => EmbedWeight::Bf16 { table: weight },
+            Self::F32 { weight, .. } => EmbedWeight::F32 { table: weight },
+        }
+    }
+
+    /// Borrow a dense [`LinearWeight`] when backed by `BF16` or `F32`.
+    pub const fn as_linear_weight(&self) -> Option<LinearWeight<'a>> {
+        match *self {
+            Self::Bf16 { weight, .. } => Some(LinearWeight::Bf16 { weight }),
+            Self::F32 { weight, .. } => Some(LinearWeight::F32 { weight }),
+            Self::Ggml { .. } => None,
+        }
+    }
+
+    fn from_gpu_linear(w: &'a GpuLinearWeight) -> Option<Self> {
+        match w {
+            GpuLinearWeight::Ggml {
+                format,
+                byte_offset,
+                weight,
+                out_features,
+                in_features,
+                ..
+            } => Some(Self::Ggml {
+                format: *format,
+                weight,
+                weight_offset_bytes: *byte_offset,
+                out_features: *out_features,
+                in_features: *in_features,
+            }),
+            GpuLinearWeight::Bf16 {
+                weight,
+                out_features,
+                in_features,
+            } => Some(Self::Bf16 {
+                weight,
+                out_features: *out_features,
+                in_features: *in_features,
+            }),
+            GpuLinearWeight::F32 {
+                weight,
+                out_features,
+                in_features,
+            } => Some(Self::F32 {
+                weight,
+                out_features: *out_features,
+                in_features: *in_features,
+            }),
+            GpuLinearWeight::Affine { .. } => None,
+        }
+    }
+}
+
+impl fmt::Debug for MuseGlimmerGgmlVocabWeight<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Ggml {
+                format,
+                weight,
+                weight_offset_bytes,
+                out_features,
+                in_features,
+            } => f
+                .debug_struct("MuseGlimmerGgmlVocabWeight::Ggml")
+                .field("format", &format)
+                .field("buffer_bytes", &weight.len())
+                .field("weight_offset_bytes", &weight_offset_bytes)
+                .field("out_features", &out_features)
+                .field("in_features", &in_features)
+                .finish(),
+            Self::Bf16 {
+                weight,
+                out_features,
+                in_features,
+            } => f
+                .debug_struct("MuseGlimmerGgmlVocabWeight::Bf16")
+                .field("buffer_bytes", &weight.len())
+                .field("out_features", &out_features)
+                .field("in_features", &in_features)
+                .finish(),
+            Self::F32 {
+                weight,
+                out_features,
+                in_features,
+            } => f
+                .debug_struct("MuseGlimmerGgmlVocabWeight::F32")
+                .field("buffer_bytes", &weight.len())
+                .field("out_features", &out_features)
+                .field("in_features", &in_features)
+                .finish(),
+        }
+    }
+}
+
+/// Borrowed GGML-capable target vocabulary descriptor exported by
+/// [`MuseGlimmerModel::ggml_vocabulary_descriptor`] for `T9`/`T10` `DFlash2`.
+///
+/// Both tensors are RAW (`draftEmbeddingNorm = false`, `draftSoftcap = false`,
+/// `tied_embeddings = false`).
+#[derive(Clone, Copy)]
+pub struct MuseGlimmerGgmlVocabularyDescriptor<'a> {
+    pub device: &'a Device,
+    pub vocab_size: usize,
+    pub head_vocab_size: usize,
+    pub hidden_size: usize,
+    /// RAW `token_embd.weight` (`draftEmbeddingNorm = false` — no input `rmsnorm_unit_f32`).
+    pub embed: MuseGlimmerGgmlVocabWeight<'a>,
+    /// RAW `output.weight` (`draftSoftcap = false` — no `output_multiplier` or `final_logit_softcapping`).
+    pub head: MuseGlimmerGgmlVocabWeight<'a>,
+    pub linear_scratch: LinearScratch<'a>,
+    pub ggml_scratch: GgmlLinearScratch<'a>,
+    pub tied_embeddings: bool,
 }
 
 /// Preallocated GPU capture buffers for DFlash-2 target hidden-state taps
@@ -857,6 +1189,9 @@ struct MuseGlimmerScratch {
     linear_skinny_row_sums: Buffer,
     linear_w4a8_codes: Buffer,
     linear_mxu_or_w4a8_scales: Buffer,
+    ggml_w_tiled: Option<Buffer>,
+    mrope_positions: Option<Buffer>,
+    mrope_zero_selector: Option<Buffer>,
     allocated_bytes: usize,
 }
 
@@ -865,6 +1200,8 @@ impl MuseGlimmerScratch {
         device: &Device,
         cfg: &MuseGlimmerConfig,
         max_rows: usize,
+        has_ggml_weights: bool,
+        use_gguf_norm_rope: bool,
     ) -> Result<Self, GpuError> {
         let tc = &cfg.text_config;
         let h = tc.hidden_size;
@@ -914,6 +1251,32 @@ impl MuseGlimmerScratch {
             w4a8_scales_bytes(max_rows, max_k).max(padded_rows * max_groups * 2 * size_of::<f32>()),
         )?;
 
+        let ggml_w_tiled = if has_ggml_weights
+            && !device.supports_ggml_linear_tensor()
+            && max_rows >= GGML_TILED_DEQUANT_MIN_ROWS
+        {
+            let max_panel = [(q_dim, h), (h, q_dim), (inter, h), (h, inter), (vocab, h)]
+                .into_iter()
+                .map(|(n, k)| n.saturating_mul(k).saturating_mul(size_of::<u16>()))
+                .max()
+                .unwrap_or(0)
+                .min(GGML_MAX_PANEL_BYTES);
+            if max_panel > 0 {
+                Some(device.buffer(max_panel)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (mrope_positions, mrope_zero_selector) = if use_gguf_norm_rope {
+            let pos = device.buffer(max_rows.max(64) * 3 * size_of::<i32>())?;
+            let sel = device.buffer_from_bytes(&vec![0u8; (tc.head_dim / 2).max(1)])?;
+            (Some(pos), Some(sel))
+        } else {
+            (None, None)
+        };
+
         let allocated_bytes = tokens.len()
             + positions.len()
             + depths.len()
@@ -936,7 +1299,10 @@ impl MuseGlimmerScratch {
             + linear_act.len()
             + linear_skinny_row_sums.len()
             + linear_w4a8_codes.len()
-            + linear_mxu_or_w4a8_scales.len();
+            + linear_mxu_or_w4a8_scales.len()
+            + ggml_w_tiled.as_ref().map_or(0, Buffer::len)
+            + mrope_positions.as_ref().map_or(0, Buffer::len)
+            + mrope_zero_selector.as_ref().map_or(0, Buffer::len);
 
         Ok(Self {
             max_rows,
@@ -967,6 +1333,9 @@ impl MuseGlimmerScratch {
             linear_skinny_row_sums,
             linear_w4a8_codes,
             linear_mxu_or_w4a8_scales,
+            ggml_w_tiled,
+            mrope_positions,
+            mrope_zero_selector,
             allocated_bytes,
         })
     }
@@ -1020,6 +1389,13 @@ impl MuseGlimmerScratch {
             .with_mxu_or_w4a8_scales(Some(&self.linear_mxu_or_w4a8_scales))
     }
 
+    fn ggml_linear_scratch(&self) -> GgmlLinearScratch<'_> {
+        GgmlLinearScratch {
+            x_half: Some(&self.linear_act),
+            w_tiled: self.ggml_w_tiled.as_ref(),
+        }
+    }
+
     fn ensure_split_attn(
         &self,
         device: &Device,
@@ -1045,11 +1421,19 @@ impl MuseGlimmerScratch {
 }
 
 fn weight_accepts_raw_f16(enc: &Encoder<'_>, weight: &GpuLinearWeight, rows: usize) -> bool {
+    if weight.is_ggml() {
+        return rows >= 2;
+    }
     rows >= 2
         && enc.supports_tensor_matmul()
         && matches!(
-            weight.format(),
-            WeightFormat::Q4G64 | WeightFormat::Q5G64 | WeightFormat::Q6G64 | WeightFormat::Q8G64
+            weight.try_weight_format(),
+            Some(
+                WeightFormat::Q4G64
+                    | WeightFormat::Q5G64
+                    | WeightFormat::Q6G64
+                    | WeightFormat::Q8G64
+            )
         )
 }
 
@@ -1096,17 +1480,30 @@ pub struct MuseGlimmerModel {
     text_weight_bytes: usize,
     pread_loaded_tensors: usize,
     mxu_only_q4: bool,
+    use_gguf_norm_rope: bool,
+    weight_identity: Option<String>,
+    _gguf_shards: Vec<Arc<MappedShard>>,
     _not_sync: std::marker::PhantomData<std::cell::Cell<()>>,
 }
 
 impl MuseGlimmerModel {
-    /// Open `muse_glimmer` from a local checkpoint directory with `options`.
+    /// Open `muse_glimmer` from either a SafeTensors/MLX directory or a `.gguf` file
+    /// (auto-routing `.gguf` files to [`Self::open_gguf`]).
     pub fn open(
-        dir: &Path,
+        path: &Path,
         options: MuseGlimmerRuntimeOptions,
     ) -> Result<Self, MuseGlimmerModelError> {
-        let config = MuseGlimmerConfig::from_dir(dir)?;
-        let weights = MuseGlimmerWeights::open_dir(dir)?;
+        let is_gguf_file = path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+        if is_gguf_file {
+            return Self::open_gguf(path, options);
+        }
+
+        let config = MuseGlimmerConfig::from_dir(path)?;
+        let weights = MuseGlimmerWeights::open_dir(path)?;
         let (linear_formats, embed_format) = weights.text_weight_formats(&config)?;
         let (vision_eligible, _) = weights.check_vision_eligibility(&config);
         let load_vision = options.load_vision && vision_eligible;
@@ -1128,6 +1525,453 @@ impl MuseGlimmerModel {
         }
         let device = Device::open(&kernels)?;
         Self::from_parts(device, config, &weights, options)
+    }
+
+    /// Open a GGUF v3 `muse-glimmer` backbone with automatic compatible `mmproj` discovery
+    /// (when `options.load_vision == true`).
+    pub fn open_gguf(
+        path: &Path,
+        options: MuseGlimmerRuntimeOptions,
+    ) -> Result<Self, MuseGlimmerModelError> {
+        Self::open_gguf_with_mmproj(path, None, options)
+    }
+
+    /// Alias matching the bring-up naming convention (`load_gguf` -> [`Self::open_gguf`]).
+    pub fn load_gguf(
+        path: &Path,
+        options: MuseGlimmerRuntimeOptions,
+    ) -> Result<Self, MuseGlimmerModelError> {
+        Self::open_gguf(path, options)
+    }
+
+    /// Open a GGUF v3 `muse-glimmer` backbone with an optional explicit `mmproj` path
+    /// (for `T10` `muse_glimmer_resident` `--mmproj` wiring).
+    ///
+    /// - If `explicit_mmproj` is `Some(p)`, the `mmproj` header is validated strictly
+    ///   (`projector_type == "muse-glimmer-1.5"`, `projection_dim == hidden_size`) and
+    ///   any mismatch returns `Err`.
+    /// - If `explicit_mmproj` is `None` and `options.load_vision == true`, auto-discovers
+    ///   a compatible sibling/parent `mmproj` via `blocks::gguf::discover_compatible_mmproj`.
+    pub fn open_gguf_with_mmproj(
+        path: &Path,
+        explicit_mmproj: Option<&Path>,
+        options: MuseGlimmerRuntimeOptions,
+    ) -> Result<Self, MuseGlimmerModelError> {
+        let mut gguf_weights = MuseGlimmerGgufWeights::open(path)?;
+        let hidden_size = gguf_weights.config().text_config.hidden_size;
+
+        let mut vision_fallback_warning = None;
+        let resolved_mmproj: Option<GgufFile> = if let Some(mm_path) = explicit_mmproj {
+            let mm_file = GgufFile::open(mm_path)?;
+            gguf_weights.attach_mmproj(Some(&mm_file))?;
+            Some(mm_file)
+        } else if options.load_vision {
+            match discover_compatible_mmproj(path, GGUF_VISION_PROJECTOR_TYPE, hidden_size) {
+                Ok(MmprojDiscovery::Selected { path: mm_path, .. }) => {
+                    match GgufFile::open(&mm_path).map_err(MuseGlimmerWeightError::from) {
+                        Ok(mm_file) => match gguf_weights.attach_mmproj(Some(&mm_file)) {
+                            Ok(()) => Some(mm_file),
+                            Err(err) => {
+                                let msg = format!(
+                                    "genie: warning: muse_glimmer: discovered mmproj '{}' failed validation ({err}); continuing text-only",
+                                    mm_path.display()
+                                );
+                                eprintln!("{msg}");
+                                vision_fallback_warning = Some(msg);
+                                None
+                            }
+                        },
+                        Err(err) => {
+                            let msg = format!(
+                                "genie: warning: muse_glimmer: failed opening discovered mmproj '{}' ({err}); continuing text-only",
+                                mm_path.display()
+                            );
+                            eprintln!("{msg}");
+                            vision_fallback_warning = Some(msg);
+                            None
+                        }
+                    }
+                }
+                Ok(MmprojDiscovery::Disabled) => None,
+                Err(err) => {
+                    let msg = format!(
+                        "genie: warning: muse_glimmer: mmproj auto-discovery failed ({err}); continuing text-only"
+                    );
+                    eprintln!("{msg}");
+                    vision_fallback_warning = Some(msg);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let mmproj_formats = resolved_mmproj
+            .as_ref()
+            .map(mmproj_ggml_formats)
+            .unwrap_or_default();
+        let summary = gguf_weights.format_summary();
+        let mut kernels = required_muse_glimmer_gguf_kernels(
+            &summary.ggml_linear_formats,
+            &summary.dense_linear_formats,
+            summary.embed_ggml_format,
+            summary.embed_dense_format,
+            HardwareTier::TensorOps,
+            resolved_mmproj.is_some(),
+            &mmproj_formats,
+            &options.extra_kernels,
+        );
+        if options.kv_format == KvFormat::HqK4V3 {
+            for &name in metal::hq_kv::HQ_KV_KERNELS {
+                if !kernels.contains(&name) {
+                    kernels.push(name);
+                }
+            }
+        }
+        let device = Device::open(&kernels)?;
+        Self::from_gguf_weights(
+            device,
+            gguf_weights,
+            resolved_mmproj.as_ref(),
+            vision_fallback_warning,
+            options,
+        )
+    }
+
+    /// Construct a GPU-resident [`MuseGlimmerModel`] from an already-indexed
+    /// [`MuseGlimmerGgufWeights`] and optional `mmproj` [`GgufFile`] on `device`
+    /// using zero-copy `MAP_PRIVATE` shard binding (`0` dirty COW pages).
+    pub fn from_gguf_weights(
+        device: Device,
+        gguf_weights: MuseGlimmerGgufWeights,
+        mmproj: Option<&GgufFile>,
+        vision_fallback_warning: Option<String>,
+        options: MuseGlimmerRuntimeOptions,
+    ) -> Result<Self, MuseGlimmerModelError> {
+        let mut config = gguf_weights.config().clone();
+        let weight_identity = gguf_weights.weight_identity().to_string();
+        let shards = gguf_weights.shards();
+        let backbone_shards = shards.backbone_shards();
+        let mut mapped_shards = Vec::with_capacity(backbone_shards.len());
+        let mut shard_buffers = Vec::with_capacity(backbone_shards.len());
+        let mut shard_total_bytes = 0usize;
+        for shard_file in backbone_shards {
+            let shard_path = shard_file.path.as_deref().ok_or_else(|| {
+                MuseGlimmerModelError::InvalidInput("GGUF shard has no backing file path".into())
+            })?;
+            let mapped =
+                Arc::new(MappedShard::open(shard_path).map_err(MuseGlimmerWeightError::from)?);
+            let buf = mapped
+                .bind_zero_copy_readonly(&device)
+                .map_err(MuseGlimmerWeightError::from)?;
+            shard_total_bytes = shard_total_bytes.saturating_add(mapped.file_len());
+            mapped_shards.push(mapped);
+            shard_buffers.push(buf);
+        }
+
+        let bind_matrix = |name: &str,
+                           out_f: usize,
+                           in_f: usize|
+         -> Result<GpuLinearWeight, MuseGlimmerWeightError> {
+            let t = shards
+                .tensor(name)
+                .ok_or_else(|| MuseGlimmerWeightError::MissingTensor(name.to_string()))?;
+            let shard = &mapped_shards[t.shard_index];
+            let buf = &shard_buffers[t.shard_index];
+            bind_gguf_linear_zero_copy(
+                &device,
+                shard,
+                buf,
+                t.shard_index,
+                name,
+                t.info.ggml_type,
+                t.info.data_offset,
+                t.info.byte_len,
+                out_f,
+                in_f,
+            )
+        };
+
+        let read_1d_norm = |name: &str,
+                            expected_len: usize,
+                            class: GgufNormClass|
+         -> Result<Vec<f32>, MuseGlimmerWeightError> {
+            let t = shards
+                .tensor(name)
+                .ok_or_else(|| MuseGlimmerWeightError::MissingTensor(name.to_string()))?;
+            let shard = &mapped_shards[t.shard_index];
+            let vals = decode_gguf_1d_f32_from_shard(
+                shard,
+                name,
+                t.info.ggml_type,
+                t.info.data_offset,
+                t.info.byte_len,
+                expected_len,
+            )?;
+            validate_gguf_norm_values(name, class, &vals)?;
+            Ok(vals)
+        };
+
+        let tc = &config.text_config;
+        let embed_tokens = bind_matrix("token_embd.weight", tc.vocab_size, tc.hidden_size)?;
+        let lm_head = bind_matrix("output.weight", tc.vocab_size, tc.hidden_size)?;
+
+        // Final `output_norm.weight` is unshifted `SignedHighMagnitude` (`|mean| in [0.50, 10.0]`;
+        // real checkpoint has `signed_mean = -0.0112`, `abs_mean = 2.977`).
+        let final_norm_vals = read_1d_norm(
+            "output_norm.weight",
+            tc.hidden_size,
+            GgufNormClass::SignedHighMagnitude,
+        )?;
+        let final_norm = device.buffer_from_bytes(&f32_slice_to_bytes(&final_norm_vals))?;
+        let mut uploaded_norm_bytes = final_norm.len();
+
+        let mut layers = Vec::with_capacity(tc.num_hidden_layers);
+        let mut local_idx = 0usize;
+        let mut global_idx = 0usize;
+        let mut extracted_q_scale: Option<f32> = None;
+
+        for i in 0..tc.num_hidden_layers {
+            let attn_norm_v = read_1d_norm(
+                &format!("blk.{i}.attn_norm.weight"),
+                tc.hidden_size,
+                GgufNormClass::UnitScalePositive,
+            )?;
+            let post_attn_v = read_1d_norm(
+                &format!("blk.{i}.post_attention_norm.weight"),
+                tc.hidden_size,
+                GgufNormClass::UnitScalePositive,
+            )?;
+            let ffn_norm_v = read_1d_norm(
+                &format!("blk.{i}.ffn_norm.weight"),
+                tc.hidden_size,
+                GgufNormClass::UnitScalePositive,
+            )?;
+            let post_ffw_v = read_1d_norm(
+                &format!("blk.{i}.post_ffw_norm.weight"),
+                tc.hidden_size,
+                GgufNormClass::UnitScalePositive,
+            )?;
+
+            // Validate converter-synthesized uniform `attn_q_norm` (~3.87) & `attn_k_norm` (1.0).
+            let q_norm_name = format!("blk.{i}.attn_q_norm.weight");
+            let q_norm_v =
+                read_1d_norm(&q_norm_name, tc.head_dim, GgufNormClass::UnitScalePositive)?;
+            let (q_min, q_max) = q_norm_v
+                .iter()
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &v| {
+                    (lo.min(v), hi.max(v))
+                });
+            if (q_max - q_min) > 1e-5 {
+                return Err(MuseGlimmerWeightError::UnsupportedQuantization(format!(
+                    "non-uniform '{q_norm_name}' (range [{q_min}, {q_max}]) is unsupported"
+                ))
+                .into());
+            }
+            let q_scale = q_norm_v[0];
+            match extracted_q_scale {
+                None => extracted_q_scale = Some(q_scale),
+                Some(prev) if (prev - q_scale).abs() <= 1e-5 => {}
+                Some(prev) => {
+                    return Err(MuseGlimmerWeightError::UnsupportedQuantization(format!(
+                        "layer {i} '{q_norm_name}' scale {q_scale} differs from layer 0 scale {prev}"
+                    ))
+                    .into());
+                }
+            }
+
+            let k_norm_name = format!("blk.{i}.attn_k_norm.weight");
+            let k_norm_v =
+                read_1d_norm(&k_norm_name, tc.head_dim, GgufNormClass::UnitScalePositive)?;
+            if let Some(&bad) = k_norm_v.iter().find(|&&v| (v - 1.0).abs() > 1e-5) {
+                return Err(MuseGlimmerWeightError::UnsupportedQuantization(format!(
+                    "'{k_norm_name}' expected uniform 1.0, got {bad}"
+                ))
+                .into());
+            }
+
+            let input_layernorm = device.buffer_from_bytes(&f32_slice_to_bytes(&attn_norm_v))?;
+            let post_attention_layernorm =
+                device.buffer_from_bytes(&f32_slice_to_bytes(&post_attn_v))?;
+            let pre_feedforward_layernorm =
+                device.buffer_from_bytes(&f32_slice_to_bytes(&ffn_norm_v))?;
+            let post_feedforward_layernorm =
+                device.buffer_from_bytes(&f32_slice_to_bytes(&post_ffw_v))?;
+            uploaded_norm_bytes += input_layernorm.len()
+                + post_attention_layernorm.len()
+                + pre_feedforward_layernorm.len()
+                + post_feedforward_layernorm.len();
+
+            // GSQ-RCO assigns heterogeneous bit-widths per projection -> always separate unfused weights.
+            let q_proj = bind_matrix(
+                &format!("blk.{i}.attn_q.weight"),
+                tc.q_dim(),
+                tc.hidden_size,
+            )?;
+            let k_proj = bind_matrix(
+                &format!("blk.{i}.attn_k.weight"),
+                tc.kv_dim(),
+                tc.hidden_size,
+            )?;
+            let v_proj = bind_matrix(
+                &format!("blk.{i}.attn_v.weight"),
+                tc.kv_dim(),
+                tc.hidden_size,
+            )?;
+            let gate_proj = bind_matrix(
+                &format!("blk.{i}.attn_gate.weight"),
+                tc.q_dim(),
+                tc.hidden_size,
+            )?;
+            let o_proj = bind_matrix(
+                &format!("blk.{i}.attn_output.weight"),
+                tc.hidden_size,
+                tc.q_dim(),
+            )?;
+            let mlp_gate_proj = bind_matrix(
+                &format!("blk.{i}.ffn_gate.weight"),
+                tc.intermediate_size,
+                tc.hidden_size,
+            )?;
+            let mlp_up_proj = bind_matrix(
+                &format!("blk.{i}.ffn_up.weight"),
+                tc.intermediate_size,
+                tc.hidden_size,
+            )?;
+            let mlp_down_proj = bind_matrix(
+                &format!("blk.{i}.ffn_down.weight"),
+                tc.hidden_size,
+                tc.intermediate_size,
+            )?;
+
+            let layer_type = tc.layer_types[i];
+            let (local_ordinal, global_ordinal) = match layer_type {
+                MuseGlimmerLayerType::SlidingAttention => {
+                    let cur = local_idx;
+                    local_idx += 1;
+                    (Some(cur), None)
+                }
+                MuseGlimmerLayerType::FullAttention => {
+                    let cur = global_idx;
+                    global_idx += 1;
+                    (None, Some(cur))
+                }
+            };
+
+            layers.push(DecoderLayerGpuWeights {
+                layer_type,
+                rope_theta: tc.layer_rope_theta[i],
+                local_ordinal,
+                global_ordinal,
+                input_layernorm,
+                post_attention_layernorm,
+                pre_feedforward_layernorm,
+                post_feedforward_layernorm,
+                qkvg: AttnQkvgWeights::Separate(Box::new(SeparateQkvgWeights {
+                    q_proj,
+                    k_proj,
+                    v_proj,
+                    gate_proj,
+                })),
+                o_proj,
+                mlp: MlpGpuWeights {
+                    row_major: Some(MlpRowMajorWeights {
+                        gate_proj: mlp_gate_proj,
+                        up_proj: mlp_up_proj,
+                        down_proj: mlp_down_proj,
+                    }),
+                    mxu: None,
+                },
+            });
+        }
+
+        if let Some(q_scale) = extracted_q_scale {
+            config.text_config.qk_scale_factor = q_scale;
+        }
+        config.validate()?;
+
+        let vision_tower = if let Some(mm_file) = mmproj {
+            let (tower, _vc) = MuseGlimmerVisionTower::load_mmproj_file(
+                &device,
+                mm_file,
+                config.text_config.hidden_size,
+            )?;
+            Some(tower)
+        } else {
+            None
+        };
+
+        let tc = &config.text_config;
+        let has_ggml_weights = !gguf_weights.format_summary().ggml_linear_formats.is_empty()
+            || gguf_weights.format_summary().embed_ggml_format.is_some();
+        let text_weight_bytes = shard_total_bytes.saturating_add(uploaded_norm_bytes);
+        let scratch = MuseGlimmerScratch::allocate(
+            &device,
+            &config,
+            options.max_batch_tokens,
+            has_ggml_weights,
+            true,
+        )?;
+
+        let global_layers = tc.global_layer_count();
+        let kv_layout = KvPoolLayout::new(
+            options.kv_format,
+            global_layers,
+            options.page_size,
+            tc.num_key_value_heads,
+            tc.head_dim,
+        )?;
+        let min_pages = options.max_context.div_ceil(options.page_size).max(1) + 4;
+        let pool_pages = if let Some(requested_pages) = options.kv_pool_pages {
+            let page_bytes = kv_layout.slot_bytes().max(1);
+            let working_set = device.recommended_max_working_set_bytes() as usize;
+            let reserved_bytes = text_weight_bytes.saturating_add(scratch.max_reserved_bytes(tc));
+            let headroom_bytes = working_set.saturating_sub(reserved_bytes) / 2;
+            let max_safe_pages = (headroom_bytes / page_bytes).max(min_pages);
+            requested_pages.clamp(min_pages, max_safe_pages)
+        } else {
+            min_pages
+        };
+        let kv_pool = KvPagePool::new(&device, kv_layout, pool_pages)?;
+        let hq_tables = if options.kv_format == KvFormat::HqK4V3 && global_layers > 0 {
+            Some(
+                metal::hq_kv::HqCodebookTables::new(
+                    &device,
+                    global_layers,
+                    tc.num_key_value_heads,
+                    tc.head_dim,
+                )
+                .map_err(|e| MuseGlimmerModelError::Gpu(GpuError::Encode(e.to_string())))?,
+            )
+        } else {
+            None
+        };
+
+        Ok(Self {
+            device,
+            config,
+            options,
+            layer_norm_centering: NormWeightCentering::OneCentered,
+            centering_warning: None,
+            alignment_warnings: Vec::new(),
+            embed_tokens,
+            layers,
+            final_norm,
+            lm_head,
+            vision_tower,
+            vision_fallback_warning,
+            kv_pool,
+            hq_tables,
+            ane_ffn: None,
+            scratch,
+            text_weight_bytes,
+            pread_loaded_tensors: 0,
+            mxu_only_q4: false,
+            use_gguf_norm_rope: true,
+            weight_identity: Some(weight_identity),
+            _gguf_shards: mapped_shards,
+            _not_sync: std::marker::PhantomData,
+        })
     }
 
     fn from_parts(
@@ -1382,7 +2226,8 @@ impl MuseGlimmerModel {
             (None, None)
         };
 
-        let scratch = MuseGlimmerScratch::allocate(&device, &config, options.max_batch_tokens)?;
+        let scratch =
+            MuseGlimmerScratch::allocate(&device, &config, options.max_batch_tokens, false, false)?;
 
         // Split KV: KvPagePool holds ONLY the 13 global NoPE layers (not all 52 layers!).
         let global_layers = tc.global_layer_count();
@@ -1441,6 +2286,9 @@ impl MuseGlimmerModel {
             text_weight_bytes,
             pread_loaded_tensors,
             mxu_only_q4,
+            use_gguf_norm_rope: false,
+            weight_identity: None,
+            _gguf_shards: Vec::new(),
             _not_sync: std::marker::PhantomData,
         })
     }
@@ -1494,19 +2342,60 @@ impl MuseGlimmerModel {
         self.pread_loaded_tensors
     }
 
+    /// Whether this model was loaded from a GGUF checkpoint using zero-COW
+    /// adjacent-pair (`NORM`) 1D RoPE on SWA layers.
+    pub const fn use_gguf_norm_rope(&self) -> bool {
+        self.use_gguf_norm_rope
+    }
+
+    /// Deterministic SHA-256 Cold-Tier `weight_identity()` digest for GGUF
+    /// checkpoints (covering backbone shards/tensors + active `mmproj`), or
+    /// `None` for SafeTensors/MLX checkpoints.
+    pub fn weight_identity(&self) -> Option<&str> {
+        self.weight_identity.as_deref()
+    }
+
     /// Borrow raw un-normed token embeddings and un-softcapped `lm_head` for
     /// `dflash2::MetalVocabularyRef` (`draftEmbeddingNorm = false`, `draftSoftcap = false`).
     pub fn vocab_parts(&self) -> MuseGlimmerVocabParts<'_> {
+        self.try_vocab_parts().expect(
+            "vocab_parts() requires non-GGML lm_head; use ggml_vocabulary_descriptor() for GGUF models",
+        )
+    }
+
+    /// Fallible variant of [`Self::vocab_parts`] returning `None` when `lm_head` is GGML-quantized.
+    pub fn try_vocab_parts(&self) -> Option<MuseGlimmerVocabParts<'_>> {
         let tc = &self.config.text_config;
-        MuseGlimmerVocabParts {
+        let head = self.lm_head.try_as_linear_weight()?;
+        Some(MuseGlimmerVocabParts {
             device: &self.device,
             vocab_size: tc.vocab_size,
             head_vocab_size: tc.vocab_size,
             hidden_size: tc.hidden_size,
             embed: self.embed_tokens.as_embed_weight(),
-            head: self.lm_head.as_linear_weight(),
+            head,
             linear_scratch: self.scratch.linear_scratch(),
-        }
+        })
+    }
+
+    /// Export raw GGML-capable target vocabulary descriptors (`token_embd.weight` +
+    /// `output.weight` with 64-bit `weight_offset_bytes`, `draftEmbeddingNorm = false`,
+    /// `draftSoftcap = false`) for `T9`/`T10` `DFlash2` cross-format speculative decoding.
+    pub fn ggml_vocabulary_descriptor(&self) -> Option<MuseGlimmerGgmlVocabularyDescriptor<'_>> {
+        let tc = &self.config.text_config;
+        let embed = MuseGlimmerGgmlVocabWeight::from_gpu_linear(&self.embed_tokens)?;
+        let head = MuseGlimmerGgmlVocabWeight::from_gpu_linear(&self.lm_head)?;
+        Some(MuseGlimmerGgmlVocabularyDescriptor {
+            device: &self.device,
+            vocab_size: tc.vocab_size,
+            head_vocab_size: tc.vocab_size,
+            hidden_size: tc.hidden_size,
+            embed,
+            head,
+            linear_scratch: self.scratch.linear_scratch(),
+            ggml_scratch: self.scratch.ggml_linear_scratch(),
+            tied_embeddings: tc.tie_word_embeddings,
+        })
     }
 
     /// Allocate a fresh per-sequence split-KV session (`KvPagePool` for global
@@ -1771,6 +2660,16 @@ impl MuseGlimmerModel {
         self.scratch.tokens.clone().write_range(0, &tok_bytes)?;
         let depths_bytes: Vec<u8> = depths.iter().flat_map(|d| d.to_le_bytes()).collect();
         self.scratch.depths.clone().write_range(0, &depths_bytes)?;
+        if let Some(mrope_pos) = self.scratch.mrope_positions.as_ref() {
+            let mut mpos_bytes = Vec::with_capacity(rows * 3 * size_of::<i32>());
+            for &d in depths {
+                let p = (start_pos as u32 + d) as i32;
+                mpos_bytes.extend_from_slice(&p.to_le_bytes());
+                mpos_bytes.extend_from_slice(&0i32.to_le_bytes());
+                mpos_bytes.extend_from_slice(&0i32.to_le_bytes());
+            }
+            mrope_pos.clone().write_range(0, &mpos_bytes)?;
+        }
 
         let enc = self.device.encode()?;
         self.encode_input_embed_and_norm(&enc, rows, false)?;
@@ -1865,6 +2764,16 @@ impl MuseGlimmerModel {
         }
         self.scratch.tokens.clone().write_range(0, &tok_bytes)?;
         self.scratch.positions.clone().write_range(0, &pos_bytes)?;
+        if let Some(mrope_pos) = self.scratch.mrope_positions.as_ref() {
+            let mut mpos_bytes = Vec::with_capacity(rows * 3 * size_of::<i32>());
+            for &pos in &start_positions {
+                let p = pos as i32;
+                mpos_bytes.extend_from_slice(&p.to_le_bytes());
+                mpos_bytes.extend_from_slice(&0i32.to_le_bytes());
+                mpos_bytes.extend_from_slice(&0i32.to_le_bytes());
+            }
+            mrope_pos.clone().write_range(0, &mpos_bytes)?;
+        }
 
         let enc = self.device.encode()?;
         self.encode_input_embed_and_norm(&enc, rows, false)?;
@@ -1978,6 +2887,18 @@ impl MuseGlimmerModel {
         self.scratch.tokens.clone().write_range(0, &tok_bytes)?;
         self.scratch.positions.clone().write_range(0, &pos_bytes)?;
         self.scratch.depths.clone().write_range(0, &dep_bytes)?;
+        if let Some(mrope_pos) = self.scratch.mrope_positions.as_ref() {
+            let mut mpos_bytes = Vec::with_capacity(total_rows * 3 * size_of::<i32>());
+            for (lane, &start_pos) in lanes.iter().zip(&start_positions) {
+                for &depth in lane.depths {
+                    let p = (start_pos as u32 + depth) as i32;
+                    mpos_bytes.extend_from_slice(&p.to_le_bytes());
+                    mpos_bytes.extend_from_slice(&0i32.to_le_bytes());
+                    mpos_bytes.extend_from_slice(&0i32.to_le_bytes());
+                }
+            }
+            mrope_pos.clone().write_range(0, &mpos_bytes)?;
+        }
 
         let enc = self.device.encode()?;
         pre_encode(&enc)?;
@@ -2091,6 +3012,15 @@ impl MuseGlimmerModel {
                 ActivationFormat::Auto | ActivationFormat::Int8 => MlpInputMode::MxuI8G64,
                 ActivationFormat::Fp32 => MlpInputMode::F32,
             }
+        } else if !force_f32
+            && rows >= 2
+            && layer
+                .mlp
+                .row_major
+                .as_ref()
+                .is_some_and(|rm| rm.gate_proj.is_ggml() && rm.up_proj.is_ggml())
+        {
+            MlpInputMode::RawF16
         } else {
             MlpInputMode::F32
         }
@@ -2108,6 +3038,29 @@ impl MuseGlimmerModel {
         f32_input: &Buffer,
         out: &Buffer,
     ) -> Result<(), GpuError> {
+        if let Some(gw) = weight.as_ggml_weight() {
+            let shape = GgmlLinearShape::new(gw.format, rows, out_features, in_features)?;
+            if input_is_f16 {
+                encode_ggml_linear_f16(
+                    enc,
+                    shape,
+                    &self.scratch.linear_act,
+                    gw,
+                    out,
+                    self.scratch.ggml_w_tiled.as_ref(),
+                )?;
+            } else {
+                encode_ggml_linear(
+                    enc,
+                    shape,
+                    f32_input,
+                    gw,
+                    out,
+                    self.scratch.ggml_linear_scratch(),
+                )?;
+            }
+            return Ok(());
+        }
         let params = LinearParams::f32_out(rows, out_features, in_features);
         if input_is_f16 {
             let padded_rows = raw_f16_padded_rows(rows);
@@ -2253,6 +3206,19 @@ impl MuseGlimmerModel {
                 None,
                 tc.hidden_size,
                 rows,
+                tc.post_norm_eps,
+                tc.rms_norm_eps,
+            ),
+            MlpInputMode::RawF16 => encode_rmsnorm_post_add_prenorm_to_f16_f32(
+                enc,
+                &self.scratch.residual_x,
+                &self.scratch.sub_out,
+                &layer.post_attention_layernorm,
+                &layer.pre_feedforward_layernorm,
+                &self.scratch.linear_act,
+                tc.hidden_size,
+                rows,
+                raw_f16_padded_rows(rows),
                 tc.post_norm_eps,
                 tc.rms_norm_eps,
             ),
@@ -3331,49 +4297,139 @@ impl MuseGlimmerModel {
                         )
                     };
 
-                encode_qk_rmsnorm_unit_scale_rope_f32(
-                    enc,
-                    &q_buf,
-                    None,
-                    tc.num_attention_heads,
-                    tc.head_dim,
-                    rotary_dim,
-                    rows,
-                    q_stride,
-                    start_pos,
-                    tc.rms_norm_eps,
-                    tc.qk_scale_factor,
-                    layer.rope_theta,
-                    self.options.round_qk_bf16,
-                )?;
-
                 let local_ord = layer
                     .local_ordinal
                     .expect("sliding layer has local ordinal");
                 let ring = &session.swa_rings[local_ord];
-                encode_kv_rmsnorm_unit_scale_rope_ring(
-                    enc,
-                    &k_buf,
-                    &v_buf,
-                    &ring.k_ring,
-                    &ring.v_ring,
-                    None,
-                    SwaRingKvPrepArgs {
-                        dtype: session.swa_dtype,
-                        num_kv_heads: tc.num_key_value_heads,
-                        head_dim: tc.head_dim,
-                        rotary_dim,
-                        tokens: rows,
-                        k_src_row_stride: kv_stride,
-                        v_src_row_stride: kv_stride,
+                if self.use_gguf_norm_rope {
+                    encode_qk_rmsnorm_unit_scale_rope_f32(
+                        enc,
+                        &q_buf,
+                        None,
+                        tc.num_attention_heads,
+                        tc.head_dim,
+                        0,
+                        rows,
+                        q_stride,
                         start_pos,
-                        ring_capacity: session.swa_ring_capacity,
-                        eps: tc.rms_norm_eps,
-                        k_scale: 1.0,
-                        rope_theta: layer.rope_theta,
-                        round_bf16: self.options.round_qk_bf16,
-                    },
-                )?;
+                        tc.rms_norm_eps,
+                        tc.qk_scale_factor,
+                        0.0,
+                        self.options.round_qk_bf16,
+                    )?;
+                    encode_rope_trailing_interleaved_f32(
+                        enc,
+                        TrailingRopeShape {
+                            tokens: rows,
+                            num_heads: tc.num_attention_heads,
+                            head_dim: tc.head_dim,
+                            rotary_dim,
+                            pos_offset: start_pos,
+                            theta: layer.rope_theta,
+                            head_stride: tc.head_dim,
+                            token_stride: q_stride,
+                        },
+                        &q_buf,
+                        &q_buf,
+                    )?;
+                    encode_qk_rmsnorm_unit_scale_rope_f32(
+                        enc,
+                        &k_buf,
+                        None,
+                        tc.num_key_value_heads,
+                        tc.head_dim,
+                        0,
+                        rows,
+                        kv_stride,
+                        start_pos,
+                        tc.rms_norm_eps,
+                        1.0,
+                        0.0,
+                        self.options.round_qk_bf16,
+                    )?;
+                    encode_rope_trailing_interleaved_f32(
+                        enc,
+                        TrailingRopeShape {
+                            tokens: rows,
+                            num_heads: tc.num_key_value_heads,
+                            head_dim: tc.head_dim,
+                            rotary_dim,
+                            pos_offset: start_pos,
+                            theta: layer.rope_theta,
+                            head_stride: tc.head_dim,
+                            token_stride: kv_stride,
+                        },
+                        &k_buf,
+                        &k_buf,
+                    )?;
+                    debug_assert_eq!(
+                        kv_stride, kv_dim,
+                        "GGUF SWA ring update expects contiguous K/V projections"
+                    );
+                    match session.swa_dtype {
+                        SwaRingDtype::F32 => encode_swa_ring_update(
+                            enc,
+                            &k_buf,
+                            &v_buf,
+                            &ring.k_ring,
+                            &ring.v_ring,
+                            rows,
+                            kv_dim,
+                            session.swa_ring_capacity,
+                            start_pos,
+                        )?,
+                        SwaRingDtype::Bf16 => encode_swa_ring_update_bf16(
+                            enc,
+                            &k_buf,
+                            &v_buf,
+                            &ring.k_ring,
+                            &ring.v_ring,
+                            rows,
+                            kv_dim,
+                            session.swa_ring_capacity,
+                            start_pos,
+                        )?,
+                    }
+                } else {
+                    encode_qk_rmsnorm_unit_scale_rope_f32(
+                        enc,
+                        &q_buf,
+                        None,
+                        tc.num_attention_heads,
+                        tc.head_dim,
+                        rotary_dim,
+                        rows,
+                        q_stride,
+                        start_pos,
+                        tc.rms_norm_eps,
+                        tc.qk_scale_factor,
+                        layer.rope_theta,
+                        self.options.round_qk_bf16,
+                    )?;
+                    encode_kv_rmsnorm_unit_scale_rope_ring(
+                        enc,
+                        &k_buf,
+                        &v_buf,
+                        &ring.k_ring,
+                        &ring.v_ring,
+                        None,
+                        SwaRingKvPrepArgs {
+                            dtype: session.swa_dtype,
+                            num_kv_heads: tc.num_key_value_heads,
+                            head_dim: tc.head_dim,
+                            rotary_dim,
+                            tokens: rows,
+                            k_src_row_stride: kv_stride,
+                            v_src_row_stride: kv_stride,
+                            start_pos,
+                            ring_capacity: session.swa_ring_capacity,
+                            eps: tc.rms_norm_eps,
+                            k_scale: 1.0,
+                            rope_theta: layer.rope_theta,
+                            round_bf16: self.options.round_qk_bf16,
+                        },
+                    )?;
+                }
                 let attn_args = SwaRingAttnArgs {
                     dtype: session.swa_dtype,
                     num_q_heads: tc.num_attention_heads,
@@ -3663,49 +4719,151 @@ impl MuseGlimmerModel {
                         )
                     };
 
-                encode_qk_rmsnorm_unit_scale_rope_f32(
-                    enc,
-                    &q_buf,
-                    Some(depths_buf),
-                    tc.num_attention_heads,
-                    tc.head_dim,
-                    rotary_dim,
-                    rows,
-                    q_stride,
-                    start_pos,
-                    tc.rms_norm_eps,
-                    tc.qk_scale_factor,
-                    layer.rope_theta,
-                    self.options.round_qk_bf16,
-                )?;
-
                 let local_ord = layer
                     .local_ordinal
                     .expect("sliding layer has local ordinal");
                 let ring = &session.swa_rings[local_ord];
-                encode_kv_rmsnorm_unit_scale_rope_ring(
-                    enc,
-                    &k_buf,
-                    &v_buf,
-                    &ring.k_ring,
-                    &ring.v_ring,
-                    Some(depths_buf),
-                    SwaRingKvPrepArgs {
-                        dtype: session.swa_dtype,
-                        num_kv_heads: tc.num_key_value_heads,
-                        head_dim: tc.head_dim,
-                        rotary_dim,
-                        tokens: rows,
-                        k_src_row_stride: kv_stride,
-                        v_src_row_stride: kv_stride,
+                if self.use_gguf_norm_rope {
+                    let mrope_pos = self.scratch.mrope_positions.as_ref().ok_or_else(|| {
+                        GpuError::Encode("GGUF NORM RoPE requires mrope_positions scratch".into())
+                    })?;
+                    let mrope_sel = self.scratch.mrope_zero_selector.as_ref().ok_or_else(|| {
+                        GpuError::Encode(
+                            "GGUF NORM RoPE requires mrope_zero_selector scratch".into(),
+                        )
+                    })?;
+                    encode_qk_rmsnorm_unit_scale_rope_f32(
+                        enc,
+                        &q_buf,
+                        Some(depths_buf),
+                        tc.num_attention_heads,
+                        tc.head_dim,
+                        0,
+                        rows,
+                        q_stride,
                         start_pos,
-                        ring_capacity: session.swa_ring_capacity,
-                        eps: tc.rms_norm_eps,
-                        k_scale: 1.0,
-                        rope_theta: layer.rope_theta,
-                        round_bf16: self.options.round_qk_bf16,
-                    },
-                )?;
+                        tc.rms_norm_eps,
+                        tc.qk_scale_factor,
+                        0.0,
+                        self.options.round_qk_bf16,
+                    )?;
+                    encode_mrope_trailing_interleaved_f32(
+                        enc,
+                        TrailingRopeShape {
+                            tokens: rows,
+                            num_heads: tc.num_attention_heads,
+                            head_dim: tc.head_dim,
+                            rotary_dim,
+                            pos_offset: 0,
+                            theta: layer.rope_theta,
+                            head_stride: tc.head_dim,
+                            token_stride: q_stride,
+                        },
+                        &q_buf,
+                        mrope_pos,
+                        mrope_sel,
+                        &q_buf,
+                    )?;
+                    encode_qk_rmsnorm_unit_scale_rope_f32(
+                        enc,
+                        &k_buf,
+                        Some(depths_buf),
+                        tc.num_key_value_heads,
+                        tc.head_dim,
+                        0,
+                        rows,
+                        kv_stride,
+                        start_pos,
+                        tc.rms_norm_eps,
+                        1.0,
+                        0.0,
+                        self.options.round_qk_bf16,
+                    )?;
+                    encode_mrope_trailing_interleaved_f32(
+                        enc,
+                        TrailingRopeShape {
+                            tokens: rows,
+                            num_heads: tc.num_key_value_heads,
+                            head_dim: tc.head_dim,
+                            rotary_dim,
+                            pos_offset: 0,
+                            theta: layer.rope_theta,
+                            head_stride: tc.head_dim,
+                            token_stride: kv_stride,
+                        },
+                        &k_buf,
+                        mrope_pos,
+                        mrope_sel,
+                        &k_buf,
+                    )?;
+                    debug_assert_eq!(
+                        kv_stride, kv_dim,
+                        "GGUF SWA tree ring update expects contiguous K/V projections"
+                    );
+                    match session.swa_dtype {
+                        SwaRingDtype::F32 => encode_swa_ring_update(
+                            enc,
+                            &k_buf,
+                            &v_buf,
+                            &ring.k_ring,
+                            &ring.v_ring,
+                            rows,
+                            kv_dim,
+                            session.swa_ring_capacity,
+                            start_pos,
+                        )?,
+                        SwaRingDtype::Bf16 => encode_swa_ring_update_bf16(
+                            enc,
+                            &k_buf,
+                            &v_buf,
+                            &ring.k_ring,
+                            &ring.v_ring,
+                            rows,
+                            kv_dim,
+                            session.swa_ring_capacity,
+                            start_pos,
+                        )?,
+                    }
+                } else {
+                    encode_qk_rmsnorm_unit_scale_rope_f32(
+                        enc,
+                        &q_buf,
+                        Some(depths_buf),
+                        tc.num_attention_heads,
+                        tc.head_dim,
+                        rotary_dim,
+                        rows,
+                        q_stride,
+                        start_pos,
+                        tc.rms_norm_eps,
+                        tc.qk_scale_factor,
+                        layer.rope_theta,
+                        self.options.round_qk_bf16,
+                    )?;
+                    encode_kv_rmsnorm_unit_scale_rope_ring(
+                        enc,
+                        &k_buf,
+                        &v_buf,
+                        &ring.k_ring,
+                        &ring.v_ring,
+                        Some(depths_buf),
+                        SwaRingKvPrepArgs {
+                            dtype: session.swa_dtype,
+                            num_kv_heads: tc.num_key_value_heads,
+                            head_dim: tc.head_dim,
+                            rotary_dim,
+                            tokens: rows,
+                            k_src_row_stride: kv_stride,
+                            v_src_row_stride: kv_stride,
+                            start_pos,
+                            ring_capacity: session.swa_ring_capacity,
+                            eps: tc.rms_norm_eps,
+                            k_scale: 1.0,
+                            rope_theta: layer.rope_theta,
+                            round_bf16: self.options.round_qk_bf16,
+                        },
+                    )?;
+                }
                 let tree_args = SwaRingTreeAttnArgs {
                     dtype: session.swa_dtype,
                     num_q_heads: tc.num_attention_heads,
@@ -3911,20 +5069,97 @@ impl MuseGlimmerModel {
                     )
                 };
                 // Single batched dispatch across all `L` lanes using per-lane absolute positions!
-                encode_qk_rmsnorm_unit_scale_rope_positions_f32(
-                    enc,
-                    q_all,
-                    &self.scratch.positions,
-                    tc.num_attention_heads,
-                    tc.head_dim,
-                    rotary_dim,
-                    rows,
-                    q_stride,
-                    tc.rms_norm_eps,
-                    tc.qk_scale_factor,
-                    layer.rope_theta,
-                    self.options.round_qk_bf16,
-                )?;
+                if self.use_gguf_norm_rope {
+                    let mrope_pos = self.scratch.mrope_positions.as_ref().ok_or_else(|| {
+                        GpuError::Encode("GGUF NORM RoPE requires mrope_positions scratch".into())
+                    })?;
+                    let mrope_sel = self.scratch.mrope_zero_selector.as_ref().ok_or_else(|| {
+                        GpuError::Encode(
+                            "GGUF NORM RoPE requires mrope_zero_selector scratch".into(),
+                        )
+                    })?;
+                    encode_qk_rmsnorm_unit_scale_rope_positions_f32(
+                        enc,
+                        q_all,
+                        &self.scratch.positions,
+                        tc.num_attention_heads,
+                        tc.head_dim,
+                        0,
+                        rows,
+                        q_stride,
+                        tc.rms_norm_eps,
+                        tc.qk_scale_factor,
+                        0.0,
+                        self.options.round_qk_bf16,
+                    )?;
+                    encode_mrope_trailing_interleaved_f32(
+                        enc,
+                        TrailingRopeShape {
+                            tokens: rows,
+                            num_heads: tc.num_attention_heads,
+                            head_dim: tc.head_dim,
+                            rotary_dim,
+                            pos_offset: 0,
+                            theta: layer.rope_theta,
+                            head_stride: tc.head_dim,
+                            token_stride: q_stride,
+                        },
+                        q_all,
+                        mrope_pos,
+                        mrope_sel,
+                        q_all,
+                    )?;
+                    debug_assert!(
+                        !fused,
+                        "GGUF decode batch uses separate contiguous K/V projections"
+                    );
+                    encode_qk_rmsnorm_unit_scale_rope_positions_f32(
+                        enc,
+                        &self.scratch.k_fallback,
+                        &self.scratch.positions,
+                        tc.num_key_value_heads,
+                        tc.head_dim,
+                        0,
+                        rows,
+                        kv_dim,
+                        tc.rms_norm_eps,
+                        1.0,
+                        0.0,
+                        self.options.round_qk_bf16,
+                    )?;
+                    encode_mrope_trailing_interleaved_f32(
+                        enc,
+                        TrailingRopeShape {
+                            tokens: rows,
+                            num_heads: tc.num_key_value_heads,
+                            head_dim: tc.head_dim,
+                            rotary_dim,
+                            pos_offset: 0,
+                            theta: layer.rope_theta,
+                            head_stride: tc.head_dim,
+                            token_stride: kv_dim,
+                        },
+                        &self.scratch.k_fallback,
+                        mrope_pos,
+                        mrope_sel,
+                        &self.scratch.k_fallback,
+                    )?;
+                } else {
+                    encode_qk_rmsnorm_unit_scale_rope_positions_f32(
+                        enc,
+                        q_all,
+                        &self.scratch.positions,
+                        tc.num_attention_heads,
+                        tc.head_dim,
+                        rotary_dim,
+                        rows,
+                        q_stride,
+                        tc.rms_norm_eps,
+                        tc.qk_scale_factor,
+                        layer.rope_theta,
+                        self.options.round_qk_bf16,
+                    )?;
+                }
 
                 let local_ord = layer
                     .local_ordinal
@@ -3988,29 +5223,56 @@ impl MuseGlimmerModel {
                         l * q_dim * size_of::<f32>(),
                         q_dim * size_of::<f32>(),
                     )?;
-                    encode_kv_rmsnorm_unit_scale_rope_ring(
-                        enc,
-                        &k_l,
-                        &v_l,
-                        &ring.k_ring,
-                        &ring.v_ring,
-                        None,
-                        SwaRingKvPrepArgs {
-                            dtype: session.swa_dtype,
-                            num_kv_heads: tc.num_key_value_heads,
-                            head_dim: tc.head_dim,
-                            rotary_dim,
-                            tokens: 1,
-                            k_src_row_stride: kv_stride,
-                            v_src_row_stride: kv_stride,
-                            start_pos,
-                            ring_capacity: session.swa_ring_capacity,
-                            eps: tc.rms_norm_eps,
-                            k_scale: 1.0,
-                            rope_theta: layer.rope_theta,
-                            round_bf16: self.options.round_qk_bf16,
-                        },
-                    )?;
+                    if self.use_gguf_norm_rope {
+                        match session.swa_dtype {
+                            SwaRingDtype::F32 => encode_swa_ring_update(
+                                enc,
+                                &k_l,
+                                &v_l,
+                                &ring.k_ring,
+                                &ring.v_ring,
+                                1,
+                                kv_dim,
+                                session.swa_ring_capacity,
+                                start_pos,
+                            )?,
+                            SwaRingDtype::Bf16 => encode_swa_ring_update_bf16(
+                                enc,
+                                &k_l,
+                                &v_l,
+                                &ring.k_ring,
+                                &ring.v_ring,
+                                1,
+                                kv_dim,
+                                session.swa_ring_capacity,
+                                start_pos,
+                            )?,
+                        }
+                    } else {
+                        encode_kv_rmsnorm_unit_scale_rope_ring(
+                            enc,
+                            &k_l,
+                            &v_l,
+                            &ring.k_ring,
+                            &ring.v_ring,
+                            None,
+                            SwaRingKvPrepArgs {
+                                dtype: session.swa_dtype,
+                                num_kv_heads: tc.num_key_value_heads,
+                                head_dim: tc.head_dim,
+                                rotary_dim,
+                                tokens: 1,
+                                k_src_row_stride: kv_stride,
+                                v_src_row_stride: kv_stride,
+                                start_pos,
+                                ring_capacity: session.swa_ring_capacity,
+                                eps: tc.rms_norm_eps,
+                                k_scale: 1.0,
+                                rope_theta: layer.rope_theta,
+                                round_bf16: self.options.round_qk_bf16,
+                            },
+                        )?;
+                    }
                     encode_swa_ring_attn(
                         enc,
                         &q_l,
@@ -4253,20 +5515,97 @@ impl MuseGlimmerModel {
                         0usize,
                     )
                 };
-                encode_qk_rmsnorm_unit_scale_rope_positions_f32(
-                    enc,
-                    q_all,
-                    &self.scratch.positions,
-                    tc.num_attention_heads,
-                    tc.head_dim,
-                    rotary_dim,
-                    total_rows,
-                    q_stride,
-                    tc.rms_norm_eps,
-                    tc.qk_scale_factor,
-                    layer.rope_theta,
-                    self.options.round_qk_bf16,
-                )?;
+                if self.use_gguf_norm_rope {
+                    let mrope_pos = self.scratch.mrope_positions.as_ref().ok_or_else(|| {
+                        GpuError::Encode("GGUF NORM RoPE requires mrope_positions scratch".into())
+                    })?;
+                    let mrope_sel = self.scratch.mrope_zero_selector.as_ref().ok_or_else(|| {
+                        GpuError::Encode(
+                            "GGUF NORM RoPE requires mrope_zero_selector scratch".into(),
+                        )
+                    })?;
+                    encode_qk_rmsnorm_unit_scale_rope_positions_f32(
+                        enc,
+                        q_all,
+                        &self.scratch.positions,
+                        tc.num_attention_heads,
+                        tc.head_dim,
+                        0,
+                        total_rows,
+                        q_stride,
+                        tc.rms_norm_eps,
+                        tc.qk_scale_factor,
+                        0.0,
+                        self.options.round_qk_bf16,
+                    )?;
+                    encode_mrope_trailing_interleaved_f32(
+                        enc,
+                        TrailingRopeShape {
+                            tokens: total_rows,
+                            num_heads: tc.num_attention_heads,
+                            head_dim: tc.head_dim,
+                            rotary_dim,
+                            pos_offset: 0,
+                            theta: layer.rope_theta,
+                            head_stride: tc.head_dim,
+                            token_stride: q_stride,
+                        },
+                        q_all,
+                        mrope_pos,
+                        mrope_sel,
+                        q_all,
+                    )?;
+                    debug_assert!(
+                        !fused,
+                        "GGUF verify lanes use separate contiguous K/V projections"
+                    );
+                    encode_qk_rmsnorm_unit_scale_rope_positions_f32(
+                        enc,
+                        &self.scratch.k_fallback,
+                        &self.scratch.positions,
+                        tc.num_key_value_heads,
+                        tc.head_dim,
+                        0,
+                        total_rows,
+                        kv_dim,
+                        tc.rms_norm_eps,
+                        1.0,
+                        0.0,
+                        self.options.round_qk_bf16,
+                    )?;
+                    encode_mrope_trailing_interleaved_f32(
+                        enc,
+                        TrailingRopeShape {
+                            tokens: total_rows,
+                            num_heads: tc.num_key_value_heads,
+                            head_dim: tc.head_dim,
+                            rotary_dim,
+                            pos_offset: 0,
+                            theta: layer.rope_theta,
+                            head_stride: tc.head_dim,
+                            token_stride: kv_dim,
+                        },
+                        &self.scratch.k_fallback,
+                        mrope_pos,
+                        mrope_sel,
+                        &self.scratch.k_fallback,
+                    )?;
+                } else {
+                    encode_qk_rmsnorm_unit_scale_rope_positions_f32(
+                        enc,
+                        q_all,
+                        &self.scratch.positions,
+                        tc.num_attention_heads,
+                        tc.head_dim,
+                        rotary_dim,
+                        total_rows,
+                        q_stride,
+                        tc.rms_norm_eps,
+                        tc.qk_scale_factor,
+                        layer.rope_theta,
+                        self.options.round_qk_bf16,
+                    )?;
+                }
 
                 let local_ord = layer
                     .local_ordinal
@@ -4337,29 +5676,56 @@ impl MuseGlimmerModel {
                         row_off * q_dim * size_of::<f32>(),
                         w * q_dim * size_of::<f32>(),
                     )?;
-                    encode_kv_rmsnorm_unit_scale_rope_ring(
-                        enc,
-                        &k_l,
-                        &v_l,
-                        &ring.k_ring,
-                        &ring.v_ring,
-                        Some(&depths_view),
-                        SwaRingKvPrepArgs {
-                            dtype: lane.session.swa_dtype,
-                            num_kv_heads: tc.num_key_value_heads,
-                            head_dim: tc.head_dim,
-                            rotary_dim,
-                            tokens: w,
-                            k_src_row_stride: kv_stride,
-                            v_src_row_stride: kv_stride,
-                            start_pos,
-                            ring_capacity: lane.session.swa_ring_capacity,
-                            eps: tc.rms_norm_eps,
-                            k_scale: 1.0,
-                            rope_theta: layer.rope_theta,
-                            round_bf16: self.options.round_qk_bf16,
-                        },
-                    )?;
+                    if self.use_gguf_norm_rope {
+                        match lane.session.swa_dtype {
+                            SwaRingDtype::F32 => encode_swa_ring_update(
+                                enc,
+                                &k_l,
+                                &v_l,
+                                &ring.k_ring,
+                                &ring.v_ring,
+                                w,
+                                kv_dim,
+                                lane.session.swa_ring_capacity,
+                                start_pos,
+                            )?,
+                            SwaRingDtype::Bf16 => encode_swa_ring_update_bf16(
+                                enc,
+                                &k_l,
+                                &v_l,
+                                &ring.k_ring,
+                                &ring.v_ring,
+                                w,
+                                kv_dim,
+                                lane.session.swa_ring_capacity,
+                                start_pos,
+                            )?,
+                        }
+                    } else {
+                        encode_kv_rmsnorm_unit_scale_rope_ring(
+                            enc,
+                            &k_l,
+                            &v_l,
+                            &ring.k_ring,
+                            &ring.v_ring,
+                            Some(&depths_view),
+                            SwaRingKvPrepArgs {
+                                dtype: lane.session.swa_dtype,
+                                num_kv_heads: tc.num_key_value_heads,
+                                head_dim: tc.head_dim,
+                                rotary_dim,
+                                tokens: w,
+                                k_src_row_stride: kv_stride,
+                                v_src_row_stride: kv_stride,
+                                start_pos,
+                                ring_capacity: lane.session.swa_ring_capacity,
+                                eps: tc.rms_norm_eps,
+                                k_scale: 1.0,
+                                rope_theta: layer.rope_theta,
+                                round_bf16: self.options.round_qk_bf16,
+                            },
+                        )?;
+                    }
                     let tree_args = SwaRingTreeAttnArgs {
                         dtype: lane.session.swa_dtype,
                         num_q_heads: tc.num_attention_heads,
@@ -5330,6 +6696,10 @@ impl MuseGlimmerModel {
             let rm = layer.mlp.row_major.as_ref().ok_or_else(|| {
                 GpuError::Encode("MLP missing both MXU and row-major weights".into())
             })?;
+            let mlp_input_is_f16 = matches!(
+                self.mlp_input_mode(layer, rows, false),
+                MlpInputMode::RawF16
+            );
             if rows == 1 {
                 if let (
                     GpuLinearWeight::Affine {
@@ -5378,22 +6748,82 @@ impl MuseGlimmerModel {
                         db,
                         &self.scratch.sub_out,
                     )?;
-                } else {
-                    encode_linear(
+                } else if let (Some(g), Some(u)) =
+                    (rm.gate_proj.as_ggml_weight(), rm.up_proj.as_ggml_weight())
+                {
+                    if supports_ggml_gate_up_swiglu_pair(g.format, u.format) {
+                        encode_ggml_gate_up_swiglu(
+                            enc,
+                            GgmlLinearShape::new(g.format, 1, inter, h)?,
+                            &self.scratch.normed,
+                            g,
+                            u,
+                            &self.scratch.mlp_gate,
+                            None,
+                            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+                            0.0,
+                        )?;
+                    } else {
+                        self.encode_linear_maybe_f16(
+                            enc,
+                            1,
+                            inter,
+                            h,
+                            &rm.gate_proj,
+                            false,
+                            &self.scratch.normed,
+                            &self.scratch.mlp_gate,
+                        )?;
+                        self.encode_linear_maybe_f16(
+                            enc,
+                            1,
+                            inter,
+                            h,
+                            &rm.up_proj,
+                            false,
+                            &self.scratch.normed,
+                            &self.scratch.mlp_up,
+                        )?;
+                        encode_swiglu(
+                            enc,
+                            &self.scratch.mlp_gate,
+                            &self.scratch.mlp_up,
+                            &self.scratch.mlp_gate,
+                            1,
+                            inter,
+                        )
+                        .map_err(|e| GpuError::Encode(e.to_string()))?;
+                    }
+                    self.encode_linear_maybe_f16(
                         enc,
-                        LinearParams::f32_out(1, inter, h),
-                        &self.scratch.normed,
-                        rm.gate_proj.as_linear_weight(),
+                        1,
+                        h,
+                        inter,
+                        &rm.down_proj,
+                        false,
                         &self.scratch.mlp_gate,
-                        ls,
+                        &self.scratch.sub_out,
                     )?;
-                    encode_linear(
+                } else {
+                    self.encode_linear_maybe_f16(
                         enc,
-                        LinearParams::f32_out(1, inter, h),
+                        1,
+                        inter,
+                        h,
+                        &rm.gate_proj,
+                        false,
                         &self.scratch.normed,
-                        rm.up_proj.as_linear_weight(),
+                        &self.scratch.mlp_gate,
+                    )?;
+                    self.encode_linear_maybe_f16(
+                        enc,
+                        1,
+                        inter,
+                        h,
+                        &rm.up_proj,
+                        false,
+                        &self.scratch.normed,
                         &self.scratch.mlp_up,
-                        ls,
                     )?;
                     encode_swiglu(
                         enc,
@@ -5404,50 +6834,85 @@ impl MuseGlimmerModel {
                         inter,
                     )
                     .map_err(|e| GpuError::Encode(e.to_string()))?;
-                    encode_linear(
+                    self.encode_linear_maybe_f16(
                         enc,
-                        LinearParams::f32_out(1, h, inter),
+                        1,
+                        h,
+                        inter,
+                        &rm.down_proj,
+                        false,
                         &self.scratch.mlp_gate,
-                        rm.down_proj.as_linear_weight(),
                         &self.scratch.sub_out,
-                        ls,
                     )?;
                 }
             } else {
-                encode_linear(
+                let fused_ggml_gate_up = if mlp_input_is_f16 && rows <= 8 {
+                    match (rm.gate_proj.as_ggml_weight(), rm.up_proj.as_ggml_weight()) {
+                        (Some(g), Some(u))
+                            if supports_ggml_gate_up_swiglu_pair(g.format, u.format)
+                                && g.format.block_elems() == 256
+                                && u.format.block_elems() == 256 =>
+                        {
+                            encode_ggml_gate_up_swiglu_f16(
+                                enc,
+                                GgmlLinearShape::new(g.format, rows, inter, h)?,
+                                &self.scratch.linear_act,
+                                g,
+                                u,
+                                &self.scratch.mlp_gate,
+                                GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+                                0.0,
+                            )?;
+                            true
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                if !fused_ggml_gate_up {
+                    self.encode_linear_maybe_f16(
+                        enc,
+                        rows,
+                        inter,
+                        h,
+                        &rm.gate_proj,
+                        mlp_input_is_f16,
+                        &self.scratch.normed,
+                        &self.scratch.mlp_gate,
+                    )?;
+                    self.encode_linear_maybe_f16(
+                        enc,
+                        rows,
+                        inter,
+                        h,
+                        &rm.up_proj,
+                        mlp_input_is_f16,
+                        &self.scratch.normed,
+                        &self.scratch.mlp_up,
+                    )?;
+                    encode_swiglu(
+                        enc,
+                        &self.scratch.mlp_gate,
+                        &self.scratch.mlp_up,
+                        &self.scratch.mlp_gate,
+                        rows,
+                        inter,
+                    )
+                    .map_err(|e| GpuError::Encode(e.to_string()))?;
+                }
+                self.encode_linear_maybe_f16(
                     enc,
-                    LinearParams::f32_out(rows, inter, h),
-                    &self.scratch.normed,
-                    rm.gate_proj.as_linear_weight(),
-                    &self.scratch.mlp_gate,
-                    ls,
-                )?;
-                encode_linear(
-                    enc,
-                    LinearParams::f32_out(rows, inter, h),
-                    &self.scratch.normed,
-                    rm.up_proj.as_linear_weight(),
-                    &self.scratch.mlp_up,
-                    ls,
-                )?;
-                encode_swiglu(
-                    enc,
-                    &self.scratch.mlp_gate,
-                    &self.scratch.mlp_up,
-                    &self.scratch.mlp_gate,
                     rows,
+                    h,
                     inter,
-                )
-                .map_err(|e| GpuError::Encode(e.to_string()))?;
-                encode_linear(
-                    enc,
-                    LinearParams::f32_out(rows, h, inter),
+                    &rm.down_proj,
+                    false,
                     &self.scratch.mlp_gate,
-                    rm.down_proj.as_linear_weight(),
                     &self.scratch.sub_out,
-                    ls,
                 )?;
             }
+            let _ = ls;
         }
 
         if let Some(next_layer) = self.layers.get(layer_idx + 1) {
@@ -5577,13 +7042,15 @@ impl MuseGlimmerModel {
                 out_rows,
                 tc.rms_norm_eps,
             )?;
-            encode_linear(
+            self.encode_linear_maybe_f16(
                 enc,
-                LinearParams::f32_out(out_rows, tc.vocab_size, tc.hidden_size),
+                out_rows,
+                tc.vocab_size,
+                tc.hidden_size,
+                &self.lm_head,
+                false,
                 &self.scratch.normed,
-                self.lm_head.as_linear_weight(),
                 &logits_raw,
-                self.scratch.linear_scratch(),
             )?;
         }
         encode_logit_scale_softcap_f32(
@@ -5601,6 +7068,7 @@ impl MuseGlimmerModel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MlpInputMode {
     F32,
+    RawF16,
     MxuI8G64,
     MxuF16G64,
 }
@@ -5668,6 +7136,8 @@ pub enum OracleFaultMode {
     ShiftFinalNorm,
     /// Negative control: erroneously multiply K by `qk_scale_factor` too.
     ScaleKeyWithQkFactor,
+    /// Negative control: use the wrong RoPE convention (NeoX on GGUF `NORM`, or `NORM` on HF NeoX).
+    WrongRopeConventionOnGguf,
 }
 
 /// Numerical parity summary comparing two full-vocabulary logit distributions.
@@ -5758,6 +7228,7 @@ pub struct MuseGlimmerCpuModel {
     final_norm: Vec<f64>,
     lm_head: Vec<f32>,
     pub round_qk_bf16: bool,
+    pub use_gguf_norm_rope: bool,
     pub fault_mode: OracleFaultMode,
 }
 
@@ -5879,6 +7350,200 @@ impl MuseGlimmerCpuModel {
             final_norm,
             lm_head,
             round_qk_bf16: true,
+            use_gguf_norm_rope: false,
+            fault_mode: OracleFaultMode::Exact,
+        })
+    }
+
+    /// Load an exact FP64 CPU reference model directly from a `muse-glimmer`
+    /// GGUF v3 backbone checkpoint (single file or sharded directory).
+    pub fn open_gguf(path: &Path) -> Result<Self, MuseGlimmerModelError> {
+        let gguf_weights = MuseGlimmerGgufWeights::open(path)?;
+        let mut config = gguf_weights.config().clone();
+        let shards = gguf_weights.shards();
+        let mapped_shards: Vec<MappedShard> = shards
+            .backbone_shards()
+            .iter()
+            .map(|s| {
+                let p = s.path.as_deref().ok_or_else(|| {
+                    MuseGlimmerModelError::InvalidInput(
+                        "GGUF shard has no backing file path".into(),
+                    )
+                })?;
+                MappedShard::open(p)
+                    .map_err(MuseGlimmerWeightError::from)
+                    .map_err(MuseGlimmerModelError::from)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let read_matrix =
+            |name: &str, out_f: usize, in_f: usize| -> Result<Vec<f32>, MuseGlimmerWeightError> {
+                let t = shards
+                    .tensor(name)
+                    .ok_or_else(|| MuseGlimmerWeightError::MissingTensor(name.to_string()))?;
+                let byte_len = usize::try_from(t.info.byte_len).map_err(|_| {
+                    MuseGlimmerWeightError::UnsupportedQuantization(format!(
+                        "tensor '{name}' byte_len overflow"
+                    ))
+                })?;
+                let raw = mapped_shards[t.shard_index]
+                    .slice(t.info.data_offset, byte_len)
+                    .map_err(MuseGlimmerWeightError::from)?;
+                dequantize_ggml_matrix_to_f32(t.info.ggml_type, raw, out_f, in_f).map_err(|msg| {
+                    MuseGlimmerWeightError::UnsupportedQuantization(format!(
+                        "CPU oracle dequant failed for '{name}': {msg}"
+                    ))
+                })
+            };
+
+        let read_norm = |name: &str,
+                         expected_len: usize,
+                         class: GgufNormClass|
+         -> Result<Vec<f64>, MuseGlimmerWeightError> {
+            let t = shards
+                .tensor(name)
+                .ok_or_else(|| MuseGlimmerWeightError::MissingTensor(name.to_string()))?;
+            let vals = decode_gguf_1d_f32_from_shard(
+                &mapped_shards[t.shard_index],
+                name,
+                t.info.ggml_type,
+                t.info.data_offset,
+                t.info.byte_len,
+                expected_len,
+            )?;
+            validate_gguf_norm_values(name, class, &vals)?;
+            Ok(vals.into_iter().map(f64::from).collect())
+        };
+
+        let tc = &config.text_config;
+        let embed_tokens = read_matrix("token_embd.weight", tc.vocab_size, tc.hidden_size)?;
+        let lm_head = read_matrix("output.weight", tc.vocab_size, tc.hidden_size)?;
+        let final_norm = read_norm(
+            "output_norm.weight",
+            tc.hidden_size,
+            GgufNormClass::SignedHighMagnitude,
+        )?;
+
+        let mut layers = Vec::with_capacity(tc.num_hidden_layers);
+        let mut extracted_q_scale: Option<f32> = None;
+        for i in 0..tc.num_hidden_layers {
+            let input_ln = read_norm(
+                &format!("blk.{i}.attn_norm.weight"),
+                tc.hidden_size,
+                GgufNormClass::UnitScalePositive,
+            )?;
+            let post_attn_ln = read_norm(
+                &format!("blk.{i}.post_attention_norm.weight"),
+                tc.hidden_size,
+                GgufNormClass::UnitScalePositive,
+            )?;
+            let pre_ffn_ln = read_norm(
+                &format!("blk.{i}.ffn_norm.weight"),
+                tc.hidden_size,
+                GgufNormClass::UnitScalePositive,
+            )?;
+            let post_ffn_ln = read_norm(
+                &format!("blk.{i}.post_ffw_norm.weight"),
+                tc.hidden_size,
+                GgufNormClass::UnitScalePositive,
+            )?;
+
+            let q_norm = read_norm(
+                &format!("blk.{i}.attn_q_norm.weight"),
+                tc.head_dim,
+                GgufNormClass::UnitScalePositive,
+            )?;
+            let q_scale = q_norm[0] as f32;
+            if let Some(prev) = extracted_q_scale {
+                if (q_scale - prev).abs() > 1e-3 {
+                    return Err(MuseGlimmerWeightError::InvalidNormStatistics {
+                        tensor: format!("blk.{i}.attn_q_norm.weight"),
+                        class: "UnitScalePositive",
+                        detail: format!("scale {q_scale:.4} differs from layer 0 {prev:.4}"),
+                    }
+                    .into());
+                }
+            } else {
+                extracted_q_scale = Some(q_scale);
+            }
+            let k_norm = read_norm(
+                &format!("blk.{i}.attn_k_norm.weight"),
+                tc.head_dim,
+                GgufNormClass::UnitScalePositive,
+            )?;
+            for (idx, &v) in k_norm.iter().enumerate() {
+                if (v - 1.0).abs() > 1e-3 {
+                    return Err(MuseGlimmerWeightError::InvalidNormStatistics {
+                        tensor: format!("blk.{i}.attn_k_norm.weight"),
+                        class: "UnitScalePositive",
+                        detail: format!("element [{idx}] = {v:.5} (expected uniform 1.0)"),
+                    }
+                    .into());
+                }
+            }
+
+            layers.push(CpuLayerWeights {
+                layer_type: tc.layer_types[i],
+                rope_theta: f64::from(tc.layer_rope_theta[i]),
+                input_ln,
+                post_attn_ln,
+                pre_ffn_ln,
+                post_ffn_ln,
+                q_proj: read_matrix(
+                    &format!("blk.{i}.attn_q.weight"),
+                    tc.q_dim(),
+                    tc.hidden_size,
+                )?,
+                k_proj: read_matrix(
+                    &format!("blk.{i}.attn_k.weight"),
+                    tc.kv_dim(),
+                    tc.hidden_size,
+                )?,
+                v_proj: read_matrix(
+                    &format!("blk.{i}.attn_v.weight"),
+                    tc.kv_dim(),
+                    tc.hidden_size,
+                )?,
+                gate_proj: read_matrix(
+                    &format!("blk.{i}.attn_gate.weight"),
+                    tc.q_dim(),
+                    tc.hidden_size,
+                )?,
+                o_proj: read_matrix(
+                    &format!("blk.{i}.attn_output.weight"),
+                    tc.hidden_size,
+                    tc.q_dim(),
+                )?,
+                mlp_gate: read_matrix(
+                    &format!("blk.{i}.ffn_gate.weight"),
+                    tc.intermediate_size,
+                    tc.hidden_size,
+                )?,
+                mlp_up: read_matrix(
+                    &format!("blk.{i}.ffn_up.weight"),
+                    tc.intermediate_size,
+                    tc.hidden_size,
+                )?,
+                mlp_down: read_matrix(
+                    &format!("blk.{i}.ffn_down.weight"),
+                    tc.hidden_size,
+                    tc.intermediate_size,
+                )?,
+            });
+        }
+
+        if let Some(q_scale) = extracted_q_scale {
+            config.text_config.qk_scale_factor = q_scale;
+        }
+
+        Ok(Self {
+            config,
+            embed_tokens,
+            layers,
+            final_norm,
+            lm_head,
+            round_qk_bf16: true,
+            use_gguf_norm_rope: true,
             fault_mode: OracleFaultMode::Exact,
         })
     }
@@ -5966,7 +7631,13 @@ impl MuseGlimmerCpuModel {
             let gate = cpu_matmul_nt(&n_in, &layer.gate_proj, rows, tc.q_dim(), h);
 
             let use_rope = layer.layer_type == MuseGlimmerLayerType::SlidingAttention;
-            // Weightless per-head QK RMSNorm + Q-only qk_scale_factor + optional BF16 RNE + NeoX RoPE.
+            let interleaved_rope = if self.fault_mode == OracleFaultMode::WrongRopeConventionOnGguf
+            {
+                !self.use_gguf_norm_rope
+            } else {
+                self.use_gguf_norm_rope
+            };
+            // Weightless per-head QK RMSNorm + Q-only qk_scale_factor + optional BF16 RNE + RoPE (NeoX or NORM).
             for r in 0..rows {
                 let pos = (start_pos + r) as f64;
                 for qh in 0..tc.num_attention_heads {
@@ -5976,6 +7647,7 @@ impl MuseGlimmerCpuModel {
                         eps,
                         qk_scale,
                         use_rope,
+                        interleaved_rope,
                         layer.rope_theta,
                         pos,
                         self.round_qk_bf16,
@@ -5988,6 +7660,7 @@ impl MuseGlimmerCpuModel {
                         eps,
                         k_scale,
                         use_rope,
+                        interleaved_rope,
                         layer.rope_theta,
                         pos,
                         self.round_qk_bf16,
@@ -6124,7 +7797,8 @@ impl MuseGlimmerCpuModel {
                 let v = match self.fault_mode {
                     OracleFaultMode::Exact
                     | OracleFaultMode::ShiftFinalNorm
-                    | OracleFaultMode::ScaleKeyWithQkFactor => cap * ((l * mult) / cap).tanh(),
+                    | OracleFaultMode::ScaleKeyWithQkFactor
+                    | OracleFaultMode::WrongRopeConventionOnGguf => cap * ((l * mult) / cap).tanh(),
                     OracleFaultMode::DropOutputMultiplier => cap * (l / cap).tanh(),
                     OracleFaultMode::DropSoftcap => l * mult,
                     OracleFaultMode::SwapMultiplierSoftcap => (cap * (l / cap).tanh()) * mult,
@@ -6186,11 +7860,13 @@ fn cpu_matmul_nt(x: &[f64], w: &[f32], rows: usize, out_f: usize, in_f: usize) -
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cpu_head_unit_norm_scale_rope(
     head: &mut [f64],
     eps: f64,
     scale: f64,
     use_rope: bool,
+    interleaved_rope: bool,
     theta: f64,
     pos: f64,
     round_bf16: bool,
@@ -6212,10 +7888,17 @@ fn cpu_head_unit_norm_scale_rope(
             let angle = pos * inv_freq;
             let c = angle.cos();
             let s = angle.sin();
-            let x0 = head[i];
-            let x1 = head[i + half];
-            head[i] = x0 * c - x1 * s;
-            head[i + half] = x1 * c + x0 * s;
+            if interleaved_rope {
+                let x0 = head[2 * i];
+                let x1 = head[2 * i + 1];
+                head[2 * i] = x0 * c - x1 * s;
+                head[2 * i + 1] = x0 * s + x1 * c;
+            } else {
+                let x0 = head[i];
+                let x1 = head[i + half];
+                head[i] = x0 * c - x1 * s;
+                head[i + half] = x1 * c + x0 * s;
+            }
         }
     }
 }

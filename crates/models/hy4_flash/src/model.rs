@@ -25,6 +25,7 @@ use std::time::Instant;
 use blocks::engram::{
     mask_engram_valid, EngramError as BlocksEngramError, EngramHasher, EngramModuleSpec,
 };
+use blocks::gguf::{GgmlType, GgufTensorInfo};
 use blocks::{
     plan_moe_residency_context_first, ContextFirstResidencyInputs, ExpertResidencyPolicy,
     LayerExpertSpec, MoeCacheError, MoeLayerCache, StepPhase, UmaResidencyPlan,
@@ -47,6 +48,10 @@ use metal::nn::dsa::{
     DsaPoolShape, DsaQRopeShape, DsaScoreShape, DsaSelectShape, DsaStoreShape, DSA_IDX_DIM,
     DSA_IVG_ROW_DIM, DSA_POOL_RATIO,
 };
+use metal::nn::ggml_linear::{
+    encode_ggml_embed_gather, encode_ggml_linear, GgmlLinearScratch, GgmlLinearShape, GgmlWeight,
+    GgmlWeightFormat,
+};
 use metal::nn::ihc_engram::{
     encode_ihc_expand_4stream, encode_ihc_head_reduce, encode_ihc_post_scatter,
     encode_ihc_pre_reduce, encode_ngram_gate_apply_4stream, encode_ngram_per_head_norm,
@@ -66,16 +71,16 @@ use metal::nn::mla::{
     MlaTreeSpec, MlaVupGateShape, MlaWriteKvShape, MAX_MLA_TREE_NODES,
 };
 use metal::nn::moe::{
-    encode_moe_bucketed_gemm_tensor_wave_with_options,
+    encode_ggml_moe, encode_ggml_moe_wave, encode_moe_bucketed_gemm_tensor_wave_with_options,
     encode_moe_bucketed_gemm_tensor_with_epilogue, encode_moe_bucketed_gemm_tensor_with_options,
     encode_moe_bucketed_gemm_wave, encode_moe_bucketed_gemm_with_epilogue,
     encode_moe_combine_canonical, encode_moe_indirect_gemv_wave,
     encode_moe_indirect_gemv_with_epilogue, encode_moe_route_and_indirect_gemv_with_epilogue,
-    MoeCombineEpilogue, MoeTensorDispatchOptions,
+    GgmlMoeFormat, GgmlMoeWeightSlice, MoeCombineEpilogue, MoeTensorDispatchOptions,
 };
 use metal::nn::moe_pool::{
     MoeLayerSlotPool, MoeSlotPool, MoeSlotPrecision, MoeSlotWriteTarget, MoeSplitExpertOffsets,
-    MoeSplitStagingBuffer, MoeStreamWorkspace,
+    MoeSplitStagingBuffer, MoeStreamWorkspace, MoeW13Layout,
 };
 use metal::nn::relpos_prefill::MoeTensorPrefillScratch;
 use metal::nn::{
@@ -89,21 +94,24 @@ use metal::nn::{
     VISION_SCALED_RESIDUAL_ADD_KERNEL,
 };
 
-use crate::config::{Hy4Config, Hy4ConfigError, Hy4LayerAttentionKind, QUANT_GROUP};
+use crate::config::{Hy4Config, Hy4ConfigError, Hy4LayerAttentionKind, Hy4MlpKind, QUANT_GROUP};
 use crate::engram::{
     EngramCacheStats, EngramError, EngramPrefetchTicket, EngramPrefetcher, EngramStore,
+    DEFAULT_GGUF_ENGRAM_CACHE_BYTES,
 };
 use crate::vision::{
     apply_hy4_engram_vision_mask, build_hy4_mrope_selector, Hy4MropePositions, Hy4VisionEncoder,
     Hy4VisionSpecialTokens, PreparedHy4Image, VisionError, HY4_VISION_KERNELS,
 };
 use crate::weights::{
-    dequantize_affine_block, DiskByteSpan, Dtype, ExpertLinear3d, ExpertW13Spans,
-    ExpertWeightSpans, Hy4Weights, LayerExpertDiskIndex, Linear2d, MappedCompressedIndexerWeights,
-    MappedDenseMlpWeights, MappedHy4AttentionWeights, MappedHy4EngramLayerWeights,
-    MappedHy4LayerWeights, MappedHy4MlpWeights, MappedIhcHead, MappedIhcLayer,
-    MappedLatentMoeWeights, MappedMlaKvB, NocacheShardReaders, QuantBits, Quantized3d, TensorMeta,
-    WeightsError,
+    dequantize_affine_block, dequantize_ggml_q8_0_to_f32, ggml_type_to_weight_format,
+    map_gguf_shard_zero_copy, read_gguf_tensor_f32_from_path, read_gguf_tensor_raw_from_path,
+    DiskByteSpan, Dtype, ExpertLinear3d, ExpertW13Spans, ExpertWeightSpans,
+    GgufLayerExpertDiskIndex, Hy4GgufWeights, Hy4Weights, LayerExpertDiskIndex, Linear2d,
+    MappedCompressedIndexerWeights, MappedDenseMlpWeights, MappedHy4AttentionWeights,
+    MappedHy4EngramLayerWeights, MappedHy4LayerWeights, MappedHy4MlpWeights, MappedIhcHead,
+    MappedIhcLayer, MappedLatentMoeWeights, MappedMlaKvB, NocacheShardReaders, QuantBits,
+    Quantized3d, TensorMeta, WeightsError,
 };
 
 /// Default maximum prefill chunk length (`512` tokens, divisible by DSA `kpool = 4`).
@@ -243,6 +251,9 @@ pub enum Hy4LogitMode {
     /// Compute `hc_head -> norm -> lm_head` for all `T` input tokens (`[T * vocab_size]`).
     AllTokens,
 }
+
+/// Alias matching the T6/T10 GGUF loader option naming convention.
+pub type Hy4LoadOptions<'a> = Hy4OpenOptions<'a>;
 
 /// Options controlling [`Hy4FlashModel`] GPU loading, KV sizing, and MoE UMA residency.
 #[derive(Clone)]
@@ -532,6 +543,14 @@ pub(crate) enum GpuEmbed {
         vocab_size: usize,
         hidden_size: usize,
     },
+    Ggml {
+        buffer: Buffer,
+        byte_offset: u64,
+        byte_len: usize,
+        format: GgmlWeightFormat,
+        vocab_size: usize,
+        hidden_size: usize,
+    },
     Bf16 {
         table: Buffer,
         vocab_size: usize,
@@ -545,6 +564,81 @@ pub(crate) enum GpuEmbed {
 }
 
 impl GpuEmbed {
+    fn upload_gguf(
+        device: &Device,
+        path: &Path,
+        shard_buf: Option<&Buffer>,
+        info: &GgufTensorInfo,
+        vocab_size: usize,
+        hidden_size: usize,
+    ) -> Result<Self, Hy4ModelError> {
+        let byte_len = usize::try_from(info.byte_len).map_err(|_| WeightsError::CorruptSpan {
+            path: path.to_path_buf(),
+            key: info.name.clone(),
+        })?;
+        match info.ggml_type {
+            GgmlType::Bf16 => {
+                let table =
+                    if let (Some(sb), Ok(off)) = (shard_buf, usize::try_from(info.data_offset)) {
+                        if off.is_multiple_of(16) {
+                            if let Ok(view) = sb.byte_slice(off, byte_len) {
+                                view
+                            } else {
+                                let raw = read_gguf_tensor_raw_from_path(path, info)?;
+                                device.buffer_from_bytes(&raw)?
+                            }
+                        } else {
+                            let raw = read_gguf_tensor_raw_from_path(path, info)?;
+                            device.buffer_from_bytes(&raw)?
+                        }
+                    } else {
+                        let raw = read_gguf_tensor_raw_from_path(path, info)?;
+                        device.buffer_from_bytes(&raw)?
+                    };
+                Ok(Self::Bf16 {
+                    table,
+                    vocab_size,
+                    hidden_size,
+                })
+            }
+            GgmlType::F32 | GgmlType::F16 => {
+                let vals = read_gguf_tensor_f32_from_path(path, info)?;
+                Ok(Self::F32 {
+                    table: device.buffer_from_bytes(&f32_slice_to_bytes(&vals))?,
+                    vocab_size,
+                    hidden_size,
+                })
+            }
+            ty => {
+                let format = ggml_type_to_weight_format(ty).ok_or_else(|| {
+                    WeightsError::UnsupportedQuantization(format!(
+                        "unsupported GGML embedding dtype {ty} on '{}'",
+                        info.name
+                    ))
+                })?;
+                if let Some(sb) = shard_buf {
+                    Ok(Self::Ggml {
+                        buffer: sb.clone(),
+                        byte_offset: info.data_offset,
+                        byte_len,
+                        format,
+                        vocab_size,
+                        hidden_size,
+                    })
+                } else {
+                    let raw = read_gguf_tensor_raw_from_path(path, info)?;
+                    Ok(Self::Ggml {
+                        buffer: device.buffer_from_bytes(&raw)?,
+                        byte_offset: 0,
+                        byte_len,
+                        format,
+                        vocab_size,
+                        hidden_size,
+                    })
+                }
+            }
+        }
+    }
     fn upload(ctx: &UploadContext<'_>, linear: &Linear2d) -> Result<Self, Hy4ModelError> {
         match linear {
             Linear2d::Quantized(q) if q.scales.dtype == Dtype::Bf16 => Ok(Self::Affine {
@@ -589,6 +683,7 @@ impl GpuEmbed {
                 biases,
                 ..
             } => packed.len() + scales.len() + biases.len(),
+            Self::Ggml { byte_len, .. } => *byte_len,
             Self::Bf16 { table, .. } | Self::F32 { table, .. } => table.len(),
         }
     }
@@ -600,7 +695,27 @@ impl GpuEmbed {
         tokens_u32: &Buffer,
         out_f32: &Buffer,
     ) -> Result<(), GpuError> {
+        if let Self::Ggml {
+            buffer,
+            byte_offset,
+            format,
+            vocab_size,
+            hidden_size,
+            ..
+        } = self
+        {
+            return encode_ggml_embed_gather(
+                encoder,
+                GgmlWeight::new(*format, buffer, *byte_offset),
+                tokens_u32,
+                out_f32,
+                rows,
+                *hidden_size,
+                *vocab_size,
+            );
+        }
         let (vocab_size, hidden_size, weight) = match self {
+            Self::Ggml { .. } => unreachable!(),
             Self::Affine {
                 bits,
                 packed,
@@ -673,6 +788,14 @@ pub(crate) enum GpuLinear2d {
         out_features: usize,
         in_features: usize,
     },
+    Ggml {
+        buffer: Buffer,
+        byte_offset: u64,
+        byte_len: usize,
+        format: GgmlWeightFormat,
+        out_features: usize,
+        in_features: usize,
+    },
     Bf16 {
         weight: Buffer,
         out_features: usize,
@@ -686,6 +809,265 @@ pub(crate) enum GpuLinear2d {
 }
 
 impl GpuLinear2d {
+    pub(crate) fn upload_gguf(
+        device: &Device,
+        path: &Path,
+        shard_buf: Option<&Buffer>,
+        info: &GgufTensorInfo,
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<Self, Hy4ModelError> {
+        let byte_len = usize::try_from(info.byte_len).map_err(|_| WeightsError::CorruptSpan {
+            path: path.to_path_buf(),
+            key: info.name.clone(),
+        })?;
+        match info.ggml_type {
+            GgmlType::Bf16 => {
+                let weight =
+                    if let (Some(sb), Ok(off)) = (shard_buf, usize::try_from(info.data_offset)) {
+                        if off.is_multiple_of(16) {
+                            if let Ok(view) = sb.byte_slice(off, byte_len) {
+                                view
+                            } else {
+                                let raw = read_gguf_tensor_raw_from_path(path, info)?;
+                                device.buffer_from_bytes(&raw)?
+                            }
+                        } else {
+                            let raw = read_gguf_tensor_raw_from_path(path, info)?;
+                            device.buffer_from_bytes(&raw)?
+                        }
+                    } else {
+                        let raw = read_gguf_tensor_raw_from_path(path, info)?;
+                        device.buffer_from_bytes(&raw)?
+                    };
+                Ok(Self::Bf16 {
+                    weight,
+                    out_features,
+                    in_features,
+                })
+            }
+            GgmlType::F32 => {
+                let weight =
+                    if let (Some(sb), Ok(off)) = (shard_buf, usize::try_from(info.data_offset)) {
+                        if off.is_multiple_of(16) {
+                            if let Ok(view) = sb.byte_slice(off, byte_len) {
+                                view
+                            } else {
+                                let raw = read_gguf_tensor_raw_from_path(path, info)?;
+                                device.buffer_from_bytes(&raw)?
+                            }
+                        } else {
+                            let raw = read_gguf_tensor_raw_from_path(path, info)?;
+                            device.buffer_from_bytes(&raw)?
+                        }
+                    } else {
+                        let raw = read_gguf_tensor_raw_from_path(path, info)?;
+                        device.buffer_from_bytes(&raw)?
+                    };
+                Ok(Self::F32 {
+                    weight,
+                    out_features,
+                    in_features,
+                })
+            }
+            GgmlType::F16 => {
+                let vals = read_gguf_tensor_f32_from_path(path, info)?;
+                Ok(Self::F32 {
+                    weight: device.buffer_from_bytes(&f32_slice_to_bytes(&vals))?,
+                    out_features,
+                    in_features,
+                })
+            }
+            ty => {
+                let format = ggml_type_to_weight_format(ty).ok_or_else(|| {
+                    WeightsError::UnsupportedQuantization(format!(
+                        "unsupported GGML linear dtype {ty} on '{}'",
+                        info.name
+                    ))
+                })?;
+                if let Some(sb) = shard_buf {
+                    let end = info.data_offset.checked_add(byte_len as u64);
+                    if end.is_none_or(|e| e > sb.len() as u64) {
+                        return Err(WeightsError::CorruptSpan {
+                            path: path.to_path_buf(),
+                            key: info.name.clone(),
+                        }
+                        .into());
+                    }
+                    Ok(Self::Ggml {
+                        buffer: sb.clone(),
+                        byte_offset: info.data_offset,
+                        byte_len,
+                        format,
+                        out_features,
+                        in_features,
+                    })
+                } else {
+                    let raw = read_gguf_tensor_raw_from_path(path, info)?;
+                    Ok(Self::Ggml {
+                        buffer: device.buffer_from_bytes(&raw)?,
+                        byte_offset: 0,
+                        byte_len,
+                        format,
+                        out_features,
+                        in_features,
+                    })
+                }
+            }
+        }
+    }
+
+    /// Split a fused `[5 * out_features, in_features]` GGUF `engram_kv.weight` tensor
+    /// into 5 zero-copy row-slab [`GpuLinear2d`] views (`4` keys + `1` value).
+    fn upload_gguf_row_slabs<const N: usize>(
+        device: &Device,
+        path: &Path,
+        shard_buf: Option<&Buffer>,
+        info: &GgufTensorInfo,
+        slab_out_features: usize,
+        in_features: usize,
+    ) -> Result<[Self; N], Hy4ModelError> {
+        let total_out = N * slab_out_features;
+        let full = Self::upload_gguf(device, path, shard_buf, info, total_out, in_features)?;
+        let mut out = Vec::with_capacity(N);
+        for s in 0..N {
+            let item = match &full {
+                Self::Bf16 { weight, .. } => {
+                    let slab_bytes = slab_out_features * in_features * 2;
+                    let expected_total = N.checked_mul(slab_bytes).ok_or_else(|| {
+                        WeightsError::ShapeDisagreement {
+                            key: info.name.clone(),
+                            reason: "BF16 slab byte size overflow".to_string(),
+                        }
+                    })?;
+                    if weight.len() != expected_total {
+                        return Err(WeightsError::ShapeDisagreement {
+                            key: info.name.clone(),
+                            reason: format!(
+                                "expected {} bytes for {N} BF16 slabs, got {}",
+                                expected_total,
+                                weight.len()
+                            ),
+                        }
+                        .into());
+                    }
+                    let off = s * slab_bytes;
+                    let view = if off.is_multiple_of(16) {
+                        weight.byte_slice(off, slab_bytes)?
+                    } else {
+                        let slice =
+                            weight
+                                .as_bytes()
+                                .get(off..off + slab_bytes)
+                                .ok_or_else(|| WeightsError::CorruptSpan {
+                                    path: path.to_path_buf(),
+                                    key: info.name.clone(),
+                                })?;
+                        device.buffer_from_bytes(slice)?
+                    };
+                    Self::Bf16 {
+                        weight: view,
+                        out_features: slab_out_features,
+                        in_features,
+                    }
+                }
+                Self::F32 { weight, .. } => {
+                    let slab_bytes = slab_out_features * in_features * 4;
+                    let expected_total = N.checked_mul(slab_bytes).ok_or_else(|| {
+                        WeightsError::ShapeDisagreement {
+                            key: info.name.clone(),
+                            reason: "F32 slab byte size overflow".to_string(),
+                        }
+                    })?;
+                    if weight.len() != expected_total {
+                        return Err(WeightsError::ShapeDisagreement {
+                            key: info.name.clone(),
+                            reason: format!(
+                                "expected {} bytes for {N} F32 slabs, got {}",
+                                expected_total,
+                                weight.len()
+                            ),
+                        }
+                        .into());
+                    }
+                    let off = s * slab_bytes;
+                    let view = if off.is_multiple_of(16) {
+                        weight.byte_slice(off, slab_bytes)?
+                    } else {
+                        let slice =
+                            weight
+                                .as_bytes()
+                                .get(off..off + slab_bytes)
+                                .ok_or_else(|| WeightsError::CorruptSpan {
+                                    path: path.to_path_buf(),
+                                    key: info.name.clone(),
+                                })?;
+                        device.buffer_from_bytes(slice)?
+                    };
+                    Self::F32 {
+                        weight: view,
+                        out_features: slab_out_features,
+                        in_features,
+                    }
+                }
+                Self::Ggml {
+                    buffer,
+                    byte_offset,
+                    byte_len,
+                    format,
+                    ..
+                } => {
+                    let row_stride = format.row_bytes(in_features)?;
+                    let slab_bytes = slab_out_features * row_stride;
+                    let expected_total = N.checked_mul(slab_bytes).ok_or_else(|| {
+                        WeightsError::ShapeDisagreement {
+                            key: info.name.clone(),
+                            reason: "GGML slab byte size overflow".to_string(),
+                        }
+                    })?;
+                    if *byte_len != expected_total {
+                        return Err(WeightsError::ShapeDisagreement {
+                            key: info.name.clone(),
+                            reason: format!(
+                                "expected {} bytes for {N} GGML slabs, got {}",
+                                expected_total, byte_len
+                            ),
+                        }
+                        .into());
+                    }
+                    let slab_off = byte_offset
+                        .checked_add((s * slab_bytes) as u64)
+                        .ok_or_else(|| WeightsError::CorruptSpan {
+                            path: path.to_path_buf(),
+                            key: info.name.clone(),
+                        })?;
+                    if slab_off
+                        .checked_add(slab_bytes as u64)
+                        .is_none_or(|end| end > buffer.len() as u64)
+                    {
+                        return Err(WeightsError::CorruptSpan {
+                            path: path.to_path_buf(),
+                            key: info.name.clone(),
+                        }
+                        .into());
+                    }
+                    Self::Ggml {
+                        buffer: buffer.clone(),
+                        byte_offset: slab_off,
+                        byte_len: slab_bytes,
+                        format: *format,
+                        out_features: slab_out_features,
+                        in_features,
+                    }
+                }
+                Self::Affine { .. } => unreachable!(),
+            };
+            out.push(item);
+        }
+        Ok(out
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("exact slab count")))
+    }
     pub(crate) fn upload(
         ctx: &UploadContext<'_>,
         linear: &Linear2d,
@@ -760,6 +1142,7 @@ impl GpuLinear2d {
                 biases,
                 ..
             } => packed.len() + scales.len() + biases.len(),
+            Self::Ggml { byte_len, .. } => *byte_len,
             Self::Bf16 { weight, .. } | Self::F32 { weight, .. } => weight.len(),
         }
     }
@@ -902,6 +1285,28 @@ impl GpuLinear2d {
                     weight,
                     out_f32,
                     scratch,
+                )?;
+                Ok(())
+            }
+            Self::Ggml {
+                buffer,
+                byte_offset,
+                format,
+                out_features,
+                in_features,
+                ..
+            } => {
+                let shape = GgmlLinearShape::new(*format, rows, *out_features, *in_features)?;
+                encode_ggml_linear(
+                    encoder,
+                    shape,
+                    x_f32,
+                    GgmlWeight::new(*format, buffer, *byte_offset),
+                    out_f32,
+                    GgmlLinearScratch {
+                        x_half: activation_scratch,
+                        w_tiled: None,
+                    },
                 )?;
                 Ok(())
             }
@@ -1149,6 +1554,10 @@ impl GpuLinear2d {
                 }
                 Ok(())
             }
+            Self::Ggml { .. } => Err(Hy4ModelError::InvalidState(
+                "score_candidates_host is only used by schema_version 1 shortlist drafters"
+                    .to_string(),
+            )),
             Self::Bf16 {
                 weight,
                 out_features,
@@ -1239,6 +1648,81 @@ pub(crate) enum GpuMla3d {
 }
 
 impl GpuMla3d {
+    /// Zero-copy bind (`BF16`) or read-only CPU dequant (`Q8_0` / `F32` / `F16` -> `BF16`)
+    /// for GGUF `blk.{l}.attn_k_b.weight` (`[qk_nope, kv_lora, H]`) and `attn_v_b.weight`
+    /// (`[kv_lora, v_dim, H]`) — zero transpose and zero dirty `MAP_PRIVATE` pages!
+    pub(crate) fn upload_gguf(
+        device: &Device,
+        path: &Path,
+        shard_buf: Option<&Buffer>,
+        info: &GgufTensorInfo,
+    ) -> Result<Self, Hy4ModelError> {
+        let byte_len = usize::try_from(info.byte_len).map_err(|_| WeightsError::CorruptSpan {
+            path: path.to_path_buf(),
+            key: info.name.clone(),
+        })?;
+        match info.ggml_type {
+            GgmlType::Bf16 => {
+                let weights =
+                    if let (Some(sb), Ok(off)) = (shard_buf, usize::try_from(info.data_offset)) {
+                        if off.is_multiple_of(16) {
+                            if let Ok(view) = sb.byte_slice(off, byte_len) {
+                                view
+                            } else {
+                                let raw = read_gguf_tensor_raw_from_path(path, info)?;
+                                device.buffer_from_bytes(&raw)?
+                            }
+                        } else {
+                            let raw = read_gguf_tensor_raw_from_path(path, info)?;
+                            device.buffer_from_bytes(&raw)?
+                        }
+                    } else {
+                        let raw = read_gguf_tensor_raw_from_path(path, info)?;
+                        device.buffer_from_bytes(&raw)?
+                    };
+                Ok(Self::Bf16 { weights })
+            }
+            GgmlType::Q8_0 => {
+                let elems_u64 = info
+                    .dims
+                    .iter()
+                    .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+                    .ok_or_else(|| WeightsError::CorruptSpan {
+                        path: path.to_path_buf(),
+                        key: info.name.clone(),
+                    })?;
+                let elems = usize::try_from(elems_u64).map_err(|_| WeightsError::CorruptSpan {
+                    path: path.to_path_buf(),
+                    key: info.name.clone(),
+                })?;
+                let raw = read_gguf_tensor_raw_from_path(path, info)?;
+                let vals = dequantize_ggml_q8_0_to_f32(&raw, elems, &info.name)?;
+                let bf16_bytes: Vec<u8> = vals
+                    .into_iter()
+                    .flat_map(|v| f32_to_bf16_rne(v).to_le_bytes())
+                    .collect();
+                Ok(Self::Bf16 {
+                    weights: device.buffer_from_bytes(&bf16_bytes)?,
+                })
+            }
+            GgmlType::F32 | GgmlType::F16 => {
+                let vals = read_gguf_tensor_f32_from_path(path, info)?;
+                let bf16_bytes: Vec<u8> = vals
+                    .into_iter()
+                    .flat_map(|v| f32_to_bf16_rne(v).to_le_bytes())
+                    .collect();
+                Ok(Self::Bf16 {
+                    weights: device.buffer_from_bytes(&bf16_bytes)?,
+                })
+            }
+            other => Err(WeightsError::UnsupportedQuantization(format!(
+                "unsupported MLA 3D GGUF dtype {other} on '{}'",
+                info.name
+            ))
+            .into()),
+        }
+    }
+
     pub(crate) fn upload(
         ctx: &UploadContext<'_>,
         tensor: &ExpertLinear3d,
@@ -2056,16 +2540,60 @@ impl GpuDenseMlp {
     }
 }
 
+struct GgmlResidentMatrix {
+    buffer: Buffer,
+    format: GgmlMoeFormat,
+    base_byte_offset: u64,
+    expert_stride_bytes: u64,
+    row_stride_bytes: usize,
+    logical_bytes: usize,
+}
+
+impl GgmlResidentMatrix {
+    fn as_slice(&self) -> GgmlMoeWeightSlice<'_> {
+        GgmlMoeWeightSlice {
+            buffer: &self.buffer,
+            format: self.format,
+            base_byte_offset: self.base_byte_offset,
+            expert_stride_bytes: self.expert_stride_bytes,
+            row_stride_bytes: self.row_stride_bytes,
+        }
+    }
+}
+
 enum GpuExpertsBackend {
-    Resident { w13: GpuExperts3d, w2: GpuExperts3d },
-    Streamed { pool_layer_idx: usize },
+    Resident {
+        w13: GpuExperts3d,
+        w2: GpuExperts3d,
+    },
+    GgmlResident {
+        gate: GgmlResidentMatrix,
+        up: GgmlResidentMatrix,
+        down: GgmlResidentMatrix,
+    },
+    Streamed {
+        pool_layer_idx: usize,
+    },
+    GgmlStreamed {
+        pool_layer_idx: usize,
+        gate_up_format: GgmlMoeFormat,
+        down_format: GgmlMoeFormat,
+        gate_slot_stride: u64,
+        up_slot_stride: u64,
+        down_slot_stride: u64,
+        gate_row_stride: usize,
+        down_row_stride: usize,
+    },
 }
 
 impl GpuExpertsBackend {
     fn resident_bytes(&self) -> usize {
         match self {
             Self::Resident { w13, w2 } => w13.resident_bytes() + w2.resident_bytes(),
-            Self::Streamed { .. } => 0,
+            Self::GgmlResident { gate, up, down } => {
+                gate.logical_bytes + up.logical_bytes + down.logical_bytes
+            }
+            Self::Streamed { .. } | Self::GgmlStreamed { .. } => 0,
         }
     }
 }
@@ -2411,6 +2939,32 @@ impl Hy4EngramRuntime {
         })
     }
 
+    fn build_gguf(
+        config: &Hy4Config,
+        store: Arc<EngramStore>,
+        disable_async_schedule: bool,
+    ) -> Result<Self, Hy4ModelError> {
+        let eng_cfg = config.gguf_engram.as_ref().ok_or_else(|| {
+            Hy4ModelError::InvalidState("build_gguf requires Hy4GgufEngramConfig".to_string())
+        })?;
+        let hasher = EngramHasher::new(
+            eng_cfg.token_map.clone(),
+            eng_cfg.pad_token_id,
+            eng_cfg.heads_per_ngram,
+            eng_cfg.modules.clone(),
+        )?;
+        let prefetcher =
+            (!disable_async_schedule).then(|| EngramPrefetcher::new(Arc::clone(&store), 8));
+        Ok(Self {
+            hasher,
+            store,
+            prefetcher,
+            resolved_layers: eng_cfg.layers_0based.clone(),
+            vision_special: Hy4VisionSpecialTokens::from_config(config),
+            raw_bf16_scratch: Vec::new(),
+        })
+    }
+
     fn set_disable_async_schedule(&mut self, disable: bool) {
         if disable {
             self.prefetcher = None;
@@ -2684,6 +3238,7 @@ fn prefill_lookahead_enabled() -> bool {
 
 struct Hy4MoeStreamState {
     disk_index: Vec<LayerExpertDiskIndex>,
+    gguf_disk_index: Vec<GgufLayerExpertDiskIndex>,
     transport: AnyIoTransport,
     is_pread: bool,
     pool: MoeSlotPool,
@@ -4430,6 +4985,8 @@ pub(crate) struct Hy4GpuTrunk {
 pub struct Hy4FlashModel {
     device: Device,
     model_dir: Option<PathBuf>,
+    gguf_mmproj_path: Option<PathBuf>,
+    weight_identity: Option<String>,
     pub(crate) trunk: Hy4GpuTrunk,
     residency_plan: UmaResidencyPlan,
     max_context_tokens: usize,
@@ -4487,7 +5044,742 @@ impl Hy4FlashModel {
         let mut model =
             Self::from_weights_and_engram(device, config, &weights, engram_store, options)?;
         model.model_dir = Some(dir.to_path_buf());
+        model.weight_identity = identity.clone();
         Ok((model, identity))
+    }
+
+    /// Load a `hy_v4_flash` GGUF v3 checkpoint (zero-copy `MAP_PRIVATE` backbone,
+    /// external `F_NOCACHE` `BF16` Engram outside GPU UMA, and lazy `mmproj` discovery).
+    pub fn load_gguf(
+        path: impl AsRef<Path>,
+        auxiliary_paths: &[PathBuf],
+        options: Hy4OpenOptions<'_>,
+    ) -> Result<Self, Hy4ModelError> {
+        let weights = Hy4GgufWeights::open_with_auxiliary(path, auxiliary_paths)?;
+        let mut kernels = weights.required_kernels();
+        for &k in options.extra_kernels {
+            if !kernels.contains(&k) {
+                kernels.push(k);
+            }
+        }
+        let device = Device::open(&kernels)?;
+        Self::from_gguf_weights(device, &weights, options)
+    }
+
+    /// Upload and bind a validated [`Hy4GgufWeights`] checkpoint onto `device`.
+    pub fn from_gguf_weights(
+        device: Device,
+        weights: &Hy4GgufWeights,
+        options: Hy4OpenOptions<'_>,
+    ) -> Result<Self, Hy4ModelError> {
+        let config = weights.config().clone();
+        let tc = &config.text;
+
+        // First-layer RoPE / MRoPE interleaved layout probe (fail-closed on NeoX drift).
+        let mrope_selector_bytes = build_hy4_mrope_selector(&config)?;
+        if tc.qk_rope_head_dim == 64 {
+            let expected_ref = metal::nn::mla::build_interleaved_mrope_selector([12, 10, 10], 64)?;
+            let active_sec = tc
+                .rope_parameters
+                .get("deepseek_sparse_attention")
+                .map(|r| r.mrope_section);
+            if active_sec == Some([12, 10, 10]) && mrope_selector_bytes != expected_ref {
+                return Err(Hy4ModelError::InvalidState(
+                    "MRoPE selector probe mismatch for [12, 10, 10] interleaved layout".to_string(),
+                ));
+            }
+        }
+
+        let max_lanes = options.max_lanes.clamp(1, MAX_MOE_INDIRECT_GEMV_TOKENS);
+        let raw_batch = options.max_batch_tokens.max(max_lanes).max(4);
+        let max_batch_tokens = raw_batch.div_ceil(DSA_POOL_RATIO) * DSA_POOL_RATIO;
+        let max_context_tokens = options.max_context_tokens.max(max_batch_tokens).max(64);
+        let swa_ring_capacity = tc.sliding_window.saturating_add(max_batch_tokens.max(16));
+
+        let gguf_disk_all = weights.build_gguf_expert_disk_index()?;
+        let mut gguf_moe_layers = Vec::new();
+        let mut layer_specs = Vec::new();
+        let mut stream_idx_by_layer = vec![None; tc.num_hidden_layers];
+        for (l, entry) in gguf_disk_all.iter().enumerate() {
+            if let Some(idx) = entry {
+                let pool_idx = gguf_moe_layers.len();
+                stream_idx_by_layer[l] = Some(pool_idx);
+                layer_specs.push(LayerExpertSpec {
+                    num_experts: idx.num_experts,
+                    top_k: tc.num_experts_per_tok,
+                    bytes_per_expert: idx.bytes_per_expert,
+                    visit_weight: 1,
+                });
+                gguf_moe_layers.push(idx.clone());
+            }
+        }
+
+        // Non-expert UMA budget strictly excludes external NVMe Engram and lazy `mmproj`!
+        let trunk_weight_bytes = weights.non_expert_weight_bytes() as usize;
+        let session_kv_bytes = hy4_swa_fixed_bytes_per_lane(&config, max_batch_tokens)
+            .saturating_add(hy4_kv_bytes_per_token(&config).saturating_mul(max_context_tokens));
+        let ws_est_bytes =
+            Hy4ForwardWorkspace::estimated_bytes(&config, max_batch_tokens, max_context_tokens);
+        let fixed_non_expert_bytes = trunk_weight_bytes
+            .saturating_add(session_kv_bytes)
+            .saturating_add(ws_est_bytes)
+            .saturating_add(options.extra_reserve_bytes);
+
+        let recommended_max_working_set_bytes = device.recommended_max_working_set_bytes();
+        let total_uma_bytes = metal::os::total_memory_bytes().unwrap_or_else(|| {
+            (recommended_max_working_set_bytes / 3)
+                .saturating_mul(4)
+                .max(recommended_max_working_set_bytes)
+        });
+        let shard_paths = weights.backbone_shard_paths();
+        let mut residency_plan = if layer_specs.is_empty() {
+            UmaResidencyPlan {
+                mode: blocks::ExpertResidencyMode::FullResident,
+                layer_slots: Vec::new(),
+                total_experts: 0,
+                expert_budget_bytes: 0,
+                shared_staging_bytes: 0,
+                total_pool_bytes: 0,
+            }
+        } else {
+            let total_routed_bytes: usize = layer_specs.iter().fold(0usize, |acc, s| {
+                acc.saturating_add(s.num_experts.saturating_mul(s.bytes_per_expert))
+            });
+            let safe_budget = blocks::moe_cache::safe_uma_budget_bytes(
+                recommended_max_working_set_bytes,
+                total_uma_bytes,
+                blocks::moe_cache::DEFAULT_PLANNER_SCRATCH_RESERVE_BYTES,
+            );
+            let managed_uma = metal::os::managed_memory_bytes().unwrap_or(total_uma_bytes);
+            let os_reserve = blocks::os_reserve_bytes(managed_uma);
+            let non_streaming_live_ceiling = metal::os::host_vm_snapshot()
+                .and_then(|snap| {
+                    metal::os::compute_live_wireable_genie_ceiling_for_device(
+                        snap,
+                        0,
+                        os_reserve,
+                        Some(recommended_max_working_set_bytes),
+                        false,
+                    )
+                })
+                .map(|b| usize::try_from(b).unwrap_or(usize::MAX));
+            let non_streaming_ceiling =
+                non_streaming_live_ceiling.map_or(safe_budget, |live| safe_budget.min(live));
+            let zero_copy_full_fits =
+                matches!(options.residency_policy, ExpertResidencyPolicy::Auto)
+                    && options
+                        .auto_expert_pool_cap_bytes
+                        .is_none_or(|cap| cap >= total_routed_bytes)
+                    && fixed_non_expert_bytes.saturating_add(total_routed_bytes)
+                        <= non_streaming_ceiling;
+            if zero_copy_full_fits {
+                let total_experts: usize = layer_specs.iter().map(|s| s.num_experts).sum();
+                UmaResidencyPlan {
+                    mode: blocks::ExpertResidencyMode::FullResident,
+                    layer_slots: layer_specs.iter().map(|s| s.num_experts).collect(),
+                    total_experts,
+                    expert_budget_bytes: total_routed_bytes,
+                    shared_staging_bytes: 0,
+                    total_pool_bytes: total_routed_bytes,
+                }
+            } else {
+                let inputs = ContextFirstResidencyInputs::new(
+                    recommended_max_working_set_bytes,
+                    total_uma_bytes,
+                    fixed_non_expert_bytes,
+                    0,
+                    layer_specs,
+                    options.residency_policy,
+                )
+                .with_auto_expert_pool_cap_bytes(options.auto_expert_pool_cap_bytes)
+                .with_hotset_profile(options.hotset_profile);
+                plan_moe_residency_context_first(&inputs)?
+            }
+        };
+        let all_experts_fit = !gguf_moe_layers.is_empty()
+            && residency_plan.layer_slots.len() == gguf_moe_layers.len()
+            && residency_plan
+                .layer_slots
+                .iter()
+                .zip(gguf_moe_layers.iter())
+                .all(|(&slots, layer)| slots >= layer.num_experts);
+        if matches!(options.residency_policy, ExpertResidencyPolicy::Auto) && all_experts_fit {
+            residency_plan.mode = blocks::ExpertResidencyMode::FullResident;
+            residency_plan.shared_staging_bytes = 0;
+        }
+        let is_streamed = residency_plan.is_streamed();
+
+        // Map backbone GGUF shards zero-copy when resident (NEVER map `engram_gguf_path`!).
+        let shard_buffers: Vec<Option<Buffer>> = if is_streamed {
+            vec![None; shard_paths.len()]
+        } else {
+            shard_paths
+                .iter()
+                .map(|p| map_gguf_shard_zero_copy(&device, p))
+                .collect()
+        };
+
+        let upload_f32_buf = |name: &str| -> Result<Buffer, Hy4ModelError> {
+            let vals = weights.read_tensor_f32(name)?;
+            Ok(device.buffer_from_bytes(&f32_slice_to_bytes(&vals))?)
+        };
+        let upload_linear =
+            |name: &str, out_f: usize, in_f: usize| -> Result<GpuLinear2d, Hy4ModelError> {
+                let st = weights.require_tensor(name)?;
+                let path = &shard_paths[st.shard_index];
+                let sb = shard_buffers.get(st.shard_index).and_then(Option::as_ref);
+                GpuLinear2d::upload_gguf(&device, path, sb, &st.info, out_f, in_f)
+            };
+
+        let h = tc.hidden_size;
+        let hc = tc.hc_mult;
+        let vocab = tc.vocab_size;
+
+        let emb_st = weights.require_tensor("token_embd.weight")?;
+        let embed_tokens = GpuEmbed::upload_gguf(
+            &device,
+            &shard_paths[emb_st.shard_index],
+            shard_buffers
+                .get(emb_st.shard_index)
+                .and_then(Option::as_ref),
+            &emb_st.info,
+            vocab,
+            h,
+        )?;
+        let hc_head = if tc.enable_ihc {
+            Some(GpuIhcHead {
+                hc_head_base: upload_f32_buf("output_hc_base.weight")?,
+                hc_head_fn: upload_f32_buf("output_hc_fn.weight")?,
+                hc_head_scale: upload_f32_buf("output_hc_scale.weight")?,
+            })
+        } else {
+            None
+        };
+        let final_norm = upload_f32_buf("output_norm.weight")?;
+        let lm_head = upload_linear("output.weight", vocab, h)?;
+
+        let engram_layers = config
+            .gguf_engram
+            .as_ref()
+            .map_or(&[][..], |e| e.layers_0based.as_slice());
+
+        let mut layers = Vec::with_capacity(tc.num_hidden_layers);
+        for (l, &layer_pool_idx) in stream_idx_by_layer
+            .iter()
+            .enumerate()
+            .take(tc.num_hidden_layers)
+        {
+            let is_swa = tc.is_swa_layer(l);
+            let nh = tc.layer_num_heads(l);
+            let q_lora = tc.q_lora_rank;
+            let kv_lora = tc.kv_lora_rank;
+            let qk_nope = tc.qk_nope_head_dim;
+            let qk_rope = tc.qk_rope_head_dim;
+            let qk_dim = qk_nope + qk_rope;
+            let v_dim = tc.v_head_dim;
+
+            let rope_key = if is_swa {
+                "sliding_attention"
+            } else {
+                "deepseek_sparse_attention"
+            };
+            let theta = tc
+                .rope_parameters
+                .get(rope_key)
+                .or_else(|| tc.rope_parameters.values().next())
+                .map_or(10_000.0, |p| p.rope_theta as f32);
+
+            let input_layernorm = upload_f32_buf(&format!("blk.{l}.attn_norm.weight"))?;
+            // Landmine A: `ffn_norm` is pre-FFN (`post_attention_layernorm` field)!
+            let post_attention_layernorm = upload_f32_buf(&format!("blk.{l}.ffn_norm.weight"))?;
+            // Landmine A: `post_attention_norm` is post-`o_proj` sandwich norm!
+            let post_proj_norm = Some(upload_f32_buf(&format!(
+                "blk.{l}.post_attention_norm.weight"
+            ))?);
+            let post_mlp_norm = Some(upload_f32_buf(&format!("blk.{l}.post_ffw_norm.weight"))?);
+
+            let hc_attn = if tc.enable_ihc {
+                Some(GpuIhcLayer {
+                    hc_base: upload_f32_buf(&format!("blk.{l}.hc_attn_base.weight"))?,
+                    hc_fn: upload_f32_buf(&format!("blk.{l}.hc_attn_fn.weight"))?,
+                    hc_scale: upload_f32_buf(&format!("blk.{l}.hc_attn_scale.weight"))?,
+                })
+            } else {
+                None
+            };
+            let hc_mlp = if tc.enable_ihc {
+                Some(GpuIhcLayer {
+                    hc_base: upload_f32_buf(&format!("blk.{l}.hc_ffn_base.weight"))?,
+                    hc_fn: upload_f32_buf(&format!("blk.{l}.hc_ffn_fn.weight"))?,
+                    hc_scale: upload_f32_buf(&format!("blk.{l}.hc_ffn_scale.weight"))?,
+                })
+            } else {
+                None
+            };
+
+            let kb_st = weights.require_tensor(&format!("blk.{l}.attn_k_b.weight"))?;
+            let vb_st = weights.require_tensor(&format!("blk.{l}.attn_v_b.weight"))?;
+            // Landmine B: `attn_k_b` & `attn_v_b` are already in Genie's [H, 512, 192] & [H, 256, 512] layout!
+            let embed_q = GpuMla3d::upload_gguf(
+                &device,
+                &shard_paths[kb_st.shard_index],
+                shard_buffers
+                    .get(kb_st.shard_index)
+                    .and_then(Option::as_ref),
+                &kb_st.info,
+            )?;
+            let unembed_out = GpuMla3d::upload_gguf(
+                &device,
+                &shard_paths[vb_st.shard_index],
+                shard_buffers
+                    .get(vb_st.shard_index)
+                    .and_then(Option::as_ref),
+                &vb_st.info,
+            )?;
+
+            let indexer = if !is_swa && tc.use_dsa && tc.use_compressed_indexer {
+                let idx_h = tc.indexer_head_dim();
+                let idx_nh = tc.indexer_num_heads();
+                let index_topk = tc.indexer_topk();
+                let ratio = tc.indexer_compress_ratio();
+                let top_pools = (index_topk / ratio.max(1)).saturating_sub(1).max(1);
+                Some(GpuCompressedIndexer {
+                    query_projection: upload_linear(
+                        &format!("blk.{l}.indexer.attn_q_b.weight"),
+                        idx_nh * idx_h,
+                        q_lora,
+                    )?,
+                    head_weight_projection: upload_linear(
+                        &format!("blk.{l}.indexer.proj.weight"),
+                        idx_nh,
+                        h,
+                    )?,
+                    token_key_projection: upload_linear(
+                        &format!("blk.{l}.indexer.attn_k.weight"),
+                        idx_h,
+                        h,
+                    )?,
+                    token_key_norm: upload_f32_buf(&format!("blk.{l}.indexer.k_norm.weight"))?,
+                    key_gate_projection: upload_linear(
+                        &format!("blk.{l}.indexer_compressor_gate.weight"),
+                        idx_h,
+                        idx_h,
+                    )?,
+                    key_value_projection: upload_linear(
+                        &format!("blk.{l}.indexer_compressor_value.weight"),
+                        idx_h,
+                        idx_h,
+                    )?,
+                    key_norm: upload_f32_buf(&format!("blk.{l}.indexer_compressor_norm.weight"))?,
+                    intra_group_ape: upload_f32_buf(&format!(
+                        "blk.{l}.indexer_compressor_ape.weight"
+                    ))?,
+                    num_heads: idx_nh,
+                    index_topk,
+                    top_pools,
+                })
+            } else {
+                None
+            };
+
+            let self_attn = GpuAttention {
+                num_heads: nh,
+                theta,
+                q_a_proj: upload_linear(&format!("blk.{l}.attn_q_a.weight"), q_lora, h)?,
+                q_a_layernorm: upload_f32_buf(&format!("blk.{l}.attn_q_a_norm.weight"))?,
+                q_b_proj: upload_linear(&format!("blk.{l}.attn_q_b.weight"), nh * qk_dim, q_lora)?,
+                kv_a_proj_with_mqa: upload_linear(
+                    &format!("blk.{l}.attn_kv_a_mqa.weight"),
+                    kv_lora + qk_rope,
+                    h,
+                )?,
+                kv_a_layernorm: upload_f32_buf(&format!("blk.{l}.attn_kv_a_norm.weight"))?,
+                embed_q,
+                unembed_out,
+                linear_gate: upload_linear(&format!("blk.{l}.attn_gate.weight"), nh * v_dim, h)?,
+                o_proj: upload_linear(&format!("blk.{l}.attn_output.weight"), h, nh * v_dim)?,
+                post_proj_norm,
+                learnable_sink: upload_f32_buf(&format!("blk.{l}.attn_sinks.weight"))?,
+                indexer,
+            };
+
+            let engram = if let Some(mod_idx) = engram_layers.iter().position(|&el| el == l) {
+                let eng_cfg = config.gguf_engram.as_ref().expect("checked");
+                let num_heads = eng_cfg.heads_per_ngram * 2;
+                let head_dim = eng_cfg.row_dim;
+                let in_dim = num_heads * head_dim;
+                let kv_st = weights.require_tensor(&format!("blk.{l}.engram_kv.weight"))?;
+                let [k0, k1, k2, k3, v_proj] = GpuLinear2d::upload_gguf_row_slabs::<5>(
+                    &device,
+                    &shard_paths[kv_st.shard_index],
+                    shard_buffers
+                        .get(kv_st.shard_index)
+                        .and_then(Option::as_ref),
+                    &kv_st.info,
+                    h,
+                    in_dim,
+                )?;
+                let kv_biases = Some(upload_f32_buf(&format!("blk.{l}.engram_kv_b.weight"))?);
+                // Landmine C: `engram_gate` pre-folds `norm_key * norm_query`; bind `norm_query = ones`!
+                let norm_key = upload_f32_buf(&format!("blk.{l}.engram_gate.weight"))?;
+                let norm_query =
+                    device.buffer_from_bytes(&f32_slice_to_bytes(&vec![1.0f32; hc * h]))?;
+                let lookup_per_head_norms =
+                    upload_f32_buf(&format!("blk.{l}.engram_lookup_norm.weight"))?;
+                let unified_pre_gamma =
+                    upload_f32_buf(&format!("blk.{l}.engram_pre_gamma.weight"))?;
+                let unified_per_hc_scales =
+                    upload_f32_buf(&format!("blk.{l}.engram_hc_scale.weight"))?;
+                Some(GpuEngramLayer {
+                    module_idx: mod_idx,
+                    num_heads,
+                    head_dim,
+                    key_projs: [k0, k1, k2, k3],
+                    value_proj: v_proj,
+                    kv_biases,
+                    lookup_per_head_norms,
+                    norm_key,
+                    norm_query,
+                    unified_per_hc_scales,
+                    unified_pre_gamma,
+                })
+            } else {
+                None
+            };
+
+            let mlp = match tc.layer_mlp_kind(l) {
+                Some(Hy4MlpKind::Dense) => {
+                    let inter = tc.intermediate_size;
+                    GpuMlp::Dense(Box::new(GpuDenseMlp {
+                        gate_proj: upload_linear(&format!("blk.{l}.ffn_gate.weight"), inter, h)?,
+                        up_proj: upload_linear(&format!("blk.{l}.ffn_up.weight"), inter, h)?,
+                        down_proj: upload_linear(&format!("blk.{l}.ffn_down.weight"), h, inter)?,
+                        post_norm: post_mlp_norm,
+                        intermediate_size: inter,
+                    }))
+                }
+                Some(Hy4MlpKind::Sparse) => {
+                    let lat = tc.latent_expert_dim();
+                    let moe_inter = tc.moe_intermediate_size;
+                    let n_exp = tc.n_routed_experts;
+                    let gate = upload_linear(&format!("blk.{l}.ffn_gate_inp.weight"), n_exp, h)?;
+                    let bias_name = format!("blk.{l}.exp_probs_b.bias");
+                    let bias = if weights.shards().tensor(&bias_name).is_some() {
+                        Some(upload_f32_buf(&bias_name)?)
+                    } else {
+                        None
+                    };
+                    let routed_down =
+                        upload_linear(&format!("blk.{l}.ffn_routed_down.weight"), lat, h)?;
+                    let routed_up =
+                        upload_linear(&format!("blk.{l}.ffn_routed_up.weight"), h, lat)?;
+
+                    let pool_idx = layer_pool_idx.expect("sparse layer indexed");
+                    let idx = &gguf_moe_layers[pool_idx];
+                    let experts = if is_streamed {
+                        GpuExpertsBackend::GgmlStreamed {
+                            pool_layer_idx: pool_idx,
+                            gate_up_format: idx.gate_up_format,
+                            down_format: idx.down_format,
+                            gate_slot_stride: idx.gate_slot_stride as u64,
+                            up_slot_stride: idx.up_slot_stride as u64,
+                            down_slot_stride: idx.down_slot_stride as u64,
+                            gate_row_stride: idx.gate_row_stride_bytes,
+                            down_row_stride: idx.down_row_stride_bytes,
+                        }
+                    } else {
+                        let bind_exps = |name: &str,
+                                         fmt: GgmlMoeFormat,
+                                         row_stride: usize,
+                                         exp_bytes: usize|
+                         -> Result<GgmlResidentMatrix, Hy4ModelError> {
+                            let st = weights.require_tensor(name)?;
+                            let logical_bytes = n_exp.checked_mul(exp_bytes).ok_or_else(|| {
+                                WeightsError::ShapeDisagreement {
+                                    key: name.to_string(),
+                                    reason: "expert matrix logical byte size overflow".to_string(),
+                                }
+                            })?;
+                            if st.info.byte_len != logical_bytes as u64 {
+                                return Err(WeightsError::ShapeDisagreement {
+                                    key: name.to_string(),
+                                    reason: format!(
+                                        "expected {logical_bytes} bytes ({n_exp} experts * {exp_bytes} B), got {}",
+                                        st.info.byte_len
+                                    ),
+                                }
+                                .into());
+                            }
+                            if let Some(sb) =
+                                shard_buffers.get(st.shard_index).and_then(Option::as_ref)
+                            {
+                                if st
+                                    .info
+                                    .data_offset
+                                    .checked_add(logical_bytes as u64)
+                                    .is_none_or(|end| end > sb.len() as u64)
+                                {
+                                    return Err(WeightsError::CorruptSpan {
+                                        path: shard_paths[st.shard_index].clone(),
+                                        key: name.to_string(),
+                                    }
+                                    .into());
+                                }
+                                Ok(GgmlResidentMatrix {
+                                    buffer: sb.clone(),
+                                    format: fmt,
+                                    base_byte_offset: st.info.data_offset,
+                                    expert_stride_bytes: exp_bytes as u64,
+                                    row_stride_bytes: row_stride,
+                                    logical_bytes,
+                                })
+                            } else {
+                                let raw = read_gguf_tensor_raw_from_path(
+                                    &shard_paths[st.shard_index],
+                                    &st.info,
+                                )?;
+                                Ok(GgmlResidentMatrix {
+                                    buffer: device.buffer_from_bytes(&raw)?,
+                                    format: fmt,
+                                    base_byte_offset: 0,
+                                    expert_stride_bytes: exp_bytes as u64,
+                                    row_stride_bytes: row_stride,
+                                    logical_bytes,
+                                })
+                            }
+                        };
+                        GpuExpertsBackend::GgmlResident {
+                            gate: bind_exps(
+                                &format!("blk.{l}.ffn_gate_exps.weight"),
+                                idx.gate_up_format,
+                                idx.gate_row_stride_bytes,
+                                idx.gate_expert_bytes,
+                            )?,
+                            up: bind_exps(
+                                &format!("blk.{l}.ffn_up_exps.weight"),
+                                idx.gate_up_format,
+                                idx.up_row_stride_bytes,
+                                idx.up_expert_bytes,
+                            )?,
+                            down: bind_exps(
+                                &format!("blk.{l}.ffn_down_exps.weight"),
+                                idx.down_format,
+                                idx.down_row_stride_bytes,
+                                idx.down_expert_bytes,
+                            )?,
+                        }
+                    };
+
+                    let shared_experts = if tc.n_shared_experts > 0 {
+                        let sh_inter = moe_inter * tc.n_shared_experts;
+                        Some(GpuDenseMlp {
+                            gate_proj: upload_linear(
+                                &format!("blk.{l}.ffn_gate_shexp.weight"),
+                                sh_inter,
+                                h,
+                            )?,
+                            up_proj: upload_linear(
+                                &format!("blk.{l}.ffn_up_shexp.weight"),
+                                sh_inter,
+                                h,
+                            )?,
+                            down_proj: upload_linear(
+                                &format!("blk.{l}.ffn_down_shexp.weight"),
+                                h,
+                                sh_inter,
+                            )?,
+                            post_norm: None,
+                            intermediate_size: sh_inter,
+                        })
+                    } else {
+                        None
+                    };
+
+                    GpuMlp::LatentMoe(Box::new(GpuLatentMoe {
+                        gate,
+                        bias,
+                        routed_down,
+                        routed_up,
+                        experts,
+                        shared_experts,
+                        combine_output_norm: post_mlp_norm,
+                    }))
+                }
+                None => {
+                    return Err(Hy4ModelError::InvalidState(format!(
+                        "layer {l} has invalid mlp kind"
+                    )));
+                }
+            };
+
+            layers.push(GpuLayer {
+                input_layernorm,
+                post_attention_layernorm,
+                hc_attn,
+                hc_mlp,
+                engram,
+                self_attn,
+                mlp,
+            });
+        }
+
+        // Open external NVMe BF16 Engram store strictly outside GPU UMA (`F_NOCACHE` `pread` only!).
+        let engram_rt = if let Some(eng_cfg) = &config.gguf_engram {
+            let eng_path = weights.engram_gguf_path().ok_or_else(|| {
+                Hy4ModelError::InvalidState(
+                    "GGUF config enables Engram but no companion Engram GGUF path resolved"
+                        .to_string(),
+                )
+            })?;
+            let row_bytes = eng_cfg.row_dim * 2;
+            let cache_budget_bytes = options
+                .engram_cache_rows
+                .map_or(DEFAULT_GGUF_ENGRAM_CACHE_BYTES, |r| {
+                    r.saturating_mul(row_bytes)
+                });
+            let store = Arc::new(EngramStore::open_gguf_bf16(
+                eng_path,
+                &eng_cfg.layers_0based,
+                eng_cfg.row_dim,
+                eng_cfg.required_rows,
+                cache_budget_bytes,
+            )?);
+            Some(Hy4EngramRuntime::build_gguf(
+                &config,
+                store,
+                options.disable_async_schedule,
+            )?)
+        } else {
+            None
+        };
+
+        let moe_ws_experts = if is_streamed {
+            residency_plan
+                .layer_slots
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(tc.n_routed_experts)
+        } else {
+            tc.n_routed_experts
+        };
+
+        let moe_stream = if is_streamed {
+            let mut pool_layers = Vec::with_capacity(gguf_moe_layers.len());
+            let mut caches = Vec::with_capacity(gguf_moe_layers.len());
+            for (i, idx) in gguf_moe_layers.iter().enumerate() {
+                let slots = residency_plan.layer_slots[i];
+                pool_layers.push(MoeLayerSlotPool::allocate_with_layout(
+                    &device,
+                    slots,
+                    idx.slot_precision(),
+                    MoeW13Layout::Split,
+                )?);
+                caches.push(MoeLayerCache::new(idx.num_experts, slots)?);
+            }
+            #[cfg(all(test, feature = "device-tests"))]
+            let transport = if options.force_pread_transport {
+                AnyIoTransport::Pread(PreadTransport::open(shard_paths)?)
+            } else {
+                AnyIoTransport::open_auto(&device, shard_paths)?
+            };
+            #[cfg(not(all(test, feature = "device-tests")))]
+            let transport = AnyIoTransport::open_auto(&device, shard_paths)?;
+            let is_pread = matches!(&transport, AnyIoTransport::Pread(_));
+
+            let pool = MoeSlotPool::new(&device, pool_layers, None)?;
+            let stream_ws = MoeStreamWorkspace::allocate(
+                &device,
+                max_batch_tokens,
+                tc.num_experts_per_tok,
+                tc.latent_expert_dim(),
+            )?;
+            let promoted_resident = vec![false; gguf_moe_layers.len()];
+            Some(Hy4MoeStreamState {
+                disk_index: Vec::new(),
+                gguf_disk_index: gguf_moe_layers,
+                transport,
+                is_pread,
+                pool,
+                caches,
+                promoted_resident,
+                stream_ws,
+                topk_scratch: Vec::with_capacity(max_batch_tokens * tc.num_experts_per_tok),
+                lookahead_topk_scratch: Vec::new(),
+                pread_interleave_scratch: Vec::new(),
+                pending_prefetch: None,
+                lookahead_enabled: false,
+                gpu_wave_ewma_secs: 0.001,
+                poisoned: false,
+                stats_enabled: Hy4MoeStreamState::stats_enabled_from_env(),
+                step_stats: MoeStreamStats::default(),
+                cum_stats: MoeStreamStats::default(),
+                #[cfg(test)]
+                fault_countdown: None,
+            })
+        } else {
+            None
+        };
+
+        let ws = Hy4ForwardWorkspace::allocate(
+            &device,
+            &config,
+            max_batch_tokens,
+            max_context_tokens,
+            moe_ws_experts,
+            engram_rt.as_ref().map_or(0, |rt| rt.resolved_layers.len()),
+        )?;
+
+        let mut resident_weight_bytes = embed_tokens.resident_bytes()
+            + hc_head.as_ref().map_or(0, GpuIhcHead::resident_bytes)
+            + final_norm.len()
+            + lm_head.resident_bytes()
+            + layers.iter().map(GpuLayer::resident_bytes).sum::<usize>();
+        if let Some(st) = &moe_stream {
+            resident_weight_bytes += st.pool.resident_bytes();
+        }
+
+        let moe_activation = match tc.swiglu_limit {
+            Some(limit) => MoeActivationKind::ClampedSwiGlu { limit },
+            None => MoeActivationKind::SwiGlu,
+        };
+        let moe_scoring = if tc.moe_router_use_sigmoid {
+            MoeScoringKind::Sigmoid
+        } else {
+            MoeScoringKind::Softmax
+        };
+        let mrope_selector = device.buffer_from_bytes(&mrope_selector_bytes)?;
+
+        let trunk = Hy4GpuTrunk {
+            config,
+            moe_activation,
+            moe_scoring,
+            embed_tokens,
+            hc_head,
+            final_norm,
+            lm_head,
+            layers,
+        };
+
+        Ok(Self {
+            device,
+            model_dir: None,
+            gguf_mmproj_path: weights.mmproj_gguf_path().map(Path::to_path_buf),
+            weight_identity: Some(weights.weight_identity().to_string()),
+            trunk,
+            residency_plan,
+            max_context_tokens,
+            max_batch_tokens,
+            max_lanes,
+            swa_ring_capacity,
+            mrope_selector,
+            vision_encoder: None,
+            engram_rt,
+            moe_stream,
+            ws,
+            resident_weight_bytes,
+            disable_async_schedule: options.disable_async_schedule,
+        })
     }
 
     /// Upload a validated [`Hy4Weights`] checkpoint + optional [`EngramStore`] onto `device`.
@@ -4751,6 +6043,7 @@ impl Hy4FlashModel {
             let promoted_resident = vec![false; moe_disk_layers.len()];
             Some(Hy4MoeStreamState {
                 disk_index: moe_disk_layers,
+                gguf_disk_index: Vec::new(),
                 transport,
                 is_pread,
                 pool,
@@ -4821,6 +6114,8 @@ impl Hy4FlashModel {
         Ok(Self {
             device,
             model_dir: None,
+            gguf_mmproj_path: None,
+            weight_identity: None,
             trunk,
             residency_plan,
             max_context_tokens,
@@ -4892,10 +6187,25 @@ impl Hy4FlashModel {
             .map_or(0, Hy4VisionEncoder::resident_weight_bytes)
     }
 
+    /// Deterministic Cold Tier weight identity (`Some` for GGUF checkpoints or when
+    /// `compute_identity` was enabled for SafeTensors).
+    pub fn weight_identity(&self) -> Option<&str> {
+        self.weight_identity.as_deref()
+    }
+
     /// Lazily load and upload [`Hy4VisionEncoder`] on first visual request without inflating
     /// text-only GPU memory.
     pub fn ensure_vision_encoder(&mut self) -> Result<&Hy4VisionEncoder, Hy4ModelError> {
         if self.vision_encoder.is_none() {
+            if let Some(mm_path) = self.gguf_mmproj_path.as_deref() {
+                let enc = Hy4VisionEncoder::open_mmproj_gguf(
+                    &self.device,
+                    mm_path,
+                    self.trunk.config.text.hidden_size,
+                )?;
+                self.vision_encoder = Some(enc);
+                return Ok(self.vision_encoder.as_ref().expect("populated above"));
+            }
             let vision_cfg = self.trunk.config.vision.clone().ok_or_else(|| {
                 VisionError::InvalidWeights("checkpoint does not declare vision_config".to_string())
             })?;
@@ -5513,6 +6823,27 @@ impl Hy4FlashModel {
             false,
         )?;
         Ok(())
+    }
+
+    /// Run speculative tree verification and return all `tree_tokens.len() * vocab_size`
+    /// FP32 logits on host. Call [`Self::commit_tree_path`] immediately afterward to
+    /// compact KV/IndexPool caches along the accepted path.
+    pub fn forward_tree_verify(
+        &mut self,
+        session: &mut Hy4Session,
+        tree_tokens: &[u32],
+        tree_parents: &[i8],
+    ) -> Result<Vec<f32>, Hy4ModelError> {
+        let vocab_size = self.trunk.config.text.vocab_size;
+        let n_nodes = tree_tokens.len();
+        self.forward_tree_verify_gpu(session, tree_tokens, tree_parents, |_, _| Ok(()))?;
+        let byte_len = n_nodes * vocab_size * size_of::<f32>();
+        let raw = &self.ws.logits_out.as_bytes()[..byte_len];
+        let mut out = vec![0.0f32; n_nodes * vocab_size];
+        for (dst, chunk) in out.iter_mut().zip(raw.as_chunks::<4>().0) {
+            *dst = f32::from_le_bytes(*chunk);
+        }
+        Ok(out)
     }
 
     /// Commit the accepted root-to-node path `accepted_nodes` (`accepted_nodes[0] == 0`, strictly
@@ -6639,10 +7970,12 @@ impl Hy4FlashModel {
                 let assign = batch * tc.num_experts_per_tok;
                 let use_stream_scratch = match (&self.trunk.layers[l].mlp, &self.moe_stream) {
                     (GpuMlp::LatentMoe(moe), Some(st)) => match moe.experts {
-                        GpuExpertsBackend::Streamed { pool_layer_idx } => {
+                        GpuExpertsBackend::Streamed { pool_layer_idx }
+                        | GpuExpertsBackend::GgmlStreamed { pool_layer_idx, .. } => {
                             !st.promoted_resident[pool_layer_idx] && st.topk_scratch.len() >= assign
                         }
-                        GpuExpertsBackend::Resident { .. } => false,
+                        GpuExpertsBackend::Resident { .. }
+                        | GpuExpertsBackend::GgmlResident { .. } => false,
                     },
                     _ => false,
                 };
@@ -8691,17 +10024,24 @@ impl Hy4GpuTrunk {
             }
             GpuMlp::LatentMoe(moe) => {
                 let is_layer_promoted = match &moe.experts {
-                    GpuExpertsBackend::Streamed { pool_layer_idx } => moe_stream
+                    GpuExpertsBackend::Streamed { pool_layer_idx }
+                    | GpuExpertsBackend::GgmlStreamed { pool_layer_idx, .. } => moe_stream
                         .as_ref()
                         .is_some_and(|st| st.promoted_resident[*pool_layer_idx]),
-                    GpuExpertsBackend::Resident { .. } => false,
+                    GpuExpertsBackend::Resident { .. } | GpuExpertsBackend::GgmlResident { .. } => {
+                        false
+                    }
                 };
                 moe.gate
                     .encode_router_f32(enc, batch, &ws.normed, &ws.router_logits)?;
-                let use_fused_indirect =
-                    (matches!(moe.experts, GpuExpertsBackend::Resident { .. })
+                let is_ggml_moe = matches!(
+                    moe.experts,
+                    GpuExpertsBackend::GgmlResident { .. } | GpuExpertsBackend::GgmlStreamed { .. }
+                );
+                let use_fused_indirect = !is_ggml_moe
+                    && (matches!(moe.experts, GpuExpertsBackend::Resident { .. })
                         || is_layer_promoted)
-                        && batch <= MAX_MOE_INDIRECT_GEMV_TOKENS;
+                    && batch <= MAX_MOE_INDIRECT_GEMV_TOKENS;
                 if !use_fused_indirect {
                     encode_moe_route_topk(
                         enc,
@@ -8773,78 +10113,158 @@ impl Hy4GpuTrunk {
                         .encode_with_ws(enc, batch, &ws.normed, &ws.latent_z, ws)?;
                 }
 
-                let direct_views = match &moe.experts {
-                    GpuExpertsBackend::Resident { w13, w2 } => Some((w13.as_view(), w2.as_view())),
-                    GpuExpertsBackend::Streamed { pool_layer_idx } if is_layer_promoted => {
-                        moe_stream.as_ref().and_then(|st| {
-                            let lp = st.pool.layer(*pool_layer_idx)?;
-                            Some((lp.w13_view(), lp.w2_view()))
-                        })
-                    }
-                    GpuExpertsBackend::Streamed { .. } => None,
-                };
-
-                match (&moe.experts, direct_views) {
-                    (_, Some((w13_view, w2_view))) => {
-                        let latent_dim = tc.latent_expert_dim();
-                        let moe_inter = tc.moe_intermediate_size;
-                        if use_fused_indirect {
-                            encode_moe_route_and_indirect_gemv_with_epilogue(
-                                enc,
-                                &ws.router_logits,
-                                moe.bias.as_ref(),
-                                self.moe_scoring,
-                                tc.routed_scaling_factor,
-                                tc.norm_topk_prob,
-                                &ws.latent_z,
-                                w13_view,
-                                w2_view,
-                                &ws.moe_ws,
-                                batch,
-                                tc.n_routed_experts,
-                                tc.num_experts_per_tok,
-                                latent_dim,
-                                moe_inter,
-                                self.moe_activation,
-                                MoeCombineEpilogue::PlainOut(&ws.latent_z_out),
-                            )?;
-                        } else if let Some(ts) = &ws.moe_tensor_scratch {
-                            encode_moe_bucketed_gemm_tensor_with_epilogue(
-                                enc,
-                                &ws.latent_z,
-                                w13_view,
-                                w2_view,
-                                &ws.moe_ws,
-                                ts,
-                                batch,
-                                tc.n_routed_experts,
-                                tc.num_experts_per_tok,
-                                latent_dim,
-                                moe_inter,
-                                self.moe_activation,
-                                MoeCombineEpilogue::PlainOut(&ws.latent_z_out),
-                            )?;
-                        } else {
-                            encode_moe_bucketed_gemm_with_epilogue(
-                                enc,
-                                &ws.latent_z,
-                                w13_view,
-                                w2_view,
-                                &ws.moe_ws,
-                                batch,
-                                tc.n_routed_experts,
-                                tc.num_experts_per_tok,
-                                latent_dim,
-                                moe_inter,
-                                self.moe_activation,
-                                MoeCombineEpilogue::PlainOut(&ws.latent_z_out),
-                            )?;
-                        }
+                let latent_dim = tc.latent_expert_dim();
+                let moe_inter = tc.moe_intermediate_size;
+                match &moe.experts {
+                    GpuExpertsBackend::GgmlResident { gate, up, down } => {
+                        encode_ggml_moe(
+                            enc,
+                            None,
+                            &ws.latent_z,
+                            gate.as_slice(),
+                            up.as_slice(),
+                            down.as_slice(),
+                            &ws.moe_ws,
+                            batch,
+                            tc.n_routed_experts,
+                            tc.num_experts_per_tok,
+                            latent_dim,
+                            moe_inter,
+                            self.moe_activation,
+                            MoeCombineEpilogue::PlainOut(&ws.latent_z_out),
+                        )?;
                         None
                     }
-                    (GpuExpertsBackend::Streamed { pool_layer_idx }, None) => Some(*pool_layer_idx),
-                    (GpuExpertsBackend::Resident { .. }, None) => {
-                        unreachable!("resident backend always yields direct views")
+                    GpuExpertsBackend::GgmlStreamed {
+                        pool_layer_idx,
+                        gate_up_format,
+                        down_format,
+                        gate_slot_stride,
+                        up_slot_stride,
+                        down_slot_stride,
+                        gate_row_stride,
+                        down_row_stride,
+                    } if is_layer_promoted => {
+                        let st = moe_stream.as_ref().expect("promoted layer has moe_stream");
+                        let lp = st.pool.layer(*pool_layer_idx).ok_or_else(|| {
+                            Hy4ModelError::InvalidState("missing MoE layer pool".to_string())
+                        })?;
+                        let (gate_buf, up_buf, down_buf) = lp.raw_split_buffers()?;
+                        let gate_slice = GgmlMoeWeightSlice {
+                            buffer: gate_buf,
+                            format: *gate_up_format,
+                            base_byte_offset: 0,
+                            expert_stride_bytes: *gate_slot_stride,
+                            row_stride_bytes: *gate_row_stride,
+                        };
+                        let up_slice = GgmlMoeWeightSlice {
+                            buffer: up_buf,
+                            format: *gate_up_format,
+                            base_byte_offset: 0,
+                            expert_stride_bytes: *up_slot_stride,
+                            row_stride_bytes: *gate_row_stride,
+                        };
+                        let down_slice = GgmlMoeWeightSlice {
+                            buffer: down_buf,
+                            format: *down_format,
+                            base_byte_offset: 0,
+                            expert_stride_bytes: *down_slot_stride,
+                            row_stride_bytes: *down_row_stride,
+                        };
+                        encode_ggml_moe(
+                            enc,
+                            None,
+                            &ws.latent_z,
+                            gate_slice,
+                            up_slice,
+                            down_slice,
+                            &ws.moe_ws,
+                            batch,
+                            tc.n_routed_experts,
+                            tc.num_experts_per_tok,
+                            latent_dim,
+                            moe_inter,
+                            self.moe_activation,
+                            MoeCombineEpilogue::PlainOut(&ws.latent_z_out),
+                        )?;
+                        None
+                    }
+                    GpuExpertsBackend::GgmlStreamed { pool_layer_idx, .. } => Some(*pool_layer_idx),
+                    GpuExpertsBackend::Resident { .. } | GpuExpertsBackend::Streamed { .. } => {
+                        let direct_views = match &moe.experts {
+                            GpuExpertsBackend::Resident { w13, w2 } => {
+                                Some((w13.as_view(), w2.as_view()))
+                            }
+                            GpuExpertsBackend::Streamed { pool_layer_idx } if is_layer_promoted => {
+                                moe_stream.as_ref().and_then(|st| {
+                                    let lp = st.pool.layer(*pool_layer_idx)?;
+                                    Some((lp.w13_view(), lp.w2_view()))
+                                })
+                            }
+                            GpuExpertsBackend::Streamed { .. } => None,
+                            _ => unreachable!(),
+                        };
+                        match (&moe.experts, direct_views) {
+                            (_, Some((w13_view, w2_view))) => {
+                                if use_fused_indirect {
+                                    encode_moe_route_and_indirect_gemv_with_epilogue(
+                                        enc,
+                                        &ws.router_logits,
+                                        moe.bias.as_ref(),
+                                        self.moe_scoring,
+                                        tc.routed_scaling_factor,
+                                        tc.norm_topk_prob,
+                                        &ws.latent_z,
+                                        w13_view,
+                                        w2_view,
+                                        &ws.moe_ws,
+                                        batch,
+                                        tc.n_routed_experts,
+                                        tc.num_experts_per_tok,
+                                        latent_dim,
+                                        moe_inter,
+                                        self.moe_activation,
+                                        MoeCombineEpilogue::PlainOut(&ws.latent_z_out),
+                                    )?;
+                                } else if let Some(ts) = &ws.moe_tensor_scratch {
+                                    encode_moe_bucketed_gemm_tensor_with_epilogue(
+                                        enc,
+                                        &ws.latent_z,
+                                        w13_view,
+                                        w2_view,
+                                        &ws.moe_ws,
+                                        ts,
+                                        batch,
+                                        tc.n_routed_experts,
+                                        tc.num_experts_per_tok,
+                                        latent_dim,
+                                        moe_inter,
+                                        self.moe_activation,
+                                        MoeCombineEpilogue::PlainOut(&ws.latent_z_out),
+                                    )?;
+                                } else {
+                                    encode_moe_bucketed_gemm_with_epilogue(
+                                        enc,
+                                        &ws.latent_z,
+                                        w13_view,
+                                        w2_view,
+                                        &ws.moe_ws,
+                                        batch,
+                                        tc.n_routed_experts,
+                                        tc.num_experts_per_tok,
+                                        latent_dim,
+                                        moe_inter,
+                                        self.moe_activation,
+                                        MoeCombineEpilogue::PlainOut(&ws.latent_z_out),
+                                    )?;
+                                }
+                                None
+                            }
+                            (GpuExpertsBackend::Streamed { pool_layer_idx }, None) => {
+                                Some(*pool_layer_idx)
+                            }
+                            _ => unreachable!("resident backend always yields direct views"),
+                        }
                     }
                 }
             }
@@ -9176,7 +10596,8 @@ impl Hy4GpuTrunk {
             }
         }
 
-        let w13_is_split = st.disk_index[pool_layer_idx].w13_is_split;
+        let is_gguf_raw_split = !st.gguf_disk_index.is_empty();
+        let w13_is_split = !is_gguf_raw_split && st.disk_index[pool_layer_idx].w13_is_split;
 
         // Fast 100%-hit single-wave path: every active expert in `waves[0]` is
         // already resident; any entries in `waves[0].loads` are strictly unused
@@ -9204,12 +10625,26 @@ impl Hy4GpuTrunk {
                 let submit_res = (|| -> Result<IoSubmission, Hy4ModelError> {
                     #[cfg(test)]
                     st.maybe_inject_io_fault()?;
-                    let layer_meta = &st.disk_index[pool_layer_idx];
                     let layer_pool = st.pool.layer(pool_layer_idx).ok_or_else(|| {
                         Hy4ModelError::InvalidState("missing MoE layer pool".to_string())
                     })?;
-                    let staging_opt = st.pool.staging();
                     let wait = st.pool.fence().io_wait_fence(tail_wait_epoch);
+                    if is_gguf_raw_split {
+                        let gidx = &st.gguf_disk_index[pool_layer_idx];
+                        let mut ops = Vec::with_capacity(tail_loads.len() * 3);
+                        for &(eid, dst_slot) in tail_loads {
+                            push_gguf_raw_split_ops(
+                                &mut ops,
+                                gidx,
+                                eid as usize,
+                                layer_pool,
+                                dst_slot as usize,
+                            )?;
+                        }
+                        return Ok(st.transport.submit_batch(&ops, wait, None)?);
+                    }
+                    let layer_meta = &st.disk_index[pool_layer_idx];
+                    let staging_opt = st.pool.staging();
                     let mut ops = Vec::with_capacity(tail_loads.len() * 9);
                     for (i, &(eid, dst_slot)) in tail_loads.iter().enumerate() {
                         let w2_sp = layer_meta.expert_w2(eid as usize)?;
@@ -9276,7 +10711,44 @@ impl Hy4GpuTrunk {
                 let layer_pool = st.pool.layer(pool_layer_idx).ok_or_else(|| {
                     Hy4ModelError::InvalidState("missing MoE layer pool".to_string())
                 })?;
-                if batch <= MAX_MOE_INDIRECT_GEMV_TOKENS {
+                if is_gguf_raw_split {
+                    let gidx = &st.gguf_disk_index[pool_layer_idx];
+                    let (gate_buf, up_buf, down_buf) = layer_pool.raw_split_buffers()?;
+                    encode_ggml_moe(
+                        enc,
+                        None,
+                        &ws.latent_z,
+                        GgmlMoeWeightSlice {
+                            buffer: gate_buf,
+                            format: gidx.gate_up_format,
+                            base_byte_offset: 0,
+                            expert_stride_bytes: gidx.gate_slot_stride as u64,
+                            row_stride_bytes: gidx.gate_row_stride_bytes,
+                        },
+                        GgmlMoeWeightSlice {
+                            buffer: up_buf,
+                            format: gidx.gate_up_format,
+                            base_byte_offset: 0,
+                            expert_stride_bytes: gidx.up_slot_stride as u64,
+                            row_stride_bytes: gidx.up_row_stride_bytes,
+                        },
+                        GgmlMoeWeightSlice {
+                            buffer: down_buf,
+                            format: gidx.down_format,
+                            base_byte_offset: 0,
+                            expert_stride_bytes: gidx.down_slot_stride as u64,
+                            row_stride_bytes: gidx.down_row_stride_bytes,
+                        },
+                        &ws.moe_ws,
+                        batch,
+                        slot_count,
+                        top_k,
+                        latent_dim,
+                        moe_inter,
+                        self.moe_activation,
+                        MoeCombineEpilogue::PlainOut(&ws.latent_z_out),
+                    )?;
+                } else if batch <= MAX_MOE_INDIRECT_GEMV_TOKENS {
                     encode_moe_indirect_gemv_with_epilogue(
                         enc,
                         &ws.latent_z,
@@ -9517,7 +10989,45 @@ impl Hy4GpuTrunk {
                 .pool
                 .layer(pool_layer_idx)
                 .ok_or_else(|| Hy4ModelError::InvalidState("missing MoE layer pool".to_string()))?;
-            let ey = if batch <= MAX_MOE_INDIRECT_GEMV_TOKENS {
+            let ey = if is_gguf_raw_split {
+                let gidx = &st.gguf_disk_index[pool_layer_idx];
+                let (gate_buf, up_buf, down_buf) = layer_pool.raw_split_buffers()?;
+                encode_ggml_moe_wave(
+                    enc,
+                    st.stream_ws.wave_topk_buffer(wave_idx),
+                    &ws.latent_z,
+                    GgmlMoeWeightSlice {
+                        buffer: gate_buf,
+                        format: gidx.gate_up_format,
+                        base_byte_offset: 0,
+                        expert_stride_bytes: gidx.gate_slot_stride as u64,
+                        row_stride_bytes: gidx.gate_row_stride_bytes,
+                    },
+                    GgmlMoeWeightSlice {
+                        buffer: up_buf,
+                        format: gidx.gate_up_format,
+                        base_byte_offset: 0,
+                        expert_stride_bytes: gidx.up_slot_stride as u64,
+                        row_stride_bytes: gidx.up_row_stride_bytes,
+                    },
+                    GgmlMoeWeightSlice {
+                        buffer: down_buf,
+                        format: gidx.down_format,
+                        base_byte_offset: 0,
+                        expert_stride_bytes: gidx.down_slot_stride as u64,
+                        row_stride_bytes: gidx.down_row_stride_bytes,
+                    },
+                    &ws.moe_ws,
+                    batch,
+                    slot_count,
+                    top_k,
+                    w_assign,
+                    latent_dim,
+                    moe_inter,
+                    self.moe_activation,
+                )?;
+                false
+            } else if batch <= MAX_MOE_INDIRECT_GEMV_TOKENS {
                 encode_moe_indirect_gemv_wave(
                     enc,
                     st.stream_ws.wave_topk_buffer(wave_idx),
@@ -9683,6 +11193,63 @@ fn finish_hy4_stream_encoder(
     Ok(())
 }
 
+fn push_gguf_raw_split_ops<'a>(
+    ops: &mut Vec<IoBatchOp<'a>>,
+    gidx: &GgufLayerExpertDiskIndex,
+    eid: usize,
+    layer_pool: &'a MoeLayerSlotPool,
+    dst_slot: usize,
+) -> Result<(), Hy4ModelError> {
+    let push_raw = |ops: &mut Vec<IoBatchOp<'a>>,
+                    span: DiskByteSpan,
+                    target: MoeSlotWriteTarget<'a>|
+     -> Result<(), Hy4ModelError> {
+        let MoeSlotWriteTarget::Dense {
+            weight,
+            weight_offset,
+            weight_bytes,
+        } = target
+        else {
+            return Err(
+                GpuError::Encode("GGUF RawSplit expected Dense slot write target".into()).into(),
+            );
+        };
+        if span.byte_len > weight_bytes {
+            return Err(GpuError::Encode(format!(
+                "GGUF RawSplit span byte_len ({}) > slot stride ({weight_bytes})",
+                span.byte_len
+            ))
+            .into());
+        }
+        ops.push(IoBatchOp {
+            span: ShardReadSpan {
+                shard_index: span.shard_index,
+                file_offset: span.file_offset,
+                byte_len: span.byte_len,
+                dst_offset: weight_offset,
+            },
+            dst: weight,
+        });
+        Ok(())
+    };
+    push_raw(
+        ops,
+        gidx.gate_span(eid)?,
+        layer_pool.w13_gate_slot_target(dst_slot)?,
+    )?;
+    push_raw(
+        ops,
+        gidx.up_span(eid)?,
+        layer_pool.w13_up_slot_target(dst_slot)?,
+    )?;
+    push_raw(
+        ops,
+        gidx.down_span(eid)?,
+        layer_pool.w2_slot_target(dst_slot)?,
+    )?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_hy4_wave_misses<'a>(
     enc: &mut Encoder<'a>,
@@ -9701,6 +11268,36 @@ fn load_hy4_wave_misses<'a>(
     st.maybe_inject_io_fault()?;
     let stats_enabled = st.stats_enabled;
     let t_io = stats_enabled.then(Instant::now);
+    if !st.gguf_disk_index.is_empty() {
+        if stats_enabled {
+            let bpe = st.gguf_disk_index[pool_layer_idx].bytes_per_expert as u64;
+            st.step_stats.load_bytes += (loads.len() as u64).saturating_mul(bpe);
+        }
+        let sub = {
+            let gidx = &st.gguf_disk_index[pool_layer_idx];
+            let layer_pool = st
+                .pool
+                .layer(pool_layer_idx)
+                .ok_or_else(|| Hy4ModelError::InvalidState("missing MoE layer pool".to_string()))?;
+            let wait = st.pool.fence().io_wait_fence(wait_epoch);
+            let mut ops = Vec::with_capacity(loads.len() * 3);
+            for &(eid, dst_slot) in loads {
+                push_gguf_raw_split_ops(
+                    &mut ops,
+                    gidx,
+                    eid as usize,
+                    layer_pool,
+                    dst_slot as usize,
+                )?;
+            }
+            st.transport.submit_batch(&ops, wait, None)?
+        };
+        sub.wait_until_completed()?;
+        if let Some(t0) = t_io {
+            st.step_stats.io_ns += t0.elapsed().as_nanos() as u64;
+        }
+        return Ok(());
+    }
     if stats_enabled {
         let bpe = st.disk_index[pool_layer_idx].bytes_per_expert as u64;
         st.step_stats.load_bytes += (loads.len() as u64).saturating_mul(bpe);

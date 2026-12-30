@@ -503,75 +503,184 @@ impl std::fmt::Debug for EngineInner {
     }
 }
 
+/// Reject standalone GGUF drafter checkpoints (`dfly-*.gguf`, `dflash-*.gguf`,
+/// `mtp-NemoChonk-*.gguf`, or drafter-architecture GGUF headers) passed as the
+/// primary `--model` path with a clear, actionable error instead of misrouting.
+pub(crate) fn reject_standalone_drafter_gguf_path(path: &Path) -> Result<(), EngineError> {
+    if path.is_dir() {
+        // If a directory contains only GGUF drafter files (no `config.json` and no
+        // non-drafter GGUF backbone shards), surface the drafter error directly.
+        if !path.join("config.json").is_file() {
+            let Ok(entries) = std::fs::read_dir(path) else {
+                return Ok(());
+            };
+            let mut gguf_files: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+                })
+                .collect();
+            gguf_files.sort();
+            if !gguf_files.is_empty() {
+                let mut first_drafter_err: Option<EngineError> = None;
+                let mut has_non_drafter = false;
+                for file in &gguf_files {
+                    match reject_standalone_drafter_gguf_path(file) {
+                        Ok(()) => {
+                            has_non_drafter = true;
+                            break;
+                        }
+                        Err(err) => {
+                            if first_drafter_err.is_none() {
+                                first_drafter_err = Some(err);
+                            }
+                        }
+                    }
+                }
+                if !has_non_drafter {
+                    if let Some(err) = first_drafter_err {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+    let is_gguf_ext = path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+    if !is_gguf_ext {
+        return Ok(());
+    }
+    // Only classify readable GGUF files; let corrupt/truncated files fall through
+    // to the primary loader so the real parse error is reported instead of a
+    // filename-based drafter guess.
+    let Ok(parsed) = blocks::gguf::GgufFile::open(path) else {
+        return Ok(());
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let lower_name = file_name.to_ascii_lowercase();
+    let arch = parsed.metadata_str("general.architecture");
+
+    if blocks::gguf::is_dfly_filename_hint(file_name)
+        || arch == Some(hy4_flash::HY4_DFLY_GGUF_ARCHITECTURE)
+    {
+        return Err(EngineError::Model(format!(
+            "'{}' is a standalone DFly2.1 speculative drafter GGUF (not a runnable backbone model); pass the Hy4.1-Flash backbone GGUF as --model and supply this file via --speculative",
+            path.display()
+        )));
+    }
+    if mistral_large5::is_nemochonk_mtp_only_gguf(&parsed) {
+        return Err(EngineError::Model(format!(
+            "'{}' is a standalone MTP speculative drafter GGUF (not a runnable backbone model); pass the backbone GGUF checkpoint as --model",
+            path.display()
+        )));
+    }
+    if lower_name.starts_with("dflash-")
+        || lower_name.contains("-dflash-")
+        || matches!(arch, Some("dflash" | "dflash2"))
+    {
+        return Err(EngineError::Model(format!(
+            "'{}' is a standalone DFlash speculative drafter GGUF (not a runnable backbone model); pass the backbone GGUF as --model and a SafeTensors DFlash2 drafter via --speculative",
+            path.display()
+        )));
+    }
+    if blocks::gguf::is_dspark_filename_hint(file_name)
+        || (parsed.is_speculator_draft() && !parsed.is_mmproj())
+    {
+        return Err(EngineError::Model(format!(
+            "'{}' is a standalone speculative drafter GGUF (not a runnable backbone model); pass the backbone GGUF as --model and supply this drafter via --speculative",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn try_load_specialized_resident(
+    directory: &Path,
+    config: &EngineConfig,
+    cold: Option<crate::prefix_cache::ColdCacheConfig>,
+    pressure: Arc<dyn MemoryPressureSource>,
+    options: crate::EngineOpenOptions,
+) -> Option<Result<Box<dyn Resident>, EngineError>> {
+    if let Err(err) = reject_standalone_drafter_gguf_path(directory) {
+        return Some(Err(err));
+    }
+    if crate::deepseek_v4_flash_resident::is_deepseek_v4_flash_path(directory) {
+        return Some(
+            crate::deepseek_v4_flash_resident::load_deepseek_v4_flash_with_pressure_and_options(
+                directory, config, cold, pressure, options,
+            ),
+        );
+    }
+    if crate::hy4_flash_resident::is_hy4_flash_path_with_auxiliary(
+        directory,
+        &config.extra_gguf_shards,
+    ) {
+        return Some(
+            crate::hy4_flash_resident::load_hy4_flash_with_pressure_and_options(
+                directory, config, cold, pressure, options,
+            ),
+        );
+    }
+    if crate::minicpm5_resident::is_minicpm5_directory(directory) {
+        return Some(
+            crate::minicpm5_resident::load_minicpm5_with_pressure_and_options(
+                directory, config, cold, pressure, options,
+            ),
+        );
+    }
+    if crate::clover_resident::is_clover_directory(directory) {
+        return Some(
+            crate::clover_resident::load_clover_with_pressure_and_options(
+                directory, config, cold, pressure, options,
+            ),
+        );
+    }
+    if crate::qwen4_resident::is_qwen4_path_with_auxiliary(directory, &config.extra_gguf_shards) {
+        return Some(crate::qwen4_resident::load_qwen4_with_pressure_and_options(
+            directory, config, cold, pressure, options,
+        ));
+    }
+    if crate::muse_glimmer_resident::is_muse_glimmer_directory(directory) {
+        return Some(
+            crate::muse_glimmer_resident::load_muse_glimmer_with_pressure_and_options(
+                directory, config, cold, pressure, options,
+            ),
+        );
+    }
+    if crate::mistral_large5_resident::is_mistral_large5_directory(directory) {
+        return Some(
+            crate::mistral_large5_resident::load_mistral_large5_with_pressure_and_options(
+                directory, config, cold, pressure, options,
+            ),
+        );
+    }
+    None
+}
+
 impl Engine {
     /// Open the device, compile every kernel, upload the model, and start the
     /// execution thread. Nothing else uploads weights.
     pub fn open(directory: &Path, config: EngineConfig) -> Result<Self, EngineError> {
         Self::spawn(directory.to_path_buf(), config, |directory, config| {
-            if crate::deepseek_v4_flash_resident::is_deepseek_v4_flash_path(directory) {
-                return crate::deepseek_v4_flash_resident::load_deepseek_v4_flash_with_pressure_and_options(
-                    directory,
-                    config,
-                    None,
-                    Arc::new(MacOsMemoryPressure::default()),
-                    crate::EngineOpenOptions::default(),
-                );
-            }
-            if crate::hy4_flash_resident::is_hy4_flash_directory(directory) {
-                return crate::hy4_flash_resident::load_hy4_flash_with_pressure_and_options(
-                    directory,
-                    config,
-                    Arc::new(MacOsMemoryPressure::default()),
-                    crate::EngineOpenOptions::default(),
-                );
-            }
-            if crate::minicpm5_resident::is_minicpm5_directory(directory) {
-                return crate::minicpm5_resident::load_minicpm5_with_pressure_and_options(
-                    directory,
-                    config,
-                    None,
-                    Arc::new(MacOsMemoryPressure::default()),
-                    crate::EngineOpenOptions::default(),
-                );
-            }
-            if crate::clover_resident::is_clover_directory(directory) {
-                return crate::clover_resident::load_clover_with_pressure_and_options(
-                    directory,
-                    config,
-                    None,
-                    Arc::new(MacOsMemoryPressure::default()),
-                    crate::EngineOpenOptions::default(),
-                );
-            }
-            if crate::qwen4_resident::is_qwen4_path_with_auxiliary(
+            if let Some(res) = try_load_specialized_resident(
                 directory,
-                &config.extra_gguf_shards,
+                config,
+                None,
+                Arc::new(MacOsMemoryPressure::default()),
+                crate::EngineOpenOptions::default(),
             ) {
-                return crate::qwen4_resident::load_qwen4_with_pressure_and_options(
-                    directory,
-                    config,
-                    None,
-                    Arc::new(MacOsMemoryPressure::default()),
-                    crate::EngineOpenOptions::default(),
-                );
-            }
-            if crate::muse_glimmer_resident::is_muse_glimmer_directory(directory) {
-                return crate::muse_glimmer_resident::load_muse_glimmer_with_pressure_and_options(
-                    directory,
-                    config,
-                    None,
-                    Arc::new(MacOsMemoryPressure::default()),
-                    crate::EngineOpenOptions::default(),
-                );
-            }
-            if crate::mistral_large5_resident::is_mistral_large5_directory(directory) {
-                return crate::mistral_large5_resident::load_mistral_large5_with_pressure_and_options(
-                    directory,
-                    config,
-                    None,
-                    Arc::new(MacOsMemoryPressure::default()),
-                    crate::EngineOpenOptions::default(),
-                );
+                return res;
             }
             crate::qwen3_5_resident::load(directory, config)
         })
@@ -595,70 +704,14 @@ impl Engine {
         options: crate::EngineOpenOptions,
     ) -> Result<Self, EngineError> {
         Self::spawn(directory.to_path_buf(), config, move |directory, config| {
-            if crate::deepseek_v4_flash_resident::is_deepseek_v4_flash_path(directory) {
-                return crate::deepseek_v4_flash_resident::load_deepseek_v4_flash_with_pressure_and_options(
-                    directory,
-                    config,
-                    None,
-                    Arc::new(MacOsMemoryPressure::default()),
-                    options,
-                );
-            }
-            if crate::hy4_flash_resident::is_hy4_flash_directory(directory) {
-                return crate::hy4_flash_resident::load_hy4_flash_with_pressure_and_options(
-                    directory,
-                    config,
-                    Arc::new(MacOsMemoryPressure::default()),
-                    options,
-                );
-            }
-            if crate::minicpm5_resident::is_minicpm5_directory(directory) {
-                return crate::minicpm5_resident::load_minicpm5_with_pressure_and_options(
-                    directory,
-                    config,
-                    None,
-                    Arc::new(MacOsMemoryPressure::default()),
-                    options,
-                );
-            }
-            if crate::clover_resident::is_clover_directory(directory) {
-                return crate::clover_resident::load_clover_with_pressure_and_options(
-                    directory,
-                    config,
-                    None,
-                    Arc::new(MacOsMemoryPressure::default()),
-                    options,
-                );
-            }
-            if crate::qwen4_resident::is_qwen4_path_with_auxiliary(
+            if let Some(res) = try_load_specialized_resident(
                 directory,
-                &config.extra_gguf_shards,
+                config,
+                None,
+                Arc::new(MacOsMemoryPressure::default()),
+                options,
             ) {
-                return crate::qwen4_resident::load_qwen4_with_pressure_and_options(
-                    directory,
-                    config,
-                    None,
-                    Arc::new(MacOsMemoryPressure::default()),
-                    options,
-                );
-            }
-            if crate::muse_glimmer_resident::is_muse_glimmer_directory(directory) {
-                return crate::muse_glimmer_resident::load_muse_glimmer_with_pressure_and_options(
-                    directory,
-                    config,
-                    None,
-                    Arc::new(MacOsMemoryPressure::default()),
-                    options,
-                );
-            }
-            if crate::mistral_large5_resident::is_mistral_large5_directory(directory) {
-                return crate::mistral_large5_resident::load_mistral_large5_with_pressure_and_options(
-                    directory,
-                    config,
-                    None,
-                    Arc::new(MacOsMemoryPressure::default()),
-                    options,
-                );
+                return res;
             }
             crate::qwen3_5_resident::load_with_full_options(directory, config, None, mlp, options)
         })
@@ -675,70 +728,14 @@ impl Engine {
         cold: Option<crate::prefix_cache::ColdCacheConfig>,
     ) -> Result<Self, EngineError> {
         Self::spawn(directory.to_path_buf(), config, move |directory, config| {
-            if crate::deepseek_v4_flash_resident::is_deepseek_v4_flash_path(directory) {
-                return crate::deepseek_v4_flash_resident::load_deepseek_v4_flash_with_pressure_and_options(
-                    directory,
-                    config,
-                    cold,
-                    Arc::new(MacOsMemoryPressure::default()),
-                    crate::EngineOpenOptions::default(),
-                );
-            }
-            if crate::hy4_flash_resident::is_hy4_flash_directory(directory) {
-                return crate::hy4_flash_resident::load_hy4_flash_with_pressure_and_options(
-                    directory,
-                    config,
-                    Arc::new(MacOsMemoryPressure::default()),
-                    crate::EngineOpenOptions::default(),
-                );
-            }
-            if crate::minicpm5_resident::is_minicpm5_directory(directory) {
-                return crate::minicpm5_resident::load_minicpm5_with_pressure_and_options(
-                    directory,
-                    config,
-                    cold,
-                    Arc::new(MacOsMemoryPressure::default()),
-                    crate::EngineOpenOptions::default(),
-                );
-            }
-            if crate::clover_resident::is_clover_directory(directory) {
-                return crate::clover_resident::load_clover_with_pressure_and_options(
-                    directory,
-                    config,
-                    cold,
-                    Arc::new(MacOsMemoryPressure::default()),
-                    crate::EngineOpenOptions::default(),
-                );
-            }
-            if crate::qwen4_resident::is_qwen4_path_with_auxiliary(
+            if let Some(res) = try_load_specialized_resident(
                 directory,
-                &config.extra_gguf_shards,
+                config,
+                cold.clone(),
+                Arc::new(MacOsMemoryPressure::default()),
+                crate::EngineOpenOptions::default(),
             ) {
-                return crate::qwen4_resident::load_qwen4_with_pressure_and_options(
-                    directory,
-                    config,
-                    cold,
-                    Arc::new(MacOsMemoryPressure::default()),
-                    crate::EngineOpenOptions::default(),
-                );
-            }
-            if crate::muse_glimmer_resident::is_muse_glimmer_directory(directory) {
-                return crate::muse_glimmer_resident::load_muse_glimmer_with_pressure_and_options(
-                    directory,
-                    config,
-                    cold,
-                    Arc::new(MacOsMemoryPressure::default()),
-                    crate::EngineOpenOptions::default(),
-                );
-            }
-            if crate::mistral_large5_resident::is_mistral_large5_directory(directory) {
-                return crate::mistral_large5_resident::load_mistral_large5_with_pressure_and_options(
-                    directory,
-                    config,
-                    cold,
-                    Arc::new(MacOsMemoryPressure::default()),
-                    crate::EngineOpenOptions::default(),
-                );
+                return res;
             }
             crate::qwen3_5_resident::load_with_options(
                 directory,
@@ -762,70 +759,14 @@ impl Engine {
             config,
             pressure,
             move |directory, config| {
-                if crate::deepseek_v4_flash_resident::is_deepseek_v4_flash_path(directory) {
-                    return crate::deepseek_v4_flash_resident::load_deepseek_v4_flash_with_pressure_and_options(
-                        directory,
-                        config,
-                        None,
-                        pressure_for_resident,
-                        crate::EngineOpenOptions::default(),
-                    );
-                }
-                if crate::hy4_flash_resident::is_hy4_flash_directory(directory) {
-                    return crate::hy4_flash_resident::load_hy4_flash_with_pressure_and_options(
-                        directory,
-                        config,
-                        pressure_for_resident,
-                        crate::EngineOpenOptions::default(),
-                    );
-                }
-                if crate::minicpm5_resident::is_minicpm5_directory(directory) {
-                    return crate::minicpm5_resident::load_minicpm5_with_pressure_and_options(
-                        directory,
-                        config,
-                        None,
-                        pressure_for_resident,
-                        crate::EngineOpenOptions::default(),
-                    );
-                }
-                if crate::clover_resident::is_clover_directory(directory) {
-                    return crate::clover_resident::load_clover_with_pressure_and_options(
-                        directory,
-                        config,
-                        None,
-                        pressure_for_resident,
-                        crate::EngineOpenOptions::default(),
-                    );
-                }
-                if crate::qwen4_resident::is_qwen4_path_with_auxiliary(
+                if let Some(res) = try_load_specialized_resident(
                     directory,
-                    &config.extra_gguf_shards,
+                    config,
+                    None,
+                    Arc::clone(&pressure_for_resident),
+                    crate::EngineOpenOptions::default(),
                 ) {
-                    return crate::qwen4_resident::load_qwen4_with_pressure_and_options(
-                        directory,
-                        config,
-                        None,
-                        pressure_for_resident,
-                        crate::EngineOpenOptions::default(),
-                    );
-                }
-                if crate::muse_glimmer_resident::is_muse_glimmer_directory(directory) {
-                    return crate::muse_glimmer_resident::load_muse_glimmer_with_pressure_and_options(
-                        directory,
-                        config,
-                        None,
-                        pressure_for_resident,
-                        crate::EngineOpenOptions::default(),
-                    );
-                }
-                if crate::mistral_large5_resident::is_mistral_large5_directory(directory) {
-                    return crate::mistral_large5_resident::load_mistral_large5_with_pressure_and_options(
-                        directory,
-                        config,
-                        None,
-                        pressure_for_resident,
-                        crate::EngineOpenOptions::default(),
-                    );
+                    return res;
                 }
                 crate::qwen3_5_resident::load_with_pressure(
                     directory,

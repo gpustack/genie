@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use blocks::gguf_tokenizer::EncodeOptions as GgufEncodeOptions;
 use cache::cold::{
     crc32c, ColdConfig, ColdError, ColdEvent, ColdRestore, ColdTier, EvictionPolicy,
     NamespaceDigest, RestorePoint, DEFAULT_QUEUE_BYTES,
@@ -28,27 +29,34 @@ use cache::page::{Page, PageRef};
 use cache::Namespace;
 use dflash2::config::DflashTapMode;
 use dflash2::{
-    Drafter, DrafterContext, DrafterContextSnapshot, DrafterGeometry, DrafterScratch,
-    MetalVocabHead, MetalVocabularyRef, TargetVocabulary, STANDALONE_DRAFTER_KERNELS,
+    required_dflash2_kernels, Drafter, DrafterContext, DrafterContextSnapshot, DrafterGeometry,
+    DrafterScratch, MetalVocabHead, MetalVocabularyRef, TargetVocabulary,
+    STANDALONE_DRAFTER_KERNELS,
 };
 use metal::dflash::WalkGate;
 use metal::kv_pool::{KvFormat, KvPagePool, KvPoolLayout, DEFAULT_KV_PAGE_SIZE};
 use metal::nn::gdp::MAX_GDP_TREE_NODES;
-use metal::nn::{Buffer, Device, GpuError, LinearScratch};
+use metal::nn::{Buffer, Device, EmbedWeight, GpuError, HardwareTier, LinearScratch};
 use mistral_large5::chat::{
     normalize_reasoning_effort, ChatContent, ChatMessage, ChatRole, ChatToolCall,
     ContentPart as MistralContentPart, MistralLarge5ChatTemplate, ReasoningEffort, RenderOptions,
 };
-use mistral_large5::config::{is_mistral_large5_dir, MistralLarge5Config, MODEL_TYPE};
+use mistral_large5::config::{
+    is_mistral_large5_dir, is_mistral_large5_gguf_path, MistralLarge5Config, MODEL_TYPE,
+    NEMOCHONK_GGUF_ARCHITECTURE,
+};
 use mistral_large5::model::{
     compute_cold_prefill_chunk_tokens, compute_conserved_uma_reserves,
     compute_contended_prefill_min_rows, BatchedLogitMode, LogitMode, MistralDecodeLaneSlice,
-    MistralLarge5GpuTapTarget, MistralLarge5Model, MistralLarge5ModelError,
-    MistralLarge5RuntimeOptions, MistralLarge5SessionSnapshot, MistralLarge5SessionState,
-    VisionInjection, MAX_PREFIX_GDP_CHECKPOINTS_RESERVE,
+    MistralLarge5GgmlVocabWeight, MistralLarge5GpuTapTarget, MistralLarge5Model,
+    MistralLarge5ModelError, MistralLarge5RuntimeOptions, MistralLarge5SessionSnapshot,
+    MistralLarge5SessionState, VisionInjection, MAX_PREFIX_GDP_CHECKPOINTS_RESERVE,
 };
 use mistral_large5::vision::{
     pixtral_merged_token_layout, PixtralImageInput, PixtralPreparedImage,
+};
+use mistral_large5::weights::{
+    ggml_type_to_weight_format, MistralLarge5GgufTokenizer, MistralLarge5GgufWeights,
 };
 use qwen3_5::tokenizer::Tokenizer;
 use serde_json::Value as JsonValue;
@@ -153,9 +161,57 @@ const DEFAULT_LOOKUP_MAX_PROPOSALS: usize = 4;
 const ML5_COLD_MANIFEST_MAGIC: &[u8; 4] = b"ML5C";
 const ML5_COLD_MANIFEST_VERSION: u32 = 1;
 
-/// Detect whether `directory/config.json` declares a `mistral_large5` checkpoint.
+/// Detect whether `directory` declares a `mistral_large5` SafeTensors or
+/// `nemochonk` GGUF v3 checkpoint.
 pub fn is_mistral_large5_directory(directory: &Path) -> bool {
-    is_mistral_large5_dir(directory)
+    is_mistral_large5_dir(directory) || is_mistral_large5_gguf_path(directory)
+}
+
+enum MistralResidentTokenizer {
+    Hf(Box<Tokenizer>),
+    Gguf(Box<MistralLarge5GgufTokenizer>),
+}
+
+impl MistralResidentTokenizer {
+    fn id_of(&self, content: &str) -> Option<u32> {
+        match self {
+            Self::Hf(tok) => tok.id_of(content),
+            Self::Gguf(tok) => tok.token_id(content),
+        }
+    }
+
+    fn encode(&self, text: &str) -> Result<Vec<u32>, String> {
+        match self {
+            Self::Hf(tok) => tok.encode(text).map_err(|e| e.to_string()),
+            Self::Gguf(tok) => tok
+                .encode_with_options(
+                    text,
+                    GgufEncodeOptions {
+                        add_bos: false,
+                        add_eos: false,
+                        parse_special: true,
+                    },
+                )
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    fn decode(&self, tokens: &[u32]) -> Result<String, String> {
+        match self {
+            Self::Hf(tok) => tok.decode(tokens).map_err(|e| e.to_string()),
+            Self::Gguf(tok) => tok.decode(tokens).map_err(|e| e.to_string()),
+        }
+    }
+
+    fn decode_bytes(&self, tokens: &[u32]) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Hf(tok) => tok.decode_bytes(tokens).map_err(|e| e.to_string()),
+            Self::Gguf(tok) => tok
+                .inner()
+                .decode_bytes(tokens, true)
+                .map_err(|e| e.to_string()),
+        }
+    }
 }
 
 fn map_mistral_error(err: MistralLarge5ModelError) -> GenerationError {
@@ -553,9 +609,11 @@ fn mistral_layout_tag(
     page_size: usize,
     has_mtp: bool,
     drafter_tag: &str,
+    is_gguf: bool,
+    vision_enabled: bool,
 ) -> String {
     let tc = &cfg.text_config;
-    format!(
+    let base = format!(
         "kv={kv_format}/ckpt=ml5c1/layers={}/lin={}/full={}/kvh={}/hd={}/idxhd={}/mtp={}/draft={drafter_tag}/page={}",
         tc.num_hidden_layers,
         tc.linear_layer_count(),
@@ -565,7 +623,15 @@ fn mistral_layout_tag(
         tc.index_head_dim,
         u8::from(has_mtp),
         page_size.max(1),
-    )
+    );
+    if is_gguf {
+        format!(
+            "{base}/fmt=gguf/mmproj={}",
+            if vision_enabled { "on" } else { "off" }
+        )
+    } else {
+        base
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2831,16 +2897,10 @@ impl MistralDflash2Speculator {
             return Err(EngineError::Model(msg));
         }
 
-        let target_layer_ids = drafter.target_layer_ids().to_vec();
-        if target_layer_ids.is_empty()
-            || target_layer_ids
-                .iter()
-                .any(|&id| id >= tc.num_hidden_layers)
+        if let Err(err) =
+            drafter.validate_against_target(tc.num_hidden_layers, tc.hidden_size, tc.vocab_size)
         {
-            let msg = format!(
-                "DFlash2 target_layer_ids {target_layer_ids:?} out of range for {}-layer mistral_large5",
-                tc.num_hidden_layers
-            );
+            let msg = format!("incompatible DFlash2 drafter for mistral_large5: {err}");
             if sc.fail_open {
                 metal::log_warn!(
                     metal::log::LogDomain::Speculative,
@@ -2852,22 +2912,8 @@ impl MistralDflash2Speculator {
             return Err(EngineError::Model(msg));
         }
 
+        let target_layer_ids = drafter.target_layer_ids().to_vec();
         let geom = drafter.geometry();
-        if geom.hidden != tc.hidden_size || geom.vocab_size != tc.vocab_size {
-            let msg = format!(
-                "DFlash2 geometry mismatch (drafter hidden={}, vocab={} vs target hidden={}, vocab={})",
-                geom.hidden, geom.vocab_size, tc.hidden_size, tc.vocab_size
-            );
-            if sc.fail_open {
-                metal::log_warn!(
-                    metal::log::LogDomain::Speculative,
-                    model = MODEL_TYPE,
-                    "{msg}; continuing without it"
-                );
-                return Ok(None);
-            }
-            return Err(EngineError::Model(msg));
-        }
 
         // Pre-compute FP32 tap buffers and vocab activation scratch sizes so
         // `MemoryGate` accounts for every GPU allocation (target non-expert +
@@ -3101,13 +3147,51 @@ impl MistralDflash2Speculator {
 
         let mut block_tokens = vec![self.mask_token_id; active_rows];
         block_tokens[0] = anchor;
-        let vocab_parts = model.vocab_parts();
         let tc = &model.config().text_config;
-        let embed = vocab_parts
-            .embed_tokens
-            .as_embed_weight()
-            .map_err(|e| GenerationError::Device(format!("DFlash2 embed bridge failed: {e}")))?;
-        let head = MetalVocabHead::Linear(vocab_parts.lm_head.as_linear_weight());
+        let ggml_desc = model.is_gguf().then(|| model.ggml_vocabulary_descriptor());
+        let st_vocab_parts = (!model.is_gguf()).then(|| model.vocab_parts());
+        let (embed, head) = if let Some(desc) = &ggml_desc {
+            let embed = match desc.token_embd {
+                MistralLarge5GgmlVocabWeight::Ggml {
+                    format,
+                    buffer,
+                    byte_offset,
+                    ..
+                } => EmbedWeight::Ggml {
+                    format,
+                    table: buffer,
+                    table_offset_bytes: byte_offset,
+                },
+                MistralLarge5GgmlVocabWeight::Dense(w) => w.as_embed_weight().map_err(|e| {
+                    GenerationError::Device(format!("DFlash2 embed bridge failed: {e}"))
+                })?,
+            };
+            let head = match desc.output {
+                MistralLarge5GgmlVocabWeight::Ggml {
+                    format,
+                    buffer,
+                    byte_offset,
+                    ..
+                } => MetalVocabHead::Ggml {
+                    format,
+                    weight: buffer,
+                    weight_offset_bytes: byte_offset,
+                },
+                MistralLarge5GgmlVocabWeight::Dense(w) => {
+                    MetalVocabHead::Linear(w.as_linear_weight())
+                }
+            };
+            (embed, head)
+        } else {
+            let vocab_parts = st_vocab_parts
+                .as_ref()
+                .expect("non-GGUF mistral_large5 provides vocab_parts");
+            let embed = vocab_parts.embed_tokens.as_embed_weight().map_err(|e| {
+                GenerationError::Device(format!("DFlash2 embed bridge failed: {e}"))
+            })?;
+            let head = MetalVocabHead::Linear(vocab_parts.lm_head.as_linear_weight());
+            (embed, head)
+        };
         let vocab = TargetVocabulary::from_metal(MetalVocabularyRef {
             device: model.device(),
             vocab_size: tc.vocab_size,
@@ -3865,8 +3949,9 @@ impl ActiveMistralLane {
 
 pub(crate) struct MistralLarge5Resident {
     model: MistralLarge5Model,
-    tokenizer: Tokenizer,
+    tokenizer: MistralResidentTokenizer,
     chat_template: MistralLarge5ChatTemplate,
+    disable_vision: bool,
     info: EngineInfo,
     planned_uma_bytes: u64,
     eos_ids: BTreeSet<u32>,
@@ -3940,8 +4025,92 @@ pub(crate) fn load_mistral_large5_with_pressure_and_options(
         ));
     }
 
-    let ml5_cfg = MistralLarge5Config::from_dir(directory)
-        .map_err(|e| EngineError::Model(format!("cannot load mistral_large5 config: {e}")))?;
+    let is_gguf = !is_mistral_large5_dir(directory) && is_mistral_large5_gguf_path(directory);
+
+    let (
+        ml5_cfg,
+        tokenizer,
+        chat_template,
+        safetensors_probe,
+        gguf_probe,
+        weights_digest,
+        has_mtp_weights,
+        gguf_vocab_formats,
+        vision_enabled_for_ns,
+    ) = if is_gguf {
+        let explicit_mmproj = if config.disable_vision {
+            None
+        } else {
+            config.mmproj_path.as_deref()
+        };
+        let probe = MistralLarge5GgufWeights::open_with_mmproj(directory, explicit_mmproj)
+            .map_err(|e| EngineError::Model(format!("cannot open nemochonk GGUF weights: {e}")))?;
+        let cfg = probe.config().clone();
+        config
+            .overrides
+            .validate_banned("EngineConfig.overrides", cfg.text_config.vocab_size)
+            .map_err(|e| EngineError::InvalidConfig(e.to_string()))?;
+        let tok = probe.tokenizer().map_err(|e| {
+            EngineError::Model(format!("cannot parse nemochonk GGUF tokenizer: {e}"))
+        })?;
+        let chat_template = MistralLarge5ChatTemplate::from_gguf_shard_set(probe.shards())
+            .or_else(|_| {
+                MistralLarge5ChatTemplate::from_source(
+                    mistral_large5::DEFAULT_MISTRAL_LARGE5_CHAT_TEMPLATE.to_string(),
+                )
+            })
+            .map_err(|e| EngineError::Model(format!("cannot load nemochonk chat template: {e}")))?;
+        let digest = probe.weight_identity().to_string();
+        let embed_fmt = probe.embed_ggml_format;
+        let head_fmt = ggml_type_to_weight_format(probe.vocabulary_descriptor().output.ggml_type);
+        let vision_active = !config.disable_vision && probe.mmproj_path.is_some();
+        (
+            cfg,
+            MistralResidentTokenizer::Gguf(Box::new(tok)),
+            chat_template,
+            None,
+            Some(probe),
+            digest,
+            false,
+            Some((embed_fmt, head_fmt)),
+            vision_active,
+        )
+    } else {
+        let cfg = MistralLarge5Config::from_dir(directory)
+            .map_err(|e| EngineError::Model(format!("cannot load mistral_large5 config: {e}")))?;
+        config
+            .overrides
+            .validate_banned("EngineConfig.overrides", cfg.text_config.vocab_size)
+            .map_err(|e| EngineError::InvalidConfig(e.to_string()))?;
+
+        let tok_path = directory.join(TOKENIZER_FILE);
+        let tok_raw = fs::read_to_string(&tok_path)
+            .map_err(|e| EngineError::Model(format!("cannot read {}: {e}", tok_path.display())))?;
+        let tok = Tokenizer::from_json(&tok_raw)
+            .map_err(|e| EngineError::Model(format!("cannot parse tokenizer.json: {e}")))?;
+        let chat_template = MistralLarge5ChatTemplate::from_dir_or_default(directory)
+            .map_err(|e| EngineError::Model(format!("cannot load chat template: {e}")))?;
+
+        // Inspect weights metadata cheaply before opening Metal so we can load any
+        // persisted `ExpertHotsetProfile` v2 cleanly; `MistralLarge5Model::open`
+        // plans per-layer MoE slots via Context-First live wireable UMA conservation.
+        let probe = mistral_large5::MistralLarge5Weights::open_dir(directory)
+            .map_err(|e| EngineError::Model(format!("cannot open mistral_large5 weights: {e}")))?;
+        let digest = probe.weight_identity().to_string();
+        let has_mtp = cfg.has_mtp() && probe.has_mtp_weights();
+        let vision_active = !config.disable_vision && cfg.has_vision();
+        (
+            cfg,
+            MistralResidentTokenizer::Hf(Box::new(tok)),
+            chat_template,
+            Some(probe),
+            None,
+            digest,
+            has_mtp,
+            None,
+            vision_active,
+        )
+    };
     let tc = &ml5_cfg.text_config;
     let context = config.context.min(tc.max_position_embeddings);
     let max_concurrency = config.max_concurrency.clamp(1, crate::engine::GROUP_LIMIT);
@@ -3954,26 +4123,6 @@ pub(crate) fn load_mistral_large5_with_pressure_and_options(
             .max(16);
     let min_contended_chunk_rows =
         compute_contended_prefill_min_rows(tc.n_routed_experts, tc.num_experts_per_tok);
-    config
-        .overrides
-        .validate_banned("EngineConfig.overrides", tc.vocab_size)
-        .map_err(|e| EngineError::InvalidConfig(e.to_string()))?;
-
-    let tok_path = directory.join(TOKENIZER_FILE);
-    let tok_raw = fs::read_to_string(&tok_path)
-        .map_err(|e| EngineError::Model(format!("cannot read {}: {e}", tok_path.display())))?;
-    let tokenizer = Tokenizer::from_json(&tok_raw)
-        .map_err(|e| EngineError::Model(format!("cannot parse tokenizer.json: {e}")))?;
-    let chat_template = MistralLarge5ChatTemplate::from_dir_or_default(directory)
-        .map_err(|e| EngineError::Model(format!("cannot load chat template: {e}")))?;
-
-    // Inspect weights metadata cheaply before opening Metal so we can load any
-    // persisted `ExpertHotsetProfile` v2 cleanly; `MistralLarge5Model::open`
-    // plans per-layer MoE slots via Context-First live wireable UMA conservation.
-    let weights_probe = mistral_large5::MistralLarge5Weights::open_dir(directory)
-        .map_err(|e| EngineError::Model(format!("cannot open mistral_large5 weights: {e}")))?;
-    let weights_digest = weights_probe.weight_identity().to_string();
-    let has_mtp_weights = ml5_cfg.has_mtp() && weights_probe.has_mtp_weights();
 
     let page_size = config
         .prefix_cache
@@ -4036,111 +4185,159 @@ pub(crate) fn load_mistral_large5_with_pressure_and_options(
         if let Some(sc) = &config.speculative {
             match Drafter::open(&sc.drafter) {
                 Ok(d) => {
-                    let geom = d.geometry();
-                    let tap_max_rows = max_batch_tokens
-                        .max(geom.block_size)
-                        .max(MAX_GDP_TREE_NODES);
-                    let tap_bytes = tap_max_rows
-                        .saturating_mul(tc.hidden_size)
-                        .saturating_mul(size_of::<f32>());
-                    let total_tap_bytes = tap_bytes.saturating_mul(d.target_layer_ids().len());
-                    let padded_rows = geom.block_size.max(16).div_ceil(64) * 64;
-                    let vocab_act_bytes = padded_rows
-                        .saturating_mul(tc.hidden_size)
-                        .saturating_mul(size_of::<u16>())
-                        .max(64);
-                    let aux_bytes = total_tap_bytes.saturating_add(vocab_act_bytes);
-                    let d_planned = d
-                        .planned_resident_bytes_with_max_context(context)
-                        .unwrap_or(0);
-                    let candidate_speculator_bytes = d_planned.saturating_add(aux_bytes);
-                    let d_max_p = sc
-                        .max_proposals
-                        .unwrap_or(geom.block_size.saturating_sub(1).clamp(1, 7))
-                        .min(MAX_GDP_TREE_NODES.saturating_sub(1));
-                    let candidate_gdp_snap_slots =
-                        d_max_p.saturating_add(2).min(MAX_GDP_TREE_NODES);
-
-                    let dflash2_fits_full_resident = if sc.fail_open && has_mtp_weights {
-                        let total_uma_bytes = metal::os::total_memory_bytes().unwrap_or(0);
-                        let fallback_ws = ((u128::from(total_uma_bytes) * 3) / 4) as u64;
-                        let working_set_bytes = Device::open(&[])
-                            .map(|dev| dev.recommended_max_working_set_bytes().max(1))
-                            .unwrap_or(fallback_ws);
-                        let scratch_bytes = MistralLarge5Model::estimate_scratch_arena_bytes(
-                            &ml5_cfg,
-                            context,
-                            max_batch_tokens,
-                            metal::nn::dsa::DEFAULT_DSA_TOK_MICRO_BATCH,
-                            true,
-                        );
-                        let extra_scratch_bytes = scratch_bytes.saturating_sub(
-                            mistral_large5::DEFAULT_PLANNER_SCRATCH_RESERVE_BYTES as usize,
-                        );
-                        let non_expert_bytes = weights_probe
-                            .estimate_non_expert_trunk_bytes()
-                            .saturating_add(extra_scratch_bytes);
-                        let routed_expert_bytes = weights_probe
-                            .build_expert_disk_index(&ml5_cfg)
-                            .map(|idx| idx.total_trunk_expert_bytes())
-                            .unwrap_or_else(|_| {
-                                tc.moe_layer_count()
-                                    .saturating_mul(tc.n_routed_experts)
-                                    .saturating_mul(ml5_cfg.estimated_trunk_bytes_per_expert())
-                            });
-                        let dflash2_conserved = compute_conserved_uma_reserves(
-                            tc,
-                            context,
-                            max_concurrency,
-                            t_pool_tokens,
-                            pool_factor,
-                            false,
-                            prefix_cache_reserve_bytes,
-                        );
-                        let fixed_non_expert_bytes = non_expert_bytes
-                            .saturating_add(kv_pool_bytes)
-                            .saturating_add(
-                                max_concurrency.saturating_mul(tc.total_gdp_state_bytes()),
-                            )
-                            .saturating_add(dflash2_conserved.total_trunk_dsa_bytes)
-                            .saturating_add(
-                                candidate_gdp_snap_slots.saturating_mul(tc.total_gdp_state_bytes()),
-                            );
-                        mistral_large5::static_full_resident_moe_fits(
-                            working_set_bytes,
-                            total_uma_bytes,
-                            options.expert_residency,
-                            fixed_non_expert_bytes as u64,
-                            routed_expert_bytes as u64,
-                            candidate_speculator_bytes as u64,
-                        )
-                    } else {
-                        false
-                    };
-
-                    if should_prefer_dflash2(
-                        options.disable_speculative,
-                        has_mtp_weights,
-                        config.speculative.as_ref(),
-                        dflash2_fits_full_resident,
+                    if let Err(err) = d.validate_against_target(
+                        tc.num_hidden_layers,
+                        tc.hidden_size,
+                        tc.vocab_size,
                     ) {
-                        for &k in STANDALONE_DRAFTER_KERNELS {
-                            if !extra_kernels.contains(&k) {
-                                extra_kernels.push(k);
-                            }
-                        }
-                        planned_speculator_bytes = candidate_speculator_bytes;
-                        preallocate_gdp_snap_slots = candidate_gdp_snap_slots;
-                        preopened_drafter = Some(d);
-                        prefer_dflash2 = true;
-                    } else {
-                        metal::log_info!(
-                            metal::log::LogDomain::Speculative,
-                            model = MODEL_TYPE,
-                            "dual-speculator checkpoint exceeds static full-resident UMA with bundled DFlash2 '{}' ({} bytes); auto-selecting built-in native MTP (skipping DFlash2 GPU upload)",
-                            sc.drafter.display(),
-                            candidate_speculator_bytes
+                        let msg = format!(
+                            "incompatible DFlash2 drafter '{}': {err}",
+                            sc.drafter.display()
                         );
+                        if sc.fail_open {
+                            metal::log_warn!(
+                                metal::log::LogDomain::Speculative,
+                                model = MODEL_TYPE,
+                                "{msg}; continuing without it"
+                            );
+                        } else {
+                            return Err(EngineError::Model(msg));
+                        }
+                    } else {
+                        let geom = d.geometry();
+                        let tap_max_rows = max_batch_tokens
+                            .max(geom.block_size)
+                            .max(MAX_GDP_TREE_NODES);
+                        let tap_bytes = tap_max_rows
+                            .saturating_mul(tc.hidden_size)
+                            .saturating_mul(size_of::<f32>());
+                        let total_tap_bytes = tap_bytes.saturating_mul(d.target_layer_ids().len());
+                        let padded_rows = geom.block_size.max(16).div_ceil(64) * 64;
+                        let vocab_act_bytes = padded_rows
+                            .saturating_mul(tc.hidden_size)
+                            .saturating_mul(size_of::<u16>())
+                            .max(64);
+                        let aux_bytes = total_tap_bytes.saturating_add(vocab_act_bytes);
+                        let d_planned = d
+                            .planned_resident_bytes_with_max_context(context)
+                            .unwrap_or(0);
+                        let candidate_speculator_bytes = d_planned.saturating_add(aux_bytes);
+                        let d_max_p = sc
+                            .max_proposals
+                            .unwrap_or(geom.block_size.saturating_sub(1).clamp(1, 7))
+                            .min(MAX_GDP_TREE_NODES.saturating_sub(1));
+                        let candidate_gdp_snap_slots =
+                            d_max_p.saturating_add(2).min(MAX_GDP_TREE_NODES);
+
+                        let dflash2_fits_full_resident = if sc.fail_open && has_mtp_weights {
+                            let total_uma_bytes = metal::os::total_memory_bytes().unwrap_or(0);
+                            let fallback_ws = ((u128::from(total_uma_bytes) * 3) / 4) as u64;
+                            let working_set_bytes = Device::open(&[])
+                                .map(|dev| dev.recommended_max_working_set_bytes().max(1))
+                                .unwrap_or(fallback_ws);
+                            let scratch_bytes = MistralLarge5Model::estimate_scratch_arena_bytes(
+                                &ml5_cfg,
+                                context,
+                                max_batch_tokens,
+                                metal::nn::dsa::DEFAULT_DSA_TOK_MICRO_BATCH,
+                                true,
+                            );
+                            let extra_scratch_bytes = scratch_bytes.saturating_sub(
+                                mistral_large5::DEFAULT_PLANNER_SCRATCH_RESERVE_BYTES as usize,
+                            );
+                            let (non_expert_bytes, routed_expert_bytes) =
+                                if let Some(weights_probe) = safetensors_probe.as_ref() {
+                                    let non_exp = weights_probe
+                                        .estimate_non_expert_trunk_bytes()
+                                        .saturating_add(extra_scratch_bytes);
+                                    let routed = weights_probe
+                                        .build_expert_disk_index(&ml5_cfg)
+                                        .map(|idx| idx.total_trunk_expert_bytes())
+                                        .unwrap_or_else(|_| {
+                                            tc.moe_layer_count()
+                                                .saturating_mul(tc.n_routed_experts)
+                                                .saturating_mul(
+                                                    ml5_cfg.estimated_trunk_bytes_per_expert(),
+                                                )
+                                        });
+                                    (non_exp, routed)
+                                } else if let Some(gp) = gguf_probe.as_ref() {
+                                    (
+                                        gp.non_expert_trunk_bytes
+                                            .saturating_add(extra_scratch_bytes),
+                                        gp.total_expert_bytes,
+                                    )
+                                } else {
+                                    (extra_scratch_bytes, 0)
+                                };
+                            let dflash2_conserved = compute_conserved_uma_reserves(
+                                tc,
+                                context,
+                                max_concurrency,
+                                t_pool_tokens,
+                                pool_factor,
+                                false,
+                                prefix_cache_reserve_bytes,
+                            );
+                            let fixed_non_expert_bytes = non_expert_bytes
+                                .saturating_add(kv_pool_bytes)
+                                .saturating_add(
+                                    max_concurrency.saturating_mul(tc.total_gdp_state_bytes()),
+                                )
+                                .saturating_add(dflash2_conserved.total_trunk_dsa_bytes)
+                                .saturating_add(
+                                    candidate_gdp_snap_slots
+                                        .saturating_mul(tc.total_gdp_state_bytes()),
+                                );
+                            mistral_large5::static_full_resident_moe_fits(
+                                working_set_bytes,
+                                total_uma_bytes,
+                                options.expert_residency,
+                                fixed_non_expert_bytes as u64,
+                                routed_expert_bytes as u64,
+                                candidate_speculator_bytes as u64,
+                            )
+                        } else {
+                            false
+                        };
+
+                        if should_prefer_dflash2(
+                            options.disable_speculative,
+                            has_mtp_weights,
+                            config.speculative.as_ref(),
+                            dflash2_fits_full_resident,
+                        ) {
+                            if let Some((embed_fmt, head_fmt)) = gguf_vocab_formats {
+                                let probe_tier = Device::open(&[])
+                                    .map(|dev| HardwareTier::from_device(&dev))
+                                    .unwrap_or(HardwareTier::TensorOps);
+                                for &k in
+                                    required_dflash2_kernels(embed_fmt, head_fmt, probe_tier).iter()
+                                {
+                                    if !extra_kernels.contains(&k) {
+                                        extra_kernels.push(k);
+                                    }
+                                }
+                            } else {
+                                for &k in STANDALONE_DRAFTER_KERNELS {
+                                    if !extra_kernels.contains(&k) {
+                                        extra_kernels.push(k);
+                                    }
+                                }
+                            }
+                            planned_speculator_bytes = candidate_speculator_bytes;
+                            preallocate_gdp_snap_slots = candidate_gdp_snap_slots;
+                            preopened_drafter = Some(d);
+                            prefer_dflash2 = true;
+                        } else {
+                            metal::log_info!(
+                                metal::log::LogDomain::Speculative,
+                                model = MODEL_TYPE,
+                                "dual-speculator checkpoint exceeds static full-resident UMA with bundled DFlash2 '{}' ({} bytes); auto-selecting built-in native MTP (skipping DFlash2 GPU upload)",
+                                sc.drafter.display(),
+                                candidate_speculator_bytes
+                            );
+                        }
                     }
                 }
                 Err(err) if sc.fail_open => {
@@ -4197,7 +4394,7 @@ pub(crate) fn load_mistral_large5_with_pressure_and_options(
         expert_residency: options.expert_residency,
         auto_expert_pool_cap_bytes: options.auto_expert_pool_cap_bytes,
         streamed_slots_per_layer: None,
-        include_vision_kernels: ml5_cfg.has_vision(),
+        include_vision_kernels: !config.disable_vision && ml5_cfg.has_vision(),
         extra_kernels,
         planned_speculator_bytes,
         planned_extra_uma_bytes,
@@ -4207,8 +4404,18 @@ pub(crate) fn load_mistral_large5_with_pressure_and_options(
         ..MistralLarge5RuntimeOptions::default()
     };
 
-    let mut model = MistralLarge5Model::open(directory, runtime_opts)
-        .map_err(|e| EngineError::Model(format!("cannot open mistral_large5 model: {e}")))?;
+    let mut model = if let Some(gp) = gguf_probe {
+        MistralLarge5Model::from_gguf_weights(gp, runtime_opts)
+            .map_err(|e| EngineError::Model(format!("cannot open nemochonk GGUF model: {e}")))?
+    } else {
+        MistralLarge5Model::open(directory, runtime_opts)
+            .map_err(|e| EngineError::Model(format!("cannot open mistral_large5 model: {e}")))?
+    };
+    let weights_digest = if model.weight_identity().is_empty() {
+        weights_digest
+    } else {
+        model.weight_identity().to_string()
+    };
     if config.gpu_keepalive {
         let _ = model.device().start_gpu_keepalive();
     }
@@ -4371,13 +4578,23 @@ pub(crate) fn load_mistral_large5_with_pressure_and_options(
     let auto_hot_budget =
         mistral_large5_auto_hot_budget_bytes(single_ckpt_bytes, max_concurrency, uma_remaining);
 
-    let model_key = format!("{MODEL_TYPE}/{}", tc.num_hidden_layers);
+    let model_key = format!(
+        "{}/{}",
+        if is_gguf {
+            NEMOCHONK_GGUF_ARCHITECTURE
+        } else {
+            MODEL_TYPE
+        },
+        tc.num_hidden_layers
+    );
     let layout_key = mistral_layout_tag(
         &ml5_cfg,
         config.kv_format,
         page_size,
         speculator.is_native_mtp(),
         &speculator.tag(),
+        is_gguf,
+        vision_enabled_for_ns,
     );
 
     let prefix_cache = match &config.prefix_cache {
@@ -4510,7 +4727,11 @@ pub(crate) fn load_mistral_large5_with_pressure_and_options(
     let startup_log = StartupEntryLog {
         device: DeviceSummary::from_device(model.device()),
         model: ModelSummary {
-            model_type: MODEL_TYPE.to_string(),
+            model_type: if is_gguf {
+                NEMOCHONK_GGUF_ARCHITECTURE.to_string()
+            } else {
+                MODEL_TYPE.to_string()
+            },
             topology: ModelTopology::SparseMoe,
             context,
             concurrency: max_concurrency,
@@ -4562,6 +4783,7 @@ pub(crate) fn load_mistral_large5_with_pressure_and_options(
         model,
         tokenizer,
         chat_template,
+        disable_vision: config.disable_vision,
         info,
         planned_uma_bytes,
         eos_ids,
@@ -4663,6 +4885,11 @@ impl MistralLarge5Resident {
         }
 
         // Lazily load Pixtral 30-layer vision encoder ONLY on first multimodal request!
+        if self.disable_vision {
+            return Err(GenerationError::Unsupported(
+                "vision disabled (--no-vision)".to_string(),
+            ));
+        }
         if !self.model.config().has_vision()
             || !self.model.weights().has_vision_weights(self.model.config())
         {

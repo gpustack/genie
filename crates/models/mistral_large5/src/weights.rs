@@ -26,22 +26,35 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use blocks::gguf::{
+    discover_compatible_mmproj, inspect_mmproj_gguf, GgmlType, GgufError, GgufFile, GgufShardSet,
+    GgufShardTensor, MmprojDiscovery, MmprojHeaderMetadata,
+};
+use blocks::gguf_tokenizer::{EncodeOptions, GgufTokenizer, GgufTokenizerError};
 use blocks::{norm_weight_centering_warning, NormWeightCentering};
 use metal::io::{
     AnyIoTransport, ExpertIoTransport, IoBatchOp, IoError, PreadTransport, ShardReadSpan,
     IO_TRANSPORT_ENV,
 };
+use metal::nn::ggml_linear::{
+    encode_ggml_linear, GgmlLinearScratch, GgmlLinearShape, GgmlWeight, GgmlWeightFormat,
+};
+use metal::nn::moe::GgmlMoeFormat;
 use metal::nn::moe_pool::{MoeLayerSlotPool, MoeSlotPrecision, MoeSlotWriteTarget, MoeW13Layout};
 use metal::nn::mxfp4::{fp4_e2m1_to_f64, ue8m0_to_f64};
 use metal::nn::{
-    Buffer, Device, EmbedWeight, EmbedWeightFormat, GpuError, LinearWeight, WeightFormat,
+    encode_linear, Buffer, Device, EmbedWeight, EmbedWeightFormat, Encoder, GpuError, LinearParams,
+    LinearScratch, LinearWeight, WeightFormat,
 };
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
 
 use crate::config::{
-    FfnLayerType, MistralLarge5Config, MistralLarge5LayerType, MXFP4_GROUP_SIZE, QUANT_GROUP_64,
+    discover_nemochonk_backbone_paths, is_nemochonk_mtp_only_gguf, FfnLayerType,
+    MistralLarge5Config, MistralLarge5ConfigError, MistralLarge5LayerType,
+    MistralLarge5VisionConfig, MXFP4_GROUP_SIZE, PIXTRAL_MMPROJ_PROJECTOR_TYPE, QUANT_GROUP_64,
 };
+use crate::ggml_dequant::{dequantize_ggml_matrix_to_f32, dequantize_ggml_moe_expert_to_f32};
 
 /// Required byte alignment for packed/vectorized GPU weight buffers.
 pub const WEIGHT_BUFFER_ALIGNMENT: usize = 16;
@@ -289,7 +302,7 @@ pub struct TensorPrefixes {
 }
 
 /// Storage format of a stacked `[E, out, in]` routed-expert bank (`switch_mlp.{w1,w2}`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpertBankFormat {
     /// OCP `MXFP4` (`U32 [E, out, in / 8]` or `U8 [E, out, in / 2]` + `U8 [E, out, in / 32]` scales).
     Mxfp4,
@@ -299,6 +312,35 @@ pub enum ExpertBankFormat {
     Bf16,
     /// Dense `F32` (`[E, out, in]`).
     F32,
+    /// Heterogeneous 2-matrix GGML routed expert bank (`ffn_up_exps.weight` + `ffn_down_exps.weight`).
+    Ggml {
+        up_format: GgmlMoeFormat,
+        down_format: GgmlMoeFormat,
+    },
+}
+
+impl std::hash::Hash for ExpertBankFormat {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match *self {
+            Self::Mxfp4 | Self::Bf16 | Self::F32 => {}
+            Self::Affine { bits, scale_dtype } => {
+                bits.hash(state);
+                scale_dtype.hash(state);
+            }
+            Self::Ggml {
+                up_format,
+                down_format,
+            } => {
+                crate::ggml_dequant::moe_format_to_ggml_type(up_format)
+                    .as_u32()
+                    .hash(state);
+                crate::ggml_dequant::moe_format_to_ggml_type(down_format)
+                    .as_u32()
+                    .hash(state);
+            }
+        }
+    }
 }
 
 impl ExpertBankFormat {
@@ -352,6 +394,20 @@ impl ExpertBankFormat {
                 };
                 prec.validate()?;
                 Ok(prec)
+            }
+            Self::Ggml {
+                up_format,
+                down_format,
+            } => {
+                let up_row = up_format.row_stride_bytes(latent_size)?;
+                let up_raw = moe_intermediate_size
+                    .checked_mul(up_row)
+                    .ok_or_else(|| GpuError::Encode("GGML MoE up expert byte overflow".into()))?;
+                let down_row = down_format.row_stride_bytes(moe_intermediate_size)?;
+                let down_raw = latent_size
+                    .checked_mul(down_row)
+                    .ok_or_else(|| GpuError::Encode("GGML MoE down expert byte overflow".into()))?;
+                MoeSlotPrecision::from_raw_single_bytes(up_raw, down_raw)
             }
         }
     }
@@ -486,7 +542,7 @@ pub struct NormCenteringReport {
 /// Raw weight, optional scale, and optional bias byte buffers for one routed expert projection.
 pub type ExpertProjectionBytes = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
 
-/// Indexed safetensors directory for `mistral_large5`.
+/// Indexed safetensors directory (or GGUF transport facade) for `mistral_large5`.
 #[derive(Debug)]
 pub struct MistralLarge5Weights {
     pub root: PathBuf,
@@ -494,6 +550,7 @@ pub struct MistralLarge5Weights {
     pub tensors: BTreeMap<String, TensorMeta>,
     pub prefixes: TensorPrefixes,
     pub alignment_warnings: Vec<String>,
+    mmproj_path: Option<PathBuf>,
     weight_identity_hex: String,
     cold_expert_bytes_read: AtomicU64,
 }
@@ -664,9 +721,68 @@ impl MistralLarge5Weights {
             tensors,
             prefixes,
             alignment_warnings,
+            mmproj_path: None,
             weight_identity_hex,
             cold_expert_bytes_read: AtomicU64::new(0),
         })
+    }
+
+    /// Build a transport/identity facade from an opened [`MistralLarge5GgufWeights`]
+    /// so `MistralLarge5Model::weights()`, `PersistentWeightTransport`, and engine
+    /// vision-availability checks work seamlessly across both safetensors and GGUF.
+    pub fn from_gguf(gguf: &MistralLarge5GgufWeights) -> Self {
+        let shards = gguf
+            .shards
+            .backbone_shards()
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| {
+                let path = gguf
+                    .backbone_shard_paths
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| gguf.source_path.clone());
+                let file_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("model.gguf")
+                    .to_string();
+                ShardInfo {
+                    path,
+                    file_name,
+                    file_len: s.file_len,
+                    data_base: s.data_offset,
+                    is_aligned_16: s.data_offset.is_multiple_of(WEIGHT_BUFFER_ALIGNMENT as u64),
+                }
+            })
+            .collect();
+        let root = if gguf.source_path.is_dir() {
+            gguf.source_path.clone()
+        } else {
+            gguf.source_path
+                .parent()
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+        };
+        Self {
+            root,
+            shards,
+            tensors: BTreeMap::new(),
+            prefixes: TensorPrefixes {
+                text_model: String::new(),
+                lm_head: String::new(),
+                mtp: None,
+                vision_root: None,
+            },
+            alignment_warnings: Vec::new(),
+            mmproj_path: gguf.mmproj_path.clone(),
+            weight_identity_hex: gguf.weight_identity.clone(),
+            cold_expert_bytes_read: AtomicU64::new(0),
+        }
+    }
+
+    /// Optional companion `pixtral` `mmproj` path when backed by a GGUF checkpoint.
+    pub fn mmproj_path(&self) -> Option<&Path> {
+        self.mmproj_path.as_deref()
     }
 
     /// Deterministic header-derived identity digest for prefix-cache `NamespaceDigest`.
@@ -765,11 +881,15 @@ impl MistralLarge5Weights {
         self.has_tensor(&eagle) && self.has_tensor(&qkv) && self.has_tensor(&w1)
     }
 
-    /// Whether the checkpoint contains a Pixtral vision encoder weight set.
+    /// Whether the checkpoint contains a Pixtral vision encoder weight set
+    /// (either embedded in safetensors or via a discovered companion `pixtral` `mmproj`).
     pub fn has_vision_weights(&self, cfg: &MistralLarge5Config) -> bool {
         let Some(vcfg) = &cfg.vision_config else {
             return false;
         };
+        if self.mmproj_path.is_some() {
+            return true;
+        }
         let Some(patch) = self.vision_key("vision_tower.patch_conv.weight") else {
             return false;
         };
@@ -1605,7 +1725,7 @@ pub fn check_norm_centering_by_family(
     })
 }
 
-/// Owned GPU 2D linear projection weight (`MXFP4`, affine `Q{4,5,6,8}G64`, `BF16`, or `F32`).
+/// Owned GPU 2D linear projection weight (`MXFP4`, affine `Q{4,5,6,8}G64`, `BF16`, `F32`, or GGML).
 #[derive(Clone)]
 pub enum GpuLinearWeight {
     Mxfp4 {
@@ -1632,6 +1752,14 @@ pub enum GpuLinearWeight {
         out_features: usize,
         in_features: usize,
     },
+    Ggml {
+        format: GgmlWeightFormat,
+        weight: Buffer,
+        byte_offset: u64,
+        byte_len: usize,
+        out_features: usize,
+        in_features: usize,
+    },
 }
 
 impl GpuLinearWeight {
@@ -1640,7 +1768,8 @@ impl GpuLinearWeight {
             Self::Mxfp4 { out_features, .. }
             | Self::Affine { out_features, .. }
             | Self::Bf16 { out_features, .. }
-            | Self::F32 { out_features, .. } => *out_features,
+            | Self::F32 { out_features, .. }
+            | Self::Ggml { out_features, .. } => *out_features,
         }
     }
 
@@ -1649,7 +1778,19 @@ impl GpuLinearWeight {
             Self::Mxfp4 { in_features, .. }
             | Self::Affine { in_features, .. }
             | Self::Bf16 { in_features, .. }
-            | Self::F32 { in_features, .. } => *in_features,
+            | Self::F32 { in_features, .. }
+            | Self::Ggml { in_features, .. } => *in_features,
+        }
+    }
+
+    pub const fn is_ggml(&self) -> bool {
+        matches!(self, Self::Ggml { .. })
+    }
+
+    pub const fn ggml_format(&self) -> Option<GgmlWeightFormat> {
+        match self {
+            Self::Ggml { format, .. } => Some(*format),
+            _ => None,
         }
     }
 
@@ -1662,6 +1803,9 @@ impl GpuLinearWeight {
             },
             Self::Bf16 { .. } => WeightFormat::Bf16,
             Self::F32 { .. } => WeightFormat::F32,
+            Self::Ggml { .. } => {
+                panic!("format() is unsupported on GpuLinearWeight::Ggml; use ggml_format()")
+            }
         }
     }
 
@@ -1718,6 +1862,59 @@ impl GpuLinearWeight {
             },
             Self::Bf16 { weight, .. } => LinearWeight::Bf16 { weight },
             Self::F32 { weight, .. } => LinearWeight::F32 { weight },
+            Self::Ggml { .. } => {
+                panic!("as_linear_weight() is unsupported on GpuLinearWeight::Ggml; dispatch via encode_gpu_linear")
+            }
+        }
+    }
+
+    /// Encode this linear weight onto `enc`, routing [`Self::Ggml`] through
+    /// [`encode_ggml_linear`] and all other formats through [`encode_linear`].
+    pub fn encode(
+        &self,
+        enc: &Encoder<'_>,
+        params: LinearParams,
+        input_f32: &Buffer,
+        out_f32: &Buffer,
+        lin_scratch: LinearScratch<'_>,
+    ) -> Result<(), GpuError> {
+        match self {
+            Self::Ggml {
+                format,
+                weight,
+                byte_offset,
+                ..
+            } => {
+                let shape = GgmlLinearShape::new(
+                    *format,
+                    params.rows,
+                    params.out_features,
+                    params.in_features,
+                )?;
+                encode_ggml_linear(
+                    enc,
+                    shape,
+                    input_f32,
+                    GgmlWeight::new(*format, weight, *byte_offset),
+                    out_f32,
+                    GgmlLinearScratch {
+                        x_half: lin_scratch.activation,
+                        w_tiled: None,
+                    },
+                )?;
+                Ok(())
+            }
+            _ => {
+                encode_linear(
+                    enc,
+                    params,
+                    input_f32,
+                    self.as_linear_weight(),
+                    out_f32,
+                    lin_scratch,
+                )?;
+                Ok(())
+            }
         }
     }
 
@@ -1775,6 +1972,16 @@ impl GpuLinearWeight {
             }),
             Self::Bf16 { weight, .. } => Ok(EmbedWeight::Bf16 { table: weight }),
             Self::F32 { weight, .. } => Ok(EmbedWeight::F32 { table: weight }),
+            Self::Ggml {
+                format,
+                weight,
+                byte_offset,
+                ..
+            } => Ok(EmbedWeight::Ggml {
+                format: *format,
+                table: weight,
+                table_offset_bytes: *byte_offset,
+            }),
             Self::Mxfp4 { .. } => Err(MistralLarge5WeightsError::UnsupportedQuantization(
                 "MXFP4 embed_tokens is unsupported".to_string(),
             )),
@@ -1791,6 +1998,7 @@ impl GpuLinearWeight {
                 ..
             } => packed.len() + scales.len() + biases.len(),
             Self::Bf16 { weight, .. } | Self::F32 { weight, .. } => weight.len(),
+            Self::Ggml { byte_len, .. } => *byte_len,
         }
     }
 }
@@ -2241,7 +2449,144 @@ impl PersistentWeightTransport {
         Ok(true)
     }
 
-    /// Bulk-stream an entire contiguous expert bank (`MXFP4` or native-`BF16` affine)
+    /// Bulk-stream an entire contiguous 2-matrix GGML expert bank (`up` + `down`) into an
+    /// identity-capacity `SingleRaw` [`MoeLayerSlotPool`] when slot strides equal raw expert
+    /// byte lengths (no 16B inter-slot padding). Returns `Ok(false)` when per-expert strided
+    /// uploads are required.
+    pub fn stream_full_ggml_bank_into_pool(
+        &mut self,
+        weights: &MistralLarge5Weights,
+        bank: &ExpertBankSpans,
+        pool: &mut MoeLayerSlotPool,
+    ) -> Result<bool, MistralLarge5WeightsError> {
+        let ExpertBankFormat::Ggml { .. } = bank.format else {
+            return Ok(false);
+        };
+        if bank.num_experts == 0 || pool.slot_count() < bank.num_experts {
+            return Ok(false);
+        }
+        let n = bank.num_experts;
+        let (up_s, up_off, up_each) = bank.w1.weight_span(0);
+        let (dn_s, dn_off, dn_each) = bank.w2.weight_span(0);
+        let (up_buf, dn_buf) = match pool.raw_single_buffers() {
+            Ok((u, d)) => (u.clone(), d.clone()),
+            Err(_) => return Ok(false),
+        };
+        let (up_stride, dn_stride) = match pool.precision() {
+            MoeSlotPrecision::RawSplit {
+                gate_stride: 0,
+                up_stride,
+                down_stride,
+            } => (up_stride, down_stride),
+            _ => return Ok(false),
+        };
+        if up_stride != up_each || dn_stride != dn_each {
+            return Ok(false);
+        }
+        let up_total = n.checked_mul(up_each).ok_or_else(|| {
+            MistralLarge5WeightsError::InvalidSafetensors("GGML up bank size overflow".into())
+        })?;
+        let dn_total = n.checked_mul(dn_each).ok_or_else(|| {
+            MistralLarge5WeightsError::InvalidSafetensors("GGML down bank size overflow".into())
+        })?;
+        if up_buf.len() < up_total || dn_buf.len() < dn_total {
+            return Ok(false);
+        }
+        self.upload_span_into(
+            weights,
+            &bank.w1.weight_name,
+            up_s,
+            up_off,
+            up_total,
+            &up_buf,
+            0,
+        )?;
+        self.upload_span_into(
+            weights,
+            &bank.w2.weight_name,
+            dn_s,
+            dn_off,
+            dn_total,
+            &dn_buf,
+            0,
+        )?;
+        weights
+            .cold_expert_bytes_read
+            .fetch_add((up_total + dn_total) as u64, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    /// Stream a wave of 2-matrix GGML `(expert_id, dst_slot)` misses directly into a
+    /// `SingleRaw` [`MoeLayerSlotPool`] in one disk-sorted batch (`2 * loads.len()` spans).
+    pub fn stream_ggml_wave_into_pool(
+        &mut self,
+        weights: &MistralLarge5Weights,
+        bank: &ExpertBankSpans,
+        loads: &[(u32, u32)],
+        pool: &mut MoeLayerSlotPool,
+    ) -> Result<(), MistralLarge5WeightsError> {
+        if loads.is_empty() {
+            return Ok(());
+        }
+        let ExpertBankFormat::Ggml { .. } = bank.format else {
+            for &(eid, slot) in loads {
+                self.stream_expert_into_slot(weights, bank, eid as usize, pool, slot as usize)?;
+            }
+            return Ok(());
+        };
+        let (up_buf, dn_buf) = {
+            let (u, d) = pool.raw_single_buffers()?;
+            (u.clone(), d.clone())
+        };
+        let (up_stride, dn_stride) = match pool.precision() {
+            MoeSlotPrecision::RawSplit {
+                gate_stride: 0,
+                up_stride,
+                down_stride,
+            } => (up_stride, down_stride),
+            _ => {
+                return Err(MistralLarge5WeightsError::UnsupportedQuantization(
+                    "GGML 2-matrix bank requires SingleRaw MoeLayerSlotPool".to_string(),
+                ));
+            }
+        };
+        let mut sorted: Vec<(usize, usize)> = loads
+            .iter()
+            .map(|&(eid, slot)| (eid as usize, slot as usize))
+            .collect();
+        for &(eid, slot) in &sorted {
+            if eid >= bank.num_experts {
+                return Err(MistralLarge5WeightsError::InvalidSafetensors(format!(
+                    "expert_id {eid} >= num_experts {}",
+                    bank.num_experts
+                )));
+            }
+            if slot >= pool.slot_count() {
+                return Err(MistralLarge5WeightsError::InvalidSafetensors(format!(
+                    "slot {slot} >= slot_count {}",
+                    pool.slot_count()
+                )));
+            }
+        }
+        sorted.sort_by_key(|&(eid, _)| {
+            let (s, off, _) = bank.w1.weight_span(eid);
+            (s, off)
+        });
+        let mut entries = Vec::with_capacity(sorted.len() * 2);
+        for &(eid, slot) in &sorted {
+            let (up_s, up_off, up_len) = bank.w1.weight_span(eid);
+            let (dn_s, dn_off, dn_len) = bank.w2.weight_span(eid);
+            entries.push((up_s, up_off, up_len, &up_buf, slot * up_stride));
+            entries.push((dn_s, dn_off, dn_len, &dn_buf, slot * dn_stride));
+        }
+        let total_bytes = self.submit_io_batches(weights, &bank.layer_label, &entries)?;
+        weights
+            .cold_expert_bytes_read
+            .fetch_add(total_bytes, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Bulk-stream an entire contiguous expert bank (`MXFP4`, native-`BF16` affine, or 2-matrix GGML)
     /// into an identity-capacity [`MoeLayerSlotPool`].
     pub fn stream_full_bank_into_pool(
         &mut self,
@@ -2255,6 +2600,9 @@ impl PersistentWeightTransport {
                 scale_dtype: Dtype::Bf16,
                 ..
             } => self.stream_full_affine_bf16_bank_into_pool(weights, bank, pool),
+            ExpertBankFormat::Ggml { .. } => {
+                self.stream_full_ggml_bank_into_pool(weights, bank, pool)
+            }
             _ => Ok(false),
         }
     }
@@ -2338,6 +2686,9 @@ impl PersistentWeightTransport {
                 scale_dtype: Dtype::Bf16,
                 ..
             } => self.stream_affine_bf16_wave_into_pool(weights, bank, loads, pool),
+            ExpertBankFormat::Ggml { .. } => {
+                self.stream_ggml_wave_into_pool(weights, bank, loads, pool)
+            }
             _ => {
                 for &(eid, slot) in loads {
                     self.stream_expert_into_slot(weights, bank, eid as usize, pool, slot as usize)?;
@@ -2775,6 +3126,12 @@ impl PersistentWeightTransport {
                 pool.write_w2_slot_bytes(slot, &w2, None)?;
                 Ok(())
             }
+            ExpertBankFormat::Ggml { .. } => self.stream_ggml_wave_into_pool(
+                weights,
+                bank,
+                &[(expert_id as u32, slot as u32)],
+                pool,
+            ),
         }
     }
 }
@@ -3556,6 +3913,1246 @@ pub fn dequantize_mxfp4_to_f32(
         }
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// GGUF v3 Backbone Loader, Pre-Baked Inverters, & Norm Validation Gates
+// ---------------------------------------------------------------------------
+
+/// Version tag for Cold Tier / hotset GGUF weight identity digests.
+const GGUF_WEIGHT_IDENTITY_VERSION: &str = "genie.mistral_large5-gguf-weight-identity/1";
+/// Byte sample width read from head and tail of each shard/mmproj for `weight_identity()`.
+const GGUF_IDENTITY_SAMPLE_BYTES: usize = 4096;
+
+/// Saturating logit magnitude for inverting pre-baked `hc_*` sigmoid endpoints (`0.0` / `1.0`).
+///
+/// `1 / (1 + exp(+104.0f32)) == +0.0f32` exact and `1 / (1 + exp(-104.0f32)) == 1.0f32` exact
+/// without `NaN` or `inf` in FP32 Metal shaders.
+pub const PREBAKED_SIGMOID_SATURATION_LOGIT: f32 = 104.0;
+
+/// Map a dense GGML weight dtype to [`GgmlWeightFormat`] (all 16 supported dense formats).
+pub const fn ggml_type_to_weight_format(ty: GgmlType) -> Option<GgmlWeightFormat> {
+    match ty {
+        GgmlType::Q8_0 => Some(GgmlWeightFormat::Q8_0),
+        GgmlType::Q5_K => Some(GgmlWeightFormat::Q5K),
+        GgmlType::Q6_K => Some(GgmlWeightFormat::Q6K),
+        GgmlType::Q4_K => Some(GgmlWeightFormat::Q4K),
+        GgmlType::Iq4Xs => Some(GgmlWeightFormat::Iq4Xs),
+        GgmlType::Iq4Nl => Some(GgmlWeightFormat::Iq4Nl),
+        GgmlType::Iq3S => Some(GgmlWeightFormat::Iq3S),
+        GgmlType::Q2_0 => Some(GgmlWeightFormat::Q2_0),
+        GgmlType::Iq3Xxs => Some(GgmlWeightFormat::Iq3Xxs),
+        GgmlType::Iq2S => Some(GgmlWeightFormat::Iq2S),
+        GgmlType::Iq2Xs => Some(GgmlWeightFormat::Iq2Xs),
+        GgmlType::Iq2Xxs => Some(GgmlWeightFormat::Iq2Xxs),
+        GgmlType::Iq1M => Some(GgmlWeightFormat::Iq1M),
+        GgmlType::Iq1S => Some(GgmlWeightFormat::Iq1S),
+        GgmlType::Q2_K => Some(GgmlWeightFormat::Q2K),
+        GgmlType::Q3_K => Some(GgmlWeightFormat::Q3K),
+        _ => None,
+    }
+}
+
+/// Map a 3D routed MoE GGML weight dtype to [`GgmlMoeFormat`] (all 12 supported MoE formats).
+pub const fn ggml_type_to_moe_format(ty: GgmlType) -> Option<GgmlMoeFormat> {
+    match ty {
+        GgmlType::Iq1S => Some(GgmlMoeFormat::Iq1S),
+        GgmlType::Iq1M => Some(GgmlMoeFormat::Iq1M),
+        GgmlType::Iq2Xxs => Some(GgmlMoeFormat::Iq2Xxs),
+        GgmlType::Iq2Xs => Some(GgmlMoeFormat::Iq2Xs),
+        GgmlType::Iq2S => Some(GgmlMoeFormat::Iq2S),
+        GgmlType::Iq3Xxs => Some(GgmlMoeFormat::Iq3Xxs),
+        GgmlType::Iq3S => Some(GgmlMoeFormat::Iq3S),
+        GgmlType::Iq4Xs => Some(GgmlMoeFormat::Iq4Xs),
+        GgmlType::Iq4Nl => Some(GgmlMoeFormat::Iq4Nl),
+        GgmlType::Q2_0 => Some(GgmlMoeFormat::Q2_0),
+        GgmlType::Q1_0 => Some(GgmlMoeFormat::Q1_0),
+        GgmlType::Mxfp4 => Some(GgmlMoeFormat::Mxfp4),
+        _ => None,
+    }
+}
+
+/// Map a GGUF file read-only via private `MAP_PRIVATE` zero-copy `MTLBuffer` when
+/// its page-rounded length fits within `device.max_buffer_length()`.
+pub(crate) fn map_gguf_shard_zero_copy(device: &Device, path: &Path) -> Option<Buffer> {
+    let shard = crate::mmap::MappedShard::open(path).ok()?;
+    let aligned_len = shard.aligned_mapping_len();
+    if aligned_len == 0 || aligned_len > device.max_buffer_length() {
+        return None;
+    }
+    let mapping = shard.mapping_clone();
+    let ptr = std::ptr::NonNull::new(mapping.as_ptr() as *mut std::ffi::c_void)?;
+    let slot = std::sync::Mutex::new(Some(mapping));
+    device
+        .buffer_zero_copy_readonly(ptr, aligned_len, move |_, _| {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = None;
+            }
+        })
+        .ok()
+}
+
+#[inline]
+fn invert_unit_sigmoid(val: f32) -> f32 {
+    let clamped = f64::from(val).clamp(0.0, 1.0);
+    if clamped <= 0.0 {
+        -PREBAKED_SIGMOID_SATURATION_LOGIT
+    } else if clamped >= 1.0 {
+        PREBAKED_SIGMOID_SATURATION_LOGIT
+    } else {
+        ((clamped / (1.0 - clamped)).ln() as f32).clamp(
+            -PREBAKED_SIGMOID_SATURATION_LOGIT,
+            PREBAKED_SIGMOID_SATURATION_LOGIT,
+        )
+    }
+}
+
+/// Invert pre-baked GGUF `hc_*_read.weight` (`sigmoid(read_logit) in [0, 1]`) into raw
+/// `read_logit` with boundary-safe `±104.0f32` saturation at exact `0.0` / `1.0` endpoints.
+pub fn invert_gguf_hc_read_weights(
+    name: &str,
+    vals: &[f32],
+    streams: usize,
+) -> Result<Vec<f32>, MistralLarge5WeightsError> {
+    if vals.len() != streams {
+        return Err(MistralLarge5WeightsError::ShapeMismatch {
+            tensor: name.to_string(),
+            expected: format!("[{streams}]"),
+            actual: vec![vals.len()],
+        });
+    }
+    let mut out = Vec::with_capacity(streams);
+    for (idx, &g) in vals.iter().enumerate() {
+        if !g.is_finite() || !(-1e-6..=1.0 + 1e-6).contains(&g) {
+            return Err(MistralLarge5WeightsError::InvalidSafetensors(format!(
+                "pre-baked '{name}[{idx}]' = {g} outside valid sigmoid range [0, 1]"
+            )));
+        }
+        out.push(invert_unit_sigmoid(g));
+    }
+    Ok(out)
+}
+
+/// Invert pre-baked GGUF `hc_*_write.weight` (`2 * sigmoid(write_logit) in [0, 2]`) into raw
+/// `write_logit` with boundary-safe `±104.0f32` saturation.
+pub fn invert_gguf_hc_write_weights(
+    name: &str,
+    vals: &[f32],
+    streams: usize,
+) -> Result<Vec<f32>, MistralLarge5WeightsError> {
+    if vals.len() != streams {
+        return Err(MistralLarge5WeightsError::ShapeMismatch {
+            tensor: name.to_string(),
+            expected: format!("[{streams}]"),
+            actual: vec![vals.len()],
+        });
+    }
+    let mut out = Vec::with_capacity(streams);
+    for (idx, &w) in vals.iter().enumerate() {
+        if !w.is_finite() || !(-1e-6..=2.0 + 1e-6).contains(&w) {
+            return Err(MistralLarge5WeightsError::InvalidSafetensors(format!(
+                "pre-baked '{name}[{idx}]' = {w} outside valid 2*sigmoid range [0, 2]"
+            )));
+        }
+        out.push(invert_unit_sigmoid(0.5 * w));
+    }
+    Ok(out)
+}
+
+/// Invert pre-baked diagonal GGUF `hc_*_mix.weight` (`[S, S]` diagonal in `[0, 1]`,
+/// off-diagonals `<= 1e-6`) into raw `retention_logit` under `wide_residual_max_forget = 1.0`.
+pub fn invert_gguf_hc_mix_weights(
+    name: &str,
+    vals: &[f32],
+    streams: usize,
+) -> Result<Vec<f32>, MistralLarge5WeightsError> {
+    let expected = streams * streams;
+    if vals.len() != expected {
+        return Err(MistralLarge5WeightsError::ShapeMismatch {
+            tensor: name.to_string(),
+            expected: format!("[{streams}, {streams}]"),
+            actual: vec![vals.len()],
+        });
+    }
+    let mut out = Vec::with_capacity(streams);
+    for r in 0..streams {
+        for c in 0..streams {
+            let v = vals[r * streams + c];
+            if !v.is_finite() {
+                return Err(MistralLarge5WeightsError::InvalidSafetensors(format!(
+                    "non-finite value {v} in '{name}[{r},{c}]'"
+                )));
+            }
+            if r != c {
+                if v.abs() > 1e-6 {
+                    return Err(MistralLarge5WeightsError::InvalidSafetensors(format!(
+                        "non-diagonal entry '{name}[{r},{c}]' = {v} exceeds 1e-6 tolerance"
+                    )));
+                }
+            } else {
+                if !(-1e-6..=1.0 + 1e-6).contains(&v) {
+                    return Err(MistralLarge5WeightsError::InvalidSafetensors(format!(
+                        "diagonal retention '{name}[{r},{r}]' = {v} outside valid range [0, 1]"
+                    )));
+                }
+                out.push(invert_unit_sigmoid(v));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Invert pre-baked GGUF `blk.{l}.ssm_a.weight` (`-exp(A_log) <= 0`) into raw `A_log`
+/// without clamping the upper end (live checkpoints reach `-2549.75`, `ln = +7.84`).
+pub fn invert_gguf_ssm_a_weights(
+    name: &str,
+    vals: &[f32],
+    heads: usize,
+) -> Result<Vec<f32>, MistralLarge5WeightsError> {
+    if vals.len() != heads {
+        return Err(MistralLarge5WeightsError::ShapeMismatch {
+            tensor: name.to_string(),
+            expected: format!("[{heads}]"),
+            actual: vec![vals.len()],
+        });
+    }
+    let mut out = Vec::with_capacity(heads);
+    for (idx, &v) in vals.iter().enumerate() {
+        if !v.is_finite() || v > 1e-6 {
+            return Err(MistralLarge5WeightsError::InvalidSafetensors(format!(
+                "pre-baked '{name}[{idx}]' = {v} must be finite and <= 0 (-exp(A_log))"
+            )));
+        }
+        let neg_a = (-v).max(0.0);
+        if neg_a <= 0.0 {
+            out.push(-PREBAKED_SIGMOID_SATURATION_LOGIT);
+        } else {
+            out.push((f64::from(neg_a).ln() as f32).max(-PREBAKED_SIGMOID_SATURATION_LOGIT));
+        }
+    }
+    Ok(out)
+}
+
+/// Un-reorder GGUF `blk.{l}.ssm_conv1d.weight` (`[conv_channels, kernel_size]` row-major,
+/// i.e. GGML `dims = [kernel_size, conv_channels]`) from `[step, head, dim]` into Genie's
+/// canonical `[head, step, dim]` layout for the `k` and `v` channel bands (`q` unchanged).
+pub fn unreorder_gguf_ssm_conv1d_weights(
+    raw: &[f32],
+    heads: usize,
+    steps: usize,
+    dk: usize,
+    dv: usize,
+    kernel_size: usize,
+) -> Result<Vec<f32>, MistralLarge5WeightsError> {
+    let q_dim = heads * dk;
+    let k_dim = heads * steps * dk;
+    let v_dim = heads * steps * dv;
+    let channels = q_dim + k_dim + v_dim;
+    let expected = channels * kernel_size;
+    if raw.len() != expected {
+        return Err(MistralLarge5WeightsError::ShapeMismatch {
+            tensor: "ssm_conv1d.weight".to_string(),
+            expected: format!("[{channels}, {kernel_size}]"),
+            actual: vec![raw.len()],
+        });
+    }
+    let mut out = vec![0.0f32; expected];
+    // q band unchanged
+    out[..q_dim * kernel_size].copy_from_slice(&raw[..q_dim * kernel_size]);
+    // k band: [s, h, d] -> [h, s, d]
+    let k_base = q_dim;
+    for s in 0..steps {
+        for h in 0..heads {
+            let src_ch = k_base + (s * heads + h) * dk;
+            let dst_ch = k_base + (h * steps + s) * dk;
+            let len = dk * kernel_size;
+            out[dst_ch * kernel_size..dst_ch * kernel_size + len]
+                .copy_from_slice(&raw[src_ch * kernel_size..src_ch * kernel_size + len]);
+        }
+    }
+    // v band: [s, h, d] -> [h, s, d]
+    let v_base = q_dim + k_dim;
+    for s in 0..steps {
+        for h in 0..heads {
+            let src_ch = v_base + (s * heads + h) * dv;
+            let dst_ch = v_base + (h * steps + s) * dv;
+            let len = dv * kernel_size;
+            out[dst_ch * kernel_size..dst_ch * kernel_size + len]
+                .copy_from_slice(&raw[src_ch * kernel_size..src_ch * kernel_size + len]);
+        }
+    }
+    Ok(out)
+}
+
+/// Validate a `nemochonk` text trunk norm weight tensor under `WidePositiveScale`:
+/// all finite, `mean in [0.25, 25.0]`, and `positive_fraction >= 0.90`.
+pub fn validate_nemochonk_text_norm_scale(
+    name: &str,
+    vals: &[f32],
+) -> Result<f32, MistralLarge5WeightsError> {
+    if vals.is_empty() {
+        return Err(MistralLarge5WeightsError::InvalidSafetensors(format!(
+            "norm tensor '{name}' is empty"
+        )));
+    }
+    let mut sum = 0.0f64;
+    let mut pos = 0usize;
+    for &v in vals {
+        if !v.is_finite() {
+            return Err(MistralLarge5WeightsError::InvalidSafetensors(format!(
+                "norm tensor '{name}' contains non-finite value {v}"
+            )));
+        }
+        sum += f64::from(v);
+        if v > 0.0 {
+            pos += 1;
+        }
+    }
+    let mean = (sum / vals.len() as f64) as f32;
+    let pos_frac = pos as f64 / vals.len() as f64;
+    if !(0.25..=25.0).contains(&mean) || pos_frac < 0.90 {
+        return Err(MistralLarge5WeightsError::InvalidSafetensors(format!(
+            "norm tensor '{name}' failed WidePositiveScale gate: mean={mean:.5} (expected [0.25, 25.0]), pos_frac={pos_frac:.3} (expected >= 0.90)"
+        )));
+    }
+    Ok(mean)
+}
+
+/// Per-tensor ViT norm check for `pixtral` `mmproj`: all finite, `mean > 0.010`,
+/// `pos_frac >= 0.55`, and predominantly positive L1 mass (`mean / abs_mean >= 0.70`).
+/// Early Pixtral `v.pre_ln` / `v.blk.{0,1}.ln{1,2}` tensors carry small-magnitude
+/// negative channels (`pos_frac ~ 0.61–0.69`, `mean / abs_mean >= 0.86`) while
+/// remaining `OneCentered`.
+pub fn validate_pixtral_vit_norm_tensor(
+    name: &str,
+    vals: &[f32],
+) -> Result<(f32, f32), MistralLarge5WeightsError> {
+    if vals.is_empty() {
+        return Err(MistralLarge5WeightsError::InvalidSafetensors(format!(
+            "Pixtral norm tensor '{name}' is empty"
+        )));
+    }
+    let mut sum = 0.0f64;
+    let mut abs_sum = 0.0f64;
+    let mut pos = 0usize;
+    for &v in vals {
+        if !v.is_finite() {
+            return Err(MistralLarge5WeightsError::InvalidSafetensors(format!(
+                "Pixtral norm tensor '{name}' contains non-finite value {v}"
+            )));
+        }
+        sum += f64::from(v);
+        abs_sum += f64::from(v.abs());
+        if v > 0.0 {
+            pos += 1;
+        }
+    }
+    let mean = (sum / vals.len() as f64) as f32;
+    let abs_mean = (abs_sum / vals.len() as f64) as f32;
+    let pos_frac = (pos as f64 / vals.len() as f64) as f32;
+    let pos_mass_ratio = if abs_mean > 0.0 { mean / abs_mean } else { 0.0 };
+    if mean <= 0.010 || pos_frac < 0.55 || pos_mass_ratio < 0.70 {
+        return Err(MistralLarge5WeightsError::InvalidSafetensors(format!(
+            "Pixtral norm tensor '{name}' failed per-tensor positive-scale gate: mean={mean:.5} (expected > 0.010), pos_frac={pos_frac:.3} (expected >= 0.55), mean/abs_mean={pos_mass_ratio:.3} (expected >= 0.70)"
+        )));
+    }
+    Ok((mean, pos_frac))
+}
+
+/// Two-level aggregate ViT norm gate across all `v.blk.{0..L-1}.ln{1,2}` and `mm.input_norm`.
+pub fn validate_pixtral_mmproj_aggregate_norms(
+    block_norm_means: &[f32],
+    mm_input_norm_mean: f32,
+) -> Result<(), MistralLarge5WeightsError> {
+    if block_norm_means.is_empty() {
+        return Err(MistralLarge5WeightsError::InvalidSafetensors(
+            "Pixtral mmproj has no transformer block norms".to_string(),
+        ));
+    }
+    let avg = (block_norm_means.iter().map(|&v| f64::from(v)).sum::<f64>()
+        / block_norm_means.len() as f64) as f32;
+    if !(0.25..=8.0).contains(&avg) {
+        return Err(MistralLarge5WeightsError::InvalidSafetensors(format!(
+            "Pixtral mmproj ViT block norm tower average {avg:.5} outside [0.25, 8.0]"
+        )));
+    }
+    if !(0.10..=8.0).contains(&mm_input_norm_mean) {
+        return Err(MistralLarge5WeightsError::InvalidSafetensors(format!(
+            "Pixtral mmproj mm.input_norm mean {mm_input_norm_mean:.5} outside [0.10, 8.0]"
+        )));
+    }
+    Ok(())
+}
+
+/// Thin wrapper around [`blocks::gguf_tokenizer::GgufTokenizer`] for `nemochonk`
+/// (`"tekken-num3"` pre-tokenizer).
+pub struct MistralLarge5GgufTokenizer {
+    inner: GgufTokenizer,
+}
+
+impl fmt::Debug for MistralLarge5GgufTokenizer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MistralLarge5GgufTokenizer")
+            .field("vocab_size", &self.inner.vocab_size())
+            .finish()
+    }
+}
+
+impl MistralLarge5GgufTokenizer {
+    pub fn from_gguf(file: &GgufFile) -> Result<Self, GgufTokenizerError> {
+        Ok(Self {
+            inner: GgufTokenizer::from_gguf(file)?,
+        })
+    }
+
+    pub fn from_shard_set(shards: &GgufShardSet) -> Result<Self, GgufTokenizerError> {
+        Ok(Self {
+            inner: GgufTokenizer::from_shard_set(shards)?,
+        })
+    }
+
+    pub const fn inner(&self) -> &GgufTokenizer {
+        &self.inner
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        self.inner.vocab_size()
+    }
+
+    pub fn token_id(&self, text: &str) -> Option<u32> {
+        self.inner.token_id(text)
+    }
+
+    pub fn token_text(&self, id: u32) -> Option<&str> {
+        self.inner.token_text(id)
+    }
+
+    pub const fn bos_token_id(&self) -> Option<u32> {
+        self.inner.bos_token_id()
+    }
+
+    pub const fn eos_token_id(&self) -> Option<u32> {
+        self.inner.eos_token_id()
+    }
+
+    pub const fn padding_token_id(&self) -> Option<u32> {
+        self.inner.padding_token_id()
+    }
+
+    pub fn encode(&self, text: &str, add_special: bool) -> Result<Vec<u32>, GgufTokenizerError> {
+        self.inner.encode(text, add_special)
+    }
+
+    pub fn encode_with_options(
+        &self,
+        text: &str,
+        options: EncodeOptions,
+    ) -> Result<Vec<u32>, GgufTokenizerError> {
+        self.inner.encode_with_options(text, options)
+    }
+
+    pub fn decode(&self, token_ids: &[u32]) -> Result<String, GgufTokenizerError> {
+        self.inner.decode(token_ids)
+    }
+
+    pub fn decode_with_special(
+        &self,
+        token_ids: &[u32],
+        include_special: bool,
+    ) -> Result<String, GgufTokenizerError> {
+        self.inner.decode_with_special(token_ids, include_special)
+    }
+}
+
+/// Header-level GGUF byte span for one vocabulary matrix (`token_embd.weight` or `output.weight`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MistralLarge5GgufVocabularySpan {
+    pub tensor_name: String,
+    pub shard_index: usize,
+    pub shard_path: PathBuf,
+    pub ggml_type: GgmlType,
+    pub data_offset: u64,
+    pub byte_len: u64,
+    pub vocab_size: usize,
+    pub hidden_size: usize,
+}
+
+/// Header-level GGUF vocabulary descriptor exported for T9/T10 `DFlash2` drafter bridging.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MistralLarge5GgufVocabularyDescriptor {
+    pub token_embd: MistralLarge5GgufVocabularySpan,
+    pub output: MistralLarge5GgufVocabularySpan,
+    pub tie_word_embeddings: bool,
+    pub vocab_size: usize,
+    pub hidden_size: usize,
+}
+
+/// Header-validated `nemochonk` (`NemoChonk-Nano-95B`) GGUF v3 backbone index with
+/// optional lazy companion `pixtral` `mmproj` metadata (`0 B` payload reads at `open()`).
+#[derive(Debug, Clone)]
+pub struct MistralLarge5GgufWeights {
+    pub source_path: PathBuf,
+    pub backbone_shard_paths: Vec<PathBuf>,
+    pub shards: GgufShardSet,
+    pub config: MistralLarge5Config,
+    pub expert_disk_index: ExpertDiskIndex,
+    pub mmproj_path: Option<PathBuf>,
+    pub mmproj_metadata: Option<MmprojHeaderMetadata>,
+    pub dense_ggml_formats: Vec<GgmlWeightFormat>,
+    pub embed_ggml_format: Option<GgmlWeightFormat>,
+    pub moe_ggml_formats: Vec<GgmlMoeFormat>,
+    pub non_expert_trunk_bytes: usize,
+    pub total_expert_bytes: usize,
+    pub mmproj_weight_bytes: usize,
+    pub weight_identity: String,
+    pub vocabulary_descriptor: MistralLarge5GgufVocabularyDescriptor,
+}
+
+fn map_gguf_err(path: &Path, err: GgufError) -> MistralLarge5WeightsError {
+    MistralLarge5WeightsError::InvalidSafetensors(format!("{}: {err}", path.display()))
+}
+
+fn map_cfg_err(err: MistralLarge5ConfigError) -> MistralLarge5WeightsError {
+    MistralLarge5WeightsError::InvalidSafetensors(err.to_string())
+}
+
+fn read_head_mid_tail_samples(
+    path: &Path,
+    file_len: u64,
+) -> Result<[Vec<u8>; 3], MistralLarge5WeightsError> {
+    let mut file = File::open(path).map_err(|source| MistralLarge5WeightsError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let sample_len = usize::try_from(file_len.min(GGUF_IDENTITY_SAMPLE_BYTES as u64)).unwrap_or(0);
+    let mut head = vec![0u8; sample_len];
+    file.read_exact(&mut head)
+        .map_err(|source| MistralLarge5WeightsError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mid_start = (file_len / 2).min(file_len.saturating_sub(sample_len as u64));
+    file.seek(SeekFrom::Start(mid_start))
+        .map_err(|source| MistralLarge5WeightsError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mut mid = vec![0u8; sample_len];
+    file.read_exact(&mut mid)
+        .map_err(|source| MistralLarge5WeightsError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let tail_start = file_len.saturating_sub(sample_len as u64);
+    file.seek(SeekFrom::Start(tail_start))
+        .map_err(|source| MistralLarge5WeightsError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mut tail = vec![0u8; sample_len];
+    file.read_exact(&mut tail)
+        .map_err(|source| MistralLarge5WeightsError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    Ok([head, mid, tail])
+}
+
+fn compute_gguf_weight_identity(
+    shards: &GgufShardSet,
+    shard_paths: &[PathBuf],
+    mmproj_path: Option<&Path>,
+    mmproj_meta: Option<&MmprojHeaderMetadata>,
+) -> Result<String, MistralLarge5WeightsError> {
+    let mut hasher = Sha256::new();
+    hasher.update(GGUF_WEIGHT_IDENTITY_VERSION.as_bytes());
+    hasher.update((shards.backbone_shards().len() as u64).to_le_bytes());
+
+    for (idx, shard) in shards.backbone_shards().iter().enumerate() {
+        let p = shard_paths.get(idx).ok_or_else(|| {
+            MistralLarge5WeightsError::InvalidSafetensors(format!(
+                "GGUF shard path list length {} is shorter than backbone shard count {}",
+                shard_paths.len(),
+                shards.backbone_shards().len()
+            ))
+        })?;
+        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        hasher.update((fname.len() as u64).to_le_bytes());
+        hasher.update(fname.as_bytes());
+        hasher.update(shard.file_len.to_le_bytes());
+        hasher.update(shard.data_offset.to_le_bytes());
+        hasher.update(shard.alignment.to_le_bytes());
+        let [head, mid, tail] = read_head_mid_tail_samples(p, shard.file_len)?;
+        hasher.update(&head);
+        hasher.update(&mid);
+        hasher.update(&tail);
+    }
+
+    let mut names: Vec<&str> = shards.tensor_names().iter().map(String::as_str).collect();
+    names.sort_unstable();
+    hasher.update((names.len() as u64).to_le_bytes());
+    for name in names {
+        if let Some(st) = shards.tensor(name) {
+            hasher.update((name.len() as u64).to_le_bytes());
+            hasher.update(name.as_bytes());
+            hasher.update((st.shard_index as u32).to_le_bytes());
+            hasher.update(st.info.ggml_type.as_u32().to_le_bytes());
+            hasher.update(st.info.data_offset.to_le_bytes());
+            hasher.update(st.info.byte_len.to_le_bytes());
+            hasher.update((st.info.dims.len() as u32).to_le_bytes());
+            for &d in &st.info.dims {
+                hasher.update(d.to_le_bytes());
+            }
+        }
+    }
+
+    match (mmproj_path, mmproj_meta) {
+        (Some(mp), Some(meta)) => {
+            hasher.update([1u8]);
+            let fname = mp.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            hasher.update((fname.len() as u64).to_le_bytes());
+            hasher.update(fname.as_bytes());
+            hasher.update(meta.file_size_bytes.to_le_bytes());
+            hasher.update((meta.tensor_count as u64).to_le_bytes());
+            hasher.update(meta.precision.name().as_bytes());
+            let [head, mid, tail] = read_head_mid_tail_samples(mp, meta.file_size_bytes)?;
+            hasher.update(&head);
+            hasher.update(&mid);
+            hasher.update(&tail);
+        }
+        _ => {
+            hasher.update([0u8]);
+        }
+    }
+
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+impl MistralLarge5GgufWeights {
+    /// Open and header-validate a `nemochonk` GGUF v3 checkpoint from a `.gguf` file or directory,
+    /// auto-discovering any compatible companion `pixtral` `mmproj` (`0 B` vision or expert reads).
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, MistralLarge5WeightsError> {
+        Self::open_with_mmproj(path, None)
+    }
+
+    /// Open and header-validate a `nemochonk` GGUF v3 checkpoint with an optional explicit
+    /// `pixtral` `mmproj` path (fail-closed if explicit, fail-open if auto-discovered).
+    pub fn open_with_mmproj(
+        path: impl AsRef<Path>,
+        explicit_mmproj: Option<&Path>,
+    ) -> Result<Self, MistralLarge5WeightsError> {
+        let source_path = path.as_ref().to_path_buf();
+        let backbone_shard_paths =
+            discover_nemochonk_backbone_paths(&source_path).map_err(map_cfg_err)?;
+        let shards = GgufShardSet::open_explicit(&backbone_shard_paths, &[])
+            .map_err(|e| map_gguf_err(&source_path, e))?;
+        if shards.primary().is_mmproj()
+            || shards.primary().is_ple_only()
+            || shards.primary().is_speculator_draft()
+        {
+            return Err(MistralLarge5WeightsError::InvalidSafetensors(format!(
+                "{}: cannot open mmproj/PLE/speculator GGUF as a nemochonk backbone",
+                source_path.display()
+            )));
+        }
+        if is_nemochonk_mtp_only_gguf(shards.primary()) {
+            return Err(MistralLarge5WeightsError::InvalidSafetensors(
+                "standalone nemochonk MTP drafter GGUF cannot be opened as a backbone (pair backbone GGUF with SafeTensors DFlash2)".to_string(),
+            ));
+        }
+
+        let mut config = MistralLarge5Config::from_gguf_shard_set(&shards).map_err(map_cfg_err)?;
+        let tc = &config.text_config;
+
+        // Header-only companion `pixtral` mmproj discovery (`0 B` payload reads!).
+        let anchor_path = backbone_shard_paths
+            .first()
+            .cloned()
+            .unwrap_or_else(|| source_path.clone());
+        let (mmproj_path, mmproj_metadata, mmproj_weight_bytes) = if let Some(mp) = explicit_mmproj
+        {
+            let meta = inspect_mmproj_gguf(mp).map_err(|e| map_gguf_err(mp, e))?;
+            let file = GgufFile::open(mp).map_err(|e| map_gguf_err(mp, e))?;
+            let vcfg =
+                MistralLarge5VisionConfig::from_mmproj_metadata(&meta, &file, tc.hidden_size)
+                    .map_err(map_cfg_err)?;
+            let bytes = usize::try_from(file.tensor_bytes()).unwrap_or(usize::MAX);
+            config.vision_config = Some(vcfg);
+            (Some(mp.to_path_buf()), Some(meta), bytes)
+        } else {
+            match discover_compatible_mmproj(
+                &anchor_path,
+                PIXTRAL_MMPROJ_PROJECTOR_TYPE,
+                tc.hidden_size,
+            ) {
+                Ok(MmprojDiscovery::Selected { path: mp, .. }) => {
+                    match (inspect_mmproj_gguf(&mp), GgufFile::open(&mp)) {
+                        (Ok(meta), Ok(file)) => {
+                            match MistralLarge5VisionConfig::from_mmproj_metadata(
+                                &meta,
+                                &file,
+                                tc.hidden_size,
+                            ) {
+                                Ok(vcfg) => {
+                                    let bytes =
+                                        usize::try_from(file.tensor_bytes()).unwrap_or(usize::MAX);
+                                    config.vision_config = Some(vcfg);
+                                    (Some(mp), Some(meta), bytes)
+                                }
+                                Err(_) => (None, None, 0),
+                            }
+                        }
+                        _ => (None, None, 0),
+                    }
+                }
+                _ => (None, None, 0),
+            }
+        };
+
+        let tc = &config.text_config;
+        let mut dense_ggml_formats: Vec<GgmlWeightFormat> = Vec::new();
+        let mut moe_ggml_formats: Vec<GgmlMoeFormat> = Vec::new();
+        let mut push_dense = |fmt: GgmlWeightFormat| {
+            if !dense_ggml_formats.contains(&fmt) {
+                dense_ggml_formats.push(fmt);
+            }
+        };
+        let mut push_moe = |fmt: GgmlMoeFormat| {
+            if !moe_ggml_formats.contains(&fmt) {
+                moe_ggml_formats.push(fmt);
+            }
+        };
+
+        let require_tensor = |name: &str| -> Result<&GgufShardTensor, MistralLarge5WeightsError> {
+            shards
+                .tensor(name)
+                .ok_or_else(|| MistralLarge5WeightsError::MissingTensor(name.to_string()))
+        };
+        let check_f32_dims =
+            |name: &str, expected: &[u64]| -> Result<&GgufShardTensor, MistralLarge5WeightsError> {
+                let st = require_tensor(name)?;
+                if st.info.ggml_type != GgmlType::F32 {
+                    return Err(MistralLarge5WeightsError::UnsupportedDtype(format!(
+                        "{name}: expected F32, got {:?}",
+                        st.info.ggml_type
+                    )));
+                }
+                if st.info.dims.as_slice() != expected {
+                    return Err(MistralLarge5WeightsError::ShapeMismatch {
+                        tensor: name.to_string(),
+                        expected: format!("{expected:?}"),
+                        actual: st.info.dims.iter().map(|&d| d as usize).collect(),
+                    });
+                }
+                Ok(st)
+            };
+        let mut check_linear_2d = |name: &str,
+                                   in_f: usize,
+                                   out_f: usize,
+                                   record_dense: bool|
+         -> Result<&GgufShardTensor, MistralLarge5WeightsError> {
+            let st = require_tensor(name)?;
+            if st.info.dims != [in_f as u64, out_f as u64] {
+                return Err(MistralLarge5WeightsError::ShapeMismatch {
+                    tensor: name.to_string(),
+                    expected: format!("[{in_f}, {out_f}]"),
+                    actual: st.info.dims.iter().map(|&d| d as usize).collect(),
+                });
+            }
+            match st.info.ggml_type {
+                GgmlType::F32 | GgmlType::Bf16 => {}
+                ty => {
+                    let fmt = ggml_type_to_weight_format(ty).ok_or_else(|| {
+                        MistralLarge5WeightsError::UnsupportedDtype(format!(
+                            "{name}: unsupported 2D linear GgmlType {ty:?}"
+                        ))
+                    })?;
+                    if record_dense {
+                        push_dense(fmt);
+                    }
+                }
+            }
+            Ok(st)
+        };
+
+        // Top-level tensors (`4` tensors: `token_embd`, `hc_head_read`, `output_norm`, `output`).
+        let emb_st = check_linear_2d("token_embd.weight", tc.hidden_size, tc.vocab_size, false)?;
+        let embed_ggml_format = match emb_st.info.ggml_type {
+            GgmlType::F32 | GgmlType::Bf16 => None,
+            ty => Some(ggml_type_to_weight_format(ty).ok_or_else(|| {
+                MistralLarge5WeightsError::UnsupportedDtype(format!(
+                    "token_embd.weight: unsupported GgmlType {ty:?}"
+                ))
+            })?),
+        };
+        let _ = check_f32_dims("hc_head_read.weight", &[tc.num_residual_streams as u64])?;
+        let _ = check_f32_dims("output_norm.weight", &[tc.hidden_size as u64])?;
+        let out_st = if tc.tie_word_embeddings {
+            emb_st
+        } else {
+            check_linear_2d("output.weight", tc.hidden_size, tc.vocab_size, true)?
+        };
+
+        let make_vocab_span = |st: &GgufShardTensor| MistralLarge5GgufVocabularySpan {
+            tensor_name: st.info.name.clone(),
+            shard_index: st.shard_index,
+            shard_path: backbone_shard_paths[st.shard_index].clone(),
+            ggml_type: st.info.ggml_type,
+            data_offset: st.info.data_offset,
+            byte_len: st.info.byte_len,
+            vocab_size: tc.vocab_size,
+            hidden_size: tc.hidden_size,
+        };
+        let vocabulary_descriptor = MistralLarge5GgufVocabularyDescriptor {
+            token_embd: make_vocab_span(emb_st),
+            output: make_vocab_span(out_st),
+            tie_word_embeddings: tc.tie_word_embeddings,
+            vocab_size: tc.vocab_size,
+            hidden_size: tc.hidden_size,
+        };
+
+        // Per-layer header validation & lazy `ExpertDiskIndex` construction (`0 B` payload reads).
+        let h = tc.hidden_size;
+        let s = tc.num_residual_streams;
+        let g_heads = tc.linear_num_key_heads;
+        let dk = tc.linear_key_head_dim;
+        let dv = tc.linear_value_head_dim;
+        let steps = tc.linear_num_householder;
+        let q_dim_gdp = g_heads * dk;
+        let k_dim_gdp = g_heads * steps * dk;
+        let v_dim_gdp = g_heads * steps * dv;
+        let gate_dim_gdp = g_heads * dv;
+        let beta_dim_gdp = g_heads * steps;
+        let conv_ch = tc.gdp_conv_channels();
+        let conv_k = tc.linear_conv_kernel_dim;
+        let full_q_dim = tc.full_attn_q_dim();
+        let full_kv_dim = tc.num_key_value_heads * tc.head_dim;
+
+        let mut trunk_layers = Vec::with_capacity(tc.num_hidden_layers);
+        let mut moe_layers = Vec::new();
+        let mut total_expert_bytes = 0usize;
+
+        for l in 0..tc.num_hidden_layers {
+            let p = format!("blk.{l}.");
+            let _ = check_f32_dims(&format!("{p}attn_norm.weight"), &[h as u64])?;
+            let _ = check_f32_dims(&format!("{p}hc_attn_read.weight"), &[s as u64])?;
+            let _ = check_f32_dims(&format!("{p}hc_attn_write.weight"), &[s as u64])?;
+            let _ = check_f32_dims(&format!("{p}hc_attn_mix.weight"), &[s as u64, s as u64])?;
+
+            match tc.layer_types[l] {
+                MistralLarge5LayerType::LinearAttention => {
+                    let _ = check_linear_2d(&format!("{p}attn_q.weight"), h, q_dim_gdp, true)?;
+                    let _ = check_linear_2d(&format!("{p}attn_k.weight"), h, k_dim_gdp, true)?;
+                    let _ = check_linear_2d(&format!("{p}attn_v.weight"), h, v_dim_gdp, true)?;
+                    let _ =
+                        check_linear_2d(&format!("{p}attn_gate.weight"), h, gate_dim_gdp, true)?;
+                    let _ =
+                        check_linear_2d(&format!("{p}attn_output.weight"), gate_dim_gdp, h, true)?;
+                    let _ = check_linear_2d(&format!("{p}ssm_alpha.weight"), h, g_heads, true)?;
+                    let _ = check_linear_2d(&format!("{p}ssm_beta.weight"), h, beta_dim_gdp, true)?;
+                    let _ = check_f32_dims(
+                        &format!("{p}ssm_conv1d.weight"),
+                        &[conv_k as u64, conv_ch as u64],
+                    )?;
+                    let _ = check_f32_dims(&format!("{p}ssm_a.weight"), &[g_heads as u64])?;
+                    let _ = check_f32_dims(&format!("{p}ssm_dt.bias"), &[g_heads as u64])?;
+                    let _ = check_f32_dims(&format!("{p}ssm_norm.weight"), &[gate_dim_gdp as u64])?;
+                }
+                MistralLarge5LayerType::FullAttention => {
+                    let _ = check_linear_2d(&format!("{p}attn_q.weight"), h, full_q_dim, true)?;
+                    let _ = check_linear_2d(&format!("{p}attn_k.weight"), h, full_kv_dim, true)?;
+                    let _ = check_linear_2d(&format!("{p}attn_v.weight"), h, full_kv_dim, true)?;
+                    let _ =
+                        check_linear_2d(&format!("{p}attn_output.weight"), full_q_dim, h, true)?;
+                    if shards
+                        .tensor(&format!("{p}indexer.attn_q_b.weight"))
+                        .is_some()
+                    {
+                        let _ = check_f32_dims(&format!("{p}indexer.q_norm.weight"), &[h as u64])?;
+                        let _ = check_f32_dims(&format!("{p}indexer.q_norm.bias"), &[h as u64])?;
+                        let _ = check_f32_dims(
+                            &format!("{p}indexer.k_norm.weight"),
+                            &[tc.index_head_dim as u64],
+                        )?;
+                        let _ = check_f32_dims(
+                            &format!("{p}indexer.k_norm.bias"),
+                            &[tc.index_head_dim as u64],
+                        )?;
+                        let _ = check_linear_2d(
+                            &format!("{p}indexer.attn_q_b.weight"),
+                            h,
+                            tc.index_n_heads * tc.index_head_dim,
+                            true,
+                        )?;
+                        let _ = check_linear_2d(
+                            &format!("{p}indexer.attn_k.weight"),
+                            h,
+                            tc.index_head_dim,
+                            true,
+                        )?;
+                        let _ = check_linear_2d(
+                            &format!("{p}indexer.proj.weight"),
+                            h,
+                            tc.index_n_heads,
+                            true,
+                        )?;
+                    }
+                }
+            }
+
+            match tc.ffn_layer_types[l] {
+                FfnLayerType::None => {
+                    trunk_layers.push(None);
+                }
+                FfnLayerType::Dense => {
+                    let _ = check_f32_dims(&format!("{p}ffn_norm.weight"), &[h as u64])?;
+                    let _ = check_f32_dims(&format!("{p}hc_ffn_read.weight"), &[s as u64])?;
+                    let _ = check_f32_dims(&format!("{p}hc_ffn_write.weight"), &[s as u64])?;
+                    let _ =
+                        check_f32_dims(&format!("{p}hc_ffn_mix.weight"), &[s as u64, s as u64])?;
+                    let _ = check_linear_2d(
+                        &format!("{p}ffn_up.weight"),
+                        h,
+                        tc.intermediate_size,
+                        true,
+                    )?;
+                    let _ = check_linear_2d(
+                        &format!("{p}ffn_down.weight"),
+                        tc.intermediate_size,
+                        h,
+                        true,
+                    )?;
+                    trunk_layers.push(None);
+                }
+                FfnLayerType::Moe => {
+                    let _ = check_f32_dims(&format!("{p}ffn_norm.weight"), &[h as u64])?;
+                    let _ = check_f32_dims(&format!("{p}hc_ffn_read.weight"), &[s as u64])?;
+                    let _ = check_f32_dims(&format!("{p}hc_ffn_write.weight"), &[s as u64])?;
+                    let _ =
+                        check_f32_dims(&format!("{p}hc_ffn_mix.weight"), &[s as u64, s as u64])?;
+                    let _ = check_f32_dims(&format!("{p}hc_moe_read.weight"), &[s as u64])?;
+                    let _ = check_f32_dims(&format!("{p}ffn_pre_exp_norm.weight"), &[h as u64])?;
+                    let _ = check_linear_2d(
+                        &format!("{p}ffn_gate_inp.weight"),
+                        h,
+                        tc.n_routed_experts,
+                        true,
+                    )?;
+                    let _ = check_f32_dims(
+                        &format!("{p}exp_probs_b.bias"),
+                        &[tc.n_routed_experts as u64],
+                    )?;
+                    let _ = check_linear_2d(
+                        &format!("{p}ffn_latent_down.weight"),
+                        h,
+                        tc.moe_latent_size,
+                        true,
+                    )?;
+                    let _ = check_f32_dims(
+                        &format!("{p}ffn_routed_norm.weight"),
+                        &[tc.moe_latent_size as u64],
+                    )?;
+                    let _ = check_linear_2d(
+                        &format!("{p}ffn_latent_up.weight"),
+                        tc.moe_latent_size,
+                        h,
+                        true,
+                    )?;
+                    let shared_inter = tc.moe_intermediate_size * tc.n_shared_experts;
+                    let _ =
+                        check_linear_2d(&format!("{p}ffn_up_shexp.weight"), h, shared_inter, true)?;
+                    let _ = check_linear_2d(
+                        &format!("{p}ffn_down_shexp.weight"),
+                        shared_inter,
+                        h,
+                        true,
+                    )?;
+
+                    let up_name = format!("{p}ffn_up_exps.weight");
+                    let dn_name = format!("{p}ffn_down_exps.weight");
+                    let up_st = require_tensor(&up_name)?;
+                    let dn_st = require_tensor(&dn_name)?;
+                    let expected_up = [
+                        tc.moe_latent_size as u64,
+                        tc.moe_intermediate_size as u64,
+                        tc.n_routed_experts as u64,
+                    ];
+                    if up_st.info.dims != expected_up {
+                        return Err(MistralLarge5WeightsError::ShapeMismatch {
+                            tensor: up_name,
+                            expected: format!("{expected_up:?}"),
+                            actual: up_st.info.dims.iter().map(|&d| d as usize).collect(),
+                        });
+                    }
+                    let expected_dn = [
+                        tc.moe_intermediate_size as u64,
+                        tc.moe_latent_size as u64,
+                        tc.n_routed_experts as u64,
+                    ];
+                    if dn_st.info.dims != expected_dn {
+                        return Err(MistralLarge5WeightsError::ShapeMismatch {
+                            tensor: dn_name,
+                            expected: format!("{expected_dn:?}"),
+                            actual: dn_st.info.dims.iter().map(|&d| d as usize).collect(),
+                        });
+                    }
+                    let up_format =
+                        ggml_type_to_moe_format(up_st.info.ggml_type).ok_or_else(|| {
+                            MistralLarge5WeightsError::UnsupportedQuantization(format!(
+                                "{up_name}: unsupported routed MoE GgmlType {:?}",
+                                up_st.info.ggml_type
+                            ))
+                        })?;
+                    let down_format =
+                        ggml_type_to_moe_format(dn_st.info.ggml_type).ok_or_else(|| {
+                            MistralLarge5WeightsError::UnsupportedQuantization(format!(
+                                "{dn_name}: unsupported routed MoE GgmlType {:?}",
+                                dn_st.info.ggml_type
+                            ))
+                        })?;
+                    push_moe(up_format);
+                    push_moe(down_format);
+
+                    let up_expert_bytes = (up_st.info.byte_len as usize) / tc.n_routed_experts;
+                    let dn_expert_bytes = (dn_st.info.byte_len as usize) / tc.n_routed_experts;
+                    let bank = ExpertBankSpans {
+                        layer_label: format!("blk.{l}"),
+                        num_experts: tc.n_routed_experts,
+                        latent_size: tc.moe_latent_size,
+                        moe_intermediate_size: tc.moe_intermediate_size,
+                        format: ExpertBankFormat::Ggml {
+                            up_format,
+                            down_format,
+                        },
+                        w1: ExpertProjectionDiskSpan {
+                            weight_name: up_name,
+                            weight_shard: up_st.shard_index,
+                            weight_base_offset: up_st.info.data_offset,
+                            weight_expert_bytes: up_expert_bytes,
+                            scales_name: None,
+                            scales_shard: None,
+                            scales_base_offset: 0,
+                            scales_expert_bytes: 0,
+                            biases_name: None,
+                            biases_shard: None,
+                            biases_base_offset: 0,
+                            biases_expert_bytes: 0,
+                        },
+                        w2: ExpertProjectionDiskSpan {
+                            weight_name: dn_name,
+                            weight_shard: dn_st.shard_index,
+                            weight_base_offset: dn_st.info.data_offset,
+                            weight_expert_bytes: dn_expert_bytes,
+                            scales_name: None,
+                            scales_shard: None,
+                            scales_base_offset: 0,
+                            scales_expert_bytes: 0,
+                            biases_name: None,
+                            biases_shard: None,
+                            biases_base_offset: 0,
+                            biases_expert_bytes: 0,
+                        },
+                    };
+                    total_expert_bytes = total_expert_bytes.saturating_add(bank.total_bank_bytes());
+                    moe_layers.push((l, bank.clone()));
+                    trunk_layers.push(Some(bank));
+                }
+            }
+        }
+
+        if mmproj_metadata.is_some() && !dense_ggml_formats.contains(&GgmlWeightFormat::Q8_0) {
+            dense_ggml_formats.push(GgmlWeightFormat::Q8_0);
+        }
+
+        let total_backbone_bytes =
+            usize::try_from(shards.backbone_tensor_bytes()).unwrap_or(usize::MAX);
+        let non_expert_trunk_bytes = total_backbone_bytes.saturating_sub(total_expert_bytes);
+        let expert_disk_index = ExpertDiskIndex {
+            trunk_layers,
+            moe_layers,
+            mtp_layer: None,
+        };
+        let weight_identity = compute_gguf_weight_identity(
+            &shards,
+            &backbone_shard_paths,
+            mmproj_path.as_deref(),
+            mmproj_metadata.as_ref(),
+        )?;
+
+        Ok(Self {
+            source_path,
+            backbone_shard_paths,
+            shards,
+            config,
+            expert_disk_index,
+            mmproj_path,
+            mmproj_metadata,
+            dense_ggml_formats,
+            embed_ggml_format,
+            moe_ggml_formats,
+            non_expert_trunk_bytes,
+            total_expert_bytes,
+            mmproj_weight_bytes,
+            weight_identity,
+            vocabulary_descriptor,
+        })
+    }
+
+    pub const fn config(&self) -> &MistralLarge5Config {
+        &self.config
+    }
+
+    pub const fn shards(&self) -> &GgufShardSet {
+        &self.shards
+    }
+
+    pub fn weight_identity(&self) -> &str {
+        &self.weight_identity
+    }
+
+    pub fn mmproj_path(&self) -> Option<&Path> {
+        self.mmproj_path.as_deref()
+    }
+
+    pub const fn mmproj_metadata(&self) -> Option<&MmprojHeaderMetadata> {
+        self.mmproj_metadata.as_ref()
+    }
+
+    pub const fn vocabulary_descriptor(&self) -> &MistralLarge5GgufVocabularyDescriptor {
+        &self.vocabulary_descriptor
+    }
+
+    pub fn tokenizer(&self) -> Result<MistralLarge5GgufTokenizer, GgufTokenizerError> {
+        MistralLarge5GgufTokenizer::from_shard_set(&self.shards)
+    }
+
+    /// Read exact raw bytes of `shard_index` `[file_offset .. file_offset + byte_len]`.
+    pub fn read_file_span(
+        &self,
+        shard_index: usize,
+        file_offset: u64,
+        byte_len: usize,
+    ) -> Result<Vec<u8>, MistralLarge5WeightsError> {
+        let path = self.backbone_shard_paths.get(shard_index).ok_or_else(|| {
+            MistralLarge5WeightsError::InvalidSafetensors(format!(
+                "GGUF shard_index {shard_index} out of bounds ({})",
+                self.backbone_shard_paths.len()
+            ))
+        })?;
+        let mut file = File::open(path).map_err(|source| MistralLarge5WeightsError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        file.seek(SeekFrom::Start(file_offset)).map_err(|source| {
+            MistralLarge5WeightsError::Io {
+                path: path.clone(),
+                source,
+            }
+        })?;
+        let mut buf = vec![0u8; byte_len];
+        file.read_exact(&mut buf)
+            .map_err(|source| MistralLarge5WeightsError::Io {
+                path: path.clone(),
+                source,
+            })?;
+        Ok(buf)
+    }
+
+    /// Read raw payload bytes of a named tensor.
+    pub fn read_tensor_bytes(&self, name: &str) -> Result<Vec<u8>, MistralLarge5WeightsError> {
+        let st = self
+            .shards
+            .tensor(name)
+            .ok_or_else(|| MistralLarge5WeightsError::MissingTensor(name.to_string()))?;
+        let byte_len = usize::try_from(st.info.byte_len).map_err(|_| {
+            MistralLarge5WeightsError::InvalidSafetensors(format!(
+                "tensor '{name}' byte_len exceeds usize"
+            ))
+        })?;
+        self.read_file_span(st.shard_index, st.info.data_offset, byte_len)
+    }
+
+    /// Read an `F32`, `BF16`, or `F16` tensor into host `Vec<f32>`.
+    pub fn read_tensor_f32(&self, name: &str) -> Result<Vec<f32>, MistralLarge5WeightsError> {
+        let st = self
+            .shards
+            .tensor(name)
+            .ok_or_else(|| MistralLarge5WeightsError::MissingTensor(name.to_string()))?;
+        let raw = self.read_tensor_bytes(name)?;
+        match st.info.ggml_type {
+            GgmlType::F32 => decode_bytes_to_f32(Dtype::F32, &raw),
+            GgmlType::Bf16 => decode_bytes_to_f32(Dtype::Bf16, &raw),
+            GgmlType::F16 => decode_bytes_to_f32(Dtype::F16, &raw),
+            other => Err(MistralLarge5WeightsError::UnsupportedDtype(format!(
+                "{name}: expected F32/BF16/F16, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Read and CPU-dequantize a 2D GGML matrix `[out_features, in_features]` (`dims = [in_features, out_features]`).
+    pub fn read_tensor_dequant_f32(
+        &self,
+        name: &str,
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<Vec<f32>, MistralLarge5WeightsError> {
+        let st = self
+            .shards
+            .tensor(name)
+            .ok_or_else(|| MistralLarge5WeightsError::MissingTensor(name.to_string()))?;
+        if st.info.dims != [in_features as u64, out_features as u64] {
+            return Err(MistralLarge5WeightsError::ShapeMismatch {
+                tensor: name.to_string(),
+                expected: format!("[{in_features}, {out_features}]"),
+                actual: st.info.dims.iter().map(|&d| d as usize).collect(),
+            });
+        }
+        let raw = self.read_tensor_bytes(name)?;
+        dequantize_ggml_matrix_to_f32(st.info.ggml_type, &raw, out_features, in_features, name)
+    }
+
+    /// Read and CPU-dequantize one routed MoE expert matrix (`is_w1 = true` => `up`, `false` => `down`).
+    pub fn read_expert_dequant_f32(
+        &self,
+        bank: &ExpertBankSpans,
+        is_w1: bool,
+        expert_id: usize,
+    ) -> Result<Vec<f32>, MistralLarge5WeightsError> {
+        let ExpertBankFormat::Ggml {
+            up_format,
+            down_format,
+        } = bank.format
+        else {
+            return Err(MistralLarge5WeightsError::UnsupportedQuantization(format!(
+                "expected ExpertBankFormat::Ggml, got {:?}",
+                bank.format
+            )));
+        };
+        let (proj, fmt, out_f, in_f) = if is_w1 {
+            (
+                &bank.w1,
+                up_format,
+                bank.moe_intermediate_size,
+                bank.latent_size,
+            )
+        } else {
+            (
+                &bank.w2,
+                down_format,
+                bank.latent_size,
+                bank.moe_intermediate_size,
+            )
+        };
+        let (shard_idx, file_off, byte_len) = proj.weight_span(expert_id);
+        let raw = self.read_file_span(shard_idx, file_off, byte_len)?;
+        dequantize_ggml_moe_expert_to_f32(fmt, &raw, out_f, in_f, &proj.weight_name)
+    }
 }
 
 #[cfg(test)]

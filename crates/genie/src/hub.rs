@@ -933,7 +933,7 @@ fn write_gguf_variant_count_sidecar(
 /// Structured resolution result for a Hugging Face repository download or cache lookup.
 ///
 /// For SafeTensors repositories, `primary_path` is the snapshot (or subdirectory)
-/// path and `ple_path` / `mmproj_path` are `None`.
+/// path and `ple_path` / `mmproj_path` / `drafter_path` are `None`.
 /// For GGUF repositories, `primary_path` is Shard 1 `.gguf` inside the snapshot
 /// so multiple variants from the same flat repository coexist cleanly without
 /// directory-level `AmbiguousBackbone` collisions.
@@ -942,6 +942,7 @@ pub struct ResolvedHfModel {
     pub primary_path: PathBuf,
     pub ple_path: Option<PathBuf>,
     pub mmproj_path: Option<PathBuf>,
+    pub drafter_path: Option<PathBuf>,
 }
 
 /// Resolved relative paths inside a Hugging Face repository for a GGUF variant.
@@ -950,6 +951,7 @@ struct SelectedGgufFiles {
     shards: Vec<String>,
     ple_file: Option<String>,
     mmproj_file: Option<String>,
+    drafter_file: Option<String>,
     selectable_variant_count: usize,
 }
 
@@ -976,12 +978,39 @@ fn is_gguf_path(path: &str) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
 }
 
+fn is_gguf_or_ngram_aux_path(path: &str) -> bool {
+    if is_gguf_path(path) {
+        return true;
+    }
+    if let Some((folder, rest)) = path.split_once('/') {
+        if folder.eq_ignore_ascii_case("ngram") && !rest.is_empty() && !rest.contains('/') {
+            return Path::new(rest)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf_file"));
+        }
+    }
+    false
+}
+
 fn strip_gguf_suffix(name: &str) -> Option<&str> {
     let bytes = name.as_bytes();
     if bytes.len() >= 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b".gguf") {
         // The 5 trailing bytes are verified ASCII (`.gguf`), so `name.len() - 5`
         // is guaranteed to be a UTF-8 character boundary.
         Some(&name[..name.len() - 5])
+    } else {
+        None
+    }
+}
+
+fn strip_gguf_or_aux_suffix(name: &str) -> Option<&str> {
+    if let Some(stem) = strip_gguf_suffix(name) {
+        return Some(stem);
+    }
+    let bytes = name.as_bytes();
+    if bytes.len() >= 10 && bytes[bytes.len() - 10..].eq_ignore_ascii_case(b".gguf_file") {
+        Some(&name[..name.len() - 10])
     } else {
         None
     }
@@ -1014,13 +1043,68 @@ fn parse_gguf_split_suffix(name: &str) -> Option<(&str, u16, u16)> {
 }
 
 fn is_drafter_or_aux_gguf_filename(file_name: &str) -> bool {
-    if blocks::gguf::is_dspark_filename_hint(file_name) {
+    if blocks::gguf::is_dspark_filename_hint(file_name)
+        || blocks::gguf::is_dfly_filename_hint(file_name)
+    {
         return true;
     }
     let stem = strip_gguf_suffix(file_name).unwrap_or(file_name);
     stem.to_ascii_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|tok| matches!(tok, "dflash" | "draft" | "mtp" | "imatrix"))
+}
+
+fn dfly_precision_rank(file_name: &str) -> usize {
+    let stem = strip_gguf_suffix(file_name).unwrap_or(file_name);
+    let lower = stem.to_ascii_lowercase();
+    let mut rank = 4usize;
+    for tok in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        let tok_rank = match tok {
+            "bf16" => 0,
+            "q8_0" => 1,
+            "f16" => 2,
+            "f32" => 3,
+            _ => continue,
+        };
+        rank = rank.min(tok_rank);
+    }
+    rank
+}
+
+fn pick_preferred_drafter(candidates: &[&str]) -> Option<String> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let dfly_candidates: Vec<&str> = candidates
+        .iter()
+        .copied()
+        .filter(|path| {
+            let file_name = Path::new(path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(path);
+            blocks::gguf::is_dfly_filename_hint(file_name)
+        })
+        .collect();
+    if !dfly_candidates.is_empty() {
+        return dfly_candidates
+            .into_iter()
+            .min_by(|a, b| {
+                let file_a = Path::new(a)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(a);
+                let file_b = Path::new(b)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(b);
+                dfly_precision_rank(file_a)
+                    .cmp(&dfly_precision_rank(file_b))
+                    .then_with(|| a.cmp(b))
+            })
+            .map(str::to_string);
+    }
+    None
 }
 
 fn mmproj_precision_rank(file_name: &str) -> usize {
@@ -1041,7 +1125,7 @@ fn mmproj_precision_rank(file_name: &str) -> usize {
 }
 
 fn ple_precision_rank(file_name: &str) -> usize {
-    let stem = strip_gguf_suffix(file_name).unwrap_or(file_name);
+    let stem = strip_gguf_or_aux_suffix(file_name).unwrap_or(file_name);
     let lower = stem.to_ascii_lowercase();
     let mut rank = 5usize;
     for tok in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
@@ -1187,6 +1271,7 @@ struct FolderTargetCandidate {
     paired_ple: Option<String>,
     folder_ple: Option<String>,
     folder_mmprojs: Vec<String>,
+    folder_drafters: Vec<String>,
     total_bytes: u64,
 }
 
@@ -1237,6 +1322,7 @@ fn select_gguf_variant(
     let mut root_mmprojs: Vec<&str> = Vec::new();
     let mut root_ples: Vec<&str> = Vec::new();
     let mut ngram_ples: Vec<&str> = Vec::new();
+    let mut root_drafters: Vec<&str> = Vec::new();
 
     // Group root backbone files by (target_name, is_split).
     let mut raw_root_groups: HashMap<(String, bool), Vec<&str>> = HashMap::new();
@@ -1246,6 +1332,7 @@ fn select_gguf_variant(
         backbone_files: Vec<&'a str>,
         ple_files: Vec<&'a str>,
         mmproj_files: Vec<&'a str>,
+        drafter_files: Vec<&'a str>,
     }
     let mut raw_folder_groups: HashMap<String, RawFolderGroup<'_>> = HashMap::new();
 
@@ -1257,7 +1344,7 @@ fn select_gguf_variant(
                 detail: format!("unsafe remote repository path '{path}'"),
             });
         }
-        if !is_gguf_path(path) {
+        if !is_gguf_or_ngram_aux_path(path) {
             continue;
         }
         match path.split_once('/') {
@@ -1267,6 +1354,8 @@ fn select_gguf_variant(
                     root_mmprojs.push(path);
                 } else if is_ple_filename_hint(&lower) {
                     root_ples.push(path);
+                } else if blocks::gguf::is_dfly_filename_hint(path) {
+                    root_drafters.push(path);
                 } else if !is_drafter_or_aux_gguf_filename(path) {
                     let (name, is_split) = match parse_gguf_split_suffix(path) {
                         Some((prefix, _, _)) => (prefix.to_string(), true),
@@ -1296,11 +1385,14 @@ fn select_gguf_variant(
                         backbone_files: Vec::new(),
                         ple_files: Vec::new(),
                         mmproj_files: Vec::new(),
+                        drafter_files: Vec::new(),
                     });
                 if blocks::gguf::is_mmproj_filename_hint(rest) {
                     entry.mmproj_files.push(path);
                 } else if is_ple_filename_hint(&lower_file) {
                     entry.ple_files.push(path);
+                } else if blocks::gguf::is_dfly_filename_hint(rest) {
+                    entry.drafter_files.push(path);
                 } else if !is_drafter_or_aux_gguf_filename(rest) {
                     entry.backbone_files.push(path);
                 }
@@ -1311,6 +1403,7 @@ fn select_gguf_variant(
     root_mmprojs.sort();
     root_ples.sort();
     ngram_ples.sort();
+    root_drafters.sort();
 
     let preferred_root_ple = pick_preferred_ple(&root_ples);
     let preferred_ngram_ple = pick_preferred_ple(&ngram_ples);
@@ -1373,6 +1466,7 @@ fn select_gguf_variant(
         group.backbone_files.sort();
         group.ple_files.sort();
         group.mmproj_files.sort();
+        group.drafter_files.sort();
         let folder_ple = pick_preferred_ple(&group.ple_files);
         let effective_folder_ple = folder_ple.as_deref().or(preferred_shared_ple.as_deref());
         let is_single_whole = group.backbone_files.len() == 1
@@ -1409,6 +1503,11 @@ fn select_gguf_variant(
             paired_ple,
             folder_ple,
             folder_mmprojs: group.mmproj_files.into_iter().map(str::to_string).collect(),
+            folder_drafters: group
+                .drafter_files
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
             total_bytes,
         });
     }
@@ -1465,10 +1564,12 @@ fn select_gguf_variant(
             .clone()
             .or_else(|| preferred_shared_ple.clone());
         let mmproj_file = pick_preferred_mmproj(&root_mmprojs);
+        let drafter_file = pick_preferred_drafter(&root_drafters);
         SelectedGgufFiles {
             shards: cand.shards.clone(),
             ple_file,
             mmproj_file,
+            drafter_file,
             selectable_variant_count: total_targets,
         }
     };
@@ -1484,10 +1585,16 @@ fn select_gguf_variant(
             mmproj_pool.push(m.as_str());
         }
         let mmproj_file = pick_preferred_mmproj(&mmproj_pool);
+        let mut drafter_pool: Vec<&str> = root_drafters.clone();
+        for d in &cand.folder_drafters {
+            drafter_pool.push(d.as_str());
+        }
+        let drafter_file = pick_preferred_drafter(&drafter_pool);
         SelectedGgufFiles {
             shards: cand.shards.clone(),
             ple_file,
             mmproj_file,
+            drafter_file,
             selectable_variant_count: total_targets,
         }
     };
@@ -1741,6 +1848,10 @@ fn verify_local_gguf_selection(
         Some(rel) => Some(verify_contained_file(rel, "mmproj file")?),
         None => None,
     };
+    let drafter_path = match selected.drafter_file.as_deref() {
+        Some(rel) => Some(verify_contained_file(rel, "drafter file")?),
+        None => None,
+    };
 
     let first_gguf = blocks::gguf::GgufFile::open(&primary_path).map_err(|err| {
         HfDownloadError::DownloadFailed {
@@ -1802,11 +1913,21 @@ fn verify_local_gguf_selection(
             ),
         })?;
     }
+    if let Some(ref drafter) = drafter_path {
+        blocks::gguf::GgufFile::open(drafter).map_err(|err| HfDownloadError::DownloadFailed {
+            spec: spec_label.to_string(),
+            detail: format!(
+                "invalid cached GGUF drafter file '{}': {err}",
+                drafter.display()
+            ),
+        })?;
+    }
 
     Ok(ResolvedHfModel {
         primary_path,
         ple_path,
         mmproj_path,
+        drafter_path,
     })
 }
 
@@ -1895,6 +2016,7 @@ pub fn resolve_offline_snapshot_model(
             primary_path: resolved_dir,
             ple_path: None,
             mmproj_path: None,
+            drafter_path: None,
         });
     }
     let gguf_files = collect_local_gguf_repo_files(&resolved_dir);
@@ -1903,6 +2025,7 @@ pub fn resolve_offline_snapshot_model(
             primary_path: resolved_dir,
             ple_path: None,
             mmproj_path: None,
+            drafter_path: None,
         });
     }
     let label = spec.to_string();
@@ -2140,7 +2263,7 @@ impl ProgressState {
 /// Hugging Face Hub download.
 pub type DownloadProgressCallback = Arc<dyn Fn(&str, bool) + Send + Sync>;
 
-/// Optional logging and live-progress wiring for Hugging Face Hub downloads.
+/// Optional logging, live-progress, and selective-download wiring for Hugging Face Hub downloads.
 #[derive(Clone, Default)]
 pub struct HfDownloadOptions {
     /// Served model label attached to `[hub]` structured logs (`model=<name>`).
@@ -2148,6 +2271,9 @@ pub struct HfDownloadOptions {
     /// Optional sink mirrored alongside `[hub]` logs for streaming clients
     /// (such as `genie attach --preload`).
     pub on_progress: Option<DownloadProgressCallback>,
+    /// Skip downloading bundled GGUF drafter sidecars (`dfly-*.gguf` / `dspark-*.gguf`)
+    /// when `--no-speculative` is set or an explicit drafter override is active.
+    pub skip_bundled_drafter: bool,
 }
 
 /// Interactive HF-style TTY progress bar and clean non-TTY progress logger for
@@ -4643,7 +4769,7 @@ async fn download_hf_repo_model_inner_with_policy(
         Option<SelectedGgufFiles>,
     ) = if is_gguf_mode {
         let RemoteGgufSelection {
-            selected,
+            mut selected,
             gguf_meta,
             fallback_by_repo_path,
             ..
@@ -4656,6 +4782,9 @@ async fn download_hf_repo_model_inner_with_policy(
             cancel.as_deref(),
         )
         .await?;
+        if options.skip_bundled_drafter {
+            selected.drafter_file = None;
+        }
         let mut selected_rel_paths: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         for rel in &selected.shards {
@@ -4672,6 +4801,12 @@ async fn download_hf_repo_model_inner_with_policy(
         }
         if let Some(ref mmproj) = selected.mmproj_file {
             let repo_path = join_repo_path(spec.subdir(), mmproj);
+            if seen.insert(repo_path.clone()) {
+                selected_rel_paths.push(repo_path);
+            }
+        }
+        if let Some(ref drafter) = selected.drafter_file {
+            let repo_path = join_repo_path(spec.subdir(), drafter);
             if seen.insert(repo_path.clone()) {
                 selected_rel_paths.push(repo_path);
             }
@@ -4941,11 +5076,13 @@ async fn download_hf_repo_model_inner_with_policy(
         primary_path: resolved_dir,
         ple_path: None,
         mmproj_path: None,
+        drafter_path: None,
     })
 }
 
 /// Resolve an optional model spec and optional drafter spec asynchronously using
 /// one shared [`HFClient`], returning structured [`ResolvedHfModel`] paths.
+#[allow(dead_code)]
 pub async fn download_hf_model_specs_async(
     model_spec: Option<&HfRepoSpec>,
     drafter_spec: Option<&HfRepoSpec>,
@@ -5100,6 +5237,20 @@ pub fn download_hf_model_specs_blocking(
     model_spec: Option<&HfRepoSpec>,
     drafter_spec: Option<&HfRepoSpec>,
 ) -> Result<(Option<ResolvedHfModel>, Option<ResolvedHfModel>), HfDownloadError> {
+    download_hf_model_specs_blocking_with_options(
+        model_spec,
+        drafter_spec,
+        &HfDownloadOptions::default(),
+    )
+}
+
+/// Resolve an optional model spec and optional drafter spec synchronously with
+/// explicit [`HfDownloadOptions`] via a single `current_thread` tokio runtime.
+pub fn download_hf_model_specs_blocking_with_options(
+    model_spec: Option<&HfRepoSpec>,
+    drafter_spec: Option<&HfRepoSpec>,
+    options: &HfDownloadOptions,
+) -> Result<(Option<ResolvedHfModel>, Option<ResolvedHfModel>), HfDownloadError> {
     if model_spec.is_none() && drafter_spec.is_none() {
         return Ok((None, None));
     }
@@ -5107,7 +5258,11 @@ pub fn download_hf_model_specs_blocking(
         .enable_all()
         .build()
         .map_err(|err| HfDownloadError::RuntimeInit(err.to_string()))?;
-    runtime.block_on(download_hf_model_specs_async(model_spec, drafter_spec))
+    runtime.block_on(download_hf_model_specs_async_with_options(
+        model_spec,
+        drafter_spec,
+        options,
+    ))
 }
 
 /// Resolve an optional model spec and optional drafter spec asynchronously using
@@ -5255,6 +5410,7 @@ fn resolve_cached_hf_model_in(hub_dir: &Path, spec: &HfRepoSpec) -> Option<Resol
                 primary_path: resolved,
                 ple_path: None,
                 mmproj_path: None,
+                drafter_path: None,
             });
         }
         if spec.variant().is_some() || !has_config_json {
@@ -5776,6 +5932,9 @@ pub struct RemoteGgufMetadata {
     pub mmproj_path: Option<String>,
     pub mmproj_size_bytes: Option<u64>,
     pub mmproj_file: Option<blocks::gguf::GgufFile>,
+    pub drafter_path: Option<String>,
+    pub drafter_size_bytes: Option<u64>,
+    pub drafter_file: Option<blocks::gguf::GgufFile>,
 }
 
 /// Parse an RFC 9110 §14.4 `Content-Range: bytes <first>-<last>/<total-or-*>` header.
@@ -6355,8 +6514,18 @@ async fn fetch_remote_gguf_header_with_http_client_async(
 
 /// Fetch lightweight GGUF metadata for an uncached Hugging Face repository via
 /// bounded HTTP `Range` header inspection without downloading tensor payloads.
+#[cfg(test)]
 pub async fn fetch_remote_gguf_metadata_async(
     spec: &HfRepoSpec,
+) -> Result<RemoteGgufMetadata, HfDownloadError> {
+    fetch_remote_gguf_metadata_with_options_async(spec, false).await
+}
+
+/// Like [`fetch_remote_gguf_metadata_async`], optionally skipping remote Range
+/// header inspection of bundled GGUF drafters (e.g. under `--no-speculative`).
+pub async fn fetch_remote_gguf_metadata_with_options_async(
+    spec: &HfRepoSpec,
+    skip_bundled_drafter: bool,
 ) -> Result<RemoteGgufMetadata, HfDownloadError> {
     if is_hf_offline() {
         return Err(HfDownloadError::DownloadFailed {
@@ -6367,12 +6536,22 @@ pub async fn fetch_remote_gguf_metadata_async(
         });
     }
     let client = HFClient::new().map_err(|err| HfDownloadError::ClientInit(err.to_string()))?;
-    fetch_remote_gguf_metadata_with_client_async(&client, spec).await
+    fetch_remote_gguf_metadata_with_client_and_options_async(&client, spec, skip_bundled_drafter)
+        .await
 }
 
+#[cfg(test)]
 pub async fn fetch_remote_gguf_metadata_with_client_async(
     client: &HFClient,
     spec: &HfRepoSpec,
+) -> Result<RemoteGgufMetadata, HfDownloadError> {
+    fetch_remote_gguf_metadata_with_client_and_options_async(client, spec, false).await
+}
+
+pub async fn fetch_remote_gguf_metadata_with_client_and_options_async(
+    client: &HFClient,
+    spec: &HfRepoSpec,
+    skip_bundled_drafter: bool,
 ) -> Result<RemoteGgufMetadata, HfDownloadError> {
     let label = spec.to_string();
     let repo = client.model(spec.owner(), spec.repo_name());
@@ -6469,6 +6648,41 @@ pub async fn fetch_remote_gguf_metadata_with_client_async(
         mmproj_file = Some(gguf);
     }
 
+    let mut drafter_repo_path: Option<String> = None;
+    let mut drafter_size_bytes: Option<u64> = None;
+    let mut drafter_file: Option<blocks::gguf::GgufFile> = None;
+    if !skip_bundled_drafter {
+        if let Some(ref drafter_rel) = selected.drafter_file {
+            let repo_path = join_repo_path(spec.subdir(), drafter_rel);
+            let size_bytes = size_by_rel.get(drafter_rel).copied().unwrap_or(0);
+            match fetch_remote_gguf_header_with_http_client_async(
+                client,
+                &http_client,
+                &auth_headers,
+                spec,
+                &commit_hash,
+                &repo_path,
+                size_bytes,
+                DEFAULT_REMOTE_GGUF_HEADER_BYTES,
+                MAX_REMOTE_GGUF_HEADER_BYTES,
+            )
+            .await
+            {
+                Ok(gguf) => {
+                    drafter_repo_path = Some(repo_path);
+                    drafter_size_bytes = Some(size_bytes);
+                    drafter_file = Some(gguf);
+                }
+                Err(err) => {
+                    metal::log_warn!(
+                        metal::log::LogDomain::Hub,
+                        "ignoring remote bundled GGUF drafter '{repo_path}' for '{label}': {err}"
+                    );
+                }
+            }
+        }
+    }
+
     let shard_set =
         blocks::gguf::GgufShardSet::from_files(backbone_ggufs, aux_ggufs).map_err(|err| {
             HfDownloadError::DownloadFailed {
@@ -6512,18 +6726,33 @@ pub async fn fetch_remote_gguf_metadata_with_client_async(
         mmproj_path: mmproj_repo_path,
         mmproj_size_bytes,
         mmproj_file,
+        drafter_path: drafter_repo_path,
+        drafter_size_bytes,
+        drafter_file,
     })
 }
 
 /// Synchronous wrapper around [`fetch_remote_gguf_metadata_async`].
+#[allow(dead_code)]
 pub fn fetch_remote_gguf_metadata_blocking(
     spec: &HfRepoSpec,
+) -> Result<RemoteGgufMetadata, HfDownloadError> {
+    fetch_remote_gguf_metadata_blocking_with_options(spec, false)
+}
+
+/// Synchronous wrapper around [`fetch_remote_gguf_metadata_with_options_async`].
+pub fn fetch_remote_gguf_metadata_blocking_with_options(
+    spec: &HfRepoSpec,
+    skip_bundled_drafter: bool,
 ) -> Result<RemoteGgufMetadata, HfDownloadError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|err| HfDownloadError::RuntimeInit(err.to_string()))?;
-    runtime.block_on(fetch_remote_gguf_metadata_async(spec))
+    runtime.block_on(fetch_remote_gguf_metadata_with_options_async(
+        spec,
+        skip_bundled_drafter,
+    ))
 }
 
 fn cached_model_weight_bytes(model: &ResolvedHfModel) -> u64 {
@@ -6567,6 +6796,9 @@ fn cached_model_weight_bytes(model: &ResolvedHfModel) -> u64 {
         }
         if let Some(ref mmproj) = model.mmproj_path {
             add_path(mmproj);
+        }
+        if let Some(ref drafter) = model.drafter_path {
+            add_path(drafter);
         }
         return unique_paths
             .into_iter()
@@ -7017,6 +7249,7 @@ mod tests {
                     .unwrap()
                     .push((line.to_string(), in_place));
             })),
+            ..Default::default()
         };
         let reporter = HfProgressReporter::with_tty_and_options(
             "gpustack/Swift-Qwen4-35B-A3B-MLX-4bit-dynamic".to_string(),
@@ -7070,6 +7303,7 @@ mod tests {
                     .unwrap()
                     .push((line.to_string(), in_place));
             })),
+            ..Default::default()
         };
         let full_total = 38 * 1024 * 1024 * 1024u64;
         let reporter = HfProgressReporter::with_tty_and_options(
@@ -7156,6 +7390,7 @@ mod tests {
                     .unwrap()
                     .push((line.to_string(), in_place));
             })),
+            ..Default::default()
         };
 
         let result =
@@ -7495,6 +7730,7 @@ mod tests {
                     .unwrap()
                     .push((line.to_string(), in_place));
             })),
+            ..Default::default()
         };
         let reporter = Arc::new(HfProgressReporter::with_tty_and_options(
             "mlx-community/NemoChonk".to_string(),
@@ -7643,6 +7879,7 @@ mod tests {
                     .unwrap()
                     .push((line.to_string(), in_place));
             })),
+            ..Default::default()
         };
         let reporter = HfProgressReporter::with_tty_and_options(
             "owner/cached-repo".to_string(),
@@ -8382,6 +8619,7 @@ mod tests {
                     .unwrap()
                     .push((line.to_string(), in_place));
             })),
+            ..Default::default()
         };
 
         let resolved = download_hf_repo_inner(&client, &spec, &options, false, None)
@@ -8803,6 +9041,7 @@ mod tests {
                     .unwrap()
                     .push((line.to_string(), in_place));
             })),
+            ..Default::default()
         };
 
         let policy = fast_test_policy(Duration::from_millis(200));
@@ -9469,6 +9708,11 @@ mod tests {
         assert_eq!(
             picked_ci.mmproj_file.as_deref(),
             Some("mmproj-Model-BF16.gguf")
+        );
+        assert_eq!(
+            picked_ci.drafter_file.as_deref(),
+            None,
+            "dspark sidecars must not be auto-selected as bundled drafters across arbitrary repos"
         );
 
         // Selecting a drafter/aux name or unknown variant or omitting variant fails fast with GiB table.
@@ -10731,6 +10975,497 @@ mod tests {
             "unexpected error: {err}"
         );
         stop_server(&ep6, h6).await;
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn select_gguf_variant_covers_all_five_target_gsq_rco_repo_layouts_and_dfly_prefix_fix() {
+        let gib = 1024u64 * 1024 * 1024;
+
+        // 1. `ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF:IQ3_XXS` (flat 2-shard + mmproj, no drafter).
+        let swift_qwen4_files = vec![
+            RemoteRepoFile {
+                path: "Swift-Qwen4-35B-A3B-IQ3_XXS-00001-of-00002.gguf".to_string(),
+                size_bytes: 14 * gib,
+            },
+            RemoteRepoFile {
+                path: "Swift-Qwen4-35B-A3B-IQ3_XXS-00002-of-00002.gguf".to_string(),
+                size_bytes: 38 * gib,
+            },
+            RemoteRepoFile {
+                path: "Swift-Qwen4-35B-A3B-IQ3_S-00001-of-00002.gguf".to_string(),
+                size_bytes: 15 * gib,
+            },
+            RemoteRepoFile {
+                path: "Swift-Qwen4-35B-A3B-IQ3_S-00002-of-00002.gguf".to_string(),
+                size_bytes: 38 * gib,
+            },
+            RemoteRepoFile {
+                path: "mmproj-Qwen4-35B-A3B-BF16.gguf".to_string(),
+                size_bytes: gib,
+            },
+        ];
+        let swift = select_gguf_variant(
+            &swift_qwen4_files,
+            Some("IQ3_XXS"),
+            "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF:IQ3_XXS",
+        )
+        .expect("Swift-Qwen4 flat 2-shard + mmproj must resolve");
+        assert_eq!(
+            swift.shards,
+            vec![
+                "Swift-Qwen4-35B-A3B-IQ3_XXS-00001-of-00002.gguf",
+                "Swift-Qwen4-35B-A3B-IQ3_XXS-00002-of-00002.gguf",
+            ]
+        );
+        assert_eq!(swift.ple_file, None);
+        assert_eq!(
+            swift.mmproj_file.as_deref(),
+            Some("mmproj-Qwen4-35B-A3B-BF16.gguf")
+        );
+        assert_eq!(swift.drafter_file, None);
+
+        // 2. `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:IQ3_XXS` (missing shard 2 paired with ngram/*-Q8_0.gguf + mmproj).
+        let ista_qwen4_files = vec![
+            RemoteRepoFile {
+                path: "Qwen4-35B-A3B-IQ3_XXS-00001-of-00002.gguf".to_string(),
+                size_bytes: 14 * gib,
+            },
+            RemoteRepoFile {
+                path: "Qwen4-35B-A3B-IQ3_S-00001-of-00002.gguf".to_string(),
+                size_bytes: 15 * gib,
+            },
+            RemoteRepoFile {
+                path: "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf".to_string(),
+                size_bytes: 20 * gib,
+            },
+            RemoteRepoFile {
+                path: "mmproj-Qwen4-35B-A3B-BF16.gguf".to_string(),
+                size_bytes: gib,
+            },
+        ];
+        let ista_q4 = select_gguf_variant(
+            &ista_qwen4_files,
+            Some("IQ3_XXS"),
+            "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:IQ3_XXS",
+        )
+        .expect("ISTA Qwen4 missing shard 2 paired with ngram/Q8_0 + mmproj must resolve");
+        assert_eq!(
+            ista_q4.shards,
+            vec!["Qwen4-35B-A3B-IQ3_XXS-00001-of-00002.gguf"]
+        );
+        assert_eq!(
+            ista_q4.ple_file.as_deref(),
+            Some("ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf")
+        );
+        assert_eq!(
+            ista_q4.mmproj_file.as_deref(),
+            Some("mmproj-Qwen4-35B-A3B-BF16.gguf")
+        );
+        assert_eq!(ista_q4.drafter_file, None);
+
+        // 3. `ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF:IQ2_S` & `:IQ2_XXS`
+        //    `dfly-Hy4.1-flash-{BF16,Q8_0}.gguf` must NEVER pollute backbone variants
+        //    or break `common_dash_prefix_len`, and `BF16` must be preferred over `Q8_0`.
+        let hy4_files = vec![
+            RemoteRepoFile {
+                path: "Hy4.1-flash-IQ2_S.gguf".to_string(),
+                size_bytes: 50 * gib,
+            },
+            RemoteRepoFile {
+                path: "Hy4.1-flash-IQ2_XXS.gguf".to_string(),
+                size_bytes: 41 * gib,
+            },
+            RemoteRepoFile {
+                path: "Hy4.1-flash-Engram-BF16.gguf".to_string(),
+                size_bytes: 118 * gib,
+            },
+            RemoteRepoFile {
+                path: "mmproj-Hy4.1-flash-Q8_0.gguf".to_string(),
+                size_bytes: 500 * 1024 * 1024,
+            },
+            RemoteRepoFile {
+                path: "mmproj-Hy4.1-flash-BF16.gguf".to_string(),
+                size_bytes: 900 * 1024 * 1024,
+            },
+            RemoteRepoFile {
+                path: "dfly-Hy4.1-flash-Q8_0.gguf".to_string(),
+                size_bytes: 2 * gib,
+            },
+            RemoteRepoFile {
+                path: "dfly-Hy4.1-flash-BF16.gguf".to_string(),
+                size_bytes: 4 * gib,
+            },
+        ];
+        assert!(is_drafter_or_aux_gguf_filename(
+            "dfly-Hy4.1-flash-BF16.gguf"
+        ));
+        assert!(is_drafter_or_aux_gguf_filename(
+            "dfly-Hy4.1-flash-Q8_0.gguf"
+        ));
+
+        let hy4_iq2_s = select_gguf_variant(
+            &hy4_files,
+            Some("IQ2_S"),
+            "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF:IQ2_S",
+        )
+        .expect("Hy4.1-flash:IQ2_S must resolve cleanly");
+        assert_eq!(hy4_iq2_s.shards, vec!["Hy4.1-flash-IQ2_S.gguf"]);
+        assert_eq!(
+            hy4_iq2_s.ple_file.as_deref(),
+            Some("Hy4.1-flash-Engram-BF16.gguf")
+        );
+        assert_eq!(
+            hy4_iq2_s.mmproj_file.as_deref(),
+            Some("mmproj-Hy4.1-flash-BF16.gguf")
+        );
+        assert_eq!(
+            hy4_iq2_s.drafter_file.as_deref(),
+            Some("dfly-Hy4.1-flash-BF16.gguf")
+        );
+        assert_eq!(hy4_iq2_s.selectable_variant_count, 2);
+
+        let hy4_iq2_xxs = select_gguf_variant(
+            &hy4_files,
+            Some("IQ2_XXS"),
+            "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF:IQ2_XXS",
+        )
+        .expect("Hy4.1-flash:IQ2_XXS must resolve cleanly");
+        assert_eq!(hy4_iq2_xxs.shards, vec!["Hy4.1-flash-IQ2_XXS.gguf"]);
+        assert_eq!(
+            hy4_iq2_xxs.drafter_file.as_deref(),
+            Some("dfly-Hy4.1-flash-BF16.gguf")
+        );
+
+        // Omitting variant or passing `:dfly` must list ONLY `IQ2_S` and `IQ2_XXS`
+        // (proving `dfly` was excluded and `common_dash_prefix_len` stripped `Hy4.1-flash-`).
+        for bad in [None, Some("dfly"), Some("dfly-Hy4.1-flash-BF16")] {
+            let err = select_gguf_variant(&hy4_files, bad, "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF")
+                .expect_err("omitted or dfly variant must fail with variant list");
+            match err {
+                HfDownloadError::GgufVariantSelection {
+                    available_variants, ..
+                } => {
+                    let labels: Vec<&str> = available_variants
+                        .iter()
+                        .map(|v| v.variant.as_str())
+                        .collect();
+                    assert_eq!(
+                        labels,
+                        vec!["IQ2_S", "IQ2_XXS"],
+                        "dfly must be excluded and common_dash_prefix_len must strip Hy4.1-flash-"
+                    );
+                }
+                other => panic!("expected GgufVariantSelection, got {other:?}"),
+            }
+        }
+
+        // 4. `ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS`
+        //    (backbone + pixtral mmproj, excluding `mtp-NemoChonk-MXFP4.gguf`).
+        let nemochonk_files = vec![
+            RemoteRepoFile {
+                path: "NemoChonk-Nano-95B-A7B-Preview-IQ3_XXS.gguf".to_string(),
+                size_bytes: 34 * gib,
+            },
+            RemoteRepoFile {
+                path: "NemoChonk-Nano-95B-A7B-Preview-IQ3_S.gguf".to_string(),
+                size_bytes: 37 * gib,
+            },
+            RemoteRepoFile {
+                path: "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf".to_string(),
+                size_bytes: 3 * gib,
+            },
+            RemoteRepoFile {
+                path: "mtp-NemoChonk-MXFP4.gguf".to_string(),
+                size_bytes: 2 * gib,
+            },
+        ];
+        let nemo = select_gguf_variant(
+            &nemochonk_files,
+            Some("IQ3_XXS"),
+            "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS",
+        )
+        .expect("NemoChonk:IQ3_XXS must resolve cleanly");
+        assert_eq!(
+            nemo.shards,
+            vec!["NemoChonk-Nano-95B-A7B-Preview-IQ3_XXS.gguf"]
+        );
+        assert_eq!(nemo.ple_file, None);
+        assert_eq!(
+            nemo.mmproj_file.as_deref(),
+            Some("mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf")
+        );
+        assert_eq!(nemo.drafter_file, None);
+        assert_eq!(nemo.selectable_variant_count, 2);
+
+        // 5. `ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF:IQ3_XXS`
+        //    (backbone + muse-glimmer-1.5 mmproj, excluding `dflash-Muse-Glimmer-Q4_K.gguf`).
+        let muse_files = vec![
+            RemoteRepoFile {
+                path: "Muse-Glimmer-1.5-30B-IQ3_XXS.gguf".to_string(),
+                size_bytes: 12 * gib,
+            },
+            RemoteRepoFile {
+                path: "Muse-Glimmer-1.5-30B-IQ3_S.gguf".to_string(),
+                size_bytes: 13 * gib,
+            },
+            RemoteRepoFile {
+                path: "mmproj-Muse-Glimmer-1.5-30B-BF16.gguf".to_string(),
+                size_bytes: 2 * gib,
+            },
+            RemoteRepoFile {
+                path: "dflash-Muse-Glimmer-Q4_K.gguf".to_string(),
+                size_bytes: gib,
+            },
+        ];
+        let muse = select_gguf_variant(
+            &muse_files,
+            Some("IQ3_XXS"),
+            "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF:IQ3_XXS",
+        )
+        .expect("Muse-Glimmer:IQ3_XXS must resolve cleanly");
+        assert_eq!(muse.shards, vec!["Muse-Glimmer-1.5-30B-IQ3_XXS.gguf"]);
+        assert_eq!(muse.ple_file, None);
+        assert_eq!(
+            muse.mmproj_file.as_deref(),
+            Some("mmproj-Muse-Glimmer-1.5-30B-BF16.gguf")
+        );
+        assert_eq!(muse.drafter_file, None);
+        assert_eq!(muse.selectable_variant_count, 2);
+    }
+
+    #[tokio::test]
+    async fn mock_hub_hy4_dfly_selective_download_honors_no_speculative_zero_drafter_bytes() {
+        let cache_dir = unique_temp_dir("mock-hub-hy4-dfly-selective");
+        let sha = "1234567890abcdef1234567890abcdef12345678";
+
+        let iq2_s_bytes = build_minimal_gguf_bytes(
+            &[("general.architecture", "hy_v4_flash")],
+            None,
+            None,
+            None,
+            &["blk.0.attn_q.weight"],
+            64,
+            false,
+        );
+        let iq2_xxs_bytes = build_minimal_gguf_bytes(
+            &[("general.architecture", "hy_v4_flash")],
+            None,
+            None,
+            None,
+            &["blk.0.attn_q.weight"],
+            64,
+            false,
+        );
+        let engram_bytes = build_minimal_gguf_bytes(
+            &[("general.architecture", "hy_v4_flash")],
+            None,
+            None,
+            None,
+            &["per_layer_token_embd.weight"],
+            64,
+            false,
+        );
+        let mmproj_bytes =
+            build_minimal_gguf_bytes(&[], None, None, None, &["v.patch_embd.weight"], 64, true);
+        let dfly_bf16_bytes = build_minimal_gguf_bytes(
+            &[("general.architecture", "hy_v4_next_dfly")],
+            None,
+            None,
+            None,
+            &["blk.0.attn_q.weight"],
+            128,
+            false,
+        );
+        let dfly_q8_bytes = build_minimal_gguf_bytes(
+            &[("general.architecture", "hy_v4_next_dfly")],
+            None,
+            None,
+            None,
+            &["blk.0.attn_q.weight"],
+            96,
+            false,
+        );
+
+        let mut files = HashMap::new();
+        files.insert(
+            "Hy4.1-flash-IQ2_S.gguf".to_string(),
+            MockHubFile::http("etag_iq2_s", iq2_s_bytes.clone()),
+        );
+        files.insert(
+            "Hy4.1-flash-IQ2_XXS.gguf".to_string(),
+            MockHubFile::http("etag_iq2_xxs", iq2_xxs_bytes),
+        );
+        files.insert(
+            "Hy4.1-flash-Engram-BF16.gguf".to_string(),
+            MockHubFile::http("etag_engram", engram_bytes),
+        );
+        files.insert(
+            "mmproj-Hy4.1-flash-BF16.gguf".to_string(),
+            MockHubFile::http("etag_mmproj", mmproj_bytes),
+        );
+        files.insert(
+            "dfly-Hy4.1-flash-BF16.gguf".to_string(),
+            MockHubFile::http("etag_dfly_bf16", dfly_bf16_bytes.clone()),
+        );
+        files.insert(
+            "dfly-Hy4.1-flash-Q8_0.gguf".to_string(),
+            MockHubFile::http("etag_dfly_q8", dfly_q8_bytes),
+        );
+
+        let server = MockHfHubServer::start("ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF", sha, files);
+        let client = HFClient::builder()
+            .endpoint(&server.endpoint)
+            .cache_dir(&cache_dir)
+            .retry_max_attempts(0)
+            .build()
+            .unwrap();
+
+        let spec = parse_hf_repo_spec("ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF:IQ2_S").unwrap();
+        let snap_dir = repo_snapshot_dir(&cache_dir, &spec, sha);
+
+        // 1. With `--no-speculative` (`skip_bundled_drafter = true`): downloads 0 drafter bytes.
+        let no_spec_opts = HfDownloadOptions {
+            skip_bundled_drafter: true,
+            ..Default::default()
+        };
+        let resolved_no_spec = download_hf_repo_model_inner_with_policy(
+            &client,
+            &spec,
+            &no_spec_opts,
+            false,
+            None,
+            fast_test_policy(Duration::from_secs(5)),
+        )
+        .await
+        .expect("IQ2_S download with --no-speculative succeeds");
+        assert_eq!(
+            resolved_no_spec.primary_path,
+            snap_dir.join("Hy4.1-flash-IQ2_S.gguf")
+        );
+        assert_eq!(
+            resolved_no_spec.ple_path,
+            Some(snap_dir.join("Hy4.1-flash-Engram-BF16.gguf"))
+        );
+        assert_eq!(
+            resolved_no_spec.mmproj_path,
+            Some(snap_dir.join("mmproj-Hy4.1-flash-BF16.gguf"))
+        );
+        assert_eq!(resolved_no_spec.drafter_path, None);
+        assert!(!snap_dir.join("dfly-Hy4.1-flash-BF16.gguf").exists());
+        assert!(!snap_dir.join("dfly-Hy4.1-flash-Q8_0.gguf").exists());
+        let no_spec_reqs = server.recorded_requests();
+        assert!(
+            !no_spec_reqs
+                .iter()
+                .any(|(m, p)| m == "GET" && p.contains("dfly")),
+            "--no-speculative must download 0 drafter bytes, got requests: {no_spec_reqs:?}"
+        );
+
+        // 2. Without `--no-speculative`: downloads ONLY preferred `dfly-Hy4.1-flash-BF16.gguf`
+        //    (BF16 > Q8_0) and skips already-cached backbone/Engram/mmproj shards.
+        server.clear_requests();
+        let resolved_with_spec = download_hf_repo_model_inner_with_policy(
+            &client,
+            &spec,
+            &HfDownloadOptions::default(),
+            false,
+            None,
+            fast_test_policy(Duration::from_secs(5)),
+        )
+        .await
+        .expect("IQ2_S download with bundled dfly succeeds");
+        assert_eq!(
+            resolved_with_spec.drafter_path,
+            Some(snap_dir.join("dfly-Hy4.1-flash-BF16.gguf"))
+        );
+        assert_eq!(
+            std::fs::metadata(snap_dir.join("dfly-Hy4.1-flash-BF16.gguf"))
+                .unwrap()
+                .len(),
+            dfly_bf16_bytes.len() as u64
+        );
+        assert!(!snap_dir.join("dfly-Hy4.1-flash-Q8_0.gguf").exists());
+        let spec_reqs = server.recorded_requests();
+        assert!(
+            spec_reqs
+                .iter()
+                .any(|(m, p)| m == "GET" && p.contains("dfly-Hy4.1-flash-BF16.gguf")),
+            "expected GET for dfly-Hy4.1-flash-BF16.gguf: {spec_reqs:?}"
+        );
+        assert!(
+            !spec_reqs
+                .iter()
+                .any(|(m, p)| m == "GET" && p.contains("dfly-Hy4.1-flash-Q8_0.gguf")),
+            "must not download lower-ranked Q8_0 dfly when BF16 is present: {spec_reqs:?}"
+        );
+        assert!(
+            !spec_reqs
+                .iter()
+                .any(|(m, p)| m == "GET" && p.contains("Hy4.1-flash-IQ2_S.gguf")),
+            "already-cached backbone must not be re-downloaded: {spec_reqs:?}"
+        );
+
+        // 3. Remote HTTP Range metadata inspection populates `drafter_path` / `drafter_file`.
+        let remote_meta = fetch_remote_gguf_metadata_with_client_async(&client, &spec)
+            .await
+            .expect("remote GGUF Range metadata fetch succeeds");
+        assert_eq!(
+            remote_meta.drafter_path.as_deref(),
+            Some("dfly-Hy4.1-flash-BF16.gguf")
+        );
+        assert_eq!(
+            remote_meta.drafter_size_bytes,
+            Some(dfly_bf16_bytes.len() as u64)
+        );
+        assert!(remote_meta
+            .drafter_file
+            .as_ref()
+            .is_some_and(|f| f.is_speculator_draft()));
+
+        // 4. Remote HTTP Range metadata inspection skips drafter fetch when `skip_bundled_drafter` is set.
+        server.clear_requests();
+        let remote_meta_no_spec =
+            fetch_remote_gguf_metadata_with_client_and_options_async(&client, &spec, true)
+                .await
+                .expect("remote GGUF Range metadata fetch with skip_bundled_drafter succeeds");
+        assert!(remote_meta_no_spec.drafter_path.is_none());
+        assert!(remote_meta_no_spec.drafter_size_bytes.is_none());
+        assert!(remote_meta_no_spec.drafter_file.is_none());
+        let no_spec_range_reqs = server.recorded_requests();
+        assert!(
+            !no_spec_range_reqs
+                .iter()
+                .any(|(_, p)| p.contains("dfly-Hy4.1-flash")),
+            "skip_bundled_drafter must avoid fetching remote dfly headers: {no_spec_range_reqs:?}"
+        );
+
+        // 5. `ngram/*.gguf_file` auxiliary PLE entries are recognized alongside `.gguf`.
+        let ngram_gguf_file_repo = vec![
+            RemoteRepoFile {
+                path: "Qwen4-35B-A3B-IQ3_XXS-00001-of-00002.gguf".to_string(),
+                size_bytes: 14 * 1024 * 1024 * 1024,
+            },
+            RemoteRepoFile {
+                path: "ngram/Qwen4-35B-A3B-PLE-Q8_0.gguf_file".to_string(),
+                size_bytes: 20 * 1024 * 1024 * 1024,
+            },
+            RemoteRepoFile {
+                path: "mmproj-Qwen4-35B-A3B-BF16.gguf".to_string(),
+                size_bytes: 900 * 1024 * 1024,
+            },
+        ];
+        let picked_ngram = select_gguf_variant(
+            &ngram_gguf_file_repo,
+            Some("IQ3_XXS"),
+            "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+        )
+        .expect("ngram/*.gguf_file split repo resolves");
+        assert_eq!(
+            picked_ngram.ple_file.as_deref(),
+            Some("ngram/Qwen4-35B-A3B-PLE-Q8_0.gguf_file")
+        );
 
         let _ = std::fs::remove_dir_all(&cache_dir);
     }

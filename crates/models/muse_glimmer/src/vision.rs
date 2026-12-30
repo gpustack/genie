@@ -29,20 +29,34 @@
 
 use std::fmt;
 use std::mem::size_of;
+use std::path::Path;
+use std::sync::Arc;
 
+use blocks::gguf::{GgmlType, GgufError, GgufFile};
+use metal::nn::ggml_linear::{
+    encode_ggml_linear, GgmlLinearScratch, GgmlLinearShape, GgmlWeightFormat, GGML_MAX_PANEL_BYTES,
+    GGML_TILED_DEQUANT_MIN_ROWS,
+};
 use metal::nn::loop_ops::{encode_add_f32, ADD_VEC4_F32_KERNEL};
 use metal::nn::{
-    encode_linear, encode_vision_axial_rope, encode_vision_bias, encode_vision_gelu,
-    encode_vision_layer_norm, encode_vision_segment_attention, required_linear_kernels, Buffer,
-    Device, GpuError, HardwareTier, LinearParams, LinearScratch, VisionAttentionShape,
+    encode_linear, encode_vision_axial_rope, encode_vision_axial_rope_interleaved,
+    encode_vision_bias, encode_vision_gelu, encode_vision_layer_norm,
+    encode_vision_segment_attention, required_ggml_linear_kernels, required_linear_kernels, Buffer,
+    Device, Encoder, GpuError, HardwareTier, LinearParams, LinearScratch, VisionAttentionShape,
     VisionBiasShape, VisionError as MetalVisionError, VisionNormShape, VisionRopeShape,
-    WeightFormat, VISION_AXIAL_ROPE_KERNEL, VISION_BIAS_KERNEL, VISION_GELU_EXACT_KERNEL,
-    VISION_GELU_TANH_KERNEL, VISION_LAYER_NORM_KERNEL, VISION_SEG_ATTENTION_KERNEL,
+    WeightFormat, VISION_AXIAL_ROPE_INTERLEAVED_KERNEL, VISION_AXIAL_ROPE_KERNEL,
+    VISION_BIAS_KERNEL, VISION_GELU_EXACT_KERNEL, VISION_GELU_TANH_KERNEL,
+    VISION_LAYER_NORM_KERNEL, VISION_SEG_ATTENTION_KERNEL,
 };
 
-use crate::config::{MuseGlimmerConfig, MuseGlimmerVisionConfig, MuseGlimmerVisionLayerType};
+use crate::config::{
+    MuseGlimmerConfig, MuseGlimmerConfigError, MuseGlimmerVisionConfig, MuseGlimmerVisionLayerType,
+};
+use crate::ggml_dequant::dequantize_ggml_matrix_to_f32;
+use crate::mmap::MappedShard;
 use crate::weights::{
-    bytes_to_f32_vec, f32_slice_to_bytes, GpuLinearWeight, MuseGlimmerUploader,
+    bind_gguf_linear_zero_copy, bytes_to_f32_vec, decode_gguf_1d_f32_from_shard,
+    f32_slice_to_bytes, ggml_type_to_weight_format, GpuLinearWeight, MuseGlimmerUploader,
     MuseGlimmerWeightError, MuseGlimmerWeights,
 };
 
@@ -55,6 +69,8 @@ pub enum MuseGlimmerVisionError {
         context: &'static str,
         detail: String,
     },
+    Config(MuseGlimmerConfigError),
+    Gguf(GgufError),
     Weight(MuseGlimmerWeightError),
     MetalVision(MetalVisionError),
     Gpu(GpuError),
@@ -66,6 +82,8 @@ impl fmt::Display for MuseGlimmerVisionError {
             Self::InvalidShape { context, detail } => {
                 write!(f, "vision shape error in {context}: {detail}")
             }
+            Self::Config(err) => write!(f, "vision config error: {err}"),
+            Self::Gguf(err) => write!(f, "vision GGUF error: {err}"),
             Self::Weight(err) => write!(f, "vision weight error: {err}"),
             Self::MetalVision(err) => write!(f, "vision kernel error: {err}"),
             Self::Gpu(err) => write!(f, "vision GPU error: {err}"),
@@ -77,10 +95,24 @@ impl std::error::Error for MuseGlimmerVisionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::InvalidShape { .. } => None,
+            Self::Config(err) => Some(err),
+            Self::Gguf(err) => Some(err),
             Self::Weight(err) => Some(err),
             Self::MetalVision(err) => Some(err),
             Self::Gpu(err) => Some(err),
         }
+    }
+}
+
+impl From<MuseGlimmerConfigError> for MuseGlimmerVisionError {
+    fn from(err: MuseGlimmerConfigError) -> Self {
+        Self::Config(err)
+    }
+}
+
+impl From<GgufError> for MuseGlimmerVisionError {
+    fn from(err: GgufError) -> Self {
+        Self::Gguf(err)
     }
 }
 
@@ -161,6 +193,7 @@ pub fn required_vision_kernels(tier: HardwareTier) -> Vec<&'static str> {
         VISION_GELU_EXACT_KERNEL,
         VISION_GELU_TANH_KERNEL,
         VISION_AXIAL_ROPE_KERNEL,
+        VISION_AXIAL_ROPE_INTERLEAVED_KERNEL,
         VISION_SEG_ATTENTION_KERNEL,
         ADD_F32_KERNEL,
         ADD_VEC4_F32_KERNEL,
@@ -170,6 +203,72 @@ pub fn required_vision_kernels(tier: HardwareTier) -> Vec<&'static str> {
         }
     }
     kernels
+}
+
+/// Required GGML linear Metal kernels for a quantized `mmproj` (e.g. `Q8_0`).
+pub fn required_vision_ggml_kernels(
+    mmproj_formats: &[GgmlWeightFormat],
+    tier: HardwareTier,
+) -> Vec<&'static str> {
+    required_ggml_linear_kernels(mmproj_formats, tier)
+}
+
+/// Inspect unique [`GgmlWeightFormat`]s used by 2D matrices in an `mmproj` GGUF file.
+pub(crate) fn mmproj_ggml_formats(mmproj: &GgufFile) -> Vec<GgmlWeightFormat> {
+    let mut formats = Vec::new();
+    for t in &mmproj.tensors {
+        if t.dims.len() == 2 {
+            if let Some(fmt) = ggml_type_to_weight_format(t.ggml_type) {
+                if !formats.contains(&fmt) {
+                    formats.push(fmt);
+                }
+            }
+        }
+    }
+    formats
+}
+
+/// Merge `v.patch_embd.weight` (`t = 0`) and `v.patch_embd.weight.1` (`t = 1`),
+/// each `[out_channels, elems_per_frame]` in `(C, H, W)` order (e.g. `3 * 14 * 14 = 588`),
+/// into `[out_channels, 2 * elems_per_frame]` matching [`patchify_video`]'s whole-slab
+/// `(T, C, H, W)` patch layout.
+pub fn merge_muse_glimmer_conv3d_slabs_f32(
+    slab_t0: &[f32],
+    slab_t1: &[f32],
+    out_channels: usize,
+    elems_per_frame: usize,
+) -> Result<Vec<f32>, MuseGlimmerVisionError> {
+    let expected = out_channels.checked_mul(elems_per_frame).ok_or_else(|| {
+        MuseGlimmerVisionError::InvalidShape {
+            context: "merge_muse_glimmer_conv3d_slabs_f32",
+            detail: "out_channels * elems_per_frame overflow".into(),
+        }
+    })?;
+    if out_channels == 0 || elems_per_frame == 0 {
+        return Err(MuseGlimmerVisionError::InvalidShape {
+            context: "merge_muse_glimmer_conv3d_slabs_f32",
+            detail: format!(
+                "non-positive dimensions out_channels={out_channels}, elems_per_frame={elems_per_frame}"
+            ),
+        });
+    }
+    if slab_t0.len() != expected || slab_t1.len() != expected {
+        return Err(MuseGlimmerVisionError::InvalidShape {
+            context: "merge_muse_glimmer_conv3d_slabs_f32",
+            detail: format!(
+                "slab lengths ({}, {}) != expected {expected} ({out_channels} * {elems_per_frame})",
+                slab_t0.len(),
+                slab_t1.len()
+            ),
+        });
+    }
+    let mut merged = Vec::with_capacity(expected * 2);
+    for o in 0..out_channels {
+        let base = o * elems_per_frame;
+        merged.extend_from_slice(&slab_t0[base..base + elems_per_frame]);
+        merged.extend_from_slice(&slab_t1[base..base + elems_per_frame]);
+    }
+    Ok(merged)
 }
 
 /// Exact Gaussian Error Linear Unit (`0.5 * x * (1 + erf(x / sqrt(2)))`).
@@ -605,6 +704,9 @@ pub struct MuseGlimmerVisionTower {
     text_hidden_size: usize,
     projector_hidden_size: usize,
     projector_hidden_act: String,
+    /// `false` for HF SafeTensors NeoX 2D axial RoPE; `true` for GGUF `mmproj`
+    /// `_unpermute_for_rope` adjacent-pair (`NORM`) 2D axial RoPE (`0` dirty COW pages).
+    rope_is_interleaved: bool,
     patch_embedding: GpuLinearWeight,
     position_embedding_table: Vec<f32>,
     ln_pre_w: Buffer,
@@ -615,6 +717,8 @@ pub struct MuseGlimmerVisionTower {
     adapter_fc1: GpuLinearWeight,
     adapter_fc2: GpuLinearWeight,
     vision_projection: GpuLinearWeight,
+    ggml_formats: Vec<GgmlWeightFormat>,
+    _mmproj_shard: Option<Arc<MappedShard>>,
     gpu_bytes: usize,
 }
 
@@ -749,6 +853,7 @@ impl MuseGlimmerVisionTower {
             text_hidden_size: text_h,
             projector_hidden_size: proj_dim,
             projector_hidden_act: cfg.projector_hidden_act.clone(),
+            rope_is_interleaved: false,
             patch_embedding,
             position_embedding_table,
             ln_pre_w,
@@ -759,8 +864,257 @@ impl MuseGlimmerVisionTower {
             adapter_fc1,
             adapter_fc2,
             vision_projection,
+            ggml_formats: Vec::new(),
+            _mmproj_shard: None,
             gpu_bytes: uploader.uploaded_bytes(),
         })
+    }
+
+    /// Load a `muse-glimmer-1.5` `mmproj` GGUF v3 file (`BF16` or `Q8_0`) onto `device`
+    /// using zero-copy `MAP_PRIVATE` shard binding (`0` dirty COW pages) and
+    /// adjacent-pair `NORM` 2D axial RoPE.
+    pub fn load_mmproj(
+        device: &Device,
+        mmproj_path: &Path,
+        text_hidden_size: usize,
+    ) -> Result<(Self, MuseGlimmerVisionConfig), MuseGlimmerVisionError> {
+        let mmproj = GgufFile::open(mmproj_path)?;
+        Self::load_mmproj_file(device, &mmproj, text_hidden_size)
+    }
+
+    /// Load from an already-parsed `mmproj` [`GgufFile`].
+    pub fn load_mmproj_file(
+        device: &Device,
+        mmproj: &GgufFile,
+        text_hidden_size: usize,
+    ) -> Result<(Self, MuseGlimmerVisionConfig), MuseGlimmerVisionError> {
+        let (vc, merged_dim, proj_dim) =
+            MuseGlimmerVisionConfig::from_mmproj_gguf(mmproj, text_hidden_size)?;
+        let mm_path = mmproj.path.as_deref().ok_or_else(|| {
+            MuseGlimmerVisionError::Config(MuseGlimmerConfigError::Invalid(
+                "mmproj GgufFile has no backing path".into(),
+            ))
+        })?;
+        let shard = Arc::new(MappedShard::open(mm_path).map_err(MuseGlimmerWeightError::from)?);
+        let shard_buf = shard
+            .bind_zero_copy_readonly(device)
+            .map_err(MuseGlimmerWeightError::from)?;
+
+        let dim = vc.hidden_size;
+        let inter = vc.intermediate_size;
+        let elems_per_frame = 3 * vc.patch_size * vc.patch_size;
+        let pos_rows = vc.pos_emb_height * vc.pos_emb_width;
+        let extra_uploaded_bytes = std::cell::Cell::new(0usize);
+        let mut ggml_formats: Vec<GgmlWeightFormat> = Vec::new();
+
+        let req_tensor =
+            |name: &str| -> Result<&blocks::gguf::GgufTensorInfo, MuseGlimmerVisionError> {
+                mmproj.tensor(name).ok_or_else(|| {
+                    MuseGlimmerVisionError::Weight(MuseGlimmerWeightError::MissingTensor(
+                        name.to_string(),
+                    ))
+                })
+            };
+
+        let read_f32_flat =
+            |name: &str, expected_elems: usize| -> Result<Vec<f32>, MuseGlimmerVisionError> {
+                let t = req_tensor(name)?;
+                let vals = decode_gguf_1d_f32_from_shard(
+                    &shard,
+                    name,
+                    t.ggml_type,
+                    t.data_offset,
+                    t.byte_len,
+                    expected_elems,
+                )?;
+                Ok(vals)
+            };
+
+        // 1. Merge `v.patch_embd.weight` (t=0) and `v.patch_embd.weight.1` (t=1) into whole-slab (T, C, H, W).
+        let slab_t0 = read_f32_flat("v.patch_embd.weight", dim * elems_per_frame)?;
+        let slab_t1 = read_f32_flat("v.patch_embd.weight.1", dim * elems_per_frame)?;
+        let merged_patch =
+            merge_muse_glimmer_conv3d_slabs_f32(&slab_t0, &slab_t1, dim, elems_per_frame)?;
+        let patch_buf = device.buffer_from_bytes(&f32_slice_to_bytes(&merged_patch))?;
+        extra_uploaded_bytes.set(extra_uploaded_bytes.get() + patch_buf.len());
+        let patch_embedding = GpuLinearWeight::F32 {
+            weight: patch_buf,
+            out_features: dim,
+            in_features: elems_per_frame * 2,
+        };
+
+        // 2. Position embedding table `[pos_rows, dim]` (`ne0 = dim`, `ne1 = pos_rows`).
+        let position_embedding_table = read_f32_flat("v.position_embd.weight", pos_rows * dim)?;
+
+        // 3. LayerNorm weights & biases (validate per-tensor mean > 0.10 and aggregate mean in [0.35, 15.0]).
+        let mut ln_means: Vec<f64> = Vec::with_capacity(2 + vc.num_hidden_layers * 2);
+        let mut upload_ln_weight = |name: &str,
+                                    expected: usize|
+         -> Result<Buffer, MuseGlimmerVisionError> {
+            let vals = read_f32_flat(name, expected)?;
+            for (idx, &v) in vals.iter().enumerate() {
+                if !v.is_finite() {
+                    return Err(MuseGlimmerVisionError::Weight(
+                        MuseGlimmerWeightError::InvalidNormStatistics {
+                            tensor: name.to_string(),
+                            class: "VisionLayerNorm",
+                            detail: format!("non-finite value {v} at index {idx}"),
+                        },
+                    ));
+                }
+            }
+            let mean = vals.iter().map(|&v| f64::from(v)).sum::<f64>() / (vals.len().max(1) as f64);
+            if mean <= 0.10 {
+                return Err(MuseGlimmerVisionError::Weight(
+                    MuseGlimmerWeightError::InvalidNormStatistics {
+                        tensor: name.to_string(),
+                        class: "VisionLayerNorm",
+                        detail: format!("expected LayerNorm weight mean > 0.10, got {mean:.5}"),
+                    },
+                ));
+            }
+            ln_means.push(mean);
+            let buf = device.buffer_from_bytes(&f32_slice_to_bytes(&vals))?;
+            extra_uploaded_bytes.set(extra_uploaded_bytes.get() + buf.len());
+            Ok(buf)
+        };
+        let upload_1d_bias =
+            |name: &str, expected: usize| -> Result<Buffer, MuseGlimmerVisionError> {
+                let vals = read_f32_flat(name, expected)?;
+                let buf = device.buffer_from_bytes(&f32_slice_to_bytes(&vals))?;
+                extra_uploaded_bytes.set(extra_uploaded_bytes.get() + buf.len());
+                Ok(buf)
+            };
+
+        let mut bind_matrix = |name: &str,
+                               out_f: usize,
+                               in_f: usize|
+         -> Result<GpuLinearWeight, MuseGlimmerVisionError> {
+            let t = req_tensor(name)?;
+            if t.dims.as_slice() != [in_f as u64, out_f as u64] {
+                return Err(MuseGlimmerVisionError::Weight(
+                    MuseGlimmerWeightError::ShapeMismatch {
+                        tensor: name.to_string(),
+                        expected: vec![in_f, out_f],
+                        actual: t.dims.iter().map(|&d| d as usize).collect(),
+                    },
+                ));
+            }
+            let w = bind_gguf_linear_zero_copy(
+                device,
+                &shard,
+                &shard_buf,
+                0,
+                name,
+                t.ggml_type,
+                t.data_offset,
+                t.byte_len,
+                out_f,
+                in_f,
+            )?;
+            if let Some(fmt) = w.ggml_format() {
+                if !ggml_formats.contains(&fmt) {
+                    ggml_formats.push(fmt);
+                }
+            }
+            if t.ggml_type == GgmlType::F16 {
+                extra_uploaded_bytes.set(extra_uploaded_bytes.get() + w.gpu_bytes());
+            }
+            Ok(w)
+        };
+
+        let ln_pre_w = upload_ln_weight("v.pre_ln.weight", dim)?;
+        let ln_pre_b = upload_1d_bias("v.pre_ln.bias", dim)?;
+        let ln_post_w = upload_ln_weight("v.post_ln.weight", dim)?;
+        let ln_post_b = upload_1d_bias("v.post_ln.bias", dim)?;
+
+        let mut layers = Vec::with_capacity(vc.num_hidden_layers);
+        for i in 0..vc.num_hidden_layers {
+            let p = format!("v.blk.{i}.");
+            let norm1_w = upload_ln_weight(&format!("{p}ln1.weight"), dim)?;
+            let norm1_b = upload_1d_bias(&format!("{p}ln1.bias"), dim)?;
+            let q_proj = bind_matrix(&format!("{p}attn_q.weight"), dim, dim)?;
+            let q_bias = upload_1d_bias(&format!("{p}attn_q.bias"), dim)?;
+            let k_proj = bind_matrix(&format!("{p}attn_k.weight"), dim, dim)?;
+            let k_bias = upload_1d_bias(&format!("{p}attn_k.bias"), dim)?;
+            let v_proj = bind_matrix(&format!("{p}attn_v.weight"), dim, dim)?;
+            let v_bias = upload_1d_bias(&format!("{p}attn_v.bias"), dim)?;
+            let proj = bind_matrix(&format!("{p}attn_out.weight"), dim, dim)?;
+            let proj_bias = upload_1d_bias(&format!("{p}attn_out.bias"), dim)?;
+            let norm2_w = upload_ln_weight(&format!("{p}ln2.weight"), dim)?;
+            let norm2_b = upload_1d_bias(&format!("{p}ln2.bias"), dim)?;
+            let fc1 = bind_matrix(&format!("{p}ffn_up.weight"), inter, dim)?;
+            let fc1_bias = upload_1d_bias(&format!("{p}ffn_up.bias"), inter)?;
+            let fc2 = bind_matrix(&format!("{p}ffn_down.weight"), dim, inter)?;
+            let fc2_bias = upload_1d_bias(&format!("{p}ffn_down.bias"), dim)?;
+
+            layers.push(VisionBlockGpuWeights {
+                norm1_w,
+                norm1_b,
+                q_proj,
+                q_bias,
+                k_proj,
+                k_bias,
+                v_proj,
+                v_bias,
+                proj,
+                proj_bias,
+                norm2_w,
+                norm2_b,
+                fc1,
+                fc1_bias,
+                fc2,
+                fc2_bias,
+            });
+        }
+
+        let avg_ln_mean = ln_means.iter().sum::<f64>() / (ln_means.len().max(1) as f64);
+        if !(0.35..=15.0).contains(&avg_ln_mean) {
+            return Err(MuseGlimmerVisionError::Weight(
+                MuseGlimmerWeightError::InvalidNormStatistics {
+                    tensor: "v.blk.*.ln{1,2}.weight".to_string(),
+                    class: "VisionLayerNormAggregate",
+                    detail: format!(
+                        "expected multi-layer Vision LayerNorm mean in [0.35, 15.0], got {avg_ln_mean:.5}"
+                    ),
+                },
+            ));
+        }
+
+        let adapter_fc1 = bind_matrix("mm.0.weight", proj_dim, merged_dim)?;
+        let adapter_fc2 = bind_matrix("mm.1.weight", proj_dim, proj_dim)?;
+        let vision_projection = bind_matrix("mm.2.weight", text_hidden_size, proj_dim)?;
+
+        let gpu_bytes = shard.file_len().saturating_add(extra_uploaded_bytes.get());
+        let tower = Self {
+            config: vc.clone(),
+            text_hidden_size,
+            projector_hidden_size: proj_dim,
+            projector_hidden_act: "gelu".to_string(),
+            rope_is_interleaved: true,
+            patch_embedding,
+            position_embedding_table,
+            ln_pre_w,
+            ln_pre_b,
+            layers,
+            ln_post_w,
+            ln_post_b,
+            adapter_fc1,
+            adapter_fc2,
+            vision_projection,
+            ggml_formats,
+            _mmproj_shard: Some(shard),
+            gpu_bytes,
+        };
+        Ok((tower, vc))
+    }
+
+    pub const fn rope_is_interleaved(&self) -> bool {
+        self.rope_is_interleaved
+    }
+
+    pub fn ggml_formats(&self) -> &[GgmlWeightFormat] {
+        &self.ggml_formats
     }
 
     pub const fn config(&self) -> &MuseGlimmerVisionConfig {
@@ -826,26 +1180,43 @@ impl MuseGlimmerVisionTower {
 
         let row_bytes = total_patches * dim * size_of::<f32>();
         let inter_bytes = total_patches * inter * size_of::<f32>();
+        let max_k_vit = dim.max(inter).max(patch_in);
         let act_scratch = device.buffer(
             total_patches
                 .div_ceil(64)
                 .saturating_mul(64)
-                .saturating_mul(dim.max(inter).max(patch_in))
+                .saturating_mul(max_k_vit)
                 .saturating_mul(size_of::<f32>()),
         )?;
         let scratch = LinearScratch::new().with_activation(Some(&act_scratch));
+        let ggml_w_tiled_vit = if !self.ggml_formats.is_empty()
+            && !device.supports_ggml_linear_tensor()
+            && total_patches >= GGML_TILED_DEQUANT_MIN_ROWS
+        {
+            let max_panel = (inter * inter * size_of::<u16>()).min(GGML_MAX_PANEL_BYTES);
+            Some(device.buffer(max_panel)?)
+        } else {
+            None
+        };
+        let ggml_scratch_vit = GgmlLinearScratch {
+            x_half: Some(&act_scratch),
+            w_tiled: ggml_w_tiled_vit.as_ref(),
+        };
 
         let x_buf = device.buffer(row_bytes)?;
         let ln_buf = device.buffer(row_bytes)?;
         {
             let enc = device.encode()?;
-            encode_linear(
+            encode_vision_linear(
                 &enc,
-                LinearParams::f32_out(total_patches, dim, patch_in),
+                total_patches,
+                dim,
+                patch_in,
                 &patches_buf,
-                self.patch_embedding.as_linear_weight(),
+                &self.patch_embedding,
                 &x_buf,
                 scratch,
+                ggml_scratch_vit,
             )?;
             encode_add_f32(&enc, &x_buf, &pos_emb_buf, &x_buf, total_patches * dim)?;
             encode_vision_layer_norm(
@@ -900,37 +1271,62 @@ impl MuseGlimmerVisionTower {
                     &norm_buf,
                     vc.layer_norm_eps,
                 )?;
-                let qkv_params = LinearParams::f32_out(total_patches, dim, dim);
-                encode_linear(
+                encode_vision_linear(
                     &enc,
-                    qkv_params,
+                    total_patches,
+                    dim,
+                    dim,
                     &norm_buf,
-                    layer.q_proj.as_linear_weight(),
+                    &layer.q_proj,
                     &q_buf,
                     scratch,
+                    ggml_scratch_vit,
                 )?;
                 encode_vision_bias(&enc, bias_dim, &q_buf, &layer.q_bias, &q_buf)?;
-                encode_linear(
+                encode_vision_linear(
                     &enc,
-                    qkv_params,
+                    total_patches,
+                    dim,
+                    dim,
                     &norm_buf,
-                    layer.k_proj.as_linear_weight(),
+                    &layer.k_proj,
                     &k_buf,
                     scratch,
+                    ggml_scratch_vit,
                 )?;
                 encode_vision_bias(&enc, bias_dim, &k_buf, &layer.k_bias, &k_buf)?;
-                encode_linear(
+                encode_vision_linear(
                     &enc,
-                    qkv_params,
+                    total_patches,
+                    dim,
+                    dim,
                     &norm_buf,
-                    layer.v_proj.as_linear_weight(),
+                    &layer.v_proj,
                     &v_buf,
                     scratch,
+                    ggml_scratch_vit,
                 )?;
                 encode_vision_bias(&enc, bias_dim, &v_buf, &layer.v_bias, &v_buf)?;
 
-                encode_vision_axial_rope(&enc, rope_shape, &q_buf, &rope_pos_buf, &q_buf)?;
-                encode_vision_axial_rope(&enc, rope_shape, &k_buf, &rope_pos_buf, &k_buf)?;
+                if self.rope_is_interleaved {
+                    encode_vision_axial_rope_interleaved(
+                        &enc,
+                        rope_shape,
+                        &q_buf,
+                        &rope_pos_buf,
+                        &q_buf,
+                    )?;
+                    encode_vision_axial_rope_interleaved(
+                        &enc,
+                        rope_shape,
+                        &k_buf,
+                        &rope_pos_buf,
+                        &k_buf,
+                    )?;
+                } else {
+                    encode_vision_axial_rope(&enc, rope_shape, &q_buf, &rope_pos_buf, &q_buf)?;
+                    encode_vision_axial_rope(&enc, rope_shape, &k_buf, &rope_pos_buf, &k_buf)?;
+                }
 
                 let cu = match vc.layer_types[i] {
                     MuseGlimmerVisionLayerType::WindowAttention => &cu_window,
@@ -942,13 +1338,16 @@ impl MuseGlimmerVisionTower {
                     &enc, attn_shape, &q_buf, &k_buf, &v_buf, cu, &attn_buf,
                 )?;
 
-                encode_linear(
+                encode_vision_linear(
                     &enc,
-                    qkv_params,
+                    total_patches,
+                    dim,
+                    dim,
                     &attn_buf,
-                    layer.proj.as_linear_weight(),
+                    &layer.proj,
                     &proj_buf,
                     scratch,
+                    ggml_scratch_vit,
                 )?;
                 encode_vision_bias(&enc, bias_dim, &proj_buf, &layer.proj_bias, &proj_buf)?;
                 encode_add_f32(
@@ -968,23 +1367,29 @@ impl MuseGlimmerVisionTower {
                     &norm_buf,
                     vc.layer_norm_eps,
                 )?;
-                encode_linear(
+                encode_vision_linear(
                     &enc,
-                    LinearParams::f32_out(total_patches, inter, dim),
+                    total_patches,
+                    inter,
+                    dim,
                     &norm_buf,
-                    layer.fc1.as_linear_weight(),
+                    &layer.fc1,
                     &mlp_buf,
                     scratch,
+                    ggml_scratch_vit,
                 )?;
                 encode_vision_bias(&enc, bias_inter, &mlp_buf, &layer.fc1_bias, &mlp_buf)?;
                 encode_vision_gelu(&enc, gelu_kernel, total_patches * inter, &mlp_buf, &mlp_buf)?;
-                encode_linear(
+                encode_vision_linear(
                     &enc,
-                    LinearParams::f32_out(total_patches, dim, inter),
+                    total_patches,
+                    dim,
+                    inter,
                     &mlp_buf,
-                    layer.fc2.as_linear_weight(),
+                    &layer.fc2,
                     &proj_buf,
                     scratch,
+                    ggml_scratch_vit,
                 )?;
                 encode_vision_bias(&enc, bias_dim, &proj_buf, &layer.fc2_bias, &proj_buf)?;
                 encode_add_f32(
@@ -1060,16 +1465,33 @@ impl MuseGlimmerVisionTower {
                 .saturating_mul(size_of::<f32>()),
         )?;
         let ad_scratch = LinearScratch::new().with_activation(Some(&ad_scratch_buf));
+        let ggml_w_tiled_ad = if !self.ggml_formats.is_empty()
+            && !device.supports_ggml_linear_tensor()
+            && merged_tokens >= GGML_TILED_DEQUANT_MIN_ROWS
+        {
+            let max_panel =
+                (merged_dim.max(text_h) * proj_dim * size_of::<u16>()).min(GGML_MAX_PANEL_BYTES);
+            Some(device.buffer(max_panel)?)
+        } else {
+            None
+        };
+        let ggml_scratch_ad = GgmlLinearScratch {
+            x_half: Some(&ad_scratch_buf),
+            w_tiled: ggml_w_tiled_ad.as_ref(),
+        };
 
         {
             let enc = device.encode()?;
-            encode_linear(
+            encode_vision_linear(
                 &enc,
-                LinearParams::f32_out(merged_tokens, proj_dim, merged_dim),
+                merged_tokens,
+                proj_dim,
+                merged_dim,
                 &shuffled_buf,
-                self.adapter_fc1.as_linear_weight(),
+                &self.adapter_fc1,
                 &ad1_buf,
                 ad_scratch,
+                ggml_scratch_ad,
             )?;
             encode_vision_gelu(
                 &enc,
@@ -1078,13 +1500,16 @@ impl MuseGlimmerVisionTower {
                 &ad1_buf,
                 &ad1_buf,
             )?;
-            encode_linear(
+            encode_vision_linear(
                 &enc,
-                LinearParams::f32_out(merged_tokens, proj_dim, proj_dim),
+                merged_tokens,
+                proj_dim,
+                proj_dim,
                 &ad1_buf,
-                self.adapter_fc2.as_linear_weight(),
+                &self.adapter_fc2,
                 &ad2_buf,
                 ad_scratch,
+                ggml_scratch_ad,
             )?;
             encode_vision_gelu(
                 &enc,
@@ -1093,19 +1518,51 @@ impl MuseGlimmerVisionTower {
                 &ad2_buf,
                 &ad2_buf,
             )?;
-            encode_linear(
+            encode_vision_linear(
                 &enc,
-                LinearParams::f32_out(merged_tokens, text_h, proj_dim),
+                merged_tokens,
+                text_h,
+                proj_dim,
                 &ad2_buf,
-                self.vision_projection.as_linear_weight(),
+                &self.vision_projection,
                 &out_buf,
                 ad_scratch,
+                ggml_scratch_ad,
             )?;
             enc.finish()?;
         }
 
         let out_bytes = out_buf.read_range(0, merged_tokens * text_h * size_of::<f32>())?;
         Ok(bytes_to_f32_vec(&out_bytes))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_vision_linear(
+    enc: &Encoder<'_>,
+    rows: usize,
+    out_features: usize,
+    in_features: usize,
+    x_f32: &Buffer,
+    weight: &GpuLinearWeight,
+    out_f32: &Buffer,
+    linear_scratch: LinearScratch<'_>,
+    ggml_scratch: GgmlLinearScratch<'_>,
+) -> Result<(), GpuError> {
+    if let Some(ggml_w) = weight.as_ggml_weight() {
+        let shape = GgmlLinearShape::new(ggml_w.format, rows, out_features, in_features)?;
+        encode_ggml_linear(enc, shape, x_f32, ggml_w, out_f32, ggml_scratch)?;
+        Ok(())
+    } else {
+        encode_linear(
+            enc,
+            LinearParams::f32_out(rows, out_features, in_features),
+            x_f32,
+            weight.as_linear_weight(),
+            out_f32,
+            linear_scratch,
+        )?;
+        Ok(())
     }
 }
 
@@ -1138,6 +1595,7 @@ pub struct VisionCpuWeights {
     pub text_hidden_size: usize,
     pub projector_hidden_size: usize,
     pub projector_hidden_act: String,
+    pub rope_is_interleaved: bool,
     pub patch_embedding_w: Vec<f32>,
     pub position_embedding_table: Vec<f32>,
     pub ln_pre_w: Vec<f32>,
@@ -1196,6 +1654,7 @@ impl VisionCpuWeights {
             text_hidden_size: cfg.text_config.hidden_size,
             projector_hidden_size: cfg.projector_hidden_size,
             projector_hidden_act: cfg.projector_hidden_act.clone(),
+            rope_is_interleaved: false,
             patch_embedding_w: weights.read_tensor_f32(&format!(
                 "{root}vision_tower.patch_embedder.patch_embedding.weight"
             ))?,
@@ -1211,6 +1670,107 @@ impl VisionCpuWeights {
             adapter_fc2_w: weights.read_tensor_f32(&format!("{root}vision_adapter.fc2.weight"))?,
             vision_projection_w: weights
                 .read_tensor_f32(&format!("{root}vision_projection.weight"))?,
+        })
+    }
+
+    /// Load independent pure-CPU FP32 reference weights directly from a `muse-glimmer-1.5`
+    /// `mmproj` GGUF file (`BF16` or `Q8_0`) without touching Metal.
+    pub fn from_mmproj(
+        mmproj_path: &Path,
+        text_hidden_size: usize,
+    ) -> Result<Self, MuseGlimmerVisionError> {
+        let mmproj = GgufFile::open(mmproj_path)?;
+        let (vc, merged_dim, proj_dim) =
+            MuseGlimmerVisionConfig::from_mmproj_gguf(&mmproj, text_hidden_size)?;
+        let shard = MappedShard::open(mmproj_path).map_err(MuseGlimmerWeightError::from)?;
+        let dim = vc.hidden_size;
+        let inter = vc.intermediate_size;
+        let elems_per_frame = 3 * vc.patch_size * vc.patch_size;
+        let pos_rows = vc.pos_emb_height * vc.pos_emb_width;
+
+        let read_1d = |name: &str, expected: usize| -> Result<Vec<f32>, MuseGlimmerVisionError> {
+            let t = mmproj.tensor(name).ok_or_else(|| {
+                MuseGlimmerVisionError::Weight(MuseGlimmerWeightError::MissingTensor(
+                    name.to_string(),
+                ))
+            })?;
+            Ok(decode_gguf_1d_f32_from_shard(
+                &shard,
+                name,
+                t.ggml_type,
+                t.data_offset,
+                t.byte_len,
+                expected,
+            )?)
+        };
+        let read_2d =
+            |name: &str, out_f: usize, in_f: usize| -> Result<Vec<f32>, MuseGlimmerVisionError> {
+                let t = mmproj.tensor(name).ok_or_else(|| {
+                    MuseGlimmerVisionError::Weight(MuseGlimmerWeightError::MissingTensor(
+                        name.to_string(),
+                    ))
+                })?;
+                let byte_len = usize::try_from(t.byte_len).map_err(|_| {
+                    MuseGlimmerVisionError::Weight(MuseGlimmerWeightError::UnsupportedQuantization(
+                        format!("tensor '{name}' byte_len overflow"),
+                    ))
+                })?;
+                let raw = shard
+                    .slice(t.data_offset, byte_len)
+                    .map_err(MuseGlimmerWeightError::from)?;
+                Ok(dequantize_ggml_matrix_to_f32(
+                    t.ggml_type,
+                    raw,
+                    out_f,
+                    in_f,
+                )?)
+            };
+
+        let slab_t0 = read_1d("v.patch_embd.weight", dim * elems_per_frame)?;
+        let slab_t1 = read_1d("v.patch_embd.weight.1", dim * elems_per_frame)?;
+        let patch_embedding_w =
+            merge_muse_glimmer_conv3d_slabs_f32(&slab_t0, &slab_t1, dim, elems_per_frame)?;
+        let position_embedding_table = read_1d("v.position_embd.weight", pos_rows * dim)?;
+
+        let mut layers = Vec::with_capacity(vc.num_hidden_layers);
+        for i in 0..vc.num_hidden_layers {
+            let p = format!("v.blk.{i}.");
+            layers.push(VisionBlockCpuWeights {
+                norm1_w: read_1d(&format!("{p}ln1.weight"), dim)?,
+                norm1_b: read_1d(&format!("{p}ln1.bias"), dim)?,
+                q_w: read_2d(&format!("{p}attn_q.weight"), dim, dim)?,
+                q_b: read_1d(&format!("{p}attn_q.bias"), dim)?,
+                k_w: read_2d(&format!("{p}attn_k.weight"), dim, dim)?,
+                k_b: read_1d(&format!("{p}attn_k.bias"), dim)?,
+                v_w: read_2d(&format!("{p}attn_v.weight"), dim, dim)?,
+                v_b: read_1d(&format!("{p}attn_v.bias"), dim)?,
+                proj_w: read_2d(&format!("{p}attn_out.weight"), dim, dim)?,
+                proj_b: read_1d(&format!("{p}attn_out.bias"), dim)?,
+                norm2_w: read_1d(&format!("{p}ln2.weight"), dim)?,
+                norm2_b: read_1d(&format!("{p}ln2.bias"), dim)?,
+                fc1_w: read_2d(&format!("{p}ffn_up.weight"), inter, dim)?,
+                fc1_b: read_1d(&format!("{p}ffn_up.bias"), inter)?,
+                fc2_w: read_2d(&format!("{p}ffn_down.weight"), dim, inter)?,
+                fc2_b: read_1d(&format!("{p}ffn_down.bias"), dim)?,
+            });
+        }
+
+        Ok(Self {
+            config: vc,
+            text_hidden_size,
+            projector_hidden_size: proj_dim,
+            projector_hidden_act: "gelu".to_string(),
+            rope_is_interleaved: true,
+            patch_embedding_w,
+            position_embedding_table,
+            ln_pre_w: read_1d("v.pre_ln.weight", dim)?,
+            ln_pre_b: read_1d("v.pre_ln.bias", dim)?,
+            layers,
+            ln_post_w: read_1d("v.post_ln.weight", dim)?,
+            ln_post_b: read_1d("v.post_ln.bias", dim)?,
+            adapter_fc1_w: read_2d("mm.0.weight", proj_dim, merged_dim)?,
+            adapter_fc2_w: read_2d("mm.1.weight", proj_dim, proj_dim)?,
+            vision_projection_w: read_2d("mm.2.weight", text_hidden_size, proj_dim)?,
         })
     }
 }
@@ -1281,22 +1841,41 @@ pub fn vision_forward_cpu(
         let mut k = linear_nt_f64(&n1, &layer.k_w, Some(&layer.k_b), total_patches, dim, dim);
         let v = linear_nt_f64(&n1, &layer.v_w, Some(&layer.v_b), total_patches, dim, dim);
 
-        apply_vision_axial_rope_f64(
-            &mut q,
-            &win_pos,
-            total_patches,
-            heads,
-            head_dim,
-            f64::from(vc.rope_theta),
-        );
-        apply_vision_axial_rope_f64(
-            &mut k,
-            &win_pos,
-            total_patches,
-            heads,
-            head_dim,
-            f64::from(vc.rope_theta),
-        );
+        if w.rope_is_interleaved {
+            apply_vision_axial_rope_interleaved_f64(
+                &mut q,
+                &win_pos,
+                total_patches,
+                heads,
+                head_dim,
+                f64::from(vc.rope_theta),
+            );
+            apply_vision_axial_rope_interleaved_f64(
+                &mut k,
+                &win_pos,
+                total_patches,
+                heads,
+                head_dim,
+                f64::from(vc.rope_theta),
+            );
+        } else {
+            apply_vision_axial_rope_f64(
+                &mut q,
+                &win_pos,
+                total_patches,
+                heads,
+                head_dim,
+                f64::from(vc.rope_theta),
+            );
+            apply_vision_axial_rope_f64(
+                &mut k,
+                &win_pos,
+                total_patches,
+                heads,
+                head_dim,
+                f64::from(vc.rope_theta),
+            );
+        }
 
         let cu = match vc.layer_types[i] {
             MuseGlimmerVisionLayerType::WindowAttention => &cu_window,
@@ -1497,6 +2076,40 @@ fn apply_vision_axial_rope_f64(
                 let x1 = f64::from(x[base + high]);
                 x[base + low] = (x0 * c - x1 * s) as f32;
                 x[base + high] = (x1 * c + x0 * s) as f32;
+            }
+        }
+    }
+}
+
+fn apply_vision_axial_rope_interleaved_f64(
+    x: &mut [f32],
+    positions: &[[u32; 2]],
+    rows: usize,
+    heads: usize,
+    head_dim: usize,
+    theta: f64,
+) {
+    let half = head_dim / 2;
+    let per_axis = half / 2;
+    for (r, &[px, py]) in positions.iter().enumerate().take(rows) {
+        for h in 0..heads {
+            let base = (r * heads + h) * head_dim;
+            for pair_idx in 0..half {
+                let p = pair_idx % per_axis;
+                let coord = if pair_idx < per_axis {
+                    f64::from(px)
+                } else {
+                    f64::from(py)
+                };
+                let freq = theta.powf(-2.0 * (p as f64) / (half as f64));
+                let angle = coord * freq;
+                let c = angle.cos();
+                let s = angle.sin();
+                let d0 = base + pair_idx * 2;
+                let x0 = f64::from(x[d0]);
+                let x1 = f64::from(x[d0 + 1]);
+                x[d0] = (x0 * c - x1 * s) as f32;
+                x[d0 + 1] = (x1 * c + x0 * s) as f32;
             }
         }
     }

@@ -4,9 +4,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use blocks::gguf::{
     discover_compatible_mmproj, discover_gguf_shards, discover_gguf_shards_with_auxiliary,
-    inspect_mmproj_gguf, is_ple_only_shard, GgmlType, GgufError, GgufFile, GgufMetadataArray,
-    GgufMetadataValue, GgufShardSet, MmprojDiscovery, MmprojPrecision, DEFAULT_GGUF_ALIGNMENT,
-    GGUF_MAGIC, GGUF_VERSION_3, PLE_TENSOR_NAME,
+    inspect_dfly_gguf, inspect_mmproj_gguf, is_dfly_filename_hint, is_ple_only_shard,
+    DflyHeaderMetadata, GgmlType, GgufError, GgufFile, GgufMetadataArray, GgufMetadataValue,
+    GgufShardSet, MmprojDiscovery, MmprojPrecision, DEFAULT_GGUF_ALIGNMENT, GGUF_MAGIC,
+    GGUF_VERSION_3, PLE_TENSOR_NAME,
 };
 use blocks::gguf_tokenizer::{
     EncodeOptions, GgufPreTokenizer, GgufStreamingDecoder, GgufTokenType, GgufTokenizer,
@@ -2098,4 +2099,919 @@ fn tokenizer_qwen35_and_qwen4_bpe_parity_matches_llama_cpp() {
             .expect("decode without special"),
         "def main"
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_synthetic_arch_mmproj(
+    projector_key: Option<&str>,
+    projector_type: &str,
+    embedding_length: u32,
+    feed_forward_length: u32,
+    projection_dim: u32,
+    image_size: u32,
+    image_min_pixels: Option<u32>,
+    spatial_merge_size: Option<u32>,
+    matrix_ty: GgmlType,
+    extra_tensors: &[(&str, Vec<u64>, GgmlType)],
+) -> GgufBuilder {
+    let mut b = GgufBuilder::new()
+        .kv(
+            "general.architecture",
+            GgufMetadataValue::String("clip".into()),
+        )
+        .kv("general.type", GgufMetadataValue::String("mmproj".into()))
+        .kv("clip.has_vision_encoder", GgufMetadataValue::Bool(true))
+        .kv(
+            "clip.vision.embedding_length",
+            GgufMetadataValue::U32(embedding_length),
+        )
+        .kv("clip.vision.block_count", GgufMetadataValue::U32(2))
+        .kv(
+            "clip.vision.attention.head_count",
+            GgufMetadataValue::U32(16),
+        )
+        .kv(
+            "clip.vision.feed_forward_length",
+            GgufMetadataValue::U32(feed_forward_length),
+        )
+        .kv("clip.vision.patch_size", GgufMetadataValue::U32(14))
+        .kv("clip.vision.image_size", GgufMetadataValue::U32(image_size))
+        .kv(
+            "clip.vision.image_mean",
+            GgufMetadataValue::Array(GgufMetadataArray::F32(vec![0.5, 0.5, 0.5])),
+        )
+        .kv(
+            "clip.vision.image_std",
+            GgufMetadataValue::Array(GgufMetadataArray::F32(vec![0.5, 0.5, 0.5])),
+        )
+        .kv(
+            "clip.vision.attention.layer_norm_epsilon",
+            GgufMetadataValue::F32(1e-5),
+        )
+        .kv(
+            "clip.vision.projection_dim",
+            GgufMetadataValue::U32(projection_dim),
+        )
+        .tensor("v.patch_embd.weight", vec![14, 14, 3, 4], GgmlType::F32)
+        .tensor("v.blk.0.attn_q.weight", vec![64, 64], matrix_ty)
+        .tensor("mm.0.weight", vec![64, 64], matrix_ty);
+
+    if let Some(key) = projector_key {
+        b = b.kv(key, GgufMetadataValue::String(projector_type.into()));
+    }
+    if let Some(min_px) = image_min_pixels {
+        b = b.kv(
+            "clip.vision.image_min_pixels",
+            GgufMetadataValue::U32(min_px),
+        );
+    }
+    if let Some(merge) = spatial_merge_size {
+        b = b.kv(
+            "clip.vision.spatial_merge_size",
+            GgufMetadataValue::U32(merge),
+        );
+    }
+    for (name, dims, ty) in extra_tensors {
+        b = b.tensor(*name, dims.clone(), *ty);
+    }
+    b
+}
+
+#[test]
+fn mmproj_multi_arch_dual_key_discovery_and_negative_controls() {
+    let dir = TempDir::new("mmproj-multi-arch");
+    let backbone = dir.path().join("backbone.gguf");
+    fs::write(&backbone, b"placeholder").expect("write backbone placeholder");
+
+    // 1. Hy4.1-flash (clip.projector_type = "hy_v4_flash", explicit image_min_pixels = 4096,
+    //    spatial_merge_size = 2; Q8_0 build carries F16 fallback on 4304-wide ffn_down.weight
+    //    because 4304 % 32 != 0).
+    let hy_bf16 = dir.path().join("mmproj-Hy4.1-flash-BF16.gguf");
+    fs::write(
+        &hy_bf16,
+        build_synthetic_arch_mmproj(
+            Some("clip.projector_type"),
+            "hy_v4_flash",
+            1152,
+            4304,
+            3072,
+            2048,
+            Some(4096),
+            Some(2),
+            GgmlType::Bf16,
+            &[("v.position_embd.weight", vec![1152, 16], GgmlType::F32)],
+        )
+        .build(),
+    )
+    .expect("write hy4 bf16 mmproj");
+    let hy_q8 = dir.path().join("mmproj-Hy4.1-flash-Q8_0.gguf");
+    fs::write(
+        &hy_q8,
+        build_synthetic_arch_mmproj(
+            Some("clip.projector_type"),
+            "hy_v4_flash",
+            1152,
+            4304,
+            3072,
+            2048,
+            Some(4096),
+            Some(2),
+            GgmlType::Q8_0,
+            &[
+                ("v.position_embd.weight", vec![1152, 16], GgmlType::F32),
+                // 4304 % 32 == 16 != 0 -> llama-quantize falls back to F16.
+                ("v.blk.0.ffn_down.weight", vec![4304, 16], GgmlType::F16),
+            ],
+        )
+        .build(),
+    )
+    .expect("write hy4 q8 mmproj");
+
+    let hy_bf16_meta = inspect_mmproj_gguf(&hy_bf16).expect("inspect hy_v4_flash BF16");
+    assert_eq!(hy_bf16_meta.projector_type, "hy_v4_flash");
+    assert_eq!(hy_bf16_meta.image_min_pixels, Some(4096));
+    assert_eq!(hy_bf16_meta.effective_image_min_pixels(), 4096);
+    assert_eq!(hy_bf16_meta.spatial_merge_size, Some(2));
+    assert_eq!(hy_bf16_meta.projector_scale_factor, 2);
+    assert_eq!(hy_bf16_meta.projection_dim, 3072);
+    assert_eq!(hy_bf16_meta.precision, MmprojPrecision::Bf16);
+
+    let hy_q8_meta =
+        inspect_mmproj_gguf(&hy_q8).expect("inspect hy_v4_flash Q8_0 with F16 ffn_down");
+    assert_eq!(hy_q8_meta.precision, MmprojPrecision::Q8_0);
+    assert_eq!(hy_q8_meta.projector_type, "hy_v4_flash");
+
+    assert_eq!(
+        discover_compatible_mmproj(&backbone, "hy_v4_flash", 3072).expect("discover hy_v4_flash"),
+        MmprojDiscovery::Selected {
+            path: hy_bf16.clone(),
+            precision: MmprojPrecision::Bf16,
+            auto_selected_from: 2,
+        }
+    );
+
+    // 2. NemoChonk Pixtral (clip.projector_type = "pixtral", image_min_pixels absent -> None,
+    //    spatial_merge_size = 2, and F32 2D mm.patch_merger.weight).
+    let pix_bf16 = dir.path().join("mmproj-NemoChonk-BF16.gguf");
+    fs::write(
+        &pix_bf16,
+        build_synthetic_arch_mmproj(
+            Some("clip.projector_type"),
+            "pixtral",
+            2048,
+            6144,
+            3072,
+            1540,
+            None,
+            Some(2),
+            GgmlType::Bf16,
+            &[("mm.patch_merger.weight", vec![128, 32], GgmlType::F32)],
+        )
+        .build(),
+    )
+    .expect("write pixtral bf16 mmproj");
+    let pix_q8 = dir.path().join("mmproj-NemoChonk-Q8_0.gguf");
+    fs::write(
+        &pix_q8,
+        build_synthetic_arch_mmproj(
+            Some("clip.projector_type"),
+            "pixtral",
+            2048,
+            6144,
+            3072,
+            1540,
+            None,
+            Some(2),
+            GgmlType::Q8_0,
+            &[("mm.patch_merger.weight", vec![128, 32], GgmlType::F32)],
+        )
+        .build(),
+    )
+    .expect("write pixtral q8 mmproj");
+
+    let pix_meta = inspect_mmproj_gguf(&pix_bf16).expect("inspect pixtral BF16");
+    assert_eq!(pix_meta.projector_type, "pixtral");
+    assert_eq!(pix_meta.image_min_pixels, None);
+    assert_eq!(pix_meta.effective_image_min_pixels(), 1540 * 1540);
+    assert_eq!(pix_meta.spatial_merge_size, Some(2));
+    assert_eq!(pix_meta.projector_scale_factor, 2);
+    assert_eq!(pix_meta.precision, MmprojPrecision::Bf16);
+
+    let pix_q8_meta = inspect_mmproj_gguf(&pix_q8).expect("inspect pixtral Q8_0");
+    assert_eq!(pix_q8_meta.precision, MmprojPrecision::Q8_0);
+
+    assert_eq!(
+        discover_compatible_mmproj(&backbone, "pixtral", 3072).expect("discover pixtral"),
+        MmprojDiscovery::Selected {
+            path: pix_bf16.clone(),
+            precision: MmprojPrecision::Bf16,
+            auto_selected_from: 2,
+        }
+    );
+
+    // 3. Muse-Glimmer-1.5 (clip.projector_type ABSENT; falls back to clip.vision.projector_type =
+    //    "muse-glimmer-1.5", image_min_pixels absent -> None, spatial_merge_size = 2).
+    let mg_bf16 = dir.path().join("mmproj-Muse-Glimmer-1.5-30B-BF16.gguf");
+    fs::write(
+        &mg_bf16,
+        build_synthetic_arch_mmproj(
+            Some("clip.vision.projector_type"),
+            "muse-glimmer-1.5",
+            1536,
+            8960,
+            6656,
+            896,
+            None,
+            Some(2),
+            GgmlType::Bf16,
+            &[("v.position_embd.weight", vec![1536, 16], GgmlType::F32)],
+        )
+        .build(),
+    )
+    .expect("write muse-glimmer bf16 mmproj");
+    let mg_q8 = dir.path().join("mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf");
+    fs::write(
+        &mg_q8,
+        build_synthetic_arch_mmproj(
+            Some("clip.vision.projector_type"),
+            "muse-glimmer-1.5",
+            1536,
+            8960,
+            6656,
+            896,
+            None,
+            Some(2),
+            GgmlType::Q8_0,
+            &[("v.position_embd.weight", vec![1536, 16], GgmlType::F32)],
+        )
+        .build(),
+    )
+    .expect("write muse-glimmer q8 mmproj");
+
+    let mg_meta = inspect_mmproj_gguf(&mg_bf16).expect("inspect muse-glimmer-1.5 BF16");
+    assert_eq!(mg_meta.projector_type, "muse-glimmer-1.5");
+    assert_eq!(mg_meta.image_min_pixels, None);
+    assert_eq!(mg_meta.spatial_merge_size, Some(2));
+    assert_eq!(mg_meta.projector_scale_factor, 2);
+    assert_eq!(mg_meta.projection_dim, 6656);
+    assert_eq!(mg_meta.precision, MmprojPrecision::Bf16);
+
+    assert_eq!(
+        discover_compatible_mmproj(&backbone, "muse-glimmer-1.5", 6656)
+            .expect("discover muse-glimmer-1.5"),
+        MmprojDiscovery::Selected {
+            path: mg_bf16.clone(),
+            precision: MmprojPrecision::Bf16,
+            auto_selected_from: 2,
+        }
+    );
+
+    // Mismatched projector_type or projection_dim must be rejected (Disabled).
+    assert_eq!(
+        discover_compatible_mmproj(&backbone, "muse-glimmer-1.5", 3072)
+            .expect("mismatched dim rejected"),
+        MmprojDiscovery::Disabled
+    );
+    assert_eq!(
+        discover_compatible_mmproj(&backbone, "unknown_projector", 3072)
+            .expect("mismatched projector rejected"),
+        MmprojDiscovery::Disabled
+    );
+
+    // 4. Negative controls:
+    // (a) Both clip.projector_type and clip.vision.projector_type absent -> MissingMetadataKey.
+    let no_proj = dir.path().join("mmproj-no-proj.gguf");
+    fs::write(
+        &no_proj,
+        build_synthetic_arch_mmproj(
+            None,
+            "",
+            1536,
+            8960,
+            6656,
+            896,
+            None,
+            Some(2),
+            GgmlType::Bf16,
+            &[],
+        )
+        .build(),
+    )
+    .expect("write no-proj");
+    assert_eq!(
+        inspect_mmproj_gguf(&no_proj),
+        Err(GgufError::MissingMetadataKey(
+            "clip.projector_type".to_string()
+        ))
+    );
+
+    // (b) Both keys present with conflicting values -> InvalidMetadataValue.
+    let conflict_proj = dir.path().join("mmproj-conflict-proj.gguf");
+    fs::write(
+        &conflict_proj,
+        build_synthetic_arch_mmproj(
+            Some("clip.projector_type"),
+            "pixtral",
+            2048,
+            6144,
+            3072,
+            1540,
+            None,
+            Some(2),
+            GgmlType::Bf16,
+            &[],
+        )
+        .kv(
+            "clip.vision.projector_type",
+            GgufMetadataValue::String("muse-glimmer-1.5".into()),
+        )
+        .build(),
+    )
+    .expect("write conflict-proj");
+    assert!(matches!(
+        inspect_mmproj_gguf(&conflict_proj),
+        Err(GgufError::InvalidMetadataValue { ref key, .. })
+            if key == "clip.vision.projector_type"
+    ));
+
+    // (c) 32-aligned F16 matrix inside Q8_0 mmproj is STILL rejected.
+    let aligned_f16_q8 = dir.path().join("mmproj-aligned-f16-q8.gguf");
+    fs::write(
+        &aligned_f16_q8,
+        build_synthetic_arch_mmproj(
+            Some("clip.projector_type"),
+            "hy_v4_flash",
+            1152,
+            4304,
+            3072,
+            2048,
+            Some(4096),
+            Some(2),
+            GgmlType::Q8_0,
+            &[("v.blk.0.ffn_down.weight", vec![256, 16], GgmlType::F16)],
+        )
+        .build(),
+    )
+    .expect("write aligned-f16-q8");
+    assert_eq!(
+        inspect_mmproj_gguf(&aligned_f16_q8),
+        Err(GgufError::UnsupportedKernelType {
+            tensor: "v.blk.0.ffn_down.weight".to_string(),
+            ggml_type: GgmlType::F16,
+        })
+    );
+
+    // (d) Unaligned F16 matrix inside BF16 mmproj (no Q8_0) is rejected.
+    let unaligned_f16_bf16 = dir.path().join("mmproj-unaligned-f16-bf16.gguf");
+    fs::write(
+        &unaligned_f16_bf16,
+        build_synthetic_arch_mmproj(
+            Some("clip.projector_type"),
+            "hy_v4_flash",
+            1152,
+            4304,
+            3072,
+            2048,
+            Some(4096),
+            Some(2),
+            GgmlType::Bf16,
+            &[("v.blk.0.ffn_down.weight", vec![4304, 16], GgmlType::F16)],
+        )
+        .build(),
+    )
+    .expect("write unaligned-f16-bf16");
+    assert_eq!(
+        inspect_mmproj_gguf(&unaligned_f16_bf16),
+        Err(GgufError::UnsupportedKernelType {
+            tensor: "v.blk.0.ffn_down.weight".to_string(),
+            ggml_type: GgmlType::F16,
+        })
+    );
+
+    // (e) F32 on ordinary transformer block weight in pixtral is still rejected.
+    let bad_pix_f32 = dir.path().join("mmproj-pixtral-bad-f32.gguf");
+    fs::write(
+        &bad_pix_f32,
+        build_synthetic_arch_mmproj(
+            Some("clip.projector_type"),
+            "pixtral",
+            2048,
+            6144,
+            3072,
+            1540,
+            None,
+            Some(2),
+            GgmlType::Bf16,
+            &[("v.blk.0.ffn_down.weight", vec![64, 64], GgmlType::F32)],
+        )
+        .build(),
+    )
+    .expect("write bad-pix-f32");
+    assert_eq!(
+        inspect_mmproj_gguf(&bad_pix_f32),
+        Err(GgufError::UnsupportedKernelType {
+            tensor: "v.blk.0.ffn_down.weight".to_string(),
+            ggml_type: GgmlType::F32,
+        })
+    );
+}
+
+fn build_synthetic_dfly_gguf(
+    arch: &str,
+    schema_version: u32,
+    block_count: u32,
+    block_size: u32,
+    target_kv_layers: Vec<u32>,
+    mtp_fusion: &str,
+    matrix_ty: GgmlType,
+) -> GgufBuilder {
+    GgufBuilder::new()
+        .kv(
+            "general.architecture",
+            GgufMetadataValue::String(arch.into()),
+        )
+        .kv("general.type", GgufMetadataValue::String("model".into()))
+        .kv(
+            "hy_v4_next_dfly.schema_version",
+            GgufMetadataValue::U32(schema_version),
+        )
+        .kv(
+            "hy_v4_next_dfly.embedding_length",
+            GgufMetadataValue::U32(3072),
+        )
+        .kv(
+            "hy_v4_next_dfly.block_count",
+            GgufMetadataValue::U32(block_count),
+        )
+        .kv(
+            "hy_v4_next_dfly.block_size",
+            GgufMetadataValue::U32(block_size),
+        )
+        .kv(
+            "hy_v4_next_dfly.target_kv_layers",
+            GgufMetadataValue::Array(GgufMetadataArray::U32(target_kv_layers.clone())),
+        )
+        .kv(
+            "hy_v4_next_dfly.target_index_layers",
+            GgufMetadataValue::Array(GgufMetadataArray::U32(target_kv_layers)),
+        )
+        .kv(
+            "hy_v4_next_dfly.mtp_fusion",
+            GgufMetadataValue::String(mtp_fusion.into()),
+        )
+        .kv(
+            "hy_v4_next_dfly.logit_correction_rank",
+            GgufMetadataValue::U32(128),
+        )
+        .kv(
+            "hy_v4_next_dfly.has_confidence_head",
+            GgufMetadataValue::Bool(true),
+        )
+        .tensor("blk.0.attn_q_a.weight", vec![64, 32], matrix_ty)
+        .tensor("dfly_confidence.weight", vec![64, 1], GgmlType::F32)
+        .tensor("blk.0.attn_norm.weight", vec![64], GgmlType::F32)
+}
+
+#[test]
+fn dfly_filename_hint_header_inspection_and_shard_discovery_exclusion() {
+    // 1. Filename hint matching.
+    assert!(is_dfly_filename_hint("dfly-Hy4.1-flash-BF16.gguf"));
+    assert!(is_dfly_filename_hint("dfly-Hy4.1-flash-Q8_0.gguf"));
+    assert!(is_dfly_filename_hint("DFLY_Q8_0.gguf"));
+    assert!(is_dfly_filename_hint("Hy4.1-dfly-v2.gguf"));
+    assert!(!is_dfly_filename_hint("Hy4.1-flash-GSQ-RCO-IQ2_S.gguf"));
+    assert!(!is_dfly_filename_hint("model-xdflyy.gguf"));
+    assert!(!is_dfly_filename_hint(
+        "dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf"
+    ));
+
+    let dir = TempDir::new("dfly-inspect");
+
+    // 2. Valid BF16 & Q8_0 hy_v4_next_dfly headers.
+    let bf16_path = dir.path().join("dfly-Hy4.1-flash-BF16.gguf");
+    let bf16_bytes = build_synthetic_dfly_gguf(
+        "hy_v4_next_dfly",
+        2,
+        5,
+        8,
+        vec![25, 29, 33, 37, 41],
+        "fuse012",
+        GgmlType::Bf16,
+    )
+    .build();
+    fs::write(&bf16_path, &bf16_bytes).expect("write dfly bf16");
+    let bf16_meta: DflyHeaderMetadata = inspect_dfly_gguf(&bf16_path).expect("inspect dfly bf16");
+    assert_eq!(bf16_meta.general_architecture, "hy_v4_next_dfly");
+    assert_eq!(bf16_meta.schema_version, 2);
+    assert_eq!(bf16_meta.embedding_length, 3072);
+    assert_eq!(bf16_meta.block_count, 5);
+    assert_eq!(bf16_meta.block_size, 8);
+    assert_eq!(bf16_meta.target_kv_layers, vec![25, 29, 33, 37, 41]);
+    assert_eq!(bf16_meta.target_index_layers, vec![25, 29, 33, 37, 41]);
+    assert_eq!(bf16_meta.mtp_fusion, "fuse012");
+    assert_eq!(bf16_meta.logit_correction_rank, 128);
+    assert!(bf16_meta.has_confidence_head);
+    assert_eq!(bf16_meta.weight_type, GgmlType::Bf16);
+    assert_eq!(bf16_meta.file_size_bytes, bf16_bytes.len() as u64);
+    assert_eq!(bf16_meta.tensor_count, 3);
+
+    let q8_path = dir.path().join("dfly-Hy4.1-flash-Q8_0.gguf");
+    fs::write(
+        &q8_path,
+        build_synthetic_dfly_gguf(
+            "hy_v4_next_dfly",
+            2,
+            5,
+            8,
+            vec![25, 29, 33, 37, 41],
+            "fuse012",
+            GgmlType::Q8_0,
+        )
+        .build(),
+    )
+    .expect("write dfly q8_0");
+    let q8_meta = inspect_dfly_gguf(&q8_path).expect("inspect dfly q8_0");
+    assert_eq!(q8_meta.weight_type, GgmlType::Q8_0);
+
+    // GgufFile::is_speculator_draft recognizes hy_v4_next_dfly.
+    let parsed_dfly = GgufFile::open(&bf16_path).expect("open dfly gguf");
+    assert!(parsed_dfly.is_speculator_draft());
+
+    // 3. Negative controls:
+    let wrong_arch = dir.path().join("dfly-wrong-arch.gguf");
+    fs::write(
+        &wrong_arch,
+        build_synthetic_dfly_gguf(
+            "hy_v4_flash",
+            2,
+            5,
+            8,
+            vec![25, 29, 33, 37, 41],
+            "fuse012",
+            GgmlType::Bf16,
+        )
+        .build(),
+    )
+    .expect("write wrong arch");
+    assert!(matches!(
+        inspect_dfly_gguf(&wrong_arch),
+        Err(GgufError::InvalidMetadataValue { ref key, .. }) if key == "general.architecture"
+    ));
+
+    let zero_schema = dir.path().join("dfly-zero-schema.gguf");
+    fs::write(
+        &zero_schema,
+        build_synthetic_dfly_gguf(
+            "hy_v4_next_dfly",
+            0,
+            5,
+            8,
+            vec![25, 29, 33, 37, 41],
+            "fuse012",
+            GgmlType::Bf16,
+        )
+        .build(),
+    )
+    .expect("write zero schema");
+    assert!(matches!(
+        inspect_dfly_gguf(&zero_schema),
+        Err(GgufError::InvalidMetadataValue { ref key, .. })
+            if key == "hy_v4_next_dfly.schema_version"
+    ));
+
+    let dup_layers = dir.path().join("dfly-dup-layers.gguf");
+    fs::write(
+        &dup_layers,
+        build_synthetic_dfly_gguf(
+            "hy_v4_next_dfly",
+            2,
+            5,
+            8,
+            vec![25, 29, 29, 37, 41],
+            "fuse012",
+            GgmlType::Bf16,
+        )
+        .build(),
+    )
+    .expect("write dup layers");
+    assert!(inspect_dfly_gguf(&dup_layers).is_err());
+
+    let mismatched_len = dir.path().join("dfly-len-mismatch.gguf");
+    fs::write(
+        &mismatched_len,
+        build_synthetic_dfly_gguf(
+            "hy_v4_next_dfly",
+            2,
+            5,
+            8,
+            vec![25, 29, 33],
+            "fuse012",
+            GgmlType::Bf16,
+        )
+        .build(),
+    )
+    .expect("write len mismatch");
+    assert!(inspect_dfly_gguf(&mismatched_len).is_err());
+
+    let bad_block_size = dir.path().join("dfly-huge-block.gguf");
+    fs::write(
+        &bad_block_size,
+        build_synthetic_dfly_gguf(
+            "hy_v4_next_dfly",
+            2,
+            5,
+            32,
+            vec![25, 29, 33, 37, 41],
+            "fuse012",
+            GgmlType::Bf16,
+        )
+        .build(),
+    )
+    .expect("write huge block");
+    assert!(inspect_dfly_gguf(&bad_block_size).is_err());
+
+    let bad_dtype = dir.path().join("dfly-bad-dtype.gguf");
+    fs::write(
+        &bad_dtype,
+        build_synthetic_dfly_gguf(
+            "hy_v4_next_dfly",
+            2,
+            5,
+            8,
+            vec![25, 29, 33, 37, 41],
+            "fuse012",
+            GgmlType::Q4_0,
+        )
+        .build(),
+    )
+    .expect("write bad dtype");
+    assert!(matches!(
+        inspect_dfly_gguf(&bad_dtype),
+        Err(GgufError::UnsupportedKernelType {
+            ggml_type: GgmlType::Q4_0,
+            ..
+        })
+    ));
+
+    // 4. discover_gguf_shards ignores both valid and truncated dfly sidecars.
+    let model_dir = dir.path().join("hy4-dir");
+    fs::create_dir_all(&model_dir).expect("create model_dir");
+    let backbone_path = model_dir.join("Hy4.1-flash-GSQ-RCO-IQ2_S.gguf");
+    fs::write(
+        &backbone_path,
+        GgufBuilder::new()
+            .kv(
+                "general.architecture",
+                GgufMetadataValue::String("hy_v4_flash".into()),
+            )
+            .kv("general.type", GgufMetadataValue::String("model".into()))
+            .tensor("token_embd.weight", vec![64, 32], GgmlType::Bf16)
+            .build(),
+    )
+    .expect("write backbone");
+    fs::write(model_dir.join("dfly-Hy4.1-flash-BF16.gguf"), &bf16_bytes)
+        .expect("write sibling dfly");
+    fs::write(model_dir.join("dfly-partial.gguf"), b"TRUNCATED").expect("write partial dfly");
+
+    let discovered = discover_gguf_shards(&model_dir).expect("discover ignores dfly sidecars");
+    assert_eq!(discovered.backbone_shards, vec![backbone_path]);
+    assert_eq!(discovered.ple_shard, None);
+}
+
+fn build_synthetic_tekken_num3_tokenizer() -> GgufFile {
+    let mut tokens: Vec<String> = vec![
+        "<unk>".into(),
+        "<s>".into(),
+        "</s>".into(),
+        "[INST]".into(),
+        "[/INST]".into(),
+        "[TOOL_CALLS]".into(),
+        "[THINK]".into(),
+        "[/THINK]".into(),
+        "[TOOL_RESULTS]".into(),
+        "[/TOOL_RESULTS]".into(),
+    ];
+    let mut token_types: Vec<i32> = vec![
+        GgufTokenType::Unknown.as_i32(),
+        GgufTokenType::Control.as_i32(),
+        GgufTokenType::Control.as_i32(),
+        GgufTokenType::Control.as_i32(),
+        GgufTokenType::Control.as_i32(),
+        GgufTokenType::Control.as_i32(),
+        GgufTokenType::Control.as_i32(),
+        GgufTokenType::Control.as_i32(),
+        GgufTokenType::Control.as_i32(),
+        GgufTokenType::Control.as_i32(),
+    ];
+
+    let table = gpt2_byte_to_char_table();
+    for b in 0u16..256 {
+        tokens.push(table[b as usize].to_string());
+        token_types.push(GgufTokenType::Normal.as_i32());
+    }
+
+    // Whole-word token without BPE merge to test tekken-num3 ignore_merges = true.
+    tokens.push("fn".into());
+    token_types.push(GgufTokenType::Normal.as_i32());
+    // 3-digit group token to verify right-aligned num3 piece matching.
+    tokens.push("234".into());
+    token_types.push(GgufTokenType::Normal.as_i32());
+
+    let mut merges: Vec<String> = Vec::new();
+    let mut add_merge = |l: &str, r: &str| {
+        merges.push(format!("{l} {r}"));
+        let merged = format!("{l}{r}");
+        if !tokens.contains(&merged) {
+            tokens.push(merged);
+            token_types.push(GgufTokenType::Normal.as_i32());
+        }
+    };
+    add_merge("h", "i");
+
+    let bytes = GgufBuilder::new()
+        .kv(
+            "tokenizer.ggml.model",
+            GgufMetadataValue::String("gpt2".into()),
+        )
+        .kv(
+            "tokenizer.ggml.pre",
+            GgufMetadataValue::String("tekken-num3".into()),
+        )
+        .kv(
+            "tokenizer.ggml.tokens",
+            GgufMetadataValue::Array(GgufMetadataArray::String(tokens)),
+        )
+        .kv(
+            "tokenizer.ggml.merges",
+            GgufMetadataValue::Array(GgufMetadataArray::String(merges)),
+        )
+        .kv(
+            "tokenizer.ggml.token_type",
+            GgufMetadataValue::Array(GgufMetadataArray::I32(token_types)),
+        )
+        .kv("tokenizer.ggml.bos_token_id", GgufMetadataValue::U32(1))
+        .kv("tokenizer.ggml.eos_token_id", GgufMetadataValue::U32(2))
+        .kv("tokenizer.ggml.unknown_token_id", GgufMetadataValue::U32(0))
+        .build();
+
+    GgufFile::from_bytes(&bytes).expect("synthetic tekken-num3 tokenizer GGUF parses")
+}
+
+#[test]
+fn tokenizer_tekken_num3_parity_and_mistral_control_tokens() {
+    let pt = GgufPreTokenizer::from_name("tekken-num3").expect("tekken-num3 resolves");
+    assert_eq!(pt.name(), "tekken-num3");
+    assert!(pt.ignore_merges());
+
+    // Also verify tekken / pixtral single-digit profile alongside tekken-num3.
+    let pt_tekken = GgufPreTokenizer::from_name("tekken").expect("tekken resolves");
+    assert_eq!(pt_tekken.name(), "tekken");
+    assert!(pt_tekken.ignore_merges());
+    assert_eq!(
+        pt_tekken.split("1234").expect("tekken digits"),
+        vec!["1", "2", "3", "4"]
+    );
+
+    // 1. Right-aligned 3-digit grouping (exact llama.cpp LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3).
+    assert_eq!(pt.split("1").expect("1 digit"), vec!["1"]);
+    assert_eq!(pt.split("12").expect("2 digits"), vec!["12"]);
+    assert_eq!(pt.split("123").expect("3 digits"), vec!["123"]);
+    assert_eq!(pt.split("1234").expect("4 digits"), vec!["1", "234"]);
+    assert_eq!(pt.split("12345").expect("5 digits"), vec!["12", "345"]);
+    assert_eq!(pt.split("123456").expect("6 digits"), vec!["123", "456"]);
+    assert_eq!(
+        pt.split("1234567").expect("7 digits"),
+        vec!["1", "234", "567"]
+    );
+
+    // 2. Code, slash-trailing punctuation, camelCase, combining marks, CJK, and JSON.
+    assert_eq!(
+        pt.split("fn main() {\n    let n = 10240;\n}\n")
+            .expect("rust code"),
+        vec![
+            "fn", " main", "()", " {\n", "   ", " let", " n", " =", " ", "10", "240", ";\n", "}\n"
+        ]
+    );
+    assert_eq!(
+        pt.split("https://example.com/v1/chat")
+            .expect("url slashes"),
+        vec!["https", "://", "example", ".com", "/v", "1", "/chat"]
+    );
+    assert_eq!(
+        pt.split("cafe\u{0301} 世界4096").expect("unicode + cjk"),
+        vec!["cafe\u{0301}", " 世界", "4", "096"]
+    );
+    assert_eq!(
+        pt.split("{\"count\": 12345, \"ok\": true}").expect("json"),
+        vec!["{\"", "count", "\":", " ", "12", "345", ",", " \"", "ok", "\":", " true", "}"]
+    );
+
+    // 3. Full GgufTokenizer end-to-end: default_add_bos = true (no double-BOS), ignore_merges,
+    //    and atomic Mistral [THINK] / [TOOL_CALLS] / [INST] control tokens.
+    let gguf = build_synthetic_tekken_num3_tokenizer();
+    let tok = GgufTokenizer::from_gguf(&gguf).expect("construct tekken-num3 tokenizer");
+    assert!(tok.add_bos_token());
+
+    let fn_id = tok.token_id("fn").expect("fn token");
+    assert_eq!(
+        tok.encode("fn", false).expect("ignore_merges fn"),
+        vec![fn_id]
+    );
+
+    let num_ids = tok.encode("1234", false).expect("encode 1234");
+    assert_eq!(
+        num_ids,
+        vec![
+            tok.token_id("1").expect("1"),
+            tok.token_id("234").expect("234"),
+        ]
+    );
+
+    let prompt = "<s>[INST]hi[/INST][THINK]1234[/THINK][TOOL_CALLS]fn</s>";
+    let ids = tok
+        .encode(prompt, true)
+        .expect("encode mistral control prompt");
+    assert_eq!(ids[0], tok.token_id("<s>").unwrap());
+    assert_ne!(ids.get(1).copied(), tok.token_id("<s>"));
+    assert_eq!(ids[1], tok.token_id("[INST]").unwrap());
+    assert!(ids.contains(&tok.token_id("[THINK]").unwrap()));
+    assert!(ids.contains(&tok.token_id("[/THINK]").unwrap()));
+    assert!(ids.contains(&tok.token_id("[TOOL_CALLS]").unwrap()));
+    assert_eq!(*ids.last().unwrap(), tok.token_id("</s>").unwrap());
+    assert_eq!(tok.decode(&ids).expect("decode roundtrip"), prompt);
+
+    // parse_special = false must NOT emit atomic [THINK] control token.
+    let raw_ids = tok
+        .encode_with_options(
+            "[THINK]hi",
+            EncodeOptions {
+                add_bos: false,
+                add_eos: false,
+                parse_special: false,
+            },
+        )
+        .expect("encode with parse_special=false");
+    assert!(!raw_ids.contains(&tok.token_id("[THINK]").unwrap()));
+
+    // 4. Negative control: unknown pre-tokenizer profile returns UnsupportedPreTokenizer.
+    assert_eq!(
+        GgufPreTokenizer::from_name("tekken-num99").err(),
+        Some(GgufTokenizerError::UnsupportedPreTokenizer(
+            "tekken-num99".into()
+        ))
+    );
+}
+
+#[test]
+fn ggml_type_q1_0_roundtrip_and_unknown_type_errors() {
+    // 1. GgmlType::Q1_0 invariants and binary GGUF v3 round-trip.
+    assert_eq!(GgmlType::Q1_0.as_u32(), 41);
+    assert_eq!(GgmlType::from_u32(41), Ok(GgmlType::Q1_0));
+    assert_eq!(GgmlType::Q1_0.name(), "q1_0");
+    assert_eq!(GgmlType::Q1_0.block_elements(), 128);
+    assert_eq!(GgmlType::Q1_0.block_bytes(), 18);
+    assert!(GgmlType::Q1_0.is_quantized());
+
+    let dims = vec![256u64, 4, 2]; // 2 blocks/row * 18 B * 4 * 2 = 288 B
+    assert_eq!(GgmlType::Q1_0.tensor_bytes(&dims), Ok(288));
+    let bytes = GgufBuilder::new()
+        .kv(
+            "general.architecture",
+            GgufMetadataValue::String("hy_v4_flash".into()),
+        )
+        .tensor("blk.0.ffn_gate_exps.weight", dims.clone(), GgmlType::Q1_0)
+        .build();
+    let file = GgufFile::from_bytes(&bytes).expect("Q1_0 GGUF round-trip parses");
+    let t = file
+        .tensor("blk.0.ffn_gate_exps.weight")
+        .expect("Q1_0 tensor present");
+    assert_eq!(t.ggml_type, GgmlType::Q1_0);
+    assert_eq!(t.dims, dims);
+    assert_eq!(t.byte_len, 288);
+
+    // 2. Negative control: row width not divisible by 128 -> RowNotDivisibleByBlock.
+    assert_eq!(
+        GgmlType::Q1_0.row_bytes(64),
+        Err(GgufError::RowNotDivisibleByBlock {
+            name: String::new(),
+            ggml_type: GgmlType::Q1_0,
+            ne0: 64,
+            block_elements: 128,
+        })
+    );
+
+    // 3. Negative control: unknown/removed ggml_type IDs return typed UnknownGgmlType.
+    for raw in [4u32, 5, 31, 33, 44, 999] {
+        assert_eq!(
+            GgmlType::from_u32(raw),
+            Err(GgufError::UnknownGgmlType(raw))
+        );
+        let bad_bytes = GgufBuilder::new()
+            .tensor_raw("bad.weight", vec![128, 2], raw, vec![0u8; 64], None)
+            .build();
+        assert_eq!(
+            GgufFile::from_bytes(&bad_bytes).err(),
+            Some(GgufError::UnknownGgmlType(raw))
+        );
+    }
 }

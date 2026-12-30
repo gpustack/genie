@@ -1,20 +1,20 @@
 // Apple10+ Metal 4 `mpp::tensor_ops::matmul2d` grouped GGML MoE
 // (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`,
-// `IQ4_NL`, `Q2_0`, `MXFP4`) `gate_up` and `down` kernels (`genie-tensor.metallib`).
+// `IQ4_NL`, `Q2_0`, `Q1_0`, `MXFP4`) `gate_up`, `up`, and `down` kernels (`genie-tensor.metallib`).
 //
 // Design invariants:
 // - Zero-copy GGUF residency: raw quantized weights reside in whole-shard or
-//   `MoeSlotPool` `RawSplit` buffers addressed via `device const uchar*` and
+//   `MoeSlotPool` `RawSplit` / `SingleRaw` buffers addressed via `device const uchar*` and
 //   64-bit `ulong` byte offsets (`base_byte_offset + ulong(eid) * expert_stride_bytes
 //   + ulong(row) * row_stride_bytes`). All loads are 2-byte-safe for `% 4 == 2`
 //   row strides (`IQ1_S 450 B`, `IQ2_XXS 594 B`, `IQ2_XS 666 B`, `IQ2_S 738 B`,
-//   `IQ3_XXS 98 B`, `IQ3_S 110 B`, `IQ4_NL 90 B`, `Q2_0 54 B`).
-// - 3-regime K-stepper (`Block32`, `Block64`, `SuperBlock256`) supporting `K = 640`
-//   without truncation alongside 256-element super-block header hoisting.
+//   `IQ3_XXS 98 B`, `IQ3_S 110 B`, `IQ4_NL 90 B`, `Q2_0 54 B`, `Q1_0 18 B / 54 B`).
+// - 4-regime K-stepper (`Block32`, `Block64`, `Block128`, `SuperBlock256`) supporting `K = 640`
+//   and odd `Q1_0` block counts (`K = 128, 384, 640`) alongside super-block header hoisting.
 // - `0 B` TG SRAM constant codebooks: all codebooks remain in Metal `constant` space.
 // - Single `4 KiB` (`64 x 32` half) `w_tile` in TG SRAM (`static_tg_mem == 4096 B`),
-//   reused sequentially for `gate` and `up` in `gate_up`, paired with direct
-//   hardware `dextents<int32_t, 2>(32, blk_rows)` activation DMA so `0x7E00`
+//   reused sequentially for `gate` and `up` in `gate_up` and single-pass `BM = 64` in `up`/`down`,
+//   paired with direct hardware `dextents<int32_t, 2>(32, blk_rows)` activation DMA so `0x7E00`
 //   NaN-poisoned tail rows never contaminate valid outputs.
 
 #include <metal_stdlib>
@@ -42,6 +42,7 @@ constant uint GGML_MOET_FMT_IQ3_S = 6u;
 constant uint GGML_MOET_FMT_IQ4_XS = 7u;
 constant uint GGML_MOET_FMT_IQ4_NL = 8u;
 constant uint GGML_MOET_FMT_Q2_0 = 9u;
+constant uint GGML_MOET_FMT_Q1_0 = 10u;
 
 constant uint GGML_MOET_BN = 64u;
 constant uint GGML_MOET_BK = 32u;
@@ -493,6 +494,17 @@ struct GgmlMoeDownParams {
     uint pad0;
 };
 
+struct GgmlMoeUpParams {
+    ulong up_base_byte_offset;
+    ulong expert_stride_bytes;
+    uint row_stride_bytes;
+    uint hidden_size;
+    uint intermediate_size;
+    uint act_kind;
+    float clamp_scale;
+    uint pad0;
+};
+
 GGML_MOET_INLINE float ggml_moet_tanh_clamped(float x) {
     if (isnan(x)) {
         return x;
@@ -547,6 +559,25 @@ GGML_MOET_INLINE float ggml_moet_eval_pair(
     float gt = ggml_moet_tanh_clamped(gate / gate_softcap);
     float ut = ggml_moet_tanh_clamped(up / up_softcap);
     return (gate_softcap * gt * sig) * (up_softcap * ut);
+}
+
+GGML_MOET_INLINE float ggml_moet_eval_single(
+    float up,
+    uint act_kind,
+    float clamp_scale
+) {
+    if (isnan(up)) {
+        return up;
+    }
+    if (act_kind == 6u) {
+        if (up <= 0.0f) {
+            return 0.0f;
+        }
+        float y = clamp_scale * ggml_moet_tanh_clamped(up / clamp_scale);
+        return y * y;
+    }
+    // `act_kind == 5u` (`MoeActivationKind::Silu`)
+    return up * ggml_moet_sigmoid(up);
 }
 
 GGML_MOET_INLINE uint ggml_moet_iq2_mag(uint code2) {
@@ -789,7 +820,7 @@ GGML_MOET_INLINE void ggml_moet_stage_sub32(
                 float(GGML_MOET_KVALUES_IQ4_NL[(v[2] >> sh) & 0x0Fu]),
                 float(GGML_MOET_KVALUES_IQ4_NL[(v[3] >> sh) & 0x0Fu])) * hdr.d);
         }
-    } else {
+    } else if constexpr (FORMAT == GGML_MOET_FMT_Q2_0) {
         // GGML_MOET_FMT_Q2_0 (`Block64`, `ib32 in {0, 1}`, 4 bytes/thread -> 16 weights)
         const packed_uchar4 q4 =
             *(device const packed_uchar4*)(sb_ptr + 2u + 8u * ib32 + 4u * half16);
@@ -802,6 +833,35 @@ GGML_MOET_INLINE void ggml_moet_stage_sub32(
                 float(int((v >> 4u) & 3u) - 1),
                 float(int((v >> 6u) & 3u) - 1)) * hdr.d);
         }
+    } else if constexpr (FORMAT == GGML_MOET_FMT_Q1_0) {
+        // GGML_MOET_FMT_Q1_0 (`Block128`, `ib32 in {0..3}`, 2 bytes/thread -> 16 weights)
+        const half d = half(hdr.d);
+        const half nd = -d;
+        const uint bits16 = uint(*(device const ushort*)(sb_ptr + 2u + base_oct));
+        w_dst[0] = half4(
+            ((bits16 & 0x0001u) != 0u) ? d : nd,
+            ((bits16 & 0x0002u) != 0u) ? d : nd,
+            ((bits16 & 0x0004u) != 0u) ? d : nd,
+            ((bits16 & 0x0008u) != 0u) ? d : nd
+        );
+        w_dst[1] = half4(
+            ((bits16 & 0x0010u) != 0u) ? d : nd,
+            ((bits16 & 0x0020u) != 0u) ? d : nd,
+            ((bits16 & 0x0040u) != 0u) ? d : nd,
+            ((bits16 & 0x0080u) != 0u) ? d : nd
+        );
+        w_dst[2] = half4(
+            ((bits16 & 0x0100u) != 0u) ? d : nd,
+            ((bits16 & 0x0200u) != 0u) ? d : nd,
+            ((bits16 & 0x0400u) != 0u) ? d : nd,
+            ((bits16 & 0x0800u) != 0u) ? d : nd
+        );
+        w_dst[3] = half4(
+            ((bits16 & 0x1000u) != 0u) ? d : nd,
+            ((bits16 & 0x2000u) != 0u) ? d : nd,
+            ((bits16 & 0x4000u) != 0u) ? d : nd,
+            ((bits16 & 0x8000u) != 0u) ? d : nd
+        );
     }
 }
 
@@ -1058,6 +1118,120 @@ GGML_MOET_INLINE void run_ggml_moe_grouped_down_tensor(
     }
 }
 
+template <uint FORMAT, uint BLOCK_BYTES, uint BLOCK_SHIFT, uint BM>
+GGML_MOET_INLINE void run_ggml_moe_grouped_up_tensor(
+    device const half* x_grouped_half,
+    device const uchar* up_weights,
+    device const uint4* tile_descs,
+    device half* inter_half,
+    constant GgmlMoeUpParams& p,
+    threadgroup half* w_tile,
+    uint2 tg_pos,
+    uint tid
+) {
+    const uint4 item = tile_descs[tg_pos.y];
+    const uint expert_id = item.x;
+    const uint row_offset = item.y;
+    const uint valid_rows = min(item.z, 64u);
+    const uint col_base = tg_pos.x * GGML_MOET_BN;
+    if (valid_rows == 0u || col_base >= p.intermediate_size) {
+        return;
+    }
+
+    const uint col_local = tid >> 1u;
+    const uint half16 = tid & 1u;
+    const uint global_col = col_base + col_local;
+    const bool valid_col = global_col < p.intermediate_size;
+    threadgroup half4* w_dst =
+        reinterpret_cast<threadgroup half4*>(w_tile + col_local * GGML_MOET_BK + half16 * 16u);
+
+    if (!valid_col) {
+        w_dst[0] = half4(0.0h);
+        w_dst[1] = half4(0.0h);
+        w_dst[2] = half4(0.0h);
+        w_dst[3] = half4(0.0h);
+    }
+
+    const ulong exp_off = ulong(expert_id) * p.expert_stride_bytes;
+    const ulong col_off = ulong(global_col) * ulong(p.row_stride_bytes);
+    device const uchar* up_col =
+        valid_col ? (up_weights + p.up_base_byte_offset + exp_off + col_off) : up_weights;
+
+    const uint num_blocks = p.hidden_size >> BLOCK_SHIFT;
+    constexpr uint SUB32_PER_BLK = 1u << (BLOCK_SHIFT - 5u);
+    constexpr ulong BLK_ELEMS = 1ul << BLOCK_SHIFT;
+
+    constexpr auto desc = matmul2d_descriptor(
+        int(BM),
+        int(GGML_MOET_BN),
+        int(GGML_MOET_BK),
+        false,
+        true,
+        false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+
+    for (uint m_blk = 0u; m_blk < valid_rows; m_blk += BM) {
+        const uint blk_rows = min(BM, valid_rows - m_blk);
+        device half* x_tile =
+            const_cast<device half*>(x_grouped_half) + ulong(row_offset + m_blk) * ulong(p.hidden_size);
+
+        auto tA0 = tensor(x_tile,
+                          dextents<int32_t, 2>(int(GGML_MOET_BK), int(blk_rows)),
+                          array<int, 2>({1, int(p.hidden_size)}));
+        auto tW = tensor(w_tile,
+                         dextents<int32_t, 2>(int(GGML_MOET_BK), int(GGML_MOET_BN)),
+                         array<int, 2>({1, int(GGML_MOET_BK)}));
+
+        auto acc_up = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tW), float>();
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < acc_up.get_capacity(); ++i) {
+            acc_up[i] = 0.0f;
+        }
+
+        for (uint blk = 0u; blk < num_blocks; ++blk) {
+            device const uchar* sb_up = up_col + ulong(blk) * ulong(BLOCK_BYTES);
+            GgmlSbHeader hdr_up = {};
+            if (valid_col) {
+                hdr_up = ggml_moet_load_sb_header<FORMAT>(sb_up);
+            }
+            const ulong blk_k_base = ulong(blk) * BLK_ELEMS;
+
+            for (uint ib32 = 0u; ib32 < SUB32_PER_BLK; ++ib32) {
+                if (valid_col) {
+                    ggml_moet_stage_sub32<FORMAT>(sb_up, hdr_up, ib32, half16, w_dst);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                auto lop = tensor(x_tile + blk_k_base + ulong(ib32 * GGML_MOET_BK),
+                                  dextents<int32_t, 2>(int(GGML_MOET_BK), int(blk_rows)),
+                                  array<int, 2>({1, int(p.hidden_size)}));
+                auto rop = tensor(w_tile,
+                                  dextents<int32_t, 2>(int(GGML_MOET_BK), int(GGML_MOET_BN)),
+                                  array<int, 2>({1, int(GGML_MOET_BK)}));
+                op.run(lop, rop, acc_up);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < acc_up.get_capacity(); ++i) {
+            if (acc_up.is_valid_element(i)) {
+                auto idx = acc_up.get_multidimensional_index(i);
+                const uint lm = uint(idx[1]);
+                const uint gn = col_base + uint(idx[0]);
+                if (lm < blk_rows && gn < p.intermediate_size) {
+                    const float act = ggml_moet_eval_single(
+                        acc_up[i], p.act_kind, p.clamp_scale
+                    );
+                    inter_half[ulong(row_offset + m_blk + lm) * ulong(p.intermediate_size) + ulong(gn)] =
+                        isnan(act) ? half(act) : half(clamp(act, -65504.0f, 65504.0f));
+                }
+            }
+        }
+    }
+}
+
 #define INSTANTIATE_GGML_MOE_TENSOR(SUFFIX, FMT, BLK_B, BLK_SHIFT) \
 kernel void ggml_moe_grouped_gate_up_##SUFFIX##_f16_tensor_m64( \
     device const half* x_grouped_half [[buffer(0)]], \
@@ -1072,6 +1246,20 @@ kernel void ggml_moe_grouped_gate_up_##SUFFIX##_f16_tensor_m64( \
     alignas(16) threadgroup half w_tile[GGML_MOET_BN * GGML_MOET_BK]; \
     run_ggml_moe_grouped_gate_up_tensor<FMT, BLK_B, BLK_SHIFT, 32u>( \
         x_grouped_half, gate_weights, up_weights, tile_descs, inter_half, p, w_tile, tg_pos, tid \
+    ); \
+} \
+kernel void ggml_moe_grouped_up_##SUFFIX##_f16_tensor_m64( \
+    device const half* x_grouped_half [[buffer(0)]], \
+    device const uchar* up_weights [[buffer(1)]], \
+    device const uint4* tile_descs [[buffer(2)]], \
+    device half* inter_half [[buffer(3)]], \
+    constant GgmlMoeUpParams& p [[buffer(4)]], \
+    uint2 tg_pos [[threadgroup_position_in_grid]], \
+    uint tid [[thread_index_in_threadgroup]] \
+) { \
+    alignas(16) threadgroup half w_tile[GGML_MOET_BN * GGML_MOET_BK]; \
+    run_ggml_moe_grouped_up_tensor<FMT, BLK_B, BLK_SHIFT, 64u>( \
+        x_grouped_half, up_weights, tile_descs, inter_half, p, w_tile, tg_pos, tid \
     ); \
 } \
 kernel void ggml_moe_grouped_down_##SUFFIX##_f16_tensor_m64( \
@@ -1100,6 +1288,7 @@ INSTANTIATE_GGML_MOE_TENSOR(iq3s, GGML_MOET_FMT_IQ3_S, 110u, 8u)
 INSTANTIATE_GGML_MOE_TENSOR(iq4xs, GGML_MOET_FMT_IQ4_XS, 136u, 8u)
 INSTANTIATE_GGML_MOE_TENSOR(iq4nl, GGML_MOET_FMT_IQ4_NL, 18u, 5u)
 INSTANTIATE_GGML_MOE_TENSOR(q2_0, GGML_MOET_FMT_Q2_0, 18u, 6u)
+INSTANTIATE_GGML_MOE_TENSOR(q1_0, GGML_MOET_FMT_Q1_0, 18u, 7u)
 
 // ===========================================================================
 // 3. Dedicated BK = 32 Apple10+ Metal 4 `matmul2d` GGML Interleaved MXFP4
@@ -1463,6 +1652,131 @@ kernel void ggml_moe_grouped_down_mxfp4_f16_tensor_m64(
                 }
                 expert_y[ulong(gp) * ulong(p.hidden_size) + ulong(gn)] =
                     val * grouped_weights[gp];
+            }
+        }
+    }
+}
+
+kernel void ggml_moe_grouped_up_mxfp4_f16_tensor_m64(
+    device const half* x_grouped_half [[buffer(0)]],
+    device const uchar* up_weights [[buffer(1)]],
+    device const uint4* tile_descs [[buffer(2)]],
+    device half* inter_half [[buffer(3)]],
+    constant GgmlMoeUpParams& p [[buffer(4)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    alignas(16) threadgroup half w_tile[GGML_MOET_BN * GGML_MOET_BK];
+
+    const uint4 item = tile_descs[tg_pos.y];
+    const uint expert_id = item.x;
+    const uint row_offset = item.y;
+    const uint valid_rows = min(item.z, 64u);
+    const uint col_base = tg_pos.x * GGML_MOET_BN;
+    if (valid_rows == 0u || col_base >= p.intermediate_size) {
+        return;
+    }
+
+    const uint col_local = tid >> 1u;
+    const uint half16 = tid & 1u;
+    const uint sg_id = tid >> 5u;
+    const uint lane_id = tid & 31u;
+    const uint global_col = col_base + col_local;
+    const bool valid_col = global_col < p.intermediate_size;
+    threadgroup half4* w_dst =
+        reinterpret_cast<threadgroup half4*>(w_tile + col_local * GGML_MOET_BK + half16 * 16u);
+
+    if (!valid_col) {
+        w_dst[0] = half4(0.0h);
+        w_dst[1] = half4(0.0h);
+        w_dst[2] = half4(0.0h);
+        w_dst[3] = half4(0.0h);
+    }
+
+    const ulong up_base = p.up_base_byte_offset + ulong(expert_id) * p.expert_stride_bytes;
+    const ulong col_off = ulong(global_col) * ulong(p.row_stride_bytes);
+    device const uchar* up_col = valid_col ? (up_weights + up_base + col_off) : up_weights;
+
+    const uint num_blocks = p.hidden_size >> 5u;
+    constexpr uint BM = 64u;
+
+    constexpr auto desc = matmul2d_descriptor(
+        int(BM),
+        int(GGML_MOET_BN),
+        int(GGML_MOET_BK),
+        false,
+        true,
+        false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+
+    device half* x_tile =
+        const_cast<device half*>(x_grouped_half) + ulong(row_offset) * ulong(p.hidden_size);
+
+    auto tA0 = tensor(x_tile,
+                      dextents<int32_t, 2>(int(GGML_MOET_BK), int(valid_rows)),
+                      array<int, 2>({1, int(p.hidden_size)}));
+    auto tW = tensor(w_tile,
+                     dextents<int32_t, 2>(int(GGML_MOET_BK), int(GGML_MOET_BN)),
+                     array<int, 2>({1, int(GGML_MOET_BK)}));
+
+    auto acc = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tW), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        acc[i] = 0.0f;
+    }
+
+    bool lane_saw_extreme = false;
+    for (uint blk = 0u; blk < num_blocks; ++blk) {
+        if (valid_col) {
+            if (ggml_moet_stage_mxfp4_bk32(up_col + ulong(blk) * 17ul, half16, w_dst)) {
+                lane_saw_extreme = true;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto lop = tensor(x_tile + ulong(blk) * ulong(GGML_MOET_BK),
+                          dextents<int32_t, 2>(int(GGML_MOET_BK), int(valid_rows)),
+                          array<int, 2>({1, int(p.hidden_size)}));
+        auto rop = tensor(w_tile,
+                          dextents<int32_t, 2>(int(GGML_MOET_BK), int(GGML_MOET_BN)),
+                          array<int, 2>({1, int(GGML_MOET_BK)}));
+        op.run(lop, rop, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint sg_any_ext = simd_any(lane_saw_extreme) ? 1u : 0u;
+    threadgroup uint* sg_ext = reinterpret_cast<threadgroup uint*>(w_tile);
+    if (lane_id == 0u) {
+        sg_ext[sg_id] = sg_any_ext;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool had_extreme = ((sg_ext[0] | sg_ext[1] | sg_ext[2] | sg_ext[3]) != 0u);
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            auto idx = acc.get_multidimensional_index(i);
+            const uint lm = uint(idx[1]);
+            const uint gn = col_base + uint(idx[0]);
+            if (lm < valid_rows && gn < p.intermediate_size) {
+                float u_val = acc[i];
+                if (had_extreme) {
+                    device const half* xr = x_tile + ulong(lm) * ulong(p.hidden_size);
+                    device const uchar* u_row = up_weights + up_base + ulong(gn) * ulong(p.row_stride_bytes);
+                    for (uint blk = 0u; blk < num_blocks; ++blk) {
+                        device const uchar* u_blk = u_row + ulong(blk) * 17ul;
+                        const uchar ue = u_blk[0];
+                        if (ue < 115u || ue > 138u) {
+                            u_val += ggml_moet_mxfp4_dot32_half_f32(u_blk, xr + ulong(blk << 5u));
+                        }
+                    }
+                }
+                const float act = ggml_moet_eval_single(
+                    u_val, p.act_kind, p.clamp_scale
+                );
+                inter_half[ulong(row_offset + lm) * ulong(p.intermediate_size) + ulong(gn)] =
+                    isnan(act) ? half(act) : half(clamp(act, -65504.0f, 65504.0f));
             }
         }
     }

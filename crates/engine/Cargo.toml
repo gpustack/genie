@@ -29,6 +29,7 @@ required-features = ["acceptance"]
 # The resident model, its tokenizer and its chat template. The engine opens
 # them on the execution thread and never moves them off it.
 qwen3_5 = { path = "../models/qwen3_5", default-features = false }
+blocks = { path = "../models/blocks" }
 qwen4 = { path = "../models/qwen4", default-features = false }
 inkling2 = { path = "../models/inkling2", default-features = false }
 hy4_flash = { path = "../models/hy4_flash", default-features = false }

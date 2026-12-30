@@ -881,12 +881,35 @@ fn dir_contains_gguf_files(dir: &Path) -> bool {
 }
 
 /// Validate a local `--speculative` / `--draft-model` path accepting either a
-/// safetensors drafter directory or a header-verified DSpark `.gguf` file.
+/// safetensors drafter directory or a header-verified DSpark / DFly2.1 `.gguf` file.
 fn validate_local_drafter_path(drafter: &Path) -> Result<(), String> {
     if drafter.is_dir() {
         return Ok(());
     }
     if is_gguf_file_path(drafter) {
+        let is_dfly_hint = drafter
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(blocks::gguf::is_dfly_filename_hint);
+        let file = blocks::gguf::GgufFile::open(drafter).map_err(|err| {
+            let kind = if is_dfly_hint { "DFly2.1 " } else { "" };
+            format!(
+                "invalid GGUF {kind}speculative drafter '{}': {err}",
+                drafter.display()
+            )
+        })?;
+        if is_dfly_hint
+            || file.metadata_str("general.architecture")
+                == Some(hy4_flash::HY4_DFLY_GGUF_ARCHITECTURE)
+        {
+            blocks::gguf::inspect_dfly_gguf(drafter).map_err(|err| {
+                format!(
+                    "invalid GGUF DFly2.1 speculative drafter '{}': {err}",
+                    drafter.display()
+                )
+            })?;
+            return Ok(());
+        }
         blocks::gguf::inspect_dspark_gguf(drafter).map_err(|err| {
             format!(
                 "invalid GGUF speculative drafter '{}': {err}",
@@ -897,7 +920,7 @@ fn validate_local_drafter_path(drafter: &Path) -> Result<(), String> {
     }
     if drafter.is_file() {
         return Err(format!(
-            "speculative drafter '{}' must be a drafter directory or a DSpark .gguf file",
+            "speculative drafter '{}' must be a drafter directory or a DSpark/DFly .gguf file",
             drafter.display()
         ));
     }
@@ -909,37 +932,116 @@ fn validate_local_drafter_path(drafter: &Path) -> Result<(), String> {
 
 fn speculative_hf_gguf_error(spec: &hub::HfRepoSpec) -> String {
     format!(
-        "--speculative-hf '{spec}' is only supported for safetensors drafters; for GGUF models, download a compatible drafter .gguf file locally and pass --speculative <path/to/drafter.gguf>"
+        "--speculative-hf '{spec}' is only supported for safetensors drafters; for GGUF-only drafters, download a compatible drafter .gguf file locally and pass --speculative <path/to/drafter.gguf>"
     )
 }
 
-/// Reject `--speculative-hf` when targeting a local GGUF model
-/// (since `--speculative-hf` downloads safetensors repos only).
+fn detect_local_gguf_architecture(path: &Path) -> Option<String> {
+    if is_gguf_file_path(path) {
+        return blocks::gguf::GgufFile::open(path)
+            .ok()?
+            .metadata_str("general.architecture")
+            .map(str::to_string);
+    }
+    if path.is_dir() && !path.join("config.json").is_file() && dir_contains_gguf_files(path) {
+        if let Ok(discovered) = blocks::gguf::discover_gguf_shards(path) {
+            if let Some(primary) = discovered.backbone_shards.first() {
+                return blocks::gguf::GgufFile::open(primary)
+                    .ok()?
+                    .metadata_str("general.architecture")
+                    .map(str::to_string);
+            }
+        }
+    }
+    None
+}
+
+/// Detect whether `path` is a `hy_v4_flash` GGUF checkpoint (file or GGUF-only directory).
+pub(crate) fn is_hy4_flash_gguf_model(path: &Path) -> bool {
+    detect_local_gguf_architecture(path).as_deref() == Some(hy4_flash::HY4_GGUF_ARCHITECTURE)
+}
+
+/// Reject `--speculative-hf` when targeting a GGUF model whose architecture does
+/// not support cross-format SafeTensors `DFlash2` drafters (`deepseek41` uses
+/// DSpark `.gguf`, `hy_v4_flash` uses `dfly-*.gguf`), or when `--speculative-hf`
+/// itself carries a GGUF `:variant` selector.
+///
+/// Cross-format SafeTensors `DFlash2` drafters are permitted on `qwen4exp`,
+/// `nemochonk`, and `muse-glimmer` GGUF targets.
+fn reject_speculative_hf_for_gguf_architecture(
+    architecture: planner::ModelArchitecture,
+    spec: &hub::HfRepoSpec,
+) -> Result<(), String> {
+    if spec.variant().is_some() {
+        return Err(speculative_hf_gguf_error(spec));
+    }
+    match architecture {
+        planner::ModelArchitecture::DeepSeekV4Flash => Err(format!(
+            "--speculative-hf '{spec}' is only supported for safetensors drafters; for DeepSeek-V4.1-Flash GGUF models, download the DSpark .gguf file locally and pass --speculative <path/to/dspark-*.gguf>"
+        )),
+        planner::ModelArchitecture::Hy4Flash => Err(format!(
+            "--speculative-hf '{spec}' is only supported for safetensors DFlash2 drafters; for Hy4.1-Flash GGUF models, use the bundled dfly-*.gguf sidecar or pass --speculative <path/to/dfly-*.gguf>"
+        )),
+        planner::ModelArchitecture::Qwen4Moe
+        | planner::ModelArchitecture::MistralLarge5
+        | planner::ModelArchitecture::MuseGlimmer => Ok(()),
+        _ => Err(speculative_hf_gguf_error(spec)),
+    }
+}
+
 fn reject_speculative_hf_for_gguf_model(
     model_path: &Path,
     drafter_hf: Option<&hub::HfRepoSpec>,
 ) -> Result<(), String> {
-    if let Some(spec) = drafter_hf {
-        if is_deepseek_v4_flash_model(model_path) {
-            return Err(format!(
-                "--speculative-hf '{spec}' is only supported for safetensors drafters; for DeepSeek-V4.1-Flash GGUF models, download the DSpark .gguf file locally and pass --speculative <path/to/dspark-*.gguf>"
-            ));
-        }
-        if is_gguf_file_path(model_path) || is_qwen4_gguf_model(model_path) {
-            return Err(speculative_hf_gguf_error(spec));
-        }
+    let Some(spec) = drafter_hf else {
+        return Ok(());
+    };
+    if is_deepseek_v4_flash_model(model_path) {
+        return reject_speculative_hf_for_gguf_architecture(
+            planner::ModelArchitecture::DeepSeekV4Flash,
+            spec,
+        );
+    }
+    if is_hy4_flash_gguf_model(model_path) {
+        return reject_speculative_hf_for_gguf_architecture(
+            planner::ModelArchitecture::Hy4Flash,
+            spec,
+        );
+    }
+    if is_qwen4_gguf_model(model_path) {
+        return reject_speculative_hf_for_gguf_architecture(
+            planner::ModelArchitecture::Qwen4Moe,
+            spec,
+        );
+    }
+    if mistral_large5::is_mistral_large5_gguf_path(model_path) {
+        return reject_speculative_hf_for_gguf_architecture(
+            planner::ModelArchitecture::MistralLarge5,
+            spec,
+        );
+    }
+    if muse_glimmer::is_muse_glimmer_gguf_path(model_path) {
+        return reject_speculative_hf_for_gguf_architecture(
+            planner::ModelArchitecture::MuseGlimmer,
+            spec,
+        );
+    }
+    if spec.variant().is_some() || is_gguf_file_path(model_path) {
+        return Err(speculative_hf_gguf_error(spec));
     }
     Ok(())
 }
 
-/// Reject `--speculative-hf` upfront before any download when `--model-hf`
-/// carries an explicit GGUF `:variant` selector.
+/// Reject `--speculative-hf` upfront before any download when `--speculative-hf`
+/// itself specifies a GGUF `:variant` selector (cross-format SafeTensors `DFlash2`
+/// repos paired with GGUF `--model-hf` backbones are validated once the backbone
+/// architecture is resolved).
 fn reject_speculative_hf_for_hf_gguf_spec(
-    model_hf: Option<&hub::HfRepoSpec>,
+    _model_hf: Option<&hub::HfRepoSpec>,
     drafter_hf: Option<&hub::HfRepoSpec>,
 ) -> Result<(), String> {
-    if model_hf.is_some_and(|spec| spec.variant().is_some()) {
-        if let Some(spec) = drafter_hf {
+    if let Some(spec) = drafter_hf {
+        if spec.variant().is_some() {
             return Err(speculative_hf_gguf_error(spec));
         }
     }
@@ -1088,6 +1190,38 @@ fn validate_mmproj_for_local_model(
         let cfg = qwen4::Qwen4Config::from_gguf_shard_set(&shards)
             .map_err(|err| format!("cannot parse qwen4exp GGUF metadata: {err}"))?;
         let _ = planner::validate_qwen4_mmproj_header(path, &meta, cfg.text.hidden_size)?;
+    } else if is_hy4_flash_gguf_model(model_path) {
+        let shards = planner::open_local_gguf_shard_set(model_path, extra_gguf_shards)?;
+        let cfg = hy4_flash::Hy4Config::from_gguf(&shards)
+            .map_err(|err| format!("cannot parse hy_v4_flash GGUF metadata: {err}"))?;
+        let file = blocks::gguf::GgufFile::open(path)
+            .map_err(|err| format!("cannot open --mmproj '{}': {err}", path.display()))?;
+        hy4_flash::Hy4VisionConfig::from_mmproj_gguf(&file, &meta, cfg.text.hidden_size)
+            .map_err(|err| format!("incompatible --mmproj '{}': {err}", path.display()))?;
+    } else if mistral_large5::is_mistral_large5_gguf_path(model_path) {
+        let shards = planner::open_local_gguf_shard_set(model_path, extra_gguf_shards)?;
+        let cfg = mistral_large5::MistralLarge5Config::from_gguf_shard_set(&shards)
+            .map_err(|err| format!("cannot parse nemochonk GGUF metadata: {err}"))?;
+        let file = blocks::gguf::GgufFile::open(path)
+            .map_err(|err| format!("cannot open --mmproj '{}': {err}", path.display()))?;
+        mistral_large5::MistralLarge5VisionConfig::from_mmproj_metadata(
+            &meta,
+            &file,
+            cfg.text_config.hidden_size,
+        )
+        .map_err(|err| format!("incompatible --mmproj '{}': {err}", path.display()))?;
+    } else if muse_glimmer::is_muse_glimmer_gguf_path(model_path) {
+        let shards = planner::open_local_gguf_shard_set(model_path, extra_gguf_shards)?;
+        let cfg = muse_glimmer::MuseGlimmerConfig::from_gguf_shard_set(&shards)
+            .map_err(|err| format!("cannot parse muse-glimmer GGUF metadata: {err}"))?;
+        let file = blocks::gguf::GgufFile::open(path)
+            .map_err(|err| format!("cannot open --mmproj '{}': {err}", path.display()))?;
+        muse_glimmer::MuseGlimmerVisionConfig::from_mmproj_gguf_with_metadata(
+            &file,
+            &meta,
+            cfg.text_config.hidden_size,
+        )
+        .map_err(|err| format!("incompatible --mmproj '{}': {err}", path.display()))?;
     }
     Ok(())
 }
@@ -1150,6 +1284,154 @@ fn plan_qwen4_gguf_visuals(
         edge("patch_size", meta.patch_size)?,
         2,
         edge("spatial_merge_size", meta.projector_scale_factor)?,
+    )
+    .map_err(|err| format!("the mmproj's patch geometry refuses: {err}"))?;
+    plan_visuals_with_config(visuals, geometry, None)
+}
+
+/// Plan `--image` (and `--frames` on `muse-glimmer`) inputs for `hy_v4_flash`,
+/// `nemochonk`, and `muse-glimmer` GGUF checkpoints directly from their `mmproj`
+/// GGUF headers (zero `config.json` read).
+fn plan_multimodal_gguf_visuals(
+    model_path: &Path,
+    extra_gguf_shards: &[PathBuf],
+    mmproj_path: Option<&Path>,
+    disable_vision: bool,
+    visuals: &[VisualInput],
+) -> Result<Vec<String>, String> {
+    let shards = planner::open_local_gguf_shard_set(model_path, extra_gguf_shards)?;
+    let arch = shards
+        .primary()
+        .metadata_str("general.architecture")
+        .unwrap_or("unknown");
+
+    let (arch_label, expected_projector, hidden_size, allow_frames) = match arch {
+        hy4_flash::HY4_GGUF_ARCHITECTURE => {
+            let cfg = hy4_flash::Hy4Config::from_gguf(&shards)
+                .map_err(|err| format!("cannot parse hy_v4_flash GGUF metadata: {err}"))?;
+            (
+                "hy_v4_flash GGUF",
+                hy4_flash::HY4_MMPROJ_PROJECTOR_TYPE,
+                cfg.text.hidden_size,
+                false,
+            )
+        }
+        mistral_large5::NEMOCHONK_GGUF_ARCHITECTURE => {
+            let cfg = mistral_large5::MistralLarge5Config::from_gguf_shard_set(&shards)
+                .map_err(|err| format!("cannot parse nemochonk GGUF metadata: {err}"))?;
+            (
+                "nemochonk GGUF",
+                mistral_large5::PIXTRAL_MMPROJ_PROJECTOR_TYPE,
+                cfg.text_config.hidden_size,
+                false,
+            )
+        }
+        muse_glimmer::GGUF_ARCHITECTURE => {
+            let cfg = muse_glimmer::MuseGlimmerConfig::from_gguf_shard_set(&shards)
+                .map_err(|err| format!("cannot parse muse-glimmer GGUF metadata: {err}"))?;
+            (
+                "muse-glimmer GGUF",
+                muse_glimmer::GGUF_VISION_PROJECTOR_TYPE,
+                cfg.text_config.hidden_size,
+                true,
+            )
+        }
+        other => {
+            return Err(format!(
+                "unsupported GGUF visual preflight architecture '{other}'"
+            ));
+        }
+    };
+
+    if disable_vision {
+        return Err(format!(
+            "vision is disabled (--no-vision); remove --no-vision to use --image with {arch_label}"
+        ));
+    }
+    if !allow_frames
+        && visuals
+            .iter()
+            .any(|visual| visual.kind != VisualInputKind::Image)
+    {
+        return Err(format!(
+            "{arch_label} supports static --image inputs only (--frames is not supported)"
+        ));
+    }
+
+    let resolved_mmproj = if let Some(explicit) = mmproj_path {
+        explicit.to_path_buf()
+    } else {
+        match blocks::gguf::discover_compatible_mmproj(model_path, expected_projector, hidden_size)
+            .map_err(|err| format!("mmproj auto-discovery failed: {err}"))?
+        {
+            blocks::gguf::MmprojDiscovery::Disabled => {
+                return Err(format!(
+                    "{arch_label} requires a compatible {expected_projector} mmproj GGUF file for visual inputs; pass --mmproj <path>"
+                ));
+            }
+            blocks::gguf::MmprojDiscovery::Selected { path, .. } => path,
+        }
+    };
+
+    let meta = blocks::gguf::inspect_mmproj_gguf(&resolved_mmproj)
+        .map_err(|err| format!("invalid --mmproj '{}': {err}", resolved_mmproj.display()))?;
+    let mm_file = blocks::gguf::GgufFile::open(&resolved_mmproj).map_err(|err| {
+        format!(
+            "cannot open --mmproj '{}': {err}",
+            resolved_mmproj.display()
+        )
+    })?;
+    match arch {
+        hy4_flash::HY4_GGUF_ARCHITECTURE => {
+            hy4_flash::Hy4VisionConfig::from_mmproj_metadata(&meta, hidden_size).map_err(
+                |err| {
+                    format!(
+                        "incompatible --mmproj '{}': {err}",
+                        resolved_mmproj.display()
+                    )
+                },
+            )?;
+        }
+        mistral_large5::NEMOCHONK_GGUF_ARCHITECTURE => {
+            mistral_large5::MistralLarge5VisionConfig::from_mmproj_metadata(
+                &meta,
+                &mm_file,
+                hidden_size,
+            )
+            .map_err(|err| {
+                format!(
+                    "incompatible --mmproj '{}': {err}",
+                    resolved_mmproj.display()
+                )
+            })?;
+        }
+        muse_glimmer::GGUF_ARCHITECTURE => {
+            muse_glimmer::MuseGlimmerVisionConfig::from_mmproj_gguf_with_metadata(
+                &mm_file,
+                &meta,
+                hidden_size,
+            )
+            .map_err(|err| {
+                format!(
+                    "incompatible --mmproj '{}': {err}",
+                    resolved_mmproj.display()
+                )
+            })?;
+        }
+        _ => {}
+    }
+
+    let edge = |name: &str, value: usize| {
+        u32::try_from(value).map_err(|_| format!("the mmproj's {name} {value} does not fit u32"))
+    };
+    let merge_size = meta
+        .spatial_merge_size
+        .unwrap_or(meta.projector_scale_factor)
+        .max(1);
+    let geometry = PatchGeometry::new(
+        edge("patch_size", meta.patch_size)?,
+        2,
+        edge("spatial_merge_size", merge_size)?,
     )
     .map_err(|err| format!("the mmproj's patch geometry refuses: {err}"))?;
     plan_visuals_with_config(visuals, geometry, None)
@@ -1274,14 +1556,19 @@ fn validate_local_model_path_and_shards(
                 blocks::gguf::PLE_TENSOR_NAME,
             ));
         }
-        if matches!(
-            blocks::gguf::GgufFile::open(model_path).map(|file| file.is_mmproj()),
-            Ok(true)
-        ) {
-            return Err(format!(
-                "'{}' is a multimodal vision projector (mmproj) GGUF file; pass the backbone .gguf shard to --model and this file to --mmproj",
-                model_path.display(),
-            ));
+        if let Ok(file) = blocks::gguf::GgufFile::open(model_path) {
+            if file.is_mmproj() {
+                return Err(format!(
+                    "'{}' is a multimodal vision projector (mmproj) GGUF file; pass the backbone .gguf shard to --model and this file to --mmproj",
+                    model_path.display(),
+                ));
+            }
+            if file.is_speculator_draft() {
+                return Err(planner::format_speculator_draft_as_model_error(
+                    &model_path.display().to_string(),
+                    &file,
+                ));
+            }
         }
         blocks::gguf::discover_gguf_shards_with_auxiliary(model_path, extra_gguf_shards)
             .map_err(|err| planner::format_gguf_discovery_error(&err))?;
@@ -1375,9 +1662,9 @@ fn apply_generate_reasoning_effort(
     Ok(())
 }
 
-/// Detect whether `directory/config.json` declares a `Hy4-flash` (`hy_v4_flash`) checkpoint.
+/// Detect whether `directory` declares a `Hy4-flash` (`hy_v4_flash`) SafeTensors or GGUF checkpoint.
 fn is_hy4_flash_model(directory: &Path) -> bool {
-    engine::is_hy4_flash_directory(directory)
+    engine::is_hy4_flash_directory(directory) || is_hy4_flash_gguf_model(directory)
 }
 
 /// Detect whether `directory/config.json` declares a `minicpm5_moe` checkpoint.
@@ -1400,14 +1687,16 @@ fn is_clover_model(directory: &Path) -> bool {
     engine::is_clover_directory(directory)
 }
 
-/// Detect whether `directory/config.json` declares a `muse_glimmer` checkpoint.
+/// Detect whether `directory` declares a `muse_glimmer` SafeTensors or GGUF checkpoint.
 fn is_muse_glimmer_model(directory: &Path) -> bool {
     engine::is_muse_glimmer_directory(directory)
+        || muse_glimmer::is_muse_glimmer_gguf_path(directory)
 }
 
-/// Detect whether `directory/config.json` declares a `mistral_large5` checkpoint.
+/// Detect whether `directory` declares a `mistral_large5` SafeTensors or `nemochonk` GGUF checkpoint.
 fn is_mistral_large5_model(directory: &Path) -> bool {
     engine::is_mistral_large5_directory(directory)
+        || mistral_large5::is_mistral_large5_gguf_path(directory)
 }
 
 /// Detect whether `directory/config.json` declares an `Inkling2Loop` checkpoint.
@@ -1674,9 +1963,19 @@ fn run(arguments: &[String]) -> Result<(), String> {
     } else {
         None
     };
+    let download_options = hub::HfDownloadOptions {
+        skip_bundled_drafter: options.speculative.disabled
+            || options.speculative.drafter.is_some()
+            || drafter_hf_spec.is_some(),
+        ..Default::default()
+    };
     let (downloaded_model, downloaded_drafter) =
-        hub::download_hf_model_specs_blocking(options.model.hf_spec(), drafter_hf_spec)
-            .map_err(|err| err.to_string())?;
+        hub::download_hf_model_specs_blocking_with_options(
+            options.model.hf_spec(),
+            drafter_hf_spec,
+            &download_options,
+        )
+        .map_err(|err| err.to_string())?;
     let model_dir = match (&options.model, downloaded_model) {
         (ModelSource::LocalDir(path), _) => path.clone(),
         (ModelSource::HfRepo(_), Some(resolved)) => {
@@ -1688,6 +1987,12 @@ fn run(arguments: &[String]) -> Result<(), String> {
             );
             options.extra_gguf_shards = merged_shards;
             options.mmproj_path = merged_mmproj;
+            options.speculative.hf_bundled_drafter = planner::merge_resolved_hf_drafter(
+                &resolved,
+                options.speculative.drafter.as_deref(),
+                options.speculative.drafter_hf.as_ref(),
+                options.speculative.disabled,
+            );
             resolved.primary_path
         }
         (ModelSource::HfRepo(_), None) => unreachable!("HF model spec must resolve to a path"),
@@ -1722,6 +2027,19 @@ fn run(arguments: &[String]) -> Result<(), String> {
             }
         } else if is_qwen4_gguf_model(&model_dir) {
             for line in plan_qwen4_gguf_visuals(
+                &model_dir,
+                &options.extra_gguf_shards,
+                options.mmproj_path.as_deref(),
+                options.disable_vision,
+                &options.visuals,
+            )? {
+                eprintln!("genie: {line}");
+            }
+        } else if is_hy4_flash_gguf_model(&model_dir)
+            || mistral_large5::is_mistral_large5_gguf_path(&model_dir)
+            || muse_glimmer::is_muse_glimmer_gguf_path(&model_dir)
+        {
+            for line in plan_multimodal_gguf_visuals(
                 &model_dir,
                 &options.extra_gguf_shards,
                 options.mmproj_path.as_deref(),
@@ -2265,6 +2583,9 @@ fn resolve_generate_plan(
             extra_gguf_shards: &options.extra_gguf_shards,
             mmproj_path: options.mmproj_path.as_deref(),
             disable_vision: options.disable_vision,
+            skip_bundled_drafter: options.speculative.disabled
+                || options.speculative.drafter.is_some()
+                || options.speculative.drafter_hf.is_some(),
         },
     )?;
     if options.kv_format_explicit
@@ -2290,8 +2611,8 @@ fn resolve_generate_plan(
         &profile,
         cold_dir.as_deref(),
     );
-    let is_streaming_shards = profile.architecture.supports_expert_streaming()
-        && expert_residency != blocks::ExpertResidencyPolicy::ForceResident;
+    let is_streaming_shards =
+        host.should_reserve_streaming_ubc(&profile, &constraints, planner::EvictableBytes::ZERO);
     constraints.live_genie_ceiling_bytes =
         host.live_genie_ceiling_bytes_for_streaming(is_streaming_shards);
     let plan = planner::plan_runtime(&host, &profile, &constraints);
@@ -3399,7 +3720,16 @@ fn discover_model_speculator(model_dir: &Path) -> Option<PathBuf> {
     if let Some(found) = planner::discover_local_bundled_speculator(model_dir) {
         return Some(found.dir);
     }
-    if is_hy4_flash_model(model_dir) {
+    if is_hy4_flash_gguf_model(model_dir) {
+        if let Ok(shards) = planner::open_local_gguf_shard_set(model_dir, &[]) {
+            if let Ok(cfg) = hy4_flash::Hy4Config::from_gguf(&shards) {
+                if let Some((path, _)) = planner::discover_local_hy4_dfly_gguf(model_dir, &[], &cfg)
+                {
+                    return Some(path);
+                }
+            }
+        }
+    } else if is_hy4_flash_model(model_dir) {
         if let hy4_flash::Dfly2Discovery::Found { dir, .. } =
             hy4_flash::discover_dfly2_dir(model_dir)
         {
@@ -3461,6 +3791,7 @@ struct SpeculativeFlags {
     disable_lookup: bool,
     drafter: Option<PathBuf>,
     drafter_hf: Option<hub::HfRepoSpec>,
+    hf_bundled_drafter: Option<PathBuf>,
     automatic: bool,
     min_proposals: Option<usize>,
     max_proposals: Option<usize>,
@@ -3606,6 +3937,9 @@ impl SpeculativeFlags {
         }
         if let Some(explicit) = &self.drafter {
             return Some((explicit.clone(), false));
+        }
+        if let Some(bundled) = &self.hf_bundled_drafter {
+            return Some((bundled.clone(), true));
         }
         discover_model_speculator(model_dir).map(|path| (path, true))
     }
@@ -5217,6 +5551,7 @@ fn plan_command(arguments: &[String]) -> Result<(), String> {
     )?;
 
     let host = planner::HostProfile::probe_current();
+    let skip_bundled_drafter = options.speculative_disabled || options.drafter.is_some();
     let (profile, resolved_is_gguf) = match &options.model {
         ModelSource::LocalDir(path) => {
             validate_local_model_path_and_shards(path, &options.extra_gguf_shards)?;
@@ -5227,6 +5562,7 @@ fn plan_command(arguments: &[String]) -> Result<(), String> {
                     extra_gguf_shards: &options.extra_gguf_shards,
                     mmproj_path: options.mmproj_path.as_deref(),
                     disable_vision: options.disable_vision,
+                    skip_bundled_drafter,
                 },
             )?;
             (profile, false)
@@ -5240,6 +5576,7 @@ fn plan_command(arguments: &[String]) -> Result<(), String> {
                     extra_gguf_shards: &options.extra_gguf_shards,
                     mmproj_path: options.mmproj_path.as_deref(),
                     disable_vision: options.disable_vision,
+                    skip_bundled_drafter,
                 },
             )?
         }
@@ -5258,7 +5595,7 @@ fn plan_command(arguments: &[String]) -> Result<(), String> {
         }
     } else if resolved_is_gguf {
         if let Some(ModelSource::HfRepo(spec)) = &options.drafter {
-            return Err(speculative_hf_gguf_error(spec));
+            reject_speculative_hf_for_gguf_architecture(profile.architecture, spec)?;
         }
     }
     let external_drafter_bytes = match &options.drafter {
@@ -5296,12 +5633,11 @@ fn plan_command(arguments: &[String]) -> Result<(), String> {
         lookup_window_tokens,
         expert_residency,
         mode: planner::PlannerMode::Serve,
-        live_genie_ceiling_bytes: host.live_genie_ceiling_bytes_for_streaming(
-            profile.architecture.supports_expert_streaming()
-                && expert_residency != blocks::ExpertResidencyPolicy::ForceResident,
-        ),
         ..planner::PlannerConstraints::default()
     };
+    constraints.live_genie_ceiling_bytes = host.live_genie_ceiling_bytes_for_streaming(
+        host.should_reserve_streaming_ubc(&profile, &constraints, planner::EvictableBytes::ZERO),
+    );
     if options.prefix_cache_enabled {
         let local_hotset_target = match &options.model {
             ModelSource::LocalDir(dir) => Some((dir.clone(), options.extra_gguf_shards.clone())),
@@ -5568,6 +5904,49 @@ fn run_muse_glimmer_eval_ppl(
     kv_format: KvFormat,
     activation_format: ActivationFormat,
 ) -> Result<EvalPplReport, String> {
+    if muse_glimmer::is_muse_glimmer_gguf_path(model_dir) {
+        let weights = muse_glimmer::MuseGlimmerGgufWeights::open(model_dir)
+            .map_err(|err| format!("cannot open muse-glimmer GGUF weights: {err}"))?;
+        let tokenizer = muse_glimmer::MuseGlimmerTokenizer::from_gguf_shard_set(weights.shards())
+            .map_err(|err| format!("cannot load muse-glimmer GGUF tokenizer: {err}"))?;
+        let mut tokens = load_eval_ppl_corpus_tokens(corpus_path, max_tokens, |text| {
+            tokenizer
+                .encode(text)
+                .map_err(|err| format!("cannot tokenize corpus: {err}"))
+        })?;
+        let max_pos = weights.config().text_config.max_position_embeddings;
+        let max_context = tokens.len().min(max_pos).max(64);
+        if tokens.len() > max_context {
+            eprintln!(
+                "genie: warning: corpus tokenized to {} tokens (exceeds max_position_embeddings {}); \
+                 truncating evaluation to the first {} tokens",
+                tokens.len(),
+                max_pos,
+                max_context,
+            );
+            tokens.truncate(max_context);
+        }
+        let max_batch_tokens = muse_glimmer::DEFAULT_MAX_BATCH_TOKENS
+            .min(tokens.len())
+            .max(16);
+        let model = muse_glimmer::MuseGlimmerModel::open_gguf(
+            model_dir,
+            muse_glimmer::MuseGlimmerRuntimeOptions {
+                max_context,
+                max_batch_tokens,
+                kv_format,
+                activation_format,
+                load_vision: false,
+                ..Default::default()
+            },
+        )
+        .map_err(|err| format!("cannot open muse-glimmer GGUF model: {err}"))?;
+        return model
+            .eval_ppl(&tokens, max_batch_tokens)
+            .map(EvalPplReport::from)
+            .map_err(|err| format!("eval-ppl failed: {err}"));
+    }
+
     let tokenizer = muse_glimmer::MuseGlimmerTokenizer::open_dir(model_dir)
         .map_err(|err| format!("cannot load muse_glimmer tokenizer: {err}"))?;
     let mut tokens = load_eval_ppl_corpus_tokens(corpus_path, max_tokens, |text| {
@@ -5751,6 +6130,59 @@ fn run_mistral_large5_eval_ppl(
     max_tokens: Option<usize>,
     kv_format: KvFormat,
 ) -> Result<EvalPplReport, String> {
+    if mistral_large5::is_mistral_large5_gguf_path(model_dir) {
+        let weights = mistral_large5::MistralLarge5GgufWeights::open(model_dir)
+            .map_err(|err| format!("cannot open nemochonk GGUF weights: {err}"))?;
+        let tokenizer =
+            mistral_large5::MistralLarge5GgufTokenizer::from_gguf(weights.shards.primary())
+                .map_err(|err| format!("cannot load nemochonk GGUF tokenizer: {err}"))?;
+        let mut tokens = load_eval_ppl_corpus_tokens(corpus_path, max_tokens, |text| {
+            tokenizer
+                .encode(text, false)
+                .map_err(|err| format!("cannot tokenize corpus: {err}"))
+        })?;
+        let max_pos = weights.config.text_config.max_position_embeddings;
+        let max_context = tokens.len().min(max_pos).max(64);
+        if tokens.len() > max_context {
+            eprintln!(
+                "genie: warning: corpus tokenized to {} tokens (exceeds max_position_embeddings {}); \
+                 truncating evaluation to the first {} tokens",
+                tokens.len(),
+                max_pos,
+                max_context,
+            );
+            tokens.truncate(max_context);
+        }
+        let max_batch_tokens = mistral_large5::DEFAULT_MAX_BATCH_TOKENS
+            .min(tokens.len())
+            .max(16);
+        let expert_residency = resolve_expert_residency_policy(
+            false,
+            std::env::var(EXPERT_CACHE_BYTES_ENV).ok().as_deref(),
+        )?;
+        let mut model = mistral_large5::MistralLarge5Model::open_gguf(
+            model_dir,
+            mistral_large5::MistralLarge5RuntimeOptions {
+                max_context,
+                max_batch_tokens,
+                kv_format,
+                expert_residency,
+                include_vision_kernels: false,
+                ..Default::default()
+            },
+        )
+        .map_err(|err| format!("cannot open nemochonk GGUF model: {err}"))?;
+        let report = model
+            .eval_nll(&tokens)
+            .map_err(|err| format!("eval-ppl failed: {err}"))?;
+        return Ok(EvalPplReport {
+            token_count: report.token_count,
+            total_nll: report.total_nll,
+            mean_nll: report.mean_nll,
+            perplexity: report.perplexity,
+        });
+    }
+
     let tok_raw = std::fs::read_to_string(model_dir.join("tokenizer.json"))
         .map_err(|err| format!("cannot read mistral_large5 tokenizer.json: {err}"))?;
     let tokenizer = Tokenizer::from_json(&tok_raw)
@@ -7717,6 +8149,36 @@ fn read_local_config_context_hint(directory: &Path) -> Option<usize> {
             ));
         }
     }
+    if is_hy4_flash_gguf_model(directory) {
+        let shards = planner::open_local_gguf_shard_set(directory, &[]).ok()?;
+        let cfg = hy4_flash::Hy4Config::from_gguf(&shards).ok()?;
+        if cfg.text.max_position_embeddings > 0 {
+            return Some(cfg.text.max_position_embeddings.clamp(
+                planner::PLANNER_CONTEXT_ALIGN,
+                planner::DEFAULT_TARGET_CONTEXT,
+            ));
+        }
+    }
+    if mistral_large5::is_mistral_large5_gguf_path(directory) {
+        let shards = planner::open_local_gguf_shard_set(directory, &[]).ok()?;
+        let cfg = mistral_large5::MistralLarge5Config::from_gguf_shard_set(&shards).ok()?;
+        if cfg.text_config.max_position_embeddings > 0 {
+            return Some(cfg.text_config.max_position_embeddings.clamp(
+                planner::PLANNER_CONTEXT_ALIGN,
+                planner::DEFAULT_TARGET_CONTEXT,
+            ));
+        }
+    }
+    if muse_glimmer::is_muse_glimmer_gguf_path(directory) {
+        let shards = planner::open_local_gguf_shard_set(directory, &[]).ok()?;
+        let cfg = muse_glimmer::MuseGlimmerConfig::from_gguf_shard_set(&shards).ok()?;
+        if cfg.text_config.max_position_embeddings > 0 {
+            return Some(cfg.text_config.max_position_embeddings.clamp(
+                planner::PLANNER_CONTEXT_ALIGN,
+                planner::DEFAULT_TARGET_CONTEXT,
+            ));
+        }
+    }
     let raw = std::fs::read_to_string(directory.join("config.json")).ok()?;
     let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
     let max_pos = value
@@ -7739,34 +8201,40 @@ fn read_local_config_context_hint(directory: &Path) -> Option<usize> {
     ))
 }
 
-type HfSnapshotCacheKey = (String, Option<String>, Option<String>, Option<String>);
+type HfSnapshotCacheKey = (String, Option<String>, Option<String>, Option<String>, bool);
 
 /// Production [`registry::ModelLoader`] backed by Hugging Face downloads and
 /// Metal [`adapter::ResidentEngine`].
 #[derive(Default)]
 struct RealModelLoader {
     /// Cached resolved local HF models keyed by
-    /// `(repo_id, variant, subdir, revision)`. Verified as a non-empty
-    /// directory (SafeTensors) or intact GGUF shard set on disk before reuse so
-    /// repeated wakes skip redundant `hf-hub` checks while deleted caches
-    /// automatically re-resolve and concurrent multi-variant GGUF attaches
-    /// never collide.
+    /// `(repo_id, variant, subdir, revision, want_bundled_drafter)`. Verified as
+    /// a non-empty directory (SafeTensors) or intact GGUF shard set on disk
+    /// before reuse so repeated wakes skip redundant `hf-hub` checks while
+    /// deleted caches automatically re-resolve, concurrent multi-variant GGUF
+    /// attaches never collide, and `--no-speculative` attaches never shadow a
+    /// later speculative attach that needs the bundled drafter.
     resolved_hf_snapshots:
         std::sync::Mutex<std::collections::HashMap<HfSnapshotCacheKey, hub::ResolvedHfModel>>,
 }
 
 impl RealModelLoader {
-    fn hf_cache_key(spec: &hub::HfRepoSpec) -> HfSnapshotCacheKey {
+    fn hf_cache_key(spec: &hub::HfRepoSpec, want_bundled_drafter: bool) -> HfSnapshotCacheKey {
         (
             spec.repo_id().to_string(),
             spec.variant().map(|v| v.to_ascii_lowercase()),
             spec.subdir().map(str::to_string),
             spec.revision().map(str::to_string),
+            want_bundled_drafter,
         )
     }
 
-    fn lookup_cached_snapshot(&self, spec: &hub::HfRepoSpec) -> Option<hub::ResolvedHfModel> {
-        let key = Self::hf_cache_key(spec);
+    fn lookup_cached_snapshot(
+        &self,
+        spec: &hub::HfRepoSpec,
+        want_bundled_drafter: bool,
+    ) -> Option<hub::ResolvedHfModel> {
+        let key = Self::hf_cache_key(spec, want_bundled_drafter);
         let mut cache = self
             .resolved_hf_snapshots
             .lock()
@@ -7781,7 +8249,8 @@ impl RealModelLoader {
             cached.primary_path.is_file()
         };
         let aux_valid = cached.ple_path.as_deref().is_none_or(Path::is_file)
-            && cached.mmproj_path.as_deref().is_none_or(Path::is_file);
+            && cached.mmproj_path.as_deref().is_none_or(Path::is_file)
+            && cached.drafter_path.as_deref().is_none_or(Path::is_file);
         let shards_valid = if primary_valid && aux_valid && is_gguf_file_path(&cached.primary_path)
         {
             let aux_slice: Vec<PathBuf> = cached.ple_path.iter().cloned().collect();
@@ -7798,8 +8267,13 @@ impl RealModelLoader {
         }
     }
 
-    fn remember_snapshot(&self, spec: &hub::HfRepoSpec, resolved: &hub::ResolvedHfModel) {
-        let key = Self::hf_cache_key(spec);
+    fn remember_snapshot(
+        &self,
+        spec: &hub::HfRepoSpec,
+        want_bundled_drafter: bool,
+        resolved: &hub::ResolvedHfModel,
+    ) {
+        let key = Self::hf_cache_key(spec, want_bundled_drafter);
         let mut cache = self
             .resolved_hf_snapshots
             .lock()
@@ -7844,12 +8318,12 @@ fn plan_runtime_for_serve_dir(
         mode: planner::PlannerMode::Serve,
         hotset_profile: None,
         hotset_knee_bandwidths: None,
-        live_genie_ceiling_bytes: host.live_genie_ceiling_bytes_with_held(
-            inputs.evictable_bytes,
-            inputs.profile.architecture.supports_expert_streaming()
-                && inputs.expert_residency != inkling2::ExpertResidencyPolicy::ForceResident,
-        ),
+        live_genie_ceiling_bytes: None,
     };
+    constraints.live_genie_ceiling_bytes = host.live_genie_ceiling_bytes_with_held(
+        inputs.evictable_bytes,
+        host.should_reserve_streaming_ubc(inputs.profile, &constraints, inputs.evictable_bytes),
+    );
     constraints.apply_local_expert_hotset(
         &host,
         inputs.dir,
@@ -7890,6 +8364,9 @@ impl registry::ModelLoader for RealModelLoader {
                     extra_gguf_shards,
                     mmproj_path,
                     disable_vision: options.disable_vision,
+                    skip_bundled_drafter: options.speculative.disabled
+                        || options.speculative.drafter.is_some()
+                        || options.speculative.drafter_hf.is_some(),
                 },
             )
             .ok()?;
@@ -8057,14 +8534,19 @@ impl registry::ModelLoader for RealModelLoader {
             env_lookup(EXPERT_CACHE_BYTES_ENV).as_deref(),
         )?;
 
+        let skip_bundled_drafter = options.speculative.disabled
+            || options.speculative.drafter.is_some()
+            || options.speculative.drafter_hf.is_some();
+        let want_bundled_drafter = !skip_bundled_drafter;
+
         let cached_model_dir = model_source
             .hf_spec()
-            .and_then(|spec| self.lookup_cached_snapshot(spec));
+            .and_then(|spec| self.lookup_cached_snapshot(spec, want_bundled_drafter));
         let cached_drafter_dir = options
             .speculative
             .drafter_hf
             .as_ref()
-            .and_then(|spec| self.lookup_cached_snapshot(spec));
+            .and_then(|spec| self.lookup_cached_snapshot(spec, false));
 
         if cached_model_dir.is_some() {
             if let (Some(spec), Some(cb)) = (model_source.hf_spec(), on_progress.as_ref()) {
@@ -8101,6 +8583,7 @@ impl registry::ModelLoader for RealModelLoader {
                             });
                         forward
                     }),
+                    skip_bundled_drafter,
                 };
                 hub::download_hf_model_specs_cancelable_with_options(
                     model_to_fetch,
@@ -8113,10 +8596,10 @@ impl registry::ModelLoader for RealModelLoader {
                 (None, None)
             };
         if let (Some(spec), Some(ref resolved)) = (model_to_fetch, &downloaded_model) {
-            self.remember_snapshot(spec, resolved);
+            self.remember_snapshot(spec, want_bundled_drafter, resolved);
         }
         if let (Some(spec), Some(ref resolved)) = (drafter_to_fetch, &downloaded_drafter) {
-            self.remember_snapshot(spec, resolved);
+            self.remember_snapshot(spec, false, resolved);
         }
 
         let resolved_hf_model = cached_model_dir.or(downloaded_model);
@@ -8133,6 +8616,12 @@ impl registry::ModelLoader for RealModelLoader {
                 );
                 options.extra_gguf_shards = merged_shards;
                 options.mmproj_path = merged_mmproj;
+                options.speculative.hf_bundled_drafter = planner::merge_resolved_hf_drafter(
+                    &resolved,
+                    options.speculative.drafter.as_deref(),
+                    options.speculative.drafter_hf.as_ref(),
+                    options.speculative.disabled,
+                );
                 resolved.primary_path
             }
             (ModelSource::HfRepo(_), None) => unreachable!("HF model spec must resolve to a path"),
@@ -8156,6 +8645,7 @@ impl registry::ModelLoader for RealModelLoader {
                 extra_gguf_shards: &options.extra_gguf_shards,
                 mmproj_path: options.mmproj_path.as_deref(),
                 disable_vision: options.disable_vision,
+                skip_bundled_drafter,
             },
         )?;
         let external_drafter_bytes = match resolved_drafter.as_ref() {
@@ -10873,6 +11363,7 @@ mod tests {
             total_download_bytes: 16 * GIB,
             asr_per_chunk_workspace_bytes: 0,
             asr_per_stream_decoder_bytes: 0,
+            is_zero_copy_gguf: false,
         };
         let bf16_constraints = |mode: planner::PlannerMode, prefix_cache: bool, conc: usize| {
             planner::PlannerConstraints {
@@ -11018,6 +11509,7 @@ mod tests {
             total_download_bytes: (19.3 * GIB as f64) as u64,
             asr_per_chunk_workspace_bytes: 0,
             asr_per_stream_decoder_bytes: 0,
+            is_zero_copy_gguf: false,
         };
         let plan = planner::plan_runtime(
             &host_64,
@@ -11139,6 +11631,7 @@ mod tests {
             total_download_bytes: weight_gib * GIB,
             asr_per_chunk_workspace_bytes: 0,
             asr_per_stream_decoder_bytes: 0,
+            is_zero_copy_gguf: false,
         };
         let gen_constraints = planner::PlannerConstraints {
             concurrency: Some(1),
@@ -11530,6 +12023,7 @@ mod tests {
             total_download_bytes: 20 * GIB,
             asr_per_chunk_workspace_bytes: 0,
             asr_per_stream_decoder_bytes: 0,
+            is_zero_copy_gguf: false,
         };
         let base_c = planner::PlannerConstraints {
             kv_format: Some(KvFormat::Bf16),
@@ -12666,6 +13160,7 @@ mod tests {
                 total_download_bytes: non_exp.saturating_add(exact_routed),
                 asr_per_chunk_workspace_bytes: 0,
                 asr_per_stream_decoder_bytes: 0,
+                is_zero_copy_gguf: false,
             }
         };
 
@@ -16100,13 +16595,13 @@ mod tests {
         let spec_iq1_lower = hub::parse_hf_repo_spec("owner/flat-gguf:iq1_s").unwrap();
         let spec_iq2 = hub::parse_hf_repo_spec("owner/flat-gguf:IQ2_XXS").unwrap();
         assert_ne!(
-            RealModelLoader::hf_cache_key(&spec_iq1),
-            RealModelLoader::hf_cache_key(&spec_iq2),
+            RealModelLoader::hf_cache_key(&spec_iq1, true),
+            RealModelLoader::hf_cache_key(&spec_iq2, true),
             "different :variant selectors must not collide in RealModelLoader cache"
         );
         assert_eq!(
-            RealModelLoader::hf_cache_key(&spec_iq1),
-            RealModelLoader::hf_cache_key(&spec_iq1_lower),
+            RealModelLoader::hf_cache_key(&spec_iq1, true),
+            RealModelLoader::hf_cache_key(&spec_iq1_lower, true),
             ":variant cache key must be case-insensitive"
         );
 
@@ -16115,21 +16610,26 @@ mod tests {
             primary_path: iq1.clone(),
             ple_path: Some(ple.clone()),
             mmproj_path: Some(mmproj.clone()),
+            drafter_path: None,
         };
         let resolved_iq2 = hub::ResolvedHfModel {
             primary_path: iq2.clone(),
             ple_path: Some(ple.clone()),
             mmproj_path: Some(mmproj.clone()),
+            drafter_path: None,
         };
-        loader.remember_snapshot(&spec_iq1, &resolved_iq1);
-        loader.remember_snapshot(&spec_iq2, &resolved_iq2);
+        loader.remember_snapshot(&spec_iq1, true, &resolved_iq1);
+        loader.remember_snapshot(&spec_iq2, true, &resolved_iq2);
 
         // Both Shard-1 `.gguf` file paths coexist in the same flat snapshot without `AmbiguousBackbone`.
         assert_eq!(
-            loader.lookup_cached_snapshot(&spec_iq1),
+            loader.lookup_cached_snapshot(&spec_iq1, true),
             Some(resolved_iq1.clone())
         );
-        assert_eq!(loader.lookup_cached_snapshot(&spec_iq2), Some(resolved_iq2));
+        assert_eq!(
+            loader.lookup_cached_snapshot(&spec_iq2, true),
+            Some(resolved_iq2)
+        );
 
         // Verify explicit CLI overrides win over auto-resolved `ResolvedHfModel` aux paths.
         let custom_ple = dir.path().join("custom-ple.gguf");
@@ -16164,8 +16664,8 @@ mod tests {
 
         // Deleting the primary shard invalidates the cached snapshot entry cleanly.
         std::fs::remove_file(&iq1).unwrap();
-        assert_eq!(loader.lookup_cached_snapshot(&spec_iq1), None);
-        assert!(loader.lookup_cached_snapshot(&spec_iq2).is_some());
+        assert_eq!(loader.lookup_cached_snapshot(&spec_iq1, true), None);
+        assert!(loader.lookup_cached_snapshot(&spec_iq2, true).is_some());
     }
 
     #[test]
@@ -16190,6 +16690,7 @@ mod tests {
                     primary_path: iq1.clone(),
                     ple_path: Some(ple.clone()),
                     mmproj_path: None,
+                    drafter_path: None,
                 },
             ),
             (
@@ -16198,6 +16699,7 @@ mod tests {
                     primary_path: iq2.clone(),
                     ple_path: Some(ple.clone()),
                     mmproj_path: None,
+                    drafter_path: None,
                 },
             ),
         ];
@@ -16210,8 +16712,8 @@ mod tests {
                 std::thread::spawn(move || {
                     barrier.wait();
                     for _ in 0..32 {
-                        loader.remember_snapshot(&spec, &expected);
-                        let got = loader.lookup_cached_snapshot(&spec);
+                        loader.remember_snapshot(&spec, true, &expected);
+                        let got = loader.lookup_cached_snapshot(&spec, true);
                         assert_eq!(got.as_ref(), Some(&expected));
                     }
                 })
@@ -16221,11 +16723,11 @@ mod tests {
             handle.join().unwrap();
         }
         assert_eq!(
-            loader.lookup_cached_snapshot(&specs[0].0),
+            loader.lookup_cached_snapshot(&specs[0].0, true),
             Some(specs[0].1.clone())
         );
         assert_eq!(
-            loader.lookup_cached_snapshot(&specs[1].0),
+            loader.lookup_cached_snapshot(&specs[1].0, true),
             Some(specs[1].1.clone())
         );
     }
@@ -16452,36 +16954,358 @@ mod tests {
     }
 
     #[test]
-    fn speculative_hf_rejected_upfront_for_gguf_hf_variant_and_plan() {
+    fn speculative_hf_allows_cross_format_dflash2_and_rejects_gguf_drafter_variant() {
         let variant_spec =
-            hub::parse_hf_repo_spec("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:IQ3_XXS").unwrap();
+            hub::parse_hf_repo_spec("ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF:IQ3_XXS").unwrap();
         let plain_spec = hub::parse_hf_repo_spec("owner/safetensors-model").unwrap();
-        let drafter_spec = hub::parse_hf_repo_spec("owner/safetensors-drafter").unwrap();
+        let drafter_spec = hub::parse_hf_repo_spec("RadixArk/Qwen4-35B-A3B-Dflash2").unwrap();
+        let gguf_drafter_spec = hub::parse_hf_repo_spec("owner/gguf-drafter:Q8_0").unwrap();
 
-        let err = reject_speculative_hf_for_hf_gguf_spec(Some(&variant_spec), Some(&drafter_spec))
-            .expect_err(":variant --model-hf with --speculative-hf must be rejected upfront");
-        assert!(err.contains("--speculative-hf"), "got: {err}");
+        // Cross-format GGUF backbone `:variant` paired with SafeTensors DFlash2 `--speculative-hf`
+        // passes upfront validation (architecture compatibility is verified after header resolution).
+        reject_speculative_hf_for_hf_gguf_spec(Some(&variant_spec), Some(&drafter_spec)).expect(
+            ":variant --model-hf with SafeTensors --speculative-hf must pass upfront check",
+        );
         reject_speculative_hf_for_hf_gguf_spec(Some(&plain_spec), Some(&drafter_spec))
             .expect("non-variant --model-hf with --speculative-hf must pass upfront check");
 
-        // `validate_model_serve_options` rejects `:variant` + `--speculative-hf` before download.
+        // Passing a GGUF `:variant` spec to `--speculative-hf` itself is rejected upfront.
+        let err =
+            reject_speculative_hf_for_hf_gguf_spec(Some(&variant_spec), Some(&gguf_drafter_spec))
+                .expect_err("GGUF :variant --speculative-hf must be rejected upfront");
+        assert!(err.contains("--speculative-hf"), "got: {err}");
+
         let serve_args: Vec<String> = vec![
             "--model-hf",
-            "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:IQ3_XXS",
+            "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF:IQ3_XXS",
             "--speculative-hf",
-            "owner/safetensors-drafter",
+            "owner/gguf-drafter:Q8_0",
         ]
         .into_iter()
         .map(String::from)
         .collect();
         let serve_opts = parse_serve_with_env(&serve_args, |_| None).unwrap();
         let serve_err = validate_model_serve_options(&serve_opts, &|_| None, false)
-            .expect_err("serve/start/attach must reject :variant + --speculative-hf upfront");
+            .expect_err("serve/start/attach must reject GGUF :variant --speculative-hf upfront");
         assert!(serve_err.contains("--speculative-hf"), "got: {serve_err}");
 
-        // `plan_command` rejects `:variant` + `--speculative-hf` upfront before any network call.
         let plan_err = plan_command(&serve_args)
-            .expect_err("plan must reject :variant + --speculative-hf upfront");
+            .expect_err("plan must reject GGUF :variant --speculative-hf upfront");
         assert!(plan_err.contains("--speculative-hf"), "got: {plan_err}");
+    }
+
+    #[test]
+    fn cli_dfly_drafter_wiring_cross_format_dflash2_and_gguf_output_formats() {
+        use crate::planner::tests::gguf_test_fixtures;
+
+        let dir = TempDir::new("cli-dfly-and-hybrid-spec");
+        let hy4_path = dir.path().join("Hy4.1-flash-IQ2_S.gguf");
+        let dfly_path = dir.path().join("dfly-Hy4.1-flash-BF16.gguf");
+        let nemo_path = dir.path().join("NemoChonk-IQ3_XXS.gguf");
+        let muse_path = dir.path().join("Muse-Glimmer-IQ3_XXS.gguf");
+        let q4_dir = dir.path().join("q4");
+        std::fs::create_dir_all(&q4_dir).unwrap();
+
+        let (hy4_bb, _, _) = gguf_test_fixtures::build_hy4_flash_gguf_bytes(
+            gguf_test_fixtures::GGML_TYPE_Q1_0,
+            gguf_test_fixtures::GGML_TYPE_Q8_0,
+        );
+        let dfly_bytes =
+            gguf_test_fixtures::build_hy4_dfly_bytes(256, gguf_test_fixtures::GGML_TYPE_BF16);
+        let (nemo_bb, _, _) = gguf_test_fixtures::build_nemochonk_gguf_bytes(
+            gguf_test_fixtures::GGML_TYPE_IQ3_XXS,
+            gguf_test_fixtures::GGML_TYPE_IQ3_XXS,
+            gguf_test_fixtures::GGML_TYPE_Q8_0,
+        );
+        let (muse_bb, _) = gguf_test_fixtures::build_muse_glimmer_gguf_bytes(
+            gguf_test_fixtures::GGML_TYPE_IQ3_XXS,
+        );
+        std::fs::write(&hy4_path, &hy4_bb).unwrap();
+        std::fs::write(&dfly_path, &dfly_bytes).unwrap();
+        std::fs::write(&nemo_path, &nemo_bb).unwrap();
+        std::fs::write(&muse_path, &muse_bb).unwrap();
+        let (q4_s1, _, _, _) = gguf_test_fixtures::write_qwen4exp_split_ple_backbone(
+            &q4_dir,
+            "Swift-Qwen4-IQ3_XXS",
+            gguf_test_fixtures::GGML_TYPE_IQ3_XXS,
+            gguf_test_fixtures::GGML_TYPE_Q2_0,
+        );
+
+        // 1. `validate_local_drafter_path` accepts valid `dfly-*.gguf`.
+        validate_local_drafter_path(&dfly_path)
+            .expect("valid dfly-Hy4.1-flash-BF16.gguf must pass --speculative validation");
+
+        // 2. `validate_local_model_path_and_shards` emits drafter-specific error on `--model dfly-*.gguf`.
+        let model_err = validate_local_model_path_and_shards(&dfly_path, &[])
+            .expect_err("passing dfly-*.gguf to --model must fail");
+        assert!(
+            model_err.contains("DFly2.1 speculative drafter")
+                && model_err.contains("--speculative"),
+            "got: {model_err}"
+        );
+
+        // 3. `ResolvedHfModel.drafter_path` wiring respects defaults, `--no-speculative`, and explicit override.
+        let resolved = hub::ResolvedHfModel {
+            primary_path: hy4_path.clone(),
+            ple_path: None,
+            mmproj_path: None,
+            drafter_path: Some(dfly_path.clone()),
+        };
+        assert_eq!(
+            planner::merge_resolved_hf_drafter(&resolved, None, None, false),
+            Some(dfly_path.clone())
+        );
+        assert_eq!(
+            planner::merge_resolved_hf_drafter(&resolved, None, None, true),
+            None
+        );
+        let explicit_dir = dir.path().join("explicit-drafter");
+        std::fs::create_dir_all(&explicit_dir).unwrap();
+        assert_eq!(
+            planner::merge_resolved_hf_drafter(&resolved, Some(&explicit_dir), None, false),
+            None
+        );
+
+        let mut flags = SpeculativeFlags {
+            hf_bundled_drafter: Some(dfly_path.clone()),
+            ..Default::default()
+        };
+        assert_eq!(
+            flags.resolve_drafter(&hy4_path),
+            Some((dfly_path.clone(), true)),
+            "HF bundled drafter must resolve fail-open"
+        );
+        flags.disabled = true;
+        assert_eq!(flags.resolve_drafter(&hy4_path), None);
+        flags.disabled = false;
+        flags.drafter = Some(explicit_dir.clone());
+        assert_eq!(
+            flags.resolve_drafter(&hy4_path),
+            Some((explicit_dir, false)),
+            "explicit --speculative must override HF bundled drafter fail-closed"
+        );
+
+        // 4. Cross-format SafeTensors `--speculative-hf` allowed on qwen4exp/nemochonk/muse-glimmer GGUF,
+        //    rejected on hy_v4_flash GGUF.
+        let dflash_spec = hub::parse_hf_repo_spec("RadixArk/Qwen4-35B-A3B-Dflash2").unwrap();
+        reject_speculative_hf_for_gguf_model(&q4_s1, Some(&dflash_spec))
+            .expect("qwen4exp GGUF + SafeTensors --speculative-hf must be allowed");
+        reject_speculative_hf_for_gguf_model(&nemo_path, Some(&dflash_spec))
+            .expect("nemochonk GGUF + SafeTensors --speculative-hf must be allowed");
+        reject_speculative_hf_for_gguf_model(&muse_path, Some(&dflash_spec))
+            .expect("muse-glimmer GGUF + SafeTensors --speculative-hf must be allowed");
+        let hy4_spec_err = reject_speculative_hf_for_gguf_model(&hy4_path, Some(&dflash_spec))
+            .expect_err("hy_v4_flash GGUF + SafeTensors --speculative-hf must be rejected");
+        assert!(hy4_spec_err.contains("dfly-*.gguf"), "got: {hy4_spec_err}");
+
+        // 5. Output format detection routes all 3 new GGUF architectures accurately.
+        assert_eq!(
+            adapter::detect_output_format(&hy4_path),
+            server::parsers::OutputFormat::Hy4Opensource
+        );
+        assert_eq!(
+            adapter::detect_output_format(&nemo_path),
+            server::parsers::OutputFormat::MistralLarge5
+        );
+        assert_eq!(
+            adapter::detect_output_format(&muse_path),
+            server::parsers::OutputFormat::MuseGlimmer
+        );
+    }
+
+    #[test]
+    fn hf_snapshot_cache_separates_no_speculative_from_bundled_drafter() {
+        use crate::planner::tests::gguf_test_fixtures;
+
+        let root = std::env::temp_dir().join(format!(
+            "genie_snapshot_cache_spec_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (hy4_bb, _, _) = gguf_test_fixtures::build_hy4_flash_gguf_bytes(
+            gguf_test_fixtures::GGML_TYPE_Q1_0,
+            gguf_test_fixtures::GGML_TYPE_Q8_0,
+        );
+        let hy4_dfly =
+            gguf_test_fixtures::build_hy4_dfly_bytes(256, gguf_test_fixtures::GGML_TYPE_BF16);
+        let primary = root.join("Hy4.1-flash-IQ2_S.gguf");
+        let dfly = root.join("dfly-Hy4.1-flash-BF16.gguf");
+        std::fs::write(&primary, &hy4_bb).unwrap();
+        std::fs::write(&dfly, &hy4_dfly).unwrap();
+
+        let loader = RealModelLoader::default();
+        let spec = hub::parse_hf_repo_spec("ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF:IQ2_S").unwrap();
+
+        // First attach with `--no-speculative` caches `drafter_path: None` under `want_bundled_drafter = false`.
+        loader.remember_snapshot(
+            &spec,
+            false,
+            &hub::ResolvedHfModel {
+                primary_path: primary.clone(),
+                ple_path: None,
+                mmproj_path: None,
+                drafter_path: None,
+            },
+        );
+        assert!(loader.lookup_cached_snapshot(&spec, false).is_some());
+        assert!(
+            loader.lookup_cached_snapshot(&spec, true).is_none(),
+            "a --no-speculative snapshot entry must not shadow a subsequent speculative attach"
+        );
+
+        // Subsequent speculative attach caches `drafter_path: Some(dfly)` and validates `dfly.is_file()`.
+        loader.remember_snapshot(
+            &spec,
+            true,
+            &hub::ResolvedHfModel {
+                primary_path: primary.clone(),
+                ple_path: None,
+                mmproj_path: None,
+                drafter_path: Some(dfly.clone()),
+            },
+        );
+        assert_eq!(
+            loader
+                .lookup_cached_snapshot(&spec, true)
+                .and_then(|r| r.drafter_path),
+            Some(dfly.clone())
+        );
+
+        // Removing the drafter file invalidates the cached speculative snapshot.
+        std::fs::remove_file(&dfly).unwrap();
+        assert!(loader.lookup_cached_snapshot(&spec, true).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn docs_models_md_cli_snippets_parse_cleanly_with_negative_control() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let models_md = manifest_dir.join("../../docs/models.md");
+        let content = std::fs::read_to_string(&models_md)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", models_md.display()));
+
+        fn parse_genie_snippet(tokens: &[String], cwd: &Path) -> Result<(), String> {
+            assert!(
+                tokens.first().map(String::as_str) == Some("genie"),
+                "expected genie invocation: {tokens:?}"
+            );
+            let sub = tokens.get(1).map(String::as_str).unwrap_or("");
+            let args = &tokens[2..];
+            // Materialize placeholder `./...` local file paths referenced by doc examples
+            // inside `cwd` so path-existence checks in `attach` exercise real CLI parsing.
+            for tok in args {
+                if let Some(rel) = tok.strip_prefix("./") {
+                    let target = cwd.join(rel);
+                    if let Some(parent) = target.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if !target.exists() {
+                        if rel.contains("mmproj") && rel.ends_with(".gguf") {
+                            crate::planner::tests::gguf_test_fixtures::write_mmproj(
+                                &target,
+                                deepseek_v4_flash::VISION_PROJECTOR_TYPE,
+                                256,
+                                crate::planner::tests::gguf_test_fixtures::GGML_TYPE_Q8_0,
+                                32,
+                            );
+                        } else if rel.ends_with(".gguf") {
+                            // Minimal valid GGUF v3 header (magic + v3 + 0 tensors + 0 kv).
+                            let mut hdr = Vec::with_capacity(24);
+                            hdr.extend_from_slice(b"GGUF");
+                            hdr.extend_from_slice(&3u32.to_le_bytes());
+                            hdr.extend_from_slice(&0u64.to_le_bytes());
+                            hdr.extend_from_slice(&0u64.to_le_bytes());
+                            let _ = std::fs::write(&target, &hdr);
+                        } else {
+                            let _ = std::fs::write(&target, b"");
+                        }
+                    }
+                }
+            }
+            match sub {
+                "plan" => parse_plan_cli(args).map(|_| ()),
+                "serve" => parse_serve_with_env(args, |_| None).map(|_| ()),
+                "start" => {
+                    let (serve_args, _) = split_start_only_flags(args);
+                    validate_start_arguments(&serve_args, |_| None).map(|_| ())
+                }
+                "attach" => parse_attach_cli(args, cwd, |_| None).map(|_| ()),
+                "generate" => parse_with_env(args, |_| None).map(|_| ()),
+                "eval-ppl" => parse_eval_ppl_cli(args).map(|_| ()),
+                "transcribe" => parse_transcribe_cli(args).map(|_| ()),
+                "model" => match args.first().map(String::as_str) {
+                    Some("pull") => parse_model_pull_cli_with_env(&args[1..], |_| None).map(|_| ()),
+                    Some("ls") => Ok(()),
+                    Some("rm") => parse_model_rm_cli(&args[1..]).map(|_| ()),
+                    other => Err(format!("unknown model subcommand: {other:?}")),
+                },
+                other => Err(format!("unrecognized genie subcommand in docs: '{other}'")),
+            }
+        }
+
+        // Extract shell fenced blocks (`sh` / `bash`) and join `\` line continuations.
+        let mut in_sh = false;
+        let mut commands: Vec<String> = Vec::new();
+        let mut current = String::new();
+        for raw_line in content.lines() {
+            let trimmed = raw_line.trim();
+            if let Some(fence) = trimmed.strip_prefix("```") {
+                if in_sh {
+                    if !current.trim().is_empty() {
+                        commands.push(std::mem::take(&mut current));
+                    }
+                    in_sh = false;
+                } else {
+                    let lang = fence.trim();
+                    in_sh = lang == "sh" || lang == "bash";
+                }
+                continue;
+            }
+            if !in_sh || trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some(prefix) = trimmed.strip_suffix('\\') {
+                current.push_str(prefix.trim_end());
+                current.push(' ');
+            } else {
+                current.push_str(trimmed);
+                commands.push(std::mem::take(&mut current));
+            }
+        }
+
+        let tmp_cwd = TempDir::new("docs_models_cli_parse");
+        let mut parsed_count = 0usize;
+        for cmd in &commands {
+            let tokens: Vec<String> = cmd.split_whitespace().map(str::to_string).collect();
+            if tokens.first().map(String::as_str) != Some("genie") {
+                continue;
+            }
+            parse_genie_snippet(&tokens, tmp_cwd.path()).unwrap_or_else(|err| {
+                panic!("docs/models.md snippet failed CLI parse:\n  {cmd}\n  error: {err}")
+            });
+            parsed_count += 1;
+        }
+        assert!(
+            parsed_count >= 25,
+            "expected at least 25 genie CLI snippets in docs/models.md, parsed {parsed_count}"
+        );
+
+        // Negative control: an unknown flag must be rejected by the same validator.
+        let bad_tokens: Vec<String> = [
+            "genie",
+            "serve",
+            "--model-hf",
+            "org/repo",
+            "--nonexistent-docs-validation-flag",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        assert!(
+            parse_genie_snippet(&bad_tokens, tmp_cwd.path()).is_err(),
+            "CLI snippet validator negative control must reject unknown flags"
+        );
     }
 }

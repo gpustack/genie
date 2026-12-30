@@ -15,11 +15,17 @@ use std::thread::JoinHandle;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 
+use blocks::gguf::{GgmlType, GgufError, GgufFile, PLE_TENSOR_NAME};
+
 use crate::config::{EngramStoreManifest, Hy4Config, Hy4ConfigError};
 use crate::weights::{Dtype, Hy4Weights, InlineEngramEmbedding, TensorMeta};
 
 /// Default persistent NVMe `pread` worker count (`QD = 16` saturates random 192 B NVMe IOPS).
 pub const DEFAULT_ENGRAM_PREAD_THREADS: usize = 16;
+
+/// Default host-RAM byte budget (`256 MiB` = `1,398,101` rows of `192 B`) for
+/// streaming `Hy4.1-flash-Engram-BF16.gguf` without mapping it into GPU UMA.
+pub const DEFAULT_GGUF_ENGRAM_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Minimum unique cache misses in a synchronous batch (`fetch_rows_into` / `warm_rows`)
 /// before fanning out across [`EngramPreadPool`] instead of reading inline.
@@ -54,6 +60,8 @@ pub enum EngramError {
     },
     /// Caller buffer length disagrees with row byte width (`dim * 2`).
     LengthMismatch { expected: usize, actual: usize },
+    /// External Engram GGUF shard has wrong tensor shape, dtype, or truncated payload.
+    InvalidShape { path: PathBuf, reason: String },
     /// Background prefetcher worker has shut down.
     PrefetchClosed,
 }
@@ -97,6 +105,13 @@ impl fmt::Display for EngramError {
                 write!(
                     formatter,
                     "engram buffer length mismatch: expected {expected}, got {actual}"
+                )
+            }
+            Self::InvalidShape { path, reason } => {
+                write!(
+                    formatter,
+                    "{}: invalid Engram table shape/layout: {reason}",
+                    path.display()
                 )
             }
             Self::PrefetchClosed => formatter.write_str("engram prefetcher worker has stopped"),
@@ -350,6 +365,241 @@ impl EngramRowSource for NvmeEngramSource {
             return Err(EngramError::Io {
                 path: table.path.clone(),
                 reason: "NvmeEngramSource requires Unix FileExt::read_exact_at".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Page-cache-bypassing NVMe `pread` reader for external GGUF `BF16` Engram
+/// (`Hy4.1-flash-Engram-BF16.gguf`, `per_layer_token_embd.weight` `[row_dim, num_rows]`).
+///
+/// Opens independent `O_RDONLY` + `F_NOCACHE` + `F_RDAHEAD = 0` file descriptors
+/// with zero `mmap` and zero GPU UMA mapping.
+pub struct GgufBf16EngramSource {
+    layers: Vec<usize>,
+    row_dim: usize,
+    row_bytes: usize,
+    num_rows: u64,
+    base_byte_offset: u64,
+    path: PathBuf,
+    files: Vec<File>,
+    fd_cursor: AtomicUsize,
+}
+
+impl GgufBf16EngramSource {
+    /// Open and validate `per_layer_token_embd.weight` inside an external `BF16`
+    /// Engram GGUF file without mapping it into virtual memory or GPU UMA.
+    pub fn open(
+        path: &Path,
+        layers_0based: &[usize],
+        row_dim: usize,
+        required_rows: u64,
+    ) -> Result<Self, EngramError> {
+        if layers_0based.is_empty() {
+            return Err(EngramError::InvalidShape {
+                path: path.to_path_buf(),
+                reason: "layers_0based must not be empty".to_string(),
+            });
+        }
+        if row_dim == 0 {
+            return Err(EngramError::InvalidShape {
+                path: path.to_path_buf(),
+                reason: "row_dim must be non-zero".to_string(),
+            });
+        }
+        let file = GgufFile::open(path).map_err(|err| match err {
+            GgufError::Io { message, .. } => EngramError::Io {
+                path: path.to_path_buf(),
+                reason: message,
+            },
+            other => EngramError::InvalidShape {
+                path: path.to_path_buf(),
+                reason: other.to_string(),
+            },
+        })?;
+        let tensor = file
+            .tensor(PLE_TENSOR_NAME)
+            .ok_or_else(|| EngramError::InvalidShape {
+                path: path.to_path_buf(),
+                reason: format!("missing required tensor '{PLE_TENSOR_NAME}'"),
+            })?;
+        if tensor.ggml_type != GgmlType::Bf16 {
+            return Err(EngramError::InvalidShape {
+                path: path.to_path_buf(),
+                reason: format!(
+                    "expected BF16 '{PLE_TENSOR_NAME}', got {}",
+                    tensor.ggml_type
+                ),
+            });
+        }
+        if tensor.dims.len() != 2 || tensor.dims[0] != row_dim as u64 {
+            return Err(EngramError::InvalidShape {
+                path: path.to_path_buf(),
+                reason: format!(
+                    "expected 2D dims [{row_dim}, >= {required_rows}], got {:?}",
+                    tensor.dims
+                ),
+            });
+        }
+        let num_rows = tensor.dims[1];
+        if num_rows == 0 || num_rows < required_rows {
+            return Err(EngramError::InvalidShape {
+                path: path.to_path_buf(),
+                reason: format!(
+                    "table height {num_rows} is smaller than required_rows {required_rows}"
+                ),
+            });
+        }
+        let row_bytes = row_dim
+            .checked_mul(2)
+            .ok_or_else(|| EngramError::InvalidShape {
+                path: path.to_path_buf(),
+                reason: "row_bytes overflows usize".to_string(),
+            })?;
+        let payload_bytes =
+            num_rows
+                .checked_mul(row_bytes as u64)
+                .ok_or_else(|| EngramError::InvalidShape {
+                    path: path.to_path_buf(),
+                    reason: "Engram payload size overflows u64".to_string(),
+                })?;
+        let base_byte_offset = tensor.data_offset;
+        let expected_end = base_byte_offset.checked_add(payload_bytes).ok_or_else(|| {
+            EngramError::InvalidShape {
+                path: path.to_path_buf(),
+                reason: "Engram end offset overflows u64".to_string(),
+            }
+        })?;
+        if file.file_len < expected_end {
+            return Err(EngramError::InvalidShape {
+                path: path.to_path_buf(),
+                reason: format!(
+                    "truncated Engram shard: file_len {} < required end {expected_end}",
+                    file.file_len
+                ),
+            });
+        }
+
+        let mut files = Vec::with_capacity(DEFAULT_ENGRAM_PREAD_THREADS);
+        for _ in 0..DEFAULT_ENGRAM_PREAD_THREADS {
+            let f = crate::mmap::open_nocache_readonly(path).map_err(|err| EngramError::Io {
+                path: path.to_path_buf(),
+                reason: err.to_string(),
+            })?;
+            files.push(f);
+        }
+
+        Ok(Self {
+            layers: layers_0based.to_vec(),
+            row_dim,
+            row_bytes,
+            num_rows,
+            base_byte_offset,
+            path: path.to_path_buf(),
+            files,
+            fd_cursor: AtomicUsize::new(0),
+        })
+    }
+
+    /// Total external NVMe payload bytes (`num_rows * row_bytes`).
+    pub const fn payload_bytes(&self) -> u64 {
+        self.num_rows.saturating_mul(self.row_bytes as u64)
+    }
+
+    /// Backing file path on disk.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl EngramRowSource for GgufBf16EngramSource {
+    fn table_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    fn table_layer(&self, table_index: usize) -> Result<usize, EngramError> {
+        self.layers
+            .get(table_index)
+            .copied()
+            .ok_or(EngramError::InvalidTableIndex {
+                index: table_index,
+                count: self.layers.len(),
+            })
+    }
+
+    fn table_dim(&self, table_index: usize) -> Result<usize, EngramError> {
+        if table_index >= self.layers.len() {
+            return Err(EngramError::InvalidTableIndex {
+                index: table_index,
+                count: self.layers.len(),
+            });
+        }
+        Ok(self.row_dim)
+    }
+
+    fn table_rows(&self, table_index: usize) -> Result<u64, EngramError> {
+        if table_index >= self.layers.len() {
+            return Err(EngramError::InvalidTableIndex {
+                index: table_index,
+                count: self.layers.len(),
+            });
+        }
+        Ok(self.num_rows)
+    }
+
+    fn row_bytes(&self, table_index: usize) -> Result<usize, EngramError> {
+        if table_index >= self.layers.len() {
+            return Err(EngramError::InvalidTableIndex {
+                index: table_index,
+                count: self.layers.len(),
+            });
+        }
+        Ok(self.row_bytes)
+    }
+
+    fn read_row_raw(
+        &self,
+        table_index: usize,
+        row: u64,
+        dst: &mut [u8],
+    ) -> Result<(), EngramError> {
+        let layer = self.table_layer(table_index)?;
+        if dst.len() != self.row_bytes {
+            return Err(EngramError::LengthMismatch {
+                expected: self.row_bytes,
+                actual: dst.len(),
+            });
+        }
+        if row >= self.num_rows {
+            return Err(EngramError::RowOutOfBounds {
+                layer,
+                row,
+                num_rows: self.num_rows,
+            });
+        }
+        let rel = row
+            .checked_mul(self.row_bytes as u64)
+            .and_then(|off| self.base_byte_offset.checked_add(off))
+            .ok_or(EngramError::RowOutOfBounds {
+                layer,
+                row,
+                num_rows: self.num_rows,
+            })?;
+        let slot = self.fd_cursor.fetch_add(1, Ordering::Relaxed) % self.files.len();
+        #[cfg(unix)]
+        self.files[slot]
+            .read_exact_at(dst, rel)
+            .map_err(|err| EngramError::Io {
+                path: self.path.clone(),
+                reason: err.to_string(),
+            })?;
+        #[cfg(not(unix))]
+        {
+            let _ = (rel, slot);
+            return Err(EngramError::Io {
+                path: self.path.clone(),
+                reason: "GgufBf16EngramSource requires Unix FileExt::read_exact_at".to_string(),
             });
         }
         Ok(())
@@ -1207,6 +1457,32 @@ impl EngramStore {
             };
 
         Self::build_internal(source, effective_rows, DEFAULT_ENGRAM_PREAD_THREADS, true)
+    }
+
+    /// Open an external `BF16` Engram GGUF shard (`Hy4.1-flash-Engram-BF16.gguf`)
+    /// using `F_NOCACHE` `pread` and a host-RAM cache bounded by `cache_budget_bytes`
+    /// (`0 B` GPU UMA).
+    pub fn open_gguf_bf16(
+        path: &Path,
+        layers_0based: &[usize],
+        row_dim: usize,
+        required_rows: u64,
+        cache_budget_bytes: usize,
+    ) -> Result<Self, EngramError> {
+        let source = Arc::new(GgufBf16EngramSource::open(
+            path,
+            layers_0based,
+            row_dim,
+            required_rows,
+        )?);
+        let row_bytes = row_dim
+            .checked_mul(2)
+            .ok_or_else(|| EngramError::InvalidShape {
+                path: path.to_path_buf(),
+                reason: "row_bytes overflows usize".to_string(),
+            })?;
+        let max_cached_rows = cache_budget_bytes / row_bytes.max(1);
+        Self::build_internal(source, max_cached_rows, DEFAULT_ENGRAM_PREAD_THREADS, true)
     }
 
     /// Construct an [`EngramStore`] around any [`EngramRowSource`] implementation

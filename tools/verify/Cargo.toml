@@ -9,6 +9,7 @@ publish = false
 # Shipped Metal kernel verification runs against the real device and embedded
 # `.metallib` archives exposed by `crates/metal`.
 metal = { path = "../../crates/metal" }
+blocks = { path = "../../crates/models/blocks" }
 
 # The reports the tool writes and reads are JSON, so a report can be compared
 # on two machines without a bespoke parser. Both versions are already

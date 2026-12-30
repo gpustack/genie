@@ -2093,6 +2093,13 @@ impl UzuSpeculator {
             });
         }
 
+        if vocabulary.vocab_size() != geometry.vocab_size {
+            return Err(DrafterError::UnexpectedShape {
+                name: "vocabulary embed".to_string(),
+                found: vec![vocabulary.vocab_size()],
+                wanted: vec![geometry.vocab_size],
+            });
+        }
         vocabulary.encode_embed_device(
             encoder,
             &scratch.tokens,

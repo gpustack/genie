@@ -17,6 +17,10 @@ use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use blocks::gguf::{
+    inspect_dfly_gguf, is_dfly_filename_hint, DflyHeaderMetadata, GgmlType, GgufFile,
+    GgufTensorInfo,
+};
 use metal::dflash::encode_top_k_pool_with_workspace;
 use metal::nn::loop_ops::{encode_add_f32, encode_copy_f32};
 use metal::nn::mla::{
@@ -29,14 +33,18 @@ use metal::nn::{
     GpuError,
 };
 
-use crate::config::{Dfly2Config, Hy4Config, Hy4LayerAttentionKind, MAX_DFLY_LAYERS, QUANT_GROUP};
+use crate::config::{
+    Dfly2Config, Dfly2CorrectionKind, Dfly2FusionMode, Hy4Config, Hy4LayerAttentionKind,
+    MAX_DFLY_LAYERS, QUANT_GROUP,
+};
 use crate::model::{
     f32_slice_to_bytes, GpuLinear2d, GpuMla3d, Hy4FlashModel, Hy4ModelError, Hy4Session,
     SessionLayerCache, ShardBuffers, UploadContext, SWIGLU_MUL_KERNEL,
 };
 use crate::weights::{
-    Dfly2Weights, MappedDfly2HiddenCorrection, MappedDfly2LayerWeights, MappedDfly2MtpFusion,
-    MappedDfly2Weights,
+    map_gguf_shard_zero_copy, read_gguf_tensor_f32_from_path, validate_gguf_norm_values,
+    Dfly2Weights, GgufNormClass, MappedDfly2HiddenCorrection, MappedDfly2LayerWeights,
+    MappedDfly2MtpFusion, MappedDfly2Weights, WeightsError,
 };
 
 /// Default shortlist candidate pool size (`rv = 256`).
@@ -304,11 +312,188 @@ pub fn discover_dfly2_dir(model_or_dfly_dir: &Path) -> Dfly2Discovery {
     }
 }
 
+/// Fail-open discovery result for GGUF `DFly2.1` (`dfly-Hy4.1-flash-{BF16,Q8_0}.gguf`).
+#[derive(Debug, Clone)]
+pub enum Dfly2GgufDiscovery {
+    /// Found a compatible header-validated `DFly2.1` GGUF drafter (`BF16` preferred over `Q8_0`).
+    Found {
+        path: PathBuf,
+        meta: DflyHeaderMetadata,
+        config: Box<Dfly2Config>,
+    },
+    /// No `dfly-*.gguf` candidate exists alongside the checkpoint.
+    Absent,
+    /// An explicit or discovered `dfly-*.gguf` failed validation.
+    Invalid { path: PathBuf, reason: String },
+}
+
+/// Inspect `auxiliary_paths` first, then sibling `*.gguf` files next to `model_path`,
+/// returning the best compatible `DFly2.1` (`hy_v4_next_dfly`) GGUF sidecar (`BF16 > Q8_0`).
+pub fn discover_dfly2_gguf(
+    model_path: &Path,
+    auxiliary_paths: &[PathBuf],
+    target_cfg: &Hy4Config,
+) -> Dfly2GgufDiscovery {
+    let mut valid_aux: Vec<(bool, PathBuf, DflyHeaderMetadata, Dfly2Config)> = Vec::new();
+    let mut first_invalid_aux: Option<(PathBuf, String)> = None;
+    for aux in auxiliary_paths {
+        let is_dfly_name = aux
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_dfly_filename_hint);
+        let parsed = match GgufFile::open(aux) {
+            Ok(f) => f,
+            Err(err) if is_dfly_name => {
+                if first_invalid_aux.is_none() {
+                    first_invalid_aux =
+                        Some((aux.clone(), format!("cannot open dfly GGUF: {err}")));
+                }
+                continue;
+            }
+            Err(_) => continue,
+        };
+        if parsed
+            .metadata("general.architecture")
+            .and_then(|v| v.as_str())
+            != Some(crate::config::HY4_DFLY_GGUF_ARCHITECTURE)
+            && !is_dfly_name
+        {
+            continue;
+        }
+        let meta = match inspect_dfly_gguf(aux) {
+            Ok(m) => m,
+            Err(err) => {
+                if first_invalid_aux.is_none() {
+                    first_invalid_aux =
+                        Some((aux.clone(), format!("invalid dfly GGUF header: {err}")));
+                }
+                continue;
+            }
+        };
+        let config = match Dfly2Config::from_dfly_metadata(&meta, &parsed) {
+            Ok(c) => c,
+            Err(err) => {
+                if first_invalid_aux.is_none() {
+                    first_invalid_aux =
+                        Some((aux.clone(), format!("invalid DFly2.1 config: {err}")));
+                }
+                continue;
+            }
+        };
+        if let Err(err) = config.validate_against_target(target_cfg) {
+            if first_invalid_aux.is_none() {
+                first_invalid_aux = Some((aux.clone(), format!("DFly2.1 target mismatch: {err}")));
+            }
+            continue;
+        }
+        let prefer_bf16 = meta.weight_type == GgmlType::Bf16;
+        valid_aux.push((prefer_bf16, aux.clone(), meta, config));
+    }
+    if !valid_aux.is_empty() {
+        valid_aux.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let (_, path, meta, config) = valid_aux.into_iter().next().expect("non-empty");
+        return Dfly2GgufDiscovery::Found {
+            path,
+            meta,
+            config: Box::new(config),
+        };
+    }
+    if let Some((path, reason)) = first_invalid_aux {
+        return Dfly2GgufDiscovery::Invalid { path, reason };
+    }
+
+    let base_dir = if model_path.is_dir() {
+        model_path.to_path_buf()
+    } else {
+        model_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+    };
+    let Ok(entries) = std::fs::read_dir(&base_dir) else {
+        return Dfly2GgufDiscovery::Absent;
+    };
+
+    let mut valid: Vec<(bool, PathBuf, DflyHeaderMetadata, Dfly2Config)> = Vec::new();
+    let mut first_invalid: Option<(PathBuf, String)> = None;
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !path.is_file()
+            || !name.to_ascii_lowercase().ends_with(".gguf")
+            || !is_dfly_filename_hint(name)
+        {
+            continue;
+        }
+        let meta = match inspect_dfly_gguf(&path) {
+            Ok(m) => m,
+            Err(err) => {
+                if first_invalid.is_none() {
+                    first_invalid = Some((path, format!("invalid dfly GGUF header: {err}")));
+                }
+                continue;
+            }
+        };
+        let file = match GgufFile::open(&path) {
+            Ok(f) => f,
+            Err(err) => {
+                if first_invalid.is_none() {
+                    first_invalid = Some((path, format!("cannot open dfly GGUF: {err}")));
+                }
+                continue;
+            }
+        };
+        let cfg = match Dfly2Config::from_dfly_metadata(&meta, &file) {
+            Ok(c) => c,
+            Err(err) => {
+                if first_invalid.is_none() {
+                    first_invalid = Some((path, format!("invalid DFly2.1 config: {err}")));
+                }
+                continue;
+            }
+        };
+        if let Err(err) = cfg.validate_against_target(target_cfg) {
+            if first_invalid.is_none() {
+                first_invalid = Some((path, format!("DFly2.1 target mismatch: {err}")));
+            }
+            continue;
+        }
+        let prefer_bf16 = meta.weight_type == GgmlType::Bf16;
+        valid.push((prefer_bf16, path, meta, cfg));
+    }
+
+    valid.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    if let Some((_, path, meta, cfg)) = valid.into_iter().next() {
+        Dfly2GgufDiscovery::Found {
+            path,
+            meta,
+            config: Box::new(cfg),
+        }
+    } else if let Some((path, reason)) = first_invalid {
+        Dfly2GgufDiscovery::Invalid { path, reason }
+    } else {
+        Dfly2GgufDiscovery::Absent
+    }
+}
+
+/// Detailed diagnostic output from [`Dfly2Drafter::inspect_v2_proposals`] for
+/// verifying exact full-vocab `DFly2.1` logits, confidences, and draft tokens.
+#[derive(Debug, Clone)]
+pub struct Dfly2ProposalInspection {
+    pub draft_tokens: Vec<u32>,
+    pub confidences: Vec<f32>,
+    pub logits: Vec<Vec<f32>>,
+}
+
 struct GpuDfly2MtpFusion {
     eh_proj: GpuLinear2d,
     enorm: Buffer,
     hnorm: Buffer,
     gate: Buffer,
+    gate1: Option<Buffer>,
+    gate2: Option<Buffer>,
 }
 
 impl GpuDfly2MtpFusion {
@@ -321,11 +506,73 @@ impl GpuDfly2MtpFusion {
             enorm: ctx.upload_f32(&mapped.enorm)?,
             hnorm: ctx.upload_f32(&mapped.hnorm)?,
             gate: ctx.upload_f32(&mapped.gate)?,
+            gate1: None,
+            gate2: None,
         })
     }
 
     fn resident_bytes(&self) -> usize {
-        self.eh_proj.resident_bytes() + self.enorm.len() + self.hnorm.len() + self.gate.len()
+        self.eh_proj.resident_bytes()
+            + self.enorm.len()
+            + self.hnorm.len()
+            + self.gate.len()
+            + self.gate1.as_ref().map_or(0, Buffer::len)
+            + self.gate2.as_ref().map_or(0, Buffer::len)
+    }
+}
+
+struct GpuDfly2LogitCorrection {
+    embed_norm: Buffer,
+    hidden_norm: Buffer,
+    gate_proj: GpuLinear2d,
+    up_proj: GpuLinear2d,
+    down_proj: GpuLinear2d,
+    out_proj: GpuLinear2d,
+    scale_vecs: Vec<Buffer>,
+    rank: usize,
+}
+
+impl GpuDfly2LogitCorrection {
+    fn resident_bytes(&self) -> usize {
+        self.embed_norm.len()
+            + self.hidden_norm.len()
+            + self.gate_proj.resident_bytes()
+            + self.up_proj.resident_bytes()
+            + self.down_proj.resident_bytes()
+            + self.out_proj.resident_bytes()
+            + self.scale_vecs.iter().map(Buffer::len).sum::<usize>()
+    }
+}
+
+struct GpuDfly2BiasedConfidence {
+    weight_f32: Vec<f32>,
+    bias: f32,
+}
+
+impl GpuDfly2BiasedConfidence {
+    fn resident_bytes(&self) -> usize {
+        self.weight_f32.len() * size_of::<f32>() + size_of::<f32>()
+    }
+
+    fn eval_prob(&self, h_row: &[f32], delta_row: &[f32]) -> f32 {
+        let h = h_row.len();
+        let mut acc = f64::from(self.bias);
+        for (&w, &x) in self.weight_f32[..h].iter().zip(h_row.iter()) {
+            acc += f64::from(w) * f64::from(x);
+        }
+        for (&w, &d) in self.weight_f32[h..h + delta_row.len()]
+            .iter()
+            .zip(delta_row.iter())
+        {
+            acc += f64::from(w) * f64::from(d);
+        }
+        let prob = if acc >= 0.0 {
+            1.0 / (1.0 + (-acc).exp())
+        } else {
+            let e = acc.exp();
+            e / (1.0 + e)
+        };
+        prob as f32
     }
 }
 
@@ -480,11 +727,19 @@ struct Dfly2Workspace {
     hc_down: Buffer,
     hc_out: Buffer,
     conf_out: Buffer,
+    h_corr_norm: Buffer,
+    lc_delta_raw: Buffer,
+    lc_delta_scaled: Buffer,
+    lc_logits_delta: Buffer,
+    lc_logits_total: Buffer,
+    lc_top_ids: Buffer,
+    lc_top_scores: Buffer,
     dfly_key_indices: Vec<Buffer>,
     dfly_key_counts: Vec<Buffer>,
     host_list_scratch: Vec<i32>,
     host_cand_scores: Vec<f32>,
     host_h_corr: Vec<f32>,
+    host_delta_scratch: Vec<f32>,
 }
 
 impl Dfly2Workspace {
@@ -493,15 +748,27 @@ impl Dfly2Workspace {
         config: &Dfly2Config,
         vocab_size: usize,
     ) -> Result<Self, Hy4ModelError> {
-        let max_block = (config.block_size + 1).clamp(2, MAX_MLA_TREE_NODES);
-        let max_k = max_block - 1;
+        let is_v2 = config.schema_version == 2;
+        let max_block = if is_v2 {
+            config
+                .block_size
+                .saturating_sub(1)
+                .clamp(1, MAX_MLA_TREE_NODES)
+        } else {
+            (config.block_size + 1).clamp(2, MAX_MLA_TREE_NODES)
+        };
+        let max_k = if is_v2 { max_block } else { max_block - 1 };
         let max_shortlist = 512usize;
         let h = config.hidden_size;
         let nh = config.num_attention_heads;
         let qk_dim = config.qk_nope_head_dim + config.qk_rope_head_dim;
         let kv_row = config.kv_lora_rank + config.qk_rope_head_dim;
         let v_total = nh * config.v_head_dim;
-        let max_in = (2 * h).max(v_total).max(config.intermediate_size);
+        let lc_rank = config.logit_correction_rank().unwrap_or(0);
+        let max_in = (2 * h)
+            .max(v_total)
+            .max(config.intermediate_size)
+            .max(lc_rank);
         let list_stride = config.target_index_topk + MAX_MLA_TREE_NODES;
 
         let mut dfly_key_indices = Vec::with_capacity(config.num_hidden_layers);
@@ -515,6 +782,12 @@ impl Dfly2Workspace {
         let mla_splitk =
             device.buffer_untracked(mla_splitk_workspace_bytes(max_block, nh, MAX_DFLY_SPLITS))?;
         let topk_ws_bytes = max_k * 4 * max_shortlist * 8;
+        let lc_buf_elems = lc_rank.max(4);
+        let lc_logits_bytes = if lc_rank > 0 {
+            (vocab_size * 4).max(16)
+        } else {
+            16
+        };
 
         Ok(Self {
             max_block,
@@ -561,23 +834,34 @@ impl Dfly2Workspace {
             hc_down: device.buffer_untracked(h * 4)?,
             hc_out: device.buffer_untracked(h * 4)?,
             conf_out: device.buffer_untracked(16)?,
+            h_corr_norm: device.buffer_untracked((max_block * h * 4).max(16))?,
+            lc_delta_raw: device.buffer_untracked(lc_buf_elems * 4)?,
+            lc_delta_scaled: device.buffer_untracked(lc_buf_elems * 4)?,
+            lc_logits_delta: device.buffer_untracked(lc_logits_bytes)?,
+            lc_logits_total: device.buffer_untracked(lc_logits_bytes)?,
+            lc_top_ids: device.buffer_untracked(16 * 4)?,
+            lc_top_scores: device.buffer_untracked(16 * 4)?,
             dfly_key_indices,
             dfly_key_counts,
             host_list_scratch: vec![0i32; max_block * list_stride],
             host_cand_scores: vec![0.0f32; max_shortlist],
             host_h_corr: vec![0.0f32; h],
+            host_delta_scratch: vec![0.0f32; lc_rank],
         })
     }
 }
 
-/// GPU-resident `DFly2` speculative drafter paired with a [`Hy4FlashModel`] target.
+/// GPU-resident `DFly2` (`schema_version = 1`) / `DFly2.1` (`schema_version = 2`)
+/// speculative drafter paired with a [`Hy4FlashModel`] target.
 pub struct Dfly2Drafter {
     config: Dfly2Config,
     mtp_fusion: GpuDfly2MtpFusion,
     layers: Vec<GpuDfly2Layer>,
     final_norm: Buffer,
     hidden_correction: Option<GpuDfly2HiddenCorrection>,
+    logit_correction: Option<GpuDfly2LogitCorrection>,
     confidence_head: Option<GpuLinear2d>,
+    biased_confidence: Option<GpuDfly2BiasedConfidence>,
     ws: Dfly2Workspace,
     resident_weight_bytes: usize,
 }
@@ -670,7 +954,237 @@ impl Dfly2Drafter {
             layers,
             final_norm,
             hidden_correction,
+            logit_correction: None,
             confidence_head,
+            biased_confidence: None,
+            ws,
+            resident_weight_bytes,
+        })
+    }
+
+    /// Open and bind a `DFly2.1` (`hy_v4_next_dfly`, `schema_version = 2`) GGUF
+    /// (`BF16` or `Q8_0`) drafter against `target`, enforcing all 12 T2 fail-closed
+    /// contract rules and load-time per-class RMSNorm centering checks.
+    pub fn open_gguf(
+        device: &Device,
+        path: impl AsRef<Path>,
+        target: &Hy4FlashModel,
+    ) -> Result<Self, Hy4ModelError> {
+        Self::open_gguf_for_config(device, path, target.config())
+    }
+
+    /// Open and bind a `DFly2.1` GGUF drafter against a validated target [`Hy4Config`].
+    pub fn open_gguf_for_config(
+        device: &Device,
+        path: impl AsRef<Path>,
+        target_config: &Hy4Config,
+    ) -> Result<Self, Hy4ModelError> {
+        let path = path.as_ref();
+        let meta = inspect_dfly_gguf(path).map_err(WeightsError::from)?;
+        let file = GgufFile::open(path).map_err(WeightsError::from)?;
+        let config = Dfly2Config::from_dfly_metadata(&meta, &file)?;
+        config.validate_against_target(target_config)?;
+        Self::validate_target_compatibility(&config, target_config)?;
+
+        let Dfly2CorrectionKind::LogitSpace { rank } = config.correction_kind else {
+            return Err(Hy4ModelError::InvalidState(
+                "DFly2.1 GGUF requires LogitSpace correction_kind".to_string(),
+            ));
+        };
+        let vocab_size = target_config.text.vocab_size;
+        let h = config.hidden_size;
+        let f = config.intermediate_size;
+        let nh = config.num_attention_heads;
+        let q_lora = config.q_lora_rank;
+        let kv_lora = config.kv_lora_rank;
+        let qk_nope = config.qk_nope_head_dim;
+        let qk_rope = config.qk_rope_head_dim;
+        let qk_dim = qk_nope + qk_rope;
+        let v_dim = config.v_head_dim;
+        let max_props = config.block_size - 1;
+
+        let shard_buf = map_gguf_shard_zero_copy(device, path);
+        let req_tensor = |name: &str, expected: &[u64]| -> Result<&GgufTensorInfo, Hy4ModelError> {
+            let t = file
+                .tensor(name)
+                .ok_or_else(|| WeightsError::MissingTensor(name.to_string()))?;
+            if t.dims.as_slice() != expected {
+                return Err(WeightsError::ShapeDisagreement {
+                    key: name.to_string(),
+                    reason: format!("expected dims {expected:?}, got {:?}", t.dims),
+                }
+                .into());
+            }
+            Ok(t)
+        };
+        let upload_norm = |name: &str,
+                           expected_len: usize,
+                           class: GgufNormClass|
+         -> Result<Buffer, Hy4ModelError> {
+            let t = req_tensor(name, &[expected_len as u64])?;
+            let vals = read_gguf_tensor_f32_from_path(path, t)?;
+            validate_gguf_norm_values(name, &vals, class)?;
+            Ok(device.buffer_from_bytes(&f32_slice_to_bytes(&vals))?)
+        };
+        let upload_vec = |name: &str, expected: &[u64]| -> Result<Buffer, Hy4ModelError> {
+            let t = req_tensor(name, expected)?;
+            let vals = read_gguf_tensor_f32_from_path(path, t)?;
+            Ok(device.buffer_from_bytes(&f32_slice_to_bytes(&vals))?)
+        };
+        let upload_linear =
+            |name: &str, out_f: usize, in_f: usize| -> Result<GpuLinear2d, Hy4ModelError> {
+                let t = req_tensor(name, &[in_f as u64, out_f as u64])?;
+                GpuLinear2d::upload_gguf(device, path, shard_buf.as_ref(), t, out_f, in_f)
+            };
+
+        // Top-level fusion (`fuse012` — raw gates, NOT RMSNorms!).
+        let mtp_fusion = GpuDfly2MtpFusion {
+            enorm: upload_norm(
+                "dfly_fusion_enorm.weight",
+                h,
+                GgufNormClass::UnitScalePositive,
+            )?,
+            hnorm: upload_norm(
+                "dfly_fusion_hnorm.weight",
+                h,
+                GgufNormClass::UnitScalePositive,
+            )?,
+            eh_proj: upload_linear("dfly_fusion_eh.weight", h, 2 * h)?,
+            gate: upload_vec("dfly_fusion_gate.weight", &[h as u64])?,
+            gate1: Some(upload_vec("dfly_fusion_gate1.weight", &[h as u64])?),
+            gate2: Some(upload_vec("dfly_fusion_gate2.weight", &[h as u64])?),
+        };
+
+        let final_norm = upload_norm("output_norm.weight", h, GgufNormClass::UnitScalePositive)?;
+
+        // Rank-R logit correction (all 7 required tensors).
+        let scale_info = req_tensor("dfly_correction_scale.weight", &[max_props as u64])?;
+        let scale_vals = read_gguf_tensor_f32_from_path(path, scale_info)?;
+        let mut scale_vecs = Vec::with_capacity(max_props);
+        for &s in &scale_vals {
+            scale_vecs.push(device.buffer_from_bytes(&f32_slice_to_bytes(&vec![s; rank]))?);
+        }
+        let logit_correction = GpuDfly2LogitCorrection {
+            hidden_norm: upload_norm(
+                "dfly_correction_hnorm.weight",
+                h,
+                GgufNormClass::UnitScalePositive,
+            )?,
+            embed_norm: upload_norm(
+                "dfly_correction_enorm.weight",
+                h,
+                GgufNormClass::UnitScalePositive,
+            )?,
+            gate_proj: upload_linear("dfly_correction_gate.weight", h, 2 * h)?,
+            up_proj: upload_linear("dfly_correction_up.weight", h, 2 * h)?,
+            down_proj: upload_linear("dfly_correction_down.weight", rank, h)?,
+            out_proj: upload_linear("dfly_correction_out.weight", vocab_size, rank)?,
+            scale_vecs,
+            rank,
+        };
+
+        // Biased `[H + R -> 1]` confidence head (both weight and bias required).
+        let conf_w_info = req_tensor("dfly_confidence.weight", &[(h + rank) as u64, 1])?;
+        let conf_b_info = req_tensor("dfly_confidence.bias", &[1])?;
+        let conf_w = read_gguf_tensor_f32_from_path(path, conf_w_info)?;
+        let conf_b = read_gguf_tensor_f32_from_path(path, conf_b_info)?;
+        let biased_confidence = GpuDfly2BiasedConfidence {
+            weight_f32: conf_w,
+            bias: conf_b[0],
+        };
+
+        // 5 MLA + Dense SwiGLU layers (respecting Landmine A norm mapping!).
+        let mut layers = Vec::with_capacity(config.num_hidden_layers);
+        for l in 0..config.num_hidden_layers {
+            let input_layernorm = upload_norm(
+                &format!("blk.{l}.attn_norm.weight"),
+                h,
+                GgufNormClass::SmallPositivePreNorm,
+            )?;
+            let q_a_proj = upload_linear(&format!("blk.{l}.attn_q_a.weight"), q_lora, h)?;
+            let q_a_layernorm = upload_norm(
+                &format!("blk.{l}.attn_q_a_norm.weight"),
+                q_lora,
+                GgufNormClass::SmallPositivePreNorm,
+            )?;
+            let q_b_proj = upload_linear(&format!("blk.{l}.attn_q_b.weight"), nh * qk_dim, q_lora)?;
+            let kv_a_proj_with_mqa = upload_linear(
+                &format!("blk.{l}.attn_kv_a_mqa.weight"),
+                kv_lora + qk_rope,
+                h,
+            )?;
+            let kv_a_layernorm = upload_norm(
+                &format!("blk.{l}.attn_kv_a_norm.weight"),
+                kv_lora,
+                GgufNormClass::SmallPositivePreNorm,
+            )?;
+            let kb_info = req_tensor(
+                &format!("blk.{l}.attn_k_b.weight"),
+                &[qk_nope as u64, kv_lora as u64, nh as u64],
+            )?;
+            let vb_info = req_tensor(
+                &format!("blk.{l}.attn_v_b.weight"),
+                &[kv_lora as u64, v_dim as u64, nh as u64],
+            )?;
+            let embed_q = GpuMla3d::upload_gguf(device, path, shard_buf.as_ref(), kb_info)?;
+            let unembed_out = GpuMla3d::upload_gguf(device, path, shard_buf.as_ref(), vb_info)?;
+            let linear_gate = upload_linear(&format!("blk.{l}.attn_gate.weight"), nh * v_dim, h)?;
+            let o_proj = upload_linear(&format!("blk.{l}.attn_output.weight"), h, nh * v_dim)?;
+            // Landmine A: `post_attention_norm` = post-`o_proj` sandwich norm!
+            let post_proj_norm = Some(upload_norm(
+                &format!("blk.{l}.post_attention_norm.weight"),
+                h,
+                GgufNormClass::UnitScalePositive,
+            )?);
+            let learnable_sink = upload_vec(&format!("blk.{l}.attn_sinks.weight"), &[nh as u64])?;
+            // Landmine A: `ffn_norm` = pre-MLP norm (`post_attention_layernorm` field)!
+            let post_attention_layernorm = upload_norm(
+                &format!("blk.{l}.ffn_norm.weight"),
+                h,
+                GgufNormClass::SmallPositivePreNorm,
+            )?;
+            let mlp_gate = upload_linear(&format!("blk.{l}.ffn_gate.weight"), f, h)?;
+            let mlp_up = upload_linear(&format!("blk.{l}.ffn_up.weight"), f, h)?;
+            let mlp_down = upload_linear(&format!("blk.{l}.ffn_down.weight"), h, f)?;
+
+            layers.push(GpuDfly2Layer {
+                input_layernorm,
+                post_attention_layernorm,
+                q_a_proj,
+                q_a_layernorm,
+                q_b_proj,
+                kv_a_proj_with_mqa,
+                kv_a_layernorm,
+                embed_q,
+                unembed_out,
+                linear_gate,
+                o_proj,
+                post_proj_norm,
+                learnable_sink,
+                mlp_gate,
+                mlp_up,
+                mlp_down,
+            });
+        }
+
+        let mut resident_weight_bytes = mtp_fusion.resident_bytes()
+            + final_norm.len()
+            + logit_correction.resident_bytes()
+            + biased_confidence.resident_bytes();
+        for layer in &layers {
+            resident_weight_bytes += layer.resident_bytes();
+        }
+        let ws = Dfly2Workspace::allocate(device, &config, vocab_size)?;
+
+        Ok(Self {
+            config,
+            mtp_fusion,
+            layers,
+            final_norm,
+            hidden_correction: None,
+            logit_correction: Some(logit_correction),
+            confidence_head: None,
+            biased_confidence: Some(biased_confidence),
             ws,
             resident_weight_bytes,
         })
@@ -769,7 +1283,15 @@ impl Dfly2Drafter {
         // Multimodal `rope_delta != 0` falls back to linear chains because target Tree-8 DSA
         // pooling uses unshifted `p0`.
         let enable_tree = options.enable_tree && session.rope_delta() == 0;
-        let max_k_from_cfg = self.config.block_size.min(self.ws.max_block - 1);
+        let is_v2 = self.config.schema_version == 2;
+        let max_k_from_cfg = if is_v2 {
+            self.config
+                .block_size
+                .saturating_sub(1)
+                .min(self.ws.max_block)
+        } else {
+            self.config.block_size.min(self.ws.max_block - 1)
+        };
         let k_depth = if enable_tree {
             max_k_from_cfg.min(
                 session
@@ -799,11 +1321,15 @@ impl Dfly2Drafter {
         let pool_size =
             choose_shortlist_size(options.shortlist_size, vocab_size, self.ws.max_shortlist);
 
-        // Stage 1: 5-layer DFly2 backbone + batched `k_depth`-row target `lm_head` + GPU shortlist.
-        let (cand_ids_host, cand_scores_host) =
-            self.run_backbone_and_shortlist(target, session, anchor_token, k_depth, pool_size)?;
+        // Stage 1: 5-layer DFly2/DFly2.1 backbone + batched target `lm_head`.
+        let (cand_ids_host, cand_scores_host) = if is_v2 {
+            self.run_v2_backbone_and_base_logits(target, session, anchor_token, k_depth)?;
+            (Vec::new(), Vec::new())
+        } else {
+            self.run_backbone_and_shortlist(target, session, anchor_token, k_depth, pool_size)?
+        };
 
-        // Stage 2: Autoregressive hidden_correction + candidate readout + best-first Tree-8 builder.
+        // Stage 2: Autoregressive correction + readout + best-first Tree-8 builder.
         struct FrontierCand {
             parent: usize,
             depth: usize,
@@ -837,16 +1363,19 @@ impl Dfly2Drafter {
                 return Ok(());
             }
             let slot = d_next - 1;
-            let cids = &cand_ids_host[slot * pool_size..(slot + 1) * pool_size];
             let eos_mask = &options.eos_mask_ids[..options.eos_mask_len.min(8)];
-            let (id1, id2, s1, s2, conf) = if this.hidden_correction.is_some() {
+            let (id1, id2, s1, s2, conf) = if this.logit_correction.is_some() {
+                this.eval_logit_correction_slot(target, slot, tokens[u], eos_mask)?
+            } else if this.hidden_correction.is_some() {
+                let cids = &cand_ids_host[slot * pool_size..(slot + 1) * pool_size];
                 this.eval_hidden_correction_slot(target, d_next, tokens[u], cids, eos_mask)?
             } else {
+                let cids = &cand_ids_host[slot * pool_size..(slot + 1) * pool_size];
                 let cscores = &cand_scores_host[slot * pool_size..(slot + 1) * pool_size];
                 score_top2_and_softmax_p1(cids, cscores, eos_mask)
             };
 
-            let p_acc = if this.confidence_head.is_some() {
+            let p_acc = if this.confidence_head.is_some() || this.biased_confidence.is_some() {
                 conf.clamp(0.02, 0.995)
             } else {
                 conf.clamp(0.01, 0.995).powf(0.35).clamp(0.05, 0.995)
@@ -1466,6 +1995,699 @@ impl Dfly2Drafter {
             1.0 / (1.0 + (-logit).exp())
         } else {
             softmax_p1
+        };
+        Ok((id1, id2, s1, s2, conf))
+    }
+
+    /// Run `DFly2.1` (`schema_version = 2`) linear-chain proposal and return exact
+    /// full-vocabulary logits, confidences, and draft tokens for parity verification.
+    pub fn inspect_v2_proposals(
+        &mut self,
+        target: &Hy4FlashModel,
+        session: &Hy4Session,
+        anchor_token: u32,
+        n_draft: usize,
+    ) -> Result<Dfly2ProposalInspection, Hy4ModelError> {
+        if self.config.schema_version != 2 || self.logit_correction.is_none() {
+            return Err(Hy4ModelError::InvalidState(
+                "inspect_v2_proposals requires a schema_version 2 DFly2.1 drafter".to_string(),
+            ));
+        }
+        let max_props = self
+            .config
+            .block_size
+            .saturating_sub(1)
+            .min(self.ws.max_block);
+        if n_draft == 0 || n_draft > max_props {
+            return Err(Hy4ModelError::InvalidState(format!(
+                "n_draft ({n_draft}) must be in 1..={max_props}"
+            )));
+        }
+        if !self.can_draft(session, n_draft + 1) {
+            return Err(Hy4ModelError::InvalidState(format!(
+                "DFly2.1 cannot draft {n_draft} tokens at pos={}",
+                session.pos()
+            )));
+        }
+        self.run_v2_backbone_and_base_logits(target, session, anchor_token, n_draft)?;
+
+        let vocab_size = target.trunk.config.text.vocab_size;
+        let mut draft_tokens = Vec::with_capacity(n_draft);
+        let mut confidences = Vec::with_capacity(n_draft);
+        let mut logits = Vec::with_capacity(n_draft);
+        let mut prev_tok = anchor_token;
+        for j in 0..n_draft {
+            let (tok, _id2, _s1, _s2, conf) =
+                self.eval_logit_correction_slot(target, j, prev_tok, &[])?;
+            let raw_l = &self.ws.lc_logits_total.as_bytes()[..vocab_size * 4];
+            let l_vec: Vec<f32> = raw_l
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect();
+            draft_tokens.push(tok);
+            confidences.push(conf);
+            logits.push(l_vec);
+            prev_tok = tok;
+        }
+        Ok(Dfly2ProposalInspection {
+            draft_tokens,
+            confidences,
+            logits,
+        })
+    }
+
+    /// Stage 1 for `DFly2.1` (`schema_version = 2`):
+    /// - Anchor-first block width `W = n_draft` (`tokens = [x_a, mask, ..., mask]`).
+    /// - 3-slot `fuse012` input fusion (`gate`, `gate1`, `gate2`) onto slots `0, 1, 2`.
+    /// - 5-layer causal MLA + SwiGLU backbone with zero target-KV mutation.
+    /// - Batched `W`-row target `lm_head(Hf[0..W])` + `rms_norm(Hf[0..W], dfly_correction_hnorm)`.
+    fn run_v2_backbone_and_base_logits(
+        &mut self,
+        target: &Hy4FlashModel,
+        session: &Hy4Session,
+        anchor_token: u32,
+        w_width: usize,
+    ) -> Result<(), Hy4ModelError> {
+        let a = session.pos();
+        let h = self.config.hidden_size;
+        let nh = self.config.num_attention_heads;
+        let kv_lora = self.config.kv_lora_rank;
+        let qk_nope = self.config.qk_nope_head_dim;
+        let qk_rope = self.config.qk_rope_head_dim;
+        let v_head_dim = self.config.v_head_dim;
+        let kv_row_bytes = (kv_lora + qk_rope) * size_of::<u16>();
+        let rms_eps = self.config.rms_norm_eps;
+        let theta = self.config.rope_theta as f32;
+        let attn_scale = 1.0f32 / ((qk_nope + qk_rope) as f32).sqrt();
+
+        // Save the unallocated-past-pos `[a .. a + w_width]` KV bytes per target layer so
+        // `session` KV buffers remain 100% bit-for-bit unmutated after drafting finishes.
+        let tail_start = a * kv_row_bytes;
+        let tail_len = w_width * kv_row_bytes;
+        let mut saved_kv_tails: Vec<(usize, Vec<u8>)> =
+            Vec::with_capacity(self.config.num_hidden_layers);
+        for &target_l in &self.config.target_kv_layers {
+            let kv_cache = match &session.layers[target_l] {
+                SessionLayerCache::Dsa { kv_cache, .. } => kv_cache,
+                SessionLayerCache::Swa { .. } => {
+                    return Err(Hy4ModelError::InvalidState(format!(
+                        "DFly2.1 expected target DSA cache at layer {target_l}"
+                    )));
+                }
+            };
+            if tail_start + tail_len > kv_cache.len() {
+                return Err(Hy4ModelError::ContextExceeded {
+                    requested: a + w_width,
+                    limit: kv_cache.len() / kv_row_bytes.max(1),
+                });
+            }
+            saved_kv_tails.push((
+                target_l,
+                kv_cache.as_bytes()[tail_start..tail_start + tail_len].to_vec(),
+            ));
+        }
+
+        // 1. Upload draft tokens `[x_a, mask, ..., mask]` (len = W) and `h_{a-1}`.
+        let mut block_ids = Vec::with_capacity(w_width);
+        block_ids.push(anchor_token);
+        block_ids.resize(w_width, self.config.mask_token_id);
+        let block_id_bytes: Vec<u8> = block_ids.iter().flat_map(|t| t.to_le_bytes()).collect();
+        self.ws.tokens_u32.write_range(0, &block_id_bytes)?;
+        self.ws
+            .h_prev
+            .write_range(0, &f32_slice_to_bytes(&session.last_final_hidden))?;
+
+        let use_mrope = session.rope_delta() != 0;
+        if use_mrope {
+            let mut pos_bytes = Vec::with_capacity(w_width * 12);
+            for j in 0..w_width {
+                let p = (a + j) as i32 + session.rope_delta();
+                pos_bytes.extend_from_slice(&p.to_le_bytes());
+                pos_bytes.extend_from_slice(&p.to_le_bytes());
+                pos_bytes.extend_from_slice(&p.to_le_bytes());
+            }
+            self.ws.mrope_positions.write_range(0, &pos_bytes)?;
+        }
+
+        // 2. Build per-layer causal sparse key lists `[captured_keys[0..n], a, ..., a+j]`.
+        let mut layer_use_sparse = [false; MAX_DFLY_LAYERS];
+        let lstride = self.ws.list_stride;
+        if let Some(cap) = &session.dfly_capture {
+            for (d, &idx_layer) in self.config.target_index_layer.iter().enumerate() {
+                let Some(slot) = cap.layer_slot(idx_layer) else {
+                    continue;
+                };
+                if !cap.active[slot] {
+                    continue;
+                }
+                let n = (cap.key_counts[slot].max(0) as usize).min(cap.max_keys);
+                if n == 0 {
+                    continue;
+                }
+                let base_keys = &cap.key_indices[slot][..n];
+                let mut counts = Vec::with_capacity(w_width);
+                for j in 0..w_width {
+                    let row = &mut self.ws.host_list_scratch[j * lstride..(j + 1) * lstride];
+                    row[..n].copy_from_slice(base_keys);
+                    for s in 0..=j {
+                        row[n + s] = (a + s) as i32;
+                    }
+                    counts.push((n + j + 1) as i32);
+                }
+                let idx_bytes: Vec<u8> = self.ws.host_list_scratch[..w_width * lstride]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                let cnt_bytes: Vec<u8> = counts.iter().flat_map(|v| v.to_le_bytes()).collect();
+                self.ws.dfly_key_indices[d].write_range(0, &idx_bytes)?;
+                self.ws.dfly_key_counts[d].write_range(0, &cnt_bytes)?;
+                layer_use_sparse[d] = true;
+            }
+        }
+
+        let lc = self.logit_correction.as_ref().ok_or_else(|| {
+            Hy4ModelError::InvalidState("DFly2.1 drafter is missing logit_correction".to_string())
+        })?;
+
+        let mut run_result: Result<(), Hy4ModelError> = (|| {
+            let enc = target.device().encode()?;
+
+            // Target embedding lookup for all `w_width` rows.
+            target.trunk.embed_tokens.encode(
+                &enc,
+                w_width,
+                &self.ws.tokens_u32,
+                &self.ws.hidden,
+            )?;
+
+            // 3-slot `fuse012`:
+            //   f = eh_proj([RMSNorm(E(x_a), enorm); RMSNorm(h_{a-1}, hnorm)])
+            //   H[0] += gate  * f
+            //   H[1] += gate1 * f  (if W >= 2)
+            //   H[2] += gate2 * f  (if W >= 3)
+            let h0_slice = self.ws.hidden.byte_slice(0, h * 4)?;
+            encode_rmsnorm(
+                &enc,
+                &h0_slice,
+                &self.mtp_fusion.enorm,
+                &self.ws.cat_a,
+                h,
+                1,
+                rms_eps,
+            )?;
+            encode_rmsnorm(
+                &enc,
+                &self.ws.h_prev,
+                &self.mtp_fusion.hnorm,
+                &self.ws.cat_b,
+                h,
+                1,
+                rms_eps,
+            )?;
+            encode_concat2_f32(&enc, 1, h, &self.ws.cat_a, &self.ws.cat_b, &self.ws.cat_2h)?;
+            self.mtp_fusion.eh_proj.encode(
+                &enc,
+                1,
+                &self.ws.cat_2h,
+                &self.ws.eh_out,
+                Some(&self.ws.act_half),
+            )?;
+            encode_vision_scaled_residual_add(
+                &enc,
+                1,
+                h,
+                &self.ws.eh_out,
+                &self.mtp_fusion.gate,
+                &h0_slice,
+            )
+            .map_err(|err| {
+                Hy4ModelError::InvalidState(format!("DFly2.1 fuse012 gate0 failed: {err}"))
+            })?;
+            if self.config.fusion_mode == Dfly2FusionMode::Fuse012 {
+                if w_width >= 2 {
+                    if let Some(g1) = &self.mtp_fusion.gate1 {
+                        let h1_slice = self.ws.hidden.byte_slice(h * 4, h * 4)?;
+                        encode_vision_scaled_residual_add(
+                            &enc,
+                            1,
+                            h,
+                            &self.ws.eh_out,
+                            g1,
+                            &h1_slice,
+                        )
+                        .map_err(|err| {
+                            Hy4ModelError::InvalidState(format!(
+                                "DFly2.1 fuse012 gate1 failed: {err}"
+                            ))
+                        })?;
+                    }
+                }
+                if w_width >= 3 {
+                    if let Some(g2) = &self.mtp_fusion.gate2 {
+                        let h2_slice = self.ws.hidden.byte_slice(2 * h * 4, h * 4)?;
+                        encode_vision_scaled_residual_add(
+                            &enc,
+                            1,
+                            h,
+                            &self.ws.eh_out,
+                            g2,
+                            &h2_slice,
+                        )
+                        .map_err(|err| {
+                            Hy4ModelError::InvalidState(format!(
+                                "DFly2.1 fuse012 gate2 failed: {err}"
+                            ))
+                        })?;
+                    }
+                }
+            }
+
+            // 5 DFly2.1 single-stream causal MLA + Dense SwiGLU layers.
+            let mlp_elems = w_width * self.config.intermediate_size;
+            let hidden_elems = w_width * h;
+            for (d, layer) in self.layers.iter().enumerate() {
+                let target_l = self.config.target_kv_layers[d];
+                let kv_cache = match &session.layers[target_l] {
+                    SessionLayerCache::Dsa { kv_cache, .. } => kv_cache,
+                    SessionLayerCache::Swa { .. } => {
+                        return Err(Hy4ModelError::InvalidState(format!(
+                            "DFly2.1 layer {d} expected target DSA cache at layer {target_l}"
+                        )));
+                    }
+                };
+
+                encode_rmsnorm(
+                    &enc,
+                    &self.ws.hidden,
+                    &layer.input_layernorm,
+                    &self.ws.normed,
+                    h,
+                    w_width,
+                    rms_eps,
+                )?;
+                layer.q_a_proj.encode(
+                    &enc,
+                    w_width,
+                    &self.ws.normed,
+                    &self.ws.q_a,
+                    Some(&self.ws.act_half),
+                )?;
+                encode_rmsnorm(
+                    &enc,
+                    &self.ws.q_a,
+                    &layer.q_a_layernorm,
+                    &self.ws.qr,
+                    self.config.q_lora_rank,
+                    w_width,
+                    rms_eps,
+                )?;
+                layer.q_b_proj.encode(
+                    &enc,
+                    w_width,
+                    &self.ws.qr,
+                    &self.ws.q_b,
+                    Some(&self.ws.act_half),
+                )?;
+                layer.kv_a_proj_with_mqa.encode(
+                    &enc,
+                    w_width,
+                    &self.ws.normed,
+                    &self.ws.kv_a,
+                    Some(&self.ws.act_half),
+                )?;
+
+                let write_shape =
+                    MlaWriteKvShape::new(w_width, kv_lora, qk_rope, a, 0, theta, rms_eps)?;
+                let prep_shape = MlaPrepQShape::from_interleaved_q_b(
+                    w_width, nh, kv_lora, qk_nope, qk_rope, a, theta,
+                )?;
+                if use_mrope {
+                    encode_mla_write_kv_mrope(
+                        &enc,
+                        write_shape,
+                        &self.ws.kv_a,
+                        &layer.kv_a_layernorm,
+                        &self.ws.mrope_positions,
+                        target.mrope_selector(),
+                        kv_cache,
+                    )?;
+                    encode_mla_prep_q_mrope(
+                        &enc,
+                        prep_shape,
+                        &self.ws.q_b,
+                        0,
+                        &self.ws.q_b,
+                        qk_nope * 4,
+                        &self.ws.mrope_positions,
+                        target.mrope_selector(),
+                        layer.embed_q.as_view(),
+                        &self.ws.qa_f16,
+                    )?;
+                } else {
+                    encode_mla_write_kv(
+                        &enc,
+                        write_shape,
+                        &self.ws.kv_a,
+                        &layer.kv_a_layernorm,
+                        kv_cache,
+                    )?;
+                    encode_mla_prep_q(
+                        &enc,
+                        prep_shape,
+                        &self.ws.q_b,
+                        0,
+                        &self.ws.q_b,
+                        qk_nope * 4,
+                        layer.embed_q.as_view(),
+                        &self.ws.qa_f16,
+                    )?;
+                }
+
+                let attend_mode = if layer_use_sparse[d] {
+                    MlaAttendMode::SparseKeyList {
+                        key_indices: &self.ws.dfly_key_indices[d],
+                        key_counts: &self.ws.dfly_key_counts[d],
+                        max_keys: lstride,
+                        ring_capacity: 0,
+                    }
+                } else {
+                    MlaAttendMode::Causal { ring_capacity: 0 }
+                };
+                encode_mla_attend(
+                    &enc,
+                    MlaAttendShape::new(w_width, nh, kv_lora, qk_rope, a, attn_scale)?,
+                    attend_mode,
+                    &self.ws.qa_f16,
+                    kv_cache,
+                    &layer.learnable_sink,
+                    Some(&self.ws.mla_splitk),
+                    &self.ws.attn_ctx_f16,
+                )?;
+
+                layer.linear_gate.encode(
+                    &enc,
+                    w_width,
+                    &self.ws.normed,
+                    &self.ws.attn_gate,
+                    Some(&self.ws.act_half),
+                )?;
+                encode_mla_vup_gate(
+                    &enc,
+                    MlaVupGateShape::contiguous(w_width, nh, kv_lora, v_head_dim)?,
+                    &self.ws.attn_ctx_f16,
+                    layer.unembed_out.as_view(),
+                    &self.ws.attn_gate,
+                    &self.ws.attn_vup,
+                )?;
+                layer.o_proj.encode(
+                    &enc,
+                    w_width,
+                    &self.ws.attn_vup,
+                    &self.ws.sub_raw,
+                    Some(&self.ws.act_half),
+                )?;
+                if let Some(ppn) = &layer.post_proj_norm {
+                    encode_rmsnorm(
+                        &enc,
+                        &self.ws.sub_raw,
+                        ppn,
+                        &self.ws.sub_out,
+                        h,
+                        w_width,
+                        rms_eps,
+                    )?;
+                } else {
+                    encode_copy_f32(&enc, &self.ws.sub_raw, &self.ws.sub_out, hidden_elems)?;
+                }
+                encode_add_f32(
+                    &enc,
+                    &self.ws.hidden,
+                    &self.ws.sub_out,
+                    &self.ws.hidden,
+                    hidden_elems,
+                )?;
+
+                encode_rmsnorm(
+                    &enc,
+                    &self.ws.hidden,
+                    &layer.post_attention_layernorm,
+                    &self.ws.normed,
+                    h,
+                    w_width,
+                    rms_eps,
+                )?;
+                layer.mlp_gate.encode(
+                    &enc,
+                    w_width,
+                    &self.ws.normed,
+                    &self.ws.mlp_gate,
+                    Some(&self.ws.act_half),
+                )?;
+                layer.mlp_up.encode(
+                    &enc,
+                    w_width,
+                    &self.ws.normed,
+                    &self.ws.mlp_up,
+                    Some(&self.ws.act_half),
+                )?;
+                encode_swiglu_mul(
+                    &enc,
+                    &self.ws.mlp_gate,
+                    &self.ws.mlp_up,
+                    &self.ws.mlp_act,
+                    mlp_elems,
+                )?;
+                layer.mlp_down.encode(
+                    &enc,
+                    w_width,
+                    &self.ws.mlp_act,
+                    &self.ws.sub_raw,
+                    Some(&self.ws.act_half),
+                )?;
+                encode_add_f32(
+                    &enc,
+                    &self.ws.hidden,
+                    &self.ws.sub_raw,
+                    &self.ws.hidden,
+                    hidden_elems,
+                )?;
+            }
+
+            // Final RMSNorm across all `w_width` rows -> `ws.hf_out[0..w_width]`.
+            encode_rmsnorm(
+                &enc,
+                &self.ws.hidden,
+                &self.final_norm,
+                &self.ws.hf_out,
+                h,
+                w_width,
+                rms_eps,
+            )?;
+
+            // Stage 1 batched base logits `W_lm @ Hf[0..w_width]` AND pre-normed
+            // `rms_norm(Hf[0..w_width], dfly_correction_hnorm)` for ALL `w_width` slots (`first = 0`).
+            let hf_slice = self.ws.hf_out.byte_slice(0, w_width * h * 4)?;
+            target.trunk.lm_head.encode(
+                &enc,
+                w_width,
+                &hf_slice,
+                &self.ws.base_logits,
+                Some(&self.ws.act_half),
+            )?;
+            encode_rmsnorm(
+                &enc,
+                &hf_slice,
+                &lc.hidden_norm,
+                &self.ws.h_corr_norm,
+                h,
+                w_width,
+                rms_eps,
+            )?;
+            enc.finish()?;
+            Ok(())
+        })();
+
+        // Always restore target KV tail bytes so target KV buffers suffer ZERO mutation.
+        for (target_l, orig) in saved_kv_tails {
+            if let SessionLayerCache::Dsa { kv_cache, .. } = &session.layers[target_l] {
+                let mut buf = kv_cache.clone();
+                if let Err(err) = buf.write_range(tail_start, &orig) {
+                    if run_result.is_ok() {
+                        run_result = Err(Hy4ModelError::InvalidState(format!(
+                            "DFly2.1 KV tail restore failed at layer {target_l}: {err}"
+                        )));
+                    }
+                }
+            }
+        }
+        run_result
+    }
+
+    /// Stage 2 for `DFly2.1` (`schema_version = 2`):
+    /// Exact full-vocabulary rank-`R` logit correction `(W_lm @ Hf[j]) + (W_corr_out @ delta_j)`
+    /// and biased `[H + R -> 1]` confidence `sigmoid(w · [Hf[j]; delta_j] + b)`.
+    fn eval_logit_correction_slot(
+        &mut self,
+        target: &Hy4FlashModel,
+        slot_0based: usize,
+        prev_token: u32,
+        eos_mask: &[u32],
+    ) -> Result<(u32, Option<u32>, f32, f32, f32), Hy4ModelError> {
+        let lc = self.logit_correction.as_ref().ok_or_else(|| {
+            Hy4ModelError::InvalidState("DFly2.1 drafter is missing logit_correction".to_string())
+        })?;
+        let h = self.config.hidden_size;
+        let rank = lc.rank;
+        let vocab_size = target.trunk.config.text.vocab_size;
+        let rms_eps = self.config.rms_norm_eps;
+
+        self.ws
+            .prev_tok_u32
+            .write_range(0, &prev_token.to_le_bytes())?;
+        // Zero the `rank`-element destination so `scaled_residual_add` computes `scale[j] * delta_raw`.
+        let zeros = vec![0u8; rank * 4];
+        self.ws.lc_delta_scaled.write_range(0, &zeros)?;
+
+        let use_gpu_top16 = vocab_size >= 16 && eos_mask.len() <= 8;
+        let enc = target.device().encode()?;
+        target
+            .trunk
+            .embed_tokens
+            .encode(&enc, 1, &self.ws.prev_tok_u32, &self.ws.prev_embed)?;
+        encode_rmsnorm(
+            &enc,
+            &self.ws.prev_embed,
+            &lc.embed_norm,
+            &self.ws.cat_b,
+            h,
+            1,
+            rms_eps,
+        )?;
+        // Exact T2 concatenation order: `[RMSNorm(Hf[j], hnorm); RMSNorm(E(prev), enorm)]`!
+        let h_norm_row = self.ws.h_corr_norm.byte_slice(slot_0based * h * 4, h * 4)?;
+        encode_concat2_f32(&enc, 1, h, &h_norm_row, &self.ws.cat_b, &self.ws.cat_2h)?;
+        lc.gate_proj.encode(
+            &enc,
+            1,
+            &self.ws.cat_2h,
+            &self.ws.hc_gate,
+            Some(&self.ws.act_half),
+        )?;
+        lc.up_proj.encode(
+            &enc,
+            1,
+            &self.ws.cat_2h,
+            &self.ws.hc_up,
+            Some(&self.ws.act_half),
+        )?;
+        encode_swiglu_mul(&enc, &self.ws.hc_gate, &self.ws.hc_up, &self.ws.hc_act, h)?;
+        lc.down_proj.encode(
+            &enc,
+            1,
+            &self.ws.hc_act,
+            &self.ws.lc_delta_raw,
+            Some(&self.ws.act_half),
+        )?;
+        encode_vision_scaled_residual_add(
+            &enc,
+            1,
+            rank,
+            &self.ws.lc_delta_raw,
+            &lc.scale_vecs[slot_0based],
+            &self.ws.lc_delta_scaled,
+        )
+        .map_err(|err| {
+            Hy4ModelError::InvalidState(format!("DFly2.1 logit_correction scale failed: {err}"))
+        })?;
+        lc.out_proj.encode(
+            &enc,
+            1,
+            &self.ws.lc_delta_scaled,
+            &self.ws.lc_logits_delta,
+            Some(&self.ws.act_half),
+        )?;
+        let base_row = self
+            .ws
+            .base_logits
+            .byte_slice(slot_0based * vocab_size * 4, vocab_size * 4)?;
+        encode_add_f32(
+            &enc,
+            &base_row,
+            &self.ws.lc_logits_delta,
+            &self.ws.lc_logits_total,
+            vocab_size,
+        )?;
+        if use_gpu_top16 {
+            encode_top_k_pool_with_workspace(
+                &enc,
+                1,
+                vocab_size,
+                16,
+                &self.ws.lc_logits_total,
+                Some(&self.ws.topk_ws),
+                &self.ws.lc_top_ids,
+                &self.ws.lc_top_scores,
+            )
+            .map_err(|err| {
+                Hy4ModelError::InvalidState(format!("DFly2.1 top-16 readout failed: {err}"))
+            })?;
+        }
+        enc.finish()?;
+
+        // Read `Hf[j]` and scaled `delta_j` directly from UMA shared memory for biased confidence.
+        let hf_raw = &self.ws.hf_out.as_bytes()[slot_0based * h * 4..(slot_0based + 1) * h * 4];
+        for (dst, c) in self
+            .ws
+            .host_h_corr
+            .iter_mut()
+            .zip(hf_raw.as_chunks::<4>().0)
+        {
+            *dst = f32::from_le_bytes(*c);
+        }
+        let delta_raw = &self.ws.lc_delta_scaled.as_bytes()[..rank * 4];
+        for (dst, c) in self
+            .ws
+            .host_delta_scratch
+            .iter_mut()
+            .zip(delta_raw.as_chunks::<4>().0)
+        {
+            *dst = f32::from_le_bytes(*c);
+        }
+
+        let (id1, id2, s1, s2, softmax_p1) = if use_gpu_top16 {
+            let mut ids = [0u32; 16];
+            let mut scores = [0.0f32; 16];
+            for (dst, c) in ids
+                .iter_mut()
+                .zip(self.ws.lc_top_ids.as_bytes()[..16 * 4].as_chunks::<4>().0)
+            {
+                *dst = u32::from_le_bytes(*c);
+            }
+            for (dst, c) in scores.iter_mut().zip(
+                self.ws.lc_top_scores.as_bytes()[..16 * 4]
+                    .as_chunks::<4>()
+                    .0,
+            ) {
+                *dst = f32::from_le_bytes(*c);
+            }
+            score_top2_and_softmax_p1(&ids, &scores, eos_mask)
+        } else {
+            let raw = &self.ws.lc_logits_total.as_bytes()[..vocab_size * 4];
+            let ids: Vec<u32> = (0..vocab_size as u32).collect();
+            let scores: Vec<f32> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect();
+            score_top2_and_softmax_p1(&ids, &scores, eos_mask)
+        };
+
+        let conf = match &self.biased_confidence {
+            Some(bc) => bc.eval_prob(&self.ws.host_h_corr, &self.ws.host_delta_scratch),
+            None => softmax_p1,
         };
         Ok((id1, id2, s1, s2, conf))
     }

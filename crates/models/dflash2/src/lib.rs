@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Configuration, weights metadata, and value reconstruction for the DFlash2
 //! draft model.
 //!
@@ -45,8 +47,9 @@ pub use config::{
 pub use ledger::{Consumer, Dtype, Header, HeaderTensor, Ledger, LedgerEntry, LedgerError};
 pub use model::{
     is_in_qwen_draft_subset, is_in_qwen_narrow_draft_subset, merge_qwen_draft_vocab_leading,
-    qwen_draft_subset_holds_window, qwen_draft_vocab_leading_for_window, AttentionShape,
-    AttentionSplit, CaptureSlotsRef, DraftAheadLaneInput, DraftAheadLaneReadback, DraftAheadState,
+    qwen_draft_subset_holds_window, qwen_draft_vocab_leading_for_window,
+    required_dflash2_ggml_vocab_kernels, required_dflash2_kernels, AttentionShape, AttentionSplit,
+    CaptureSlotsRef, DraftAheadLaneInput, DraftAheadLaneReadback, DraftAheadState,
     DraftAheadTailConfig, DraftMode, Drafter, DrafterContext, DrafterContextSnapshot, DrafterError,
     DrafterGeometry, DrafterGpuStateCapture, DrafterScratch, DrafterWeight, DrafterWeights,
     LayerTensors, MetalVocabHead, MetalVocabularyRef, PlannedTensor, SelectorReadback,

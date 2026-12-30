@@ -20,11 +20,35 @@ use super::activation::{
     ensure_disjoint_buffers, F32Act, LinearInput,
 };
 use super::ggml_linear::{
-    GgmlLinearBackend, GgmlWeightFormat, GGML_IQ3_S_DEQUANT_F16_TILED_KERNEL,
+    GgmlLinearBackend, GgmlWeightFormat, GGML_IQ1_M_DEQUANT_F16_TILED_KERNEL,
+    GGML_IQ1_M_EMBED_GATHER_F32_KERNEL, GGML_IQ1_M_F16_MATMUL_M64_KERNEL,
+    GGML_IQ1_M_F16_MATMUL_TENSOR_M16_KERNEL, GGML_IQ1_M_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_IQ1_M_F16_MATMUL_TENSOR_M64_KERNEL, GGML_IQ1_M_F16_SKINNY_R8_KERNEL,
+    GGML_IQ1_M_F32_GEMV_R1_KERNEL, GGML_IQ1_S_DEQUANT_F16_TILED_KERNEL,
+    GGML_IQ1_S_EMBED_GATHER_F32_KERNEL, GGML_IQ1_S_F16_MATMUL_M64_KERNEL,
+    GGML_IQ1_S_F16_MATMUL_TENSOR_M16_KERNEL, GGML_IQ1_S_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_IQ1_S_F16_MATMUL_TENSOR_M64_KERNEL, GGML_IQ1_S_F16_SKINNY_R8_KERNEL,
+    GGML_IQ1_S_F32_GEMV_R1_KERNEL, GGML_IQ2_S_DEQUANT_F16_TILED_KERNEL,
+    GGML_IQ2_S_EMBED_GATHER_F32_KERNEL, GGML_IQ2_S_F16_MATMUL_M64_KERNEL,
+    GGML_IQ2_S_F16_MATMUL_TENSOR_M16_KERNEL, GGML_IQ2_S_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_IQ2_S_F16_MATMUL_TENSOR_M64_KERNEL, GGML_IQ2_S_F16_SKINNY_R8_KERNEL,
+    GGML_IQ2_S_F32_GEMV_R1_KERNEL, GGML_IQ2_XS_DEQUANT_F16_TILED_KERNEL,
+    GGML_IQ2_XS_EMBED_GATHER_F32_KERNEL, GGML_IQ2_XS_F16_MATMUL_M64_KERNEL,
+    GGML_IQ2_XS_F16_MATMUL_TENSOR_M16_KERNEL, GGML_IQ2_XS_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_IQ2_XS_F16_MATMUL_TENSOR_M64_KERNEL, GGML_IQ2_XS_F16_SKINNY_R8_KERNEL,
+    GGML_IQ2_XS_F32_GEMV_R1_KERNEL, GGML_IQ2_XXS_DEQUANT_F16_TILED_KERNEL,
+    GGML_IQ2_XXS_EMBED_GATHER_F32_KERNEL, GGML_IQ2_XXS_F16_MATMUL_M64_KERNEL,
+    GGML_IQ2_XXS_F16_MATMUL_TENSOR_M16_KERNEL, GGML_IQ2_XXS_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_IQ2_XXS_F16_MATMUL_TENSOR_M64_KERNEL, GGML_IQ2_XXS_F16_SKINNY_R8_KERNEL,
+    GGML_IQ2_XXS_F32_GEMV_R1_KERNEL, GGML_IQ3_S_DEQUANT_F16_TILED_KERNEL,
     GGML_IQ3_S_EMBED_GATHER_F32_KERNEL, GGML_IQ3_S_F16_MATMUL_M64_KERNEL,
     GGML_IQ3_S_F16_MATMUL_TENSOR_M16_KERNEL, GGML_IQ3_S_F16_MATMUL_TENSOR_M32_KERNEL,
     GGML_IQ3_S_F16_MATMUL_TENSOR_M64_KERNEL, GGML_IQ3_S_F16_SKINNY_R8_KERNEL,
-    GGML_IQ3_S_F32_GEMV_R1_KERNEL, GGML_IQ4_NL_DEQUANT_F16_TILED_KERNEL,
+    GGML_IQ3_S_F32_GEMV_R1_KERNEL, GGML_IQ3_XXS_DEQUANT_F16_TILED_KERNEL,
+    GGML_IQ3_XXS_EMBED_GATHER_F32_KERNEL, GGML_IQ3_XXS_F16_MATMUL_M64_KERNEL,
+    GGML_IQ3_XXS_F16_MATMUL_TENSOR_M16_KERNEL, GGML_IQ3_XXS_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_IQ3_XXS_F16_MATMUL_TENSOR_M64_KERNEL, GGML_IQ3_XXS_F16_SKINNY_R8_KERNEL,
+    GGML_IQ3_XXS_F32_GEMV_R1_KERNEL, GGML_IQ4_NL_DEQUANT_F16_TILED_KERNEL,
     GGML_IQ4_NL_EMBED_GATHER_F32_KERNEL, GGML_IQ4_NL_F16_MATMUL_M64_KERNEL,
     GGML_IQ4_NL_F16_MATMUL_TENSOR_M16_KERNEL, GGML_IQ4_NL_F16_MATMUL_TENSOR_M32_KERNEL,
     GGML_IQ4_NL_F16_MATMUL_TENSOR_M64_KERNEL, GGML_IQ4_NL_F16_SKINNY_R8_KERNEL,
@@ -37,6 +61,14 @@ use super::ggml_linear::{
     GGML_Q2_0_F16_MATMUL_M64_KERNEL, GGML_Q2_0_F16_MATMUL_TENSOR_M16_KERNEL,
     GGML_Q2_0_F16_MATMUL_TENSOR_M32_KERNEL, GGML_Q2_0_F16_MATMUL_TENSOR_M64_KERNEL,
     GGML_Q2_0_F16_SKINNY_R8_KERNEL, GGML_Q2_0_F32_GEMV_R1_KERNEL, GGML_Q2_0_F32_GEMV_R4_KERNEL,
+    GGML_Q2_K_DEQUANT_F16_TILED_KERNEL, GGML_Q2_K_EMBED_GATHER_F32_KERNEL,
+    GGML_Q2_K_F16_MATMUL_M64_KERNEL, GGML_Q2_K_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_Q2_K_F16_MATMUL_TENSOR_M32_KERNEL, GGML_Q2_K_F16_MATMUL_TENSOR_M64_KERNEL,
+    GGML_Q2_K_F16_SKINNY_R8_KERNEL, GGML_Q2_K_F32_GEMV_R1_KERNEL,
+    GGML_Q3_K_DEQUANT_F16_TILED_KERNEL, GGML_Q3_K_EMBED_GATHER_F32_KERNEL,
+    GGML_Q3_K_F16_MATMUL_M64_KERNEL, GGML_Q3_K_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_Q3_K_F16_MATMUL_TENSOR_M32_KERNEL, GGML_Q3_K_F16_MATMUL_TENSOR_M64_KERNEL,
+    GGML_Q3_K_F16_SKINNY_R8_KERNEL, GGML_Q3_K_F32_GEMV_R1_KERNEL,
     GGML_Q4_K_DEQUANT_F16_TILED_KERNEL, GGML_Q4_K_EMBED_GATHER_F32_KERNEL,
     GGML_Q4_K_F16_MATMUL_M64_KERNEL, GGML_Q4_K_F16_MATMUL_TENSOR_M16_KERNEL,
     GGML_Q4_K_F16_MATMUL_TENSOR_M32_KERNEL, GGML_Q4_K_F16_MATMUL_TENSOR_M64_KERNEL,
@@ -3760,6 +3792,163 @@ const K_GGML_Q2_0_TENSOR_LARGE: &[&str] = &[
     F16_MATMUL_MMA_TILED_KERNEL,
 ];
 
+macro_rules! ggml_sb256_const_slices {
+    (
+        $gemv_r1:ident, $skinny_r8:ident, $matmul_m64:ident, $large:ident,
+        $t_small:ident, $t_med:ident, $t_large:ident,
+        $r1_k:expr, $sk8_k:expr, $m64_k:expr, $deq_k:expr,
+        $t16_k:expr, $t32_k:expr, $t64_k:expr
+    ) => {
+        const $gemv_r1: &[&str] = &[$r1_k];
+        const $skinny_r8: &[&str] = &[$r1_k, MMA_F32_TO_F16_KERNEL, $sk8_k];
+        const $matmul_m64: &[&str] = &[MMA_F32_TO_F16_KERNEL, $m64_k];
+        const $large: &[&str] = &[
+            MMA_F32_TO_F16_KERNEL,
+            $m64_k,
+            $deq_k,
+            F16_MATMUL_MMA_TILED_KERNEL,
+        ];
+        const $t_small: &[&str] = &[MMA_F32_TO_F16_KERNEL, $t16_k, $t32_k, $m64_k];
+        const $t_med: &[&str] = &[MMA_F32_TO_F16_KERNEL, $t64_k, $m64_k];
+        const $t_large: &[&str] = &[
+            MMA_F32_TO_F16_KERNEL,
+            $t64_k,
+            $m64_k,
+            $deq_k,
+            F16_MATMUL_MMA_TILED_KERNEL,
+        ];
+    };
+}
+
+ggml_sb256_const_slices!(
+    K_GGML_IQ3_XXS_GEMV_R1,
+    K_GGML_IQ3_XXS_SKINNY_R8,
+    K_GGML_IQ3_XXS_MATMUL_M64,
+    K_GGML_IQ3_XXS_LARGE,
+    K_GGML_IQ3_XXS_TENSOR_SMALL,
+    K_GGML_IQ3_XXS_TENSOR_MED,
+    K_GGML_IQ3_XXS_TENSOR_LARGE,
+    GGML_IQ3_XXS_F32_GEMV_R1_KERNEL,
+    GGML_IQ3_XXS_F16_SKINNY_R8_KERNEL,
+    GGML_IQ3_XXS_F16_MATMUL_M64_KERNEL,
+    GGML_IQ3_XXS_DEQUANT_F16_TILED_KERNEL,
+    GGML_IQ3_XXS_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_IQ3_XXS_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_IQ3_XXS_F16_MATMUL_TENSOR_M64_KERNEL
+);
+ggml_sb256_const_slices!(
+    K_GGML_IQ2_S_GEMV_R1,
+    K_GGML_IQ2_S_SKINNY_R8,
+    K_GGML_IQ2_S_MATMUL_M64,
+    K_GGML_IQ2_S_LARGE,
+    K_GGML_IQ2_S_TENSOR_SMALL,
+    K_GGML_IQ2_S_TENSOR_MED,
+    K_GGML_IQ2_S_TENSOR_LARGE,
+    GGML_IQ2_S_F32_GEMV_R1_KERNEL,
+    GGML_IQ2_S_F16_SKINNY_R8_KERNEL,
+    GGML_IQ2_S_F16_MATMUL_M64_KERNEL,
+    GGML_IQ2_S_DEQUANT_F16_TILED_KERNEL,
+    GGML_IQ2_S_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_IQ2_S_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_IQ2_S_F16_MATMUL_TENSOR_M64_KERNEL
+);
+ggml_sb256_const_slices!(
+    K_GGML_IQ2_XS_GEMV_R1,
+    K_GGML_IQ2_XS_SKINNY_R8,
+    K_GGML_IQ2_XS_MATMUL_M64,
+    K_GGML_IQ2_XS_LARGE,
+    K_GGML_IQ2_XS_TENSOR_SMALL,
+    K_GGML_IQ2_XS_TENSOR_MED,
+    K_GGML_IQ2_XS_TENSOR_LARGE,
+    GGML_IQ2_XS_F32_GEMV_R1_KERNEL,
+    GGML_IQ2_XS_F16_SKINNY_R8_KERNEL,
+    GGML_IQ2_XS_F16_MATMUL_M64_KERNEL,
+    GGML_IQ2_XS_DEQUANT_F16_TILED_KERNEL,
+    GGML_IQ2_XS_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_IQ2_XS_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_IQ2_XS_F16_MATMUL_TENSOR_M64_KERNEL
+);
+ggml_sb256_const_slices!(
+    K_GGML_IQ2_XXS_GEMV_R1,
+    K_GGML_IQ2_XXS_SKINNY_R8,
+    K_GGML_IQ2_XXS_MATMUL_M64,
+    K_GGML_IQ2_XXS_LARGE,
+    K_GGML_IQ2_XXS_TENSOR_SMALL,
+    K_GGML_IQ2_XXS_TENSOR_MED,
+    K_GGML_IQ2_XXS_TENSOR_LARGE,
+    GGML_IQ2_XXS_F32_GEMV_R1_KERNEL,
+    GGML_IQ2_XXS_F16_SKINNY_R8_KERNEL,
+    GGML_IQ2_XXS_F16_MATMUL_M64_KERNEL,
+    GGML_IQ2_XXS_DEQUANT_F16_TILED_KERNEL,
+    GGML_IQ2_XXS_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_IQ2_XXS_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_IQ2_XXS_F16_MATMUL_TENSOR_M64_KERNEL
+);
+ggml_sb256_const_slices!(
+    K_GGML_IQ1_M_GEMV_R1,
+    K_GGML_IQ1_M_SKINNY_R8,
+    K_GGML_IQ1_M_MATMUL_M64,
+    K_GGML_IQ1_M_LARGE,
+    K_GGML_IQ1_M_TENSOR_SMALL,
+    K_GGML_IQ1_M_TENSOR_MED,
+    K_GGML_IQ1_M_TENSOR_LARGE,
+    GGML_IQ1_M_F32_GEMV_R1_KERNEL,
+    GGML_IQ1_M_F16_SKINNY_R8_KERNEL,
+    GGML_IQ1_M_F16_MATMUL_M64_KERNEL,
+    GGML_IQ1_M_DEQUANT_F16_TILED_KERNEL,
+    GGML_IQ1_M_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_IQ1_M_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_IQ1_M_F16_MATMUL_TENSOR_M64_KERNEL
+);
+ggml_sb256_const_slices!(
+    K_GGML_IQ1_S_GEMV_R1,
+    K_GGML_IQ1_S_SKINNY_R8,
+    K_GGML_IQ1_S_MATMUL_M64,
+    K_GGML_IQ1_S_LARGE,
+    K_GGML_IQ1_S_TENSOR_SMALL,
+    K_GGML_IQ1_S_TENSOR_MED,
+    K_GGML_IQ1_S_TENSOR_LARGE,
+    GGML_IQ1_S_F32_GEMV_R1_KERNEL,
+    GGML_IQ1_S_F16_SKINNY_R8_KERNEL,
+    GGML_IQ1_S_F16_MATMUL_M64_KERNEL,
+    GGML_IQ1_S_DEQUANT_F16_TILED_KERNEL,
+    GGML_IQ1_S_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_IQ1_S_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_IQ1_S_F16_MATMUL_TENSOR_M64_KERNEL
+);
+ggml_sb256_const_slices!(
+    K_GGML_Q2_K_GEMV_R1,
+    K_GGML_Q2_K_SKINNY_R8,
+    K_GGML_Q2_K_MATMUL_M64,
+    K_GGML_Q2_K_LARGE,
+    K_GGML_Q2_K_TENSOR_SMALL,
+    K_GGML_Q2_K_TENSOR_MED,
+    K_GGML_Q2_K_TENSOR_LARGE,
+    GGML_Q2_K_F32_GEMV_R1_KERNEL,
+    GGML_Q2_K_F16_SKINNY_R8_KERNEL,
+    GGML_Q2_K_F16_MATMUL_M64_KERNEL,
+    GGML_Q2_K_DEQUANT_F16_TILED_KERNEL,
+    GGML_Q2_K_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_Q2_K_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_Q2_K_F16_MATMUL_TENSOR_M64_KERNEL
+);
+ggml_sb256_const_slices!(
+    K_GGML_Q3_K_GEMV_R1,
+    K_GGML_Q3_K_SKINNY_R8,
+    K_GGML_Q3_K_MATMUL_M64,
+    K_GGML_Q3_K_LARGE,
+    K_GGML_Q3_K_TENSOR_SMALL,
+    K_GGML_Q3_K_TENSOR_MED,
+    K_GGML_Q3_K_TENSOR_LARGE,
+    GGML_Q3_K_F32_GEMV_R1_KERNEL,
+    GGML_Q3_K_F16_SKINNY_R8_KERNEL,
+    GGML_Q3_K_F16_MATMUL_M64_KERNEL,
+    GGML_Q3_K_DEQUANT_F16_TILED_KERNEL,
+    GGML_Q3_K_F16_MATMUL_TENSOR_M16_KERNEL,
+    GGML_Q3_K_F16_MATMUL_TENSOR_M32_KERNEL,
+    GGML_Q3_K_F16_MATMUL_TENSOR_M64_KERNEL
+);
+
 const fn ggml_linear_entry(
     weight: GgmlWeightFormat,
     regime: RowRegime,
@@ -3791,7 +3980,10 @@ pub const fn resolve_ggml_linear_entry(
     use ActivationFormat as Act;
     use EntryStatus::Optimal;
     use GgmlLinearBackend as Back;
-    use GgmlWeightFormat::{Iq3S, Iq4Nl, Iq4Xs, Q2_0, Q4K, Q5K, Q6K, Q8_0};
+    use GgmlWeightFormat::{
+        Iq1M, Iq1S, Iq2S, Iq2Xs, Iq2Xxs, Iq3S, Iq3Xxs, Iq4Nl, Iq4Xs, Q2K, Q2_0, Q3K, Q4K, Q5K, Q6K,
+        Q8_0,
+    };
     use HardwareTier::{BaselineMma, HalfMma, TensorOps};
     use RowRegime::{Decode, LargeBlock, MedBlock, Skinny, SmallBlock};
 
@@ -4915,16 +5107,156 @@ pub const fn resolve_ggml_linear_entry(
             Optimal,
             K_GGML_Q2_0_TENSOR_LARGE,
         ),
+        (
+            fmt @ (Iq3Xxs | Iq2S | Iq2Xs | Iq2Xxs | Iq1M | Iq1S | Q2K | Q3K),
+            Decode,
+            BaselineMma | HalfMma | TensorOps,
+        ) => {
+            let (backend, req) = match fmt {
+                Iq3Xxs => (Back::Iq3XxsGemvR1, K_GGML_IQ3_XXS_GEMV_R1),
+                Iq2S => (Back::Iq2SGemvR1, K_GGML_IQ2_S_GEMV_R1),
+                Iq2Xs => (Back::Iq2XsGemvR1, K_GGML_IQ2_XS_GEMV_R1),
+                Iq2Xxs => (Back::Iq2XxsGemvR1, K_GGML_IQ2_XXS_GEMV_R1),
+                Iq1M => (Back::Iq1MGemvR1, K_GGML_IQ1_M_GEMV_R1),
+                Iq1S => (Back::Iq1SGemvR1, K_GGML_IQ1_S_GEMV_R1),
+                Q2K => (Back::Q2KGemvR1, K_GGML_Q2_K_GEMV_R1),
+                Q3K => (Back::Q3KGemvR1, K_GGML_Q3_K_GEMV_R1),
+                _ => unreachable!(),
+            };
+            ggml_linear_entry(fmt, Decode, tier, Act::F32, backend, Optimal, req)
+        }
+        (
+            fmt @ (Iq3Xxs | Iq2S | Iq2Xs | Iq2Xxs | Iq1M | Iq1S | Q2K | Q3K),
+            Skinny,
+            BaselineMma | HalfMma | TensorOps,
+        ) => {
+            let (backend, req) = match fmt {
+                Iq3Xxs => (Back::Iq3XxsSkinnyR8, K_GGML_IQ3_XXS_SKINNY_R8),
+                Iq2S => (Back::Iq2SSkinnyR8, K_GGML_IQ2_S_SKINNY_R8),
+                Iq2Xs => (Back::Iq2XsSkinnyR8, K_GGML_IQ2_XS_SKINNY_R8),
+                Iq2Xxs => (Back::Iq2XxsSkinnyR8, K_GGML_IQ2_XXS_SKINNY_R8),
+                Iq1M => (Back::Iq1MSkinnyR8, K_GGML_IQ1_M_SKINNY_R8),
+                Iq1S => (Back::Iq1SSkinnyR8, K_GGML_IQ1_S_SKINNY_R8),
+                Q2K => (Back::Q2KSkinnyR8, K_GGML_Q2_K_SKINNY_R8),
+                Q3K => (Back::Q3KSkinnyR8, K_GGML_Q3_K_SKINNY_R8),
+                _ => unreachable!(),
+            };
+            ggml_linear_entry(fmt, Skinny, tier, Act::F16, backend, Optimal, req)
+        }
+        (
+            fmt @ (Iq3Xxs | Iq2S | Iq2Xs | Iq2Xxs | Iq1M | Iq1S | Q2K | Q3K),
+            SmallBlock,
+            BaselineMma | HalfMma,
+        ) => {
+            let (backend, req) = match fmt {
+                Iq3Xxs => (Back::Iq3XxsMatmulM64, K_GGML_IQ3_XXS_MATMUL_M64),
+                Iq2S => (Back::Iq2SMatmulM64, K_GGML_IQ2_S_MATMUL_M64),
+                Iq2Xs => (Back::Iq2XsMatmulM64, K_GGML_IQ2_XS_MATMUL_M64),
+                Iq2Xxs => (Back::Iq2XxsMatmulM64, K_GGML_IQ2_XXS_MATMUL_M64),
+                Iq1M => (Back::Iq1MMatmulM64, K_GGML_IQ1_M_MATMUL_M64),
+                Iq1S => (Back::Iq1SMatmulM64, K_GGML_IQ1_S_MATMUL_M64),
+                Q2K => (Back::Q2KMatmulM64, K_GGML_Q2_K_MATMUL_M64),
+                Q3K => (Back::Q3KMatmulM64, K_GGML_Q3_K_MATMUL_M64),
+                _ => unreachable!(),
+            };
+            ggml_linear_entry(fmt, SmallBlock, tier, Act::F16, backend, Optimal, req)
+        }
+        (
+            fmt @ (Iq3Xxs | Iq2S | Iq2Xs | Iq2Xxs | Iq1M | Iq1S | Q2K | Q3K),
+            SmallBlock,
+            TensorOps,
+        ) => {
+            let (backend, req) = match fmt {
+                Iq3Xxs => (Back::Iq3XxsTensorM32, K_GGML_IQ3_XXS_TENSOR_SMALL),
+                Iq2S => (Back::Iq2STensorM32, K_GGML_IQ2_S_TENSOR_SMALL),
+                Iq2Xs => (Back::Iq2XsTensorM32, K_GGML_IQ2_XS_TENSOR_SMALL),
+                Iq2Xxs => (Back::Iq2XxsTensorM32, K_GGML_IQ2_XXS_TENSOR_SMALL),
+                Iq1M => (Back::Iq1MTensorM32, K_GGML_IQ1_M_TENSOR_SMALL),
+                Iq1S => (Back::Iq1STensorM32, K_GGML_IQ1_S_TENSOR_SMALL),
+                Q2K => (Back::Q2KTensorM32, K_GGML_Q2_K_TENSOR_SMALL),
+                Q3K => (Back::Q3KTensorM32, K_GGML_Q3_K_TENSOR_SMALL),
+                _ => unreachable!(),
+            };
+            ggml_linear_entry(fmt, SmallBlock, TensorOps, Act::F16, backend, Optimal, req)
+        }
+        (
+            fmt @ (Iq3Xxs | Iq2S | Iq2Xs | Iq2Xxs | Iq1M | Iq1S | Q2K | Q3K),
+            MedBlock,
+            BaselineMma | HalfMma,
+        ) => {
+            let (backend, req) = match fmt {
+                Iq3Xxs => (Back::Iq3XxsMatmulM64, K_GGML_IQ3_XXS_MATMUL_M64),
+                Iq2S => (Back::Iq2SMatmulM64, K_GGML_IQ2_S_MATMUL_M64),
+                Iq2Xs => (Back::Iq2XsMatmulM64, K_GGML_IQ2_XS_MATMUL_M64),
+                Iq2Xxs => (Back::Iq2XxsMatmulM64, K_GGML_IQ2_XXS_MATMUL_M64),
+                Iq1M => (Back::Iq1MMatmulM64, K_GGML_IQ1_M_MATMUL_M64),
+                Iq1S => (Back::Iq1SMatmulM64, K_GGML_IQ1_S_MATMUL_M64),
+                Q2K => (Back::Q2KMatmulM64, K_GGML_Q2_K_MATMUL_M64),
+                Q3K => (Back::Q3KMatmulM64, K_GGML_Q3_K_MATMUL_M64),
+                _ => unreachable!(),
+            };
+            ggml_linear_entry(fmt, MedBlock, tier, Act::F16, backend, Optimal, req)
+        }
+        (fmt @ (Iq3Xxs | Iq2S | Iq2Xs | Iq2Xxs | Iq1M | Iq1S | Q2K | Q3K), MedBlock, TensorOps) => {
+            let (backend, req) = match fmt {
+                Iq3Xxs => (Back::Iq3XxsTensorM64, K_GGML_IQ3_XXS_TENSOR_MED),
+                Iq2S => (Back::Iq2STensorM64, K_GGML_IQ2_S_TENSOR_MED),
+                Iq2Xs => (Back::Iq2XsTensorM64, K_GGML_IQ2_XS_TENSOR_MED),
+                Iq2Xxs => (Back::Iq2XxsTensorM64, K_GGML_IQ2_XXS_TENSOR_MED),
+                Iq1M => (Back::Iq1MTensorM64, K_GGML_IQ1_M_TENSOR_MED),
+                Iq1S => (Back::Iq1STensorM64, K_GGML_IQ1_S_TENSOR_MED),
+                Q2K => (Back::Q2KTensorM64, K_GGML_Q2_K_TENSOR_MED),
+                Q3K => (Back::Q3KTensorM64, K_GGML_Q3_K_TENSOR_MED),
+                _ => unreachable!(),
+            };
+            ggml_linear_entry(fmt, MedBlock, TensorOps, Act::F16, backend, Optimal, req)
+        }
+        (
+            fmt @ (Iq3Xxs | Iq2S | Iq2Xs | Iq2Xxs | Iq1M | Iq1S | Q2K | Q3K),
+            LargeBlock,
+            BaselineMma | HalfMma,
+        ) => {
+            let (backend, req) = match fmt {
+                Iq3Xxs => (Back::Iq3XxsTiledF16, K_GGML_IQ3_XXS_LARGE),
+                Iq2S => (Back::Iq2STiledF16, K_GGML_IQ2_S_LARGE),
+                Iq2Xs => (Back::Iq2XsTiledF16, K_GGML_IQ2_XS_LARGE),
+                Iq2Xxs => (Back::Iq2XxsTiledF16, K_GGML_IQ2_XXS_LARGE),
+                Iq1M => (Back::Iq1MTiledF16, K_GGML_IQ1_M_LARGE),
+                Iq1S => (Back::Iq1STiledF16, K_GGML_IQ1_S_LARGE),
+                Q2K => (Back::Q2KTiledF16, K_GGML_Q2_K_LARGE),
+                Q3K => (Back::Q3KTiledF16, K_GGML_Q3_K_LARGE),
+                _ => unreachable!(),
+            };
+            ggml_linear_entry(fmt, LargeBlock, tier, Act::F16, backend, Optimal, req)
+        }
+        (
+            fmt @ (Iq3Xxs | Iq2S | Iq2Xs | Iq2Xxs | Iq1M | Iq1S | Q2K | Q3K),
+            LargeBlock,
+            TensorOps,
+        ) => {
+            let (backend, req) = match fmt {
+                Iq3Xxs => (Back::Iq3XxsTensorM64, K_GGML_IQ3_XXS_TENSOR_LARGE),
+                Iq2S => (Back::Iq2STensorM64, K_GGML_IQ2_S_TENSOR_LARGE),
+                Iq2Xs => (Back::Iq2XsTensorM64, K_GGML_IQ2_XS_TENSOR_LARGE),
+                Iq2Xxs => (Back::Iq2XxsTensorM64, K_GGML_IQ2_XXS_TENSOR_LARGE),
+                Iq1M => (Back::Iq1MTensorM64, K_GGML_IQ1_M_TENSOR_LARGE),
+                Iq1S => (Back::Iq1STensorM64, K_GGML_IQ1_S_TENSOR_LARGE),
+                Q2K => (Back::Q2KTensorM64, K_GGML_Q2_K_TENSOR_LARGE),
+                Q3K => (Back::Q3KTensorM64, K_GGML_Q3_K_TENSOR_LARGE),
+                _ => unreachable!(),
+            };
+            ggml_linear_entry(fmt, LargeBlock, TensorOps, Act::F16, backend, Optimal, req)
+        }
     }
 }
 
-const fn build_ggml_linear_dispatch_table() -> [GgmlLinearDispatchEntry; 120] {
+const fn build_ggml_linear_dispatch_table() -> [GgmlLinearDispatchEntry; 240] {
     let placeholder = resolve_ggml_linear_entry(
         GgmlWeightFormat::Q8_0,
         RowRegime::Decode,
         HardwareTier::BaselineMma,
     );
-    let mut table = [placeholder; 120];
+    let mut table = [placeholder; 240];
     let mut idx = 0;
     let mut wi = 0;
     while wi < GgmlWeightFormat::ALL.len() {
@@ -4947,8 +5279,8 @@ const fn build_ggml_linear_dispatch_table() -> [GgmlLinearDispatchEntry; 120] {
     table
 }
 
-/// Complete `8 × 5 × 3 = 120` compile-time GGML dense linear dispatch matrix.
-pub const GGML_LINEAR_DISPATCH_TABLE: [GgmlLinearDispatchEntry; 120] =
+/// Complete `16 × 5 × 3 = 240` compile-time GGML dense linear dispatch matrix.
+pub const GGML_LINEAR_DISPATCH_TABLE: [GgmlLinearDispatchEntry; 240] =
     build_ggml_linear_dispatch_table();
 
 /// One cell of the compile-time GGML embedding gather dispatch table.
@@ -4970,6 +5302,14 @@ pub const fn resolve_ggml_embed_entry(weight: GgmlWeightFormat) -> GgmlEmbedDisp
         GgmlWeightFormat::Iq4Nl => GGML_IQ4_NL_EMBED_GATHER_F32_KERNEL,
         GgmlWeightFormat::Iq3S => GGML_IQ3_S_EMBED_GATHER_F32_KERNEL,
         GgmlWeightFormat::Q2_0 => GGML_Q2_0_EMBED_GATHER_F32_KERNEL,
+        GgmlWeightFormat::Iq3Xxs => GGML_IQ3_XXS_EMBED_GATHER_F32_KERNEL,
+        GgmlWeightFormat::Iq2S => GGML_IQ2_S_EMBED_GATHER_F32_KERNEL,
+        GgmlWeightFormat::Iq2Xs => GGML_IQ2_XS_EMBED_GATHER_F32_KERNEL,
+        GgmlWeightFormat::Iq2Xxs => GGML_IQ2_XXS_EMBED_GATHER_F32_KERNEL,
+        GgmlWeightFormat::Iq1M => GGML_IQ1_M_EMBED_GATHER_F32_KERNEL,
+        GgmlWeightFormat::Iq1S => GGML_IQ1_S_EMBED_GATHER_F32_KERNEL,
+        GgmlWeightFormat::Q2K => GGML_Q2_K_EMBED_GATHER_F32_KERNEL,
+        GgmlWeightFormat::Q3K => GGML_Q3_K_EMBED_GATHER_F32_KERNEL,
     };
     GgmlEmbedDispatchEntry {
         weight,
@@ -4978,8 +5318,8 @@ pub const fn resolve_ggml_embed_entry(weight: GgmlWeightFormat) -> GgmlEmbedDisp
     }
 }
 
-/// Complete 8-cell compile-time GGML embedding gather dispatch table.
-pub const GGML_EMBED_DISPATCH_TABLE: [GgmlEmbedDispatchEntry; 8] = [
+/// Complete 16-cell compile-time GGML embedding gather dispatch table.
+pub const GGML_EMBED_DISPATCH_TABLE: [GgmlEmbedDispatchEntry; 16] = [
     resolve_ggml_embed_entry(GgmlWeightFormat::Q8_0),
     resolve_ggml_embed_entry(GgmlWeightFormat::Q5K),
     resolve_ggml_embed_entry(GgmlWeightFormat::Q6K),
@@ -4988,6 +5328,14 @@ pub const GGML_EMBED_DISPATCH_TABLE: [GgmlEmbedDispatchEntry; 8] = [
     resolve_ggml_embed_entry(GgmlWeightFormat::Iq4Nl),
     resolve_ggml_embed_entry(GgmlWeightFormat::Iq3S),
     resolve_ggml_embed_entry(GgmlWeightFormat::Q2_0),
+    resolve_ggml_embed_entry(GgmlWeightFormat::Iq3Xxs),
+    resolve_ggml_embed_entry(GgmlWeightFormat::Iq2S),
+    resolve_ggml_embed_entry(GgmlWeightFormat::Iq2Xs),
+    resolve_ggml_embed_entry(GgmlWeightFormat::Iq2Xxs),
+    resolve_ggml_embed_entry(GgmlWeightFormat::Iq1M),
+    resolve_ggml_embed_entry(GgmlWeightFormat::Iq1S),
+    resolve_ggml_embed_entry(GgmlWeightFormat::Q2K),
+    resolve_ggml_embed_entry(GgmlWeightFormat::Q3K),
 ];
 
 /// Return the deduplicated list of Metal kernel names needed to serve every
@@ -8835,23 +9183,38 @@ pub enum EmbedWeight<'a> {
     F32 {
         table: &'a Buffer,
     },
+    Ggml {
+        format: GgmlWeightFormat,
+        table: &'a Buffer,
+        table_offset_bytes: u64,
+    },
 }
 
 impl EmbedWeight<'_> {
-    pub const fn format(&self) -> EmbedWeightFormat {
+    /// Return the non-GGML embedding weight format, or `None` for [`Self::Ggml`].
+    pub const fn format(&self) -> Option<EmbedWeightFormat> {
         match self {
-            Self::Q4G64 { .. } => EmbedWeightFormat::Q4G64,
-            Self::Q5G64 { .. } => EmbedWeightFormat::Q5G64,
-            Self::Q6G64 { .. } => EmbedWeightFormat::Q6G64,
-            Self::Q8G64 { .. } => EmbedWeightFormat::Q8G64,
-            Self::Bf16 { .. } => EmbedWeightFormat::Bf16,
-            Self::F32 { .. } => EmbedWeightFormat::F32,
+            Self::Q4G64 { .. } => Some(EmbedWeightFormat::Q4G64),
+            Self::Q5G64 { .. } => Some(EmbedWeightFormat::Q5G64),
+            Self::Q6G64 { .. } => Some(EmbedWeightFormat::Q6G64),
+            Self::Q8G64 { .. } => Some(EmbedWeightFormat::Q8G64),
+            Self::Bf16 { .. } => Some(EmbedWeightFormat::Bf16),
+            Self::F32 { .. } => Some(EmbedWeightFormat::F32),
+            Self::Ggml { .. } => None,
+        }
+    }
+
+    /// Return the GGML embedding format when backed by [`Self::Ggml`].
+    pub const fn ggml_format(&self) -> Option<GgmlWeightFormat> {
+        match self {
+            Self::Ggml { format, .. } => Some(*format),
+            _ => None,
         }
     }
 }
 
-/// Unified embedding gather entrypoint across `Q4/Q5/Q6/Q8/BF16/F32`, returning
-/// the exact dispatched kernel name from [`EMBED_DISPATCH_TABLE`].
+/// Unified embedding gather entrypoint across `Q4/Q5/Q6/Q8/BF16/F32` and all `16`
+/// [`GgmlWeightFormat`] variants, returning the exact dispatched kernel name.
 pub fn encode_embed_gather(
     encoder: &Encoder<'_>,
     rows: usize,
@@ -8861,7 +9224,30 @@ pub fn encode_embed_gather(
     tokens: &Buffer,
     out: &Buffer,
 ) -> Result<&'static str, GpuError> {
-    let entry = resolve_embed_entry(weight.format());
+    if let EmbedWeight::Ggml {
+        format,
+        table,
+        table_offset_bytes,
+    } = weight
+    {
+        if rows == 0 {
+            return Ok(resolve_ggml_embed_entry(format).kernel);
+        }
+        super::ggml_linear::encode_ggml_embed_gather(
+            encoder,
+            super::ggml_linear::GgmlWeight::new(format, table, table_offset_bytes),
+            tokens,
+            out,
+            rows,
+            hidden,
+            vocab,
+        )?;
+        return Ok(resolve_ggml_embed_entry(format).kernel);
+    }
+    let Some(format) = weight.format() else {
+        unreachable!("EmbedWeight::Ggml handled above");
+    };
+    let entry = resolve_embed_entry(format);
     match weight {
         EmbedWeight::Q4G64 {
             packed,
@@ -8897,6 +9283,7 @@ pub fn encode_embed_gather(
         EmbedWeight::F32 { table } => {
             encode_embed_gather_f32(encoder, rows, vocab, hidden, table, tokens, out)?;
         }
+        EmbedWeight::Ggml { .. } => unreachable!("EmbedWeight::Ggml handled above"),
     }
     Ok(entry.kernel)
 }
@@ -9047,7 +9434,7 @@ mod tests {
 
     #[test]
     fn ggml_linear_and_embed_dispatch_tables_are_exhaustive_and_universal() {
-        assert_eq!(GGML_LINEAR_DISPATCH_TABLE.len(), 120);
+        assert_eq!(GGML_LINEAR_DISPATCH_TABLE.len(), 240);
         assert_eq!(
             GGML_LINEAR_DISPATCH_TABLE.len(),
             GgmlWeightFormat::ALL.len() * RowRegime::ALL.len() * HardwareTier::ALL.len()
@@ -9079,7 +9466,7 @@ mod tests {
             }
         }
 
-        assert_eq!(GGML_EMBED_DISPATCH_TABLE.len(), 8);
+        assert_eq!(GGML_EMBED_DISPATCH_TABLE.len(), 16);
         assert_eq!(GGML_EMBED_DISPATCH_TABLE.len(), GgmlWeightFormat::ALL.len());
         let mut embed_seen = HashSet::new();
         for entry in GGML_EMBED_DISPATCH_TABLE {
@@ -9101,6 +9488,14 @@ mod tests {
             assert!(lin.contains(&GGML_IQ4_NL_DEQUANT_F16_TILED_KERNEL));
             assert!(lin.contains(&GGML_IQ3_S_DEQUANT_F16_TILED_KERNEL));
             assert!(lin.contains(&GGML_Q2_0_DEQUANT_F16_TILED_KERNEL));
+            assert!(lin.contains(&GGML_IQ3_XXS_DEQUANT_F16_TILED_KERNEL));
+            assert!(lin.contains(&GGML_IQ2_S_DEQUANT_F16_TILED_KERNEL));
+            assert!(lin.contains(&GGML_IQ2_XS_DEQUANT_F16_TILED_KERNEL));
+            assert!(lin.contains(&GGML_IQ2_XXS_DEQUANT_F16_TILED_KERNEL));
+            assert!(lin.contains(&GGML_IQ1_M_DEQUANT_F16_TILED_KERNEL));
+            assert!(lin.contains(&GGML_IQ1_S_DEQUANT_F16_TILED_KERNEL));
+            assert!(lin.contains(&GGML_Q2_K_DEQUANT_F16_TILED_KERNEL));
+            assert!(lin.contains(&GGML_Q3_K_DEQUANT_F16_TILED_KERNEL));
             if tier == HardwareTier::TensorOps {
                 for &tk in crate::metallib::GGML_LINEAR_TENSOR_KERNELS {
                     assert!(
@@ -9111,7 +9506,7 @@ mod tests {
             }
         }
         let emb = required_ggml_embed_kernels(&GgmlWeightFormat::ALL);
-        assert_eq!(emb.len(), 8);
+        assert_eq!(emb.len(), 16);
         assert!(emb.contains(&GGML_Q8_0_EMBED_GATHER_F32_KERNEL));
         assert!(emb.contains(&GGML_Q5_K_EMBED_GATHER_F32_KERNEL));
         assert!(emb.contains(&GGML_Q6_K_EMBED_GATHER_F32_KERNEL));
@@ -9120,6 +9515,14 @@ mod tests {
         assert!(emb.contains(&GGML_IQ4_NL_EMBED_GATHER_F32_KERNEL));
         assert!(emb.contains(&GGML_IQ3_S_EMBED_GATHER_F32_KERNEL));
         assert!(emb.contains(&GGML_Q2_0_EMBED_GATHER_F32_KERNEL));
+        assert!(emb.contains(&GGML_IQ3_XXS_EMBED_GATHER_F32_KERNEL));
+        assert!(emb.contains(&GGML_IQ2_S_EMBED_GATHER_F32_KERNEL));
+        assert!(emb.contains(&GGML_IQ2_XS_EMBED_GATHER_F32_KERNEL));
+        assert!(emb.contains(&GGML_IQ2_XXS_EMBED_GATHER_F32_KERNEL));
+        assert!(emb.contains(&GGML_IQ1_M_EMBED_GATHER_F32_KERNEL));
+        assert!(emb.contains(&GGML_IQ1_S_EMBED_GATHER_F32_KERNEL));
+        assert!(emb.contains(&GGML_Q2_K_EMBED_GATHER_F32_KERNEL));
+        assert!(emb.contains(&GGML_Q3_K_EMBED_GATHER_F32_KERNEL));
     }
 
     #[test]

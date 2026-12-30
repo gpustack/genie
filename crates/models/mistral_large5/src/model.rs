@@ -22,11 +22,12 @@ use std::mem::size_of;
 use std::path::Path;
 use std::sync::Arc;
 
+use blocks::gguf::GgmlType;
 use blocks::moe_cache::{
     plan_moe_residency_context_first, ContextFirstResidencyInputs, ExpertHotsetProfile,
     ExpertResidencyPolicy, LayerExpertSpec, MoeCacheError, MoeLayerCache, StepPhase,
 };
-use blocks::rms_norm_f64;
+use blocks::{rms_norm_f64, NormWeightCentering};
 use metal::kv_pool::{
     encode_cache_write_v_paged_strided, encode_cache_write_v_paged_strided_predicated,
     encode_rope_k_paged, encode_rope_k_paged_predicated, KvFormat, KvPagePool, KvPoolLayout,
@@ -50,9 +51,15 @@ use metal::nn::loop_ops::{
     COPY_VEC4_F32_KERNEL, MOE_PLAN_INDIRECT_GEMV_E512_KERNEL, MOE_ROUTE_TOPK_E512_F32_KERNEL,
     MOE_SCAN_E512_KERNEL, SPLIT_ROWS_5WAY_F32_KERNEL,
 };
+use metal::nn::mla::{
+    encode_transpose_gtd_to_tgd_f32, encode_transpose_tgd_to_gtd_f32,
+    TRANSPOSE_GTD_TO_TGD_F32_KERNEL, TRANSPOSE_TGD_TO_GTD_F32_KERNEL,
+};
 use metal::nn::moe::{
-    encode_moe_combine_canonical, encode_moe_route_remap_plan_e512_ws, MoeCombineEpilogue,
-    MOE_ROUTE_REMAP_PLAN_E512_F32_KERNEL,
+    encode_ggml_moe_single_indirect_gemv_planned_combine, encode_ggml_moe_single_wave,
+    encode_moe_combine_canonical, encode_moe_route_remap_plan_e512_ws,
+    ggml_moe_gemv_tiles_per_expert, required_ggml_moe_kernels, GgmlMoeFormat, GgmlMoeWeightSlice,
+    MoeCombineEpilogue, MOE_ROUTE_REMAP_PLAN_E512_F32_KERNEL,
 };
 use metal::nn::moe_pool::{
     encode_moe_scatter_wave_y, MoeLayerSlotPool, MoePoolBackingPolicy,
@@ -79,8 +86,9 @@ use metal::nn::{
     encode_embed_gather_copy_hidden_r1, encode_f32_to_f16_into, encode_gdn_copy_f32_offsets,
     encode_linear, encode_linear_typed, encode_q2_q8_draft_argmax_r1, encode_q2_q8_draft_argmax_r8,
     encode_rmsnorm, encode_skinny_f32_to_f16_rowsums_into, q4_tensor_padded_rows,
-    required_embed_kernels, required_linear_kernels, skinny_padded_rows, skinny_row_sums_bytes,
-    Buffer, Device, EmbedWeightFormat, Encoder, FlushCheckpoint, GpuError, HardwareTier,
+    required_embed_kernels, required_ggml_embed_kernels, required_ggml_linear_kernels,
+    required_linear_kernels, skinny_padded_rows, skinny_row_sums_bytes, Buffer, Device,
+    EmbedWeightFormat, Encoder, FlushCheckpoint, GgmlWeightFormat, GpuError, HardwareTier,
     LinearInput, LinearParams, LinearScratch, LinearWeight, Q2DraftLmHead, RawF16Act, SkinnyF16Act,
     WeightFormat, CLAMPED_SQUARED_RELU_F32_KERNEL, CONCAT2_F32_KERNEL,
     EMBED_GATHER_COPY_HIDDEN_KERNELS, F32_TO_F16_KERNEL, GDN_COPY_F32_KERNEL,
@@ -97,10 +105,13 @@ use crate::vision::{
 };
 use crate::weights::{
     bf16_to_f32, check_norm_centering_by_family, decode_bytes_to_f32, dequantize_affine_g64_to_f32,
-    dequantize_mxfp4_to_f32, f16_to_f32, f32_slice_to_bytes, f32_to_f16_rne, ExpertBankFormat,
+    dequantize_mxfp4_to_f32, f16_to_f32, f32_slice_to_bytes, f32_to_f16_rne,
+    ggml_type_to_weight_format, invert_gguf_hc_mix_weights, invert_gguf_hc_read_weights,
+    invert_gguf_hc_write_weights, invert_gguf_ssm_a_weights, map_gguf_shard_zero_copy,
+    unreorder_gguf_ssm_conv1d_weights, validate_nemochonk_text_norm_scale, ExpertBankFormat,
     ExpertBankSpans, ExpertDiskIndex, GpuLinearWeight, MappedMistralLarge5Weights,
-    MistralLarge5Weights, MistralLarge5WeightsError, NormCenteringReport,
-    PersistentWeightTransport, QuantBits,
+    MistralLarge5GgufVocabularyDescriptor, MistralLarge5GgufWeights, MistralLarge5Weights,
+    MistralLarge5WeightsError, NormCenteringReport, PersistentWeightTransport, QuantBits,
 };
 
 /// Kernel identifiers not individually re-exported as constants from `metal::nn`.
@@ -646,12 +657,88 @@ pub fn required_mistral_large5_kernels(
     kernels
 }
 
+/// Collect every Metal kernel required by a `nemochonk` GGUF `MistralLarge5Model`
+/// (and optional lazy `pixtral` `mmproj` vision encoder) for [`Device::open`].
+pub fn required_mistral_large5_gguf_kernels(
+    dense_formats: &[GgmlWeightFormat],
+    embed_format: Option<GgmlWeightFormat>,
+    moe_formats: &[GgmlMoeFormat],
+    include_tensor: bool,
+    include_vision: bool,
+    extra: &[&'static str],
+) -> Vec<&'static str> {
+    let mut kernels = required_mistral_large5_kernels(
+        &[WeightFormat::Bf16, WeightFormat::F32],
+        EmbedWeightFormat::Bf16,
+        include_tensor,
+        include_vision,
+        extra,
+    );
+    let mut push = |k: &'static str| {
+        if !kernels.contains(&k) {
+            kernels.push(k);
+        }
+    };
+    push(TRANSPOSE_TGD_TO_GTD_F32_KERNEL);
+    push(TRANSPOSE_GTD_TO_TGD_F32_KERNEL);
+
+    let mut all_dense = dense_formats.to_vec();
+    if include_vision && !all_dense.contains(&GgmlWeightFormat::Q8_0) {
+        all_dense.push(GgmlWeightFormat::Q8_0);
+    }
+    for tier in HardwareTier::ALL {
+        if tier == HardwareTier::TensorOps && !include_tensor {
+            continue;
+        }
+        for k in required_ggml_linear_kernels(&all_dense, tier) {
+            push(k);
+        }
+    }
+    if let Some(fmt) = embed_format {
+        for k in required_ggml_embed_kernels(&[fmt]) {
+            push(k);
+        }
+    }
+    if !moe_formats.is_empty() {
+        for k in required_ggml_moe_kernels() {
+            push(k);
+        }
+    }
+    kernels
+}
+
 /// Shared vocabulary/head handles exposed for zero-copy DFlash2 bridging (`T8`).
 #[derive(Clone)]
 pub struct MistralLarge5VocabParts {
     pub embed_tokens: GpuLinearWeight,
     pub lm_head: GpuLinearWeight,
     pub final_norm: Buffer,
+}
+
+/// GPU-resident vocabulary weight handle exported for zero-copy T9/T10 `DFlash2` bridging.
+#[derive(Clone)]
+pub enum MistralLarge5GgmlVocabWeight<'a> {
+    Ggml {
+        format: GgmlWeightFormat,
+        buffer: &'a Buffer,
+        byte_offset: u64,
+        byte_len: usize,
+        vocab_size: usize,
+        hidden_size: usize,
+    },
+    Dense(&'a GpuLinearWeight),
+}
+
+/// Combined header-level and GPU-resident GGML vocabulary descriptor exported for T9/T10 `DFlash2`.
+#[derive(Clone)]
+pub struct MistralLarge5GgmlVocabularyDescriptor<'a> {
+    pub header: Option<&'a MistralLarge5GgufVocabularyDescriptor>,
+    pub token_embd: MistralLarge5GgmlVocabWeight<'a>,
+    pub output: MistralLarge5GgmlVocabWeight<'a>,
+    pub final_norm: &'a Buffer,
+    pub tie_word_embeddings: bool,
+    pub vocab_size: usize,
+    pub hidden_size: usize,
 }
 
 /// Output of one forward pass (`forward_tokens`).
@@ -1362,9 +1449,27 @@ struct WideResidualGpuWeights {
     retention_logit: Buffer,
 }
 
-struct GdpGpuWeights {
+struct GdpFusedProjGpuWeights {
     wqkv_gate: GpuLinearWeight,
     w_decay_beta: GpuLinearWeight,
+}
+
+struct GdpSplitProjGpuWeights {
+    wq: GpuLinearWeight,
+    wk: GpuLinearWeight,
+    wv: GpuLinearWeight,
+    wgate: GpuLinearWeight,
+    w_alpha: GpuLinearWeight,
+    w_beta: GpuLinearWeight,
+}
+
+enum GdpProjGpuWeights {
+    Fused(Box<GdpFusedProjGpuWeights>),
+    Split(Box<GdpSplitProjGpuWeights>),
+}
+
+struct GdpGpuWeights {
+    proj: GdpProjGpuWeights,
     conv1d_weight: Buffer,
     a_log: Buffer,
     dt_bias: Buffer,
@@ -1382,8 +1487,30 @@ struct DsaIndexerGpuWeights {
     k_norm_b: Buffer,
 }
 
+struct FullAttnSplitQkvGpuWeights {
+    wq: GpuLinearWeight,
+    wk: GpuLinearWeight,
+    wv: GpuLinearWeight,
+}
+
+enum FullAttnQkvGpuWeights {
+    Fused(GpuLinearWeight),
+    Split(Box<FullAttnSplitQkvGpuWeights>),
+}
+
+impl FullAttnQkvGpuWeights {
+    fn fused_weight(&self) -> Result<&GpuLinearWeight, MistralLarge5ModelError> {
+        match self {
+            Self::Fused(w) => Ok(w),
+            Self::Split(_) => Err(MistralLarge5ModelError::InvalidInput(
+                "fused qkv_proj is not available on split GGUF attention layers".into(),
+            )),
+        }
+    }
+}
+
 struct FullAttnGpuWeights {
-    qkv_proj: GpuLinearWeight,
+    qkv: FullAttnQkvGpuWeights,
     o_proj: GpuLinearWeight,
     indexer: Option<DsaIndexerGpuWeights>,
 }
@@ -1398,9 +1525,58 @@ struct DenseFfnGpuWeights {
     w2: GpuLinearWeight,
 }
 
+enum MoePoolBacking {
+    SlotPool(Box<MoeLayerSlotPool>),
+    ZeroCopyGgml {
+        up_buf: Buffer,
+        up_format: GgmlMoeFormat,
+        up_base_offset: u64,
+        up_expert_stride: u64,
+        up_row_stride: usize,
+        down_buf: Buffer,
+        down_format: GgmlMoeFormat,
+        down_base_offset: u64,
+        down_expert_stride: u64,
+        down_row_stride: usize,
+        total_bytes: usize,
+        slot_count: usize,
+    },
+}
+
+impl MoePoolBacking {
+    fn slot_count(&self) -> usize {
+        match self {
+            Self::SlotPool(p) => p.slot_count(),
+            Self::ZeroCopyGgml { slot_count, .. } => *slot_count,
+        }
+    }
+
+    fn resident_bytes(&self) -> usize {
+        match self {
+            Self::SlotPool(p) => p.resident_bytes(),
+            Self::ZeroCopyGgml { total_bytes, .. } => *total_bytes,
+        }
+    }
+
+    fn slot_pool_mut(&mut self) -> Result<&mut MoeLayerSlotPool, MistralLarge5ModelError> {
+        match self {
+            Self::SlotPool(p) => Ok(p),
+            Self::ZeroCopyGgml { .. } => Err(MistralLarge5ModelError::InvalidInput(
+                "cannot stream experts into zero-copy full-resident GGML MoE bank".into(),
+            )),
+        }
+    }
+
+    fn include_in_residency(&self, device: &Device) {
+        if let Self::SlotPool(p) = self {
+            p.include_in_residency(device);
+        }
+    }
+}
+
 struct MoeLayerRuntime {
     bank: ExpertBankSpans,
-    slot_pool: MoeLayerSlotPool,
+    backing: MoePoolBacking,
     cache: MoeLayerCache,
     /// Persistent GPU `expert_id -> slot_id` lookup table (`[num_experts]` `u32`,
     /// `u32::MAX` = absent) consumed by `moe_route_remap_plan_e512_f32`.
@@ -1415,6 +1591,14 @@ struct MoeLayerRuntime {
 }
 
 impl MoeLayerRuntime {
+    fn slot_count(&self) -> usize {
+        self.backing.slot_count()
+    }
+
+    fn resident_bytes(&self) -> usize {
+        self.backing.resident_bytes()
+    }
+
     /// Flush `self.cache.slot_table()` to GPU `expert_to_slot_buf` ONLY when
     /// resident slot assignments actually changed (`0 B` touched on hit steps).
     fn sync_expert_to_slot_buf(&mut self) -> Result<(), MistralLarge5ModelError> {
@@ -1475,6 +1659,52 @@ struct MtpGpuModule {
     shared_w2: GpuLinearWeight,
     moe_runtime: MoeLayerRuntime,
     gpu_bytes: usize,
+}
+
+/// Extra scratch buffers allocated ONLY for split-projection `nemochonk` GGUF models
+/// (`0 B` allocated for SafeTensors checkpoints).
+struct SplitGgufScratch {
+    q_raw: Buffer,
+    k_raw: Buffer,
+    k_reordered: Buffer,
+    v_raw: Buffer,
+    v_reordered: Buffer,
+    gate_raw: Buffer,
+    alpha_raw: Buffer,
+    beta_raw: Buffer,
+    beta_reordered: Buffer,
+    conv_q: Buffer,
+    conv_k: Buffer,
+    conv_v: Buffer,
+    transpose_tmp_k: Buffer,
+    transpose_tmp_v: Buffer,
+    transpose_tmp_beta: Buffer,
+    mqa_v_contig: Buffer,
+}
+
+impl SplitGgufScratch {
+    fn allocated_bytes(&self) -> usize {
+        [
+            self.q_raw.len(),
+            self.k_raw.len(),
+            self.k_reordered.len(),
+            self.v_raw.len(),
+            self.v_reordered.len(),
+            self.gate_raw.len(),
+            self.alpha_raw.len(),
+            self.beta_raw.len(),
+            self.beta_reordered.len(),
+            self.conv_q.len(),
+            self.conv_k.len(),
+            self.conv_v.len(),
+            self.transpose_tmp_k.len(),
+            self.transpose_tmp_v.len(),
+            self.transpose_tmp_beta.len(),
+            self.mqa_v_contig.len(),
+        ]
+        .into_iter()
+        .fold(0usize, usize::saturating_add)
+    }
 }
 
 struct ScratchArena {
@@ -1551,6 +1781,7 @@ struct ScratchArena {
     mtp_h: Buffer,
     mtp_cat: Buffer,
     mtp_x: Buffer,
+    split_gguf: Option<SplitGgufScratch>,
 }
 
 impl ScratchArena {
@@ -1651,8 +1882,14 @@ impl ScratchArena {
             .fold(0usize, usize::saturating_add)
         });
 
+        let split_bytes = self
+            .split_gguf
+            .as_ref()
+            .map_or(0, SplitGgufScratch::allocated_bytes);
+
         base.saturating_add(moe_ws_bytes)
             .saturating_add(tensor_bytes)
+            .saturating_add(split_bytes)
     }
 }
 
@@ -1663,6 +1900,7 @@ pub struct MistralLarge5Model {
     config: MistralLarge5Config,
     options: MistralLarge5RuntimeOptions,
     weights: MistralLarge5Weights,
+    gguf_weights: Option<MistralLarge5GgufWeights>,
     io_transport: PersistentWeightTransport,
     expert_disk_index: ExpertDiskIndex,
     norm_centering: NormCenteringReport,
@@ -1801,7 +2039,7 @@ impl MistralLarge5Model {
             .unwrap_or(min_pages * 2)
             .max(min_pages);
         let kv_pool = KvPagePool::new(&device, kv_layout, pool_pages)?;
-        let scratch = allocate_scratch(&device, &config, &options, max_batch)?;
+        let scratch = allocate_scratch(&device, &config, &options, max_batch, false)?;
 
         let mut io_transport = PersistentWeightTransport::open(&device, &weights)?;
         let non_expert_gpu_bytes;
@@ -1928,8 +2166,10 @@ impl MistralLarge5Model {
                             tc.gdp_o_in_dim(),
                         )?;
                         AttnGpuWeights::Linear(Box::new(GdpGpuWeights {
-                            wqkv_gate,
-                            w_decay_beta,
+                            proj: GdpProjGpuWeights::Fused(Box::new(GdpFusedProjGpuWeights {
+                                wqkv_gate,
+                                w_decay_beta,
+                            })),
                             conv1d_weight,
                             a_log,
                             dt_bias,
@@ -1955,7 +2195,7 @@ impl MistralLarge5Model {
                             tc,
                         )?;
                         AttnGpuWeights::Full(Box::new(FullAttnGpuWeights {
-                            qkv_proj,
+                            qkv: FullAttnQkvGpuWeights::Fused(qkv_proj),
                             o_proj,
                             indexer,
                         }))
@@ -2344,6 +2584,7 @@ impl MistralLarge5Model {
             config,
             options,
             weights,
+            gguf_weights: None,
             io_transport,
             expert_disk_index,
             norm_centering,
@@ -2368,6 +2609,776 @@ impl MistralLarge5Model {
         })
     }
 
+    /// Open a `nemochonk` (`NemoChonk-Nano-95B`) GGUF v3 checkpoint onto Metal GPU,
+    /// auto-discovering any compatible lazy companion `pixtral` `mmproj` (`0 B` vision
+    /// UMA on text-only traffic).
+    pub fn open_gguf(
+        path: impl AsRef<Path>,
+        options: MistralLarge5RuntimeOptions,
+    ) -> Result<Self, MistralLarge5ModelError> {
+        let gguf = MistralLarge5GgufWeights::open(path)?;
+        Self::from_gguf_weights(gguf, options)
+    }
+
+    /// Open a `nemochonk` GGUF v3 checkpoint with an optional explicit `pixtral` `mmproj` path.
+    pub fn open_gguf_with_mmproj(
+        path: impl AsRef<Path>,
+        explicit_mmproj: Option<&Path>,
+        options: MistralLarge5RuntimeOptions,
+    ) -> Result<Self, MistralLarge5ModelError> {
+        let gguf = MistralLarge5GgufWeights::open_with_mmproj(path, explicit_mmproj)?;
+        Self::from_gguf_weights(gguf, options)
+    }
+
+    /// Build a Metal GPU [`MistralLarge5Model`] from header-validated [`MistralLarge5GgufWeights`].
+    ///
+    /// Maps backbone shards zero-copy (`MAP_PRIVATE` + `makeBufferWithBytesNoCopy`) when
+    /// running `FullResident` (so routed experts use `0 B` duplicate allocation via
+    /// `MoePoolBacking::ZeroCopyGgml`), or streams routed experts on-demand into bounded
+    /// 2-matrix `SingleRaw` `MoeLayerSlotPool` slots under `F_NOCACHE` when UMA-constrained.
+    /// Vision `mmproj` remains completely unmapped (`0 B` UMA) until [`Self::ensure_vision_encoder`].
+    pub fn from_gguf_weights(
+        gguf: MistralLarge5GgufWeights,
+        options: MistralLarge5RuntimeOptions,
+    ) -> Result<Self, MistralLarge5ModelError> {
+        if options.kv_format == KvFormat::HqK4V3 {
+            return Err(MistralLarge5ModelError::InvalidInput(
+                "mistral_large5 does not support KvFormat::HqK4V3; use bf16, int8, or fp32".into(),
+            ));
+        }
+        let startup_vm_snapshot = metal::os::host_vm_snapshot();
+        let config = gguf.config.clone();
+        let tc = &config.text_config;
+        let max_batch = options.max_batch_tokens.max(1);
+
+        let kernels = required_mistral_large5_gguf_kernels(
+            &gguf.dense_ggml_formats,
+            gguf.embed_ggml_format,
+            &gguf.moe_ggml_formats,
+            true,
+            options.include_vision_kernels,
+            &options.extra_kernels,
+        );
+        let device = Device::open(&kernels)?;
+
+        let full_layers = tc.full_attention_layer_count().max(1);
+        let kv_layout = KvPoolLayout::new(
+            options.kv_format,
+            full_layers,
+            options.page_size,
+            tc.num_key_value_heads,
+            tc.head_dim,
+        )?;
+        let min_pages = options.max_context.div_ceil(options.page_size).max(2);
+        let pool_pages = options
+            .kv_pool_pages
+            .unwrap_or(min_pages * 2)
+            .max(min_pages);
+        let kv_pool = KvPagePool::new(&device, kv_layout, pool_pages)?;
+        let scratch = allocate_scratch(&device, &config, &options, max_batch, true)?;
+
+        let weights_compat = MistralLarge5Weights::from_gguf(&gguf);
+        let mut io_transport = PersistentWeightTransport::open(&device, &weights_compat)?;
+        let expert_disk_index = gguf.expert_disk_index.clone();
+
+        // Plan Context-First per-layer MoE slot budgets BEFORE deciding whether to map
+        // shards zero-copy (FullResident) vs stream bounded SingleRaw slots.
+        let mut moe_layer_specs: Vec<LayerExpertSpec> = Vec::new();
+        for (_, bank) in &expert_disk_index.moe_layers {
+            moe_layer_specs.push(LayerExpertSpec {
+                num_experts: bank.num_experts,
+                top_k: tc.num_experts_per_tok,
+                bytes_per_expert: bank.bytes_per_expert().max(1),
+                visit_weight: 1,
+            });
+        }
+        let mut reserved_prefix_cache_bytes = options.planned_prefix_cache_bytes;
+        let planned_gdp_snap_slots = resolve_planned_gdp_snap_slots(&config, &options);
+        let gdp_verify_snaps_bytes = if planned_gdp_snap_slots > 0 {
+            tc.total_gdp_state_bytes()
+                .saturating_mul(planned_gdp_snap_slots)
+        } else {
+            0
+        };
+        let total_uma = metal::os::total_memory_bytes()
+            .unwrap_or_else(|| device.recommended_max_working_set_bytes());
+        let managed_uma = metal::os::managed_memory_bytes().unwrap_or(total_uma);
+        let mut ubc_reserve_active = false;
+        let planned_slots: Vec<usize> = if moe_layer_specs.is_empty() {
+            Vec::new()
+        } else {
+            let working_set = device.recommended_max_working_set_bytes();
+            let os_reserve = blocks::os_reserve_bytes(managed_uma);
+            let t_pool_tokens = kv_pool
+                .capacity_pages()
+                .saturating_mul(options.page_size.max(1));
+            let one_lane_state_bytes = tc.total_gdp_state_bytes().saturating_add(
+                options
+                    .max_context
+                    .min(t_pool_tokens)
+                    .saturating_mul(tc.dsa_indexer_bytes_per_token()),
+            );
+            let hard_fixed_non_expert_bytes = gguf
+                .non_expert_trunk_bytes
+                .saturating_add(scratch.allocated_bytes())
+                .saturating_add(usize::try_from(kv_pool.total_bytes()).unwrap_or(usize::MAX))
+                .saturating_add(one_lane_state_bytes)
+                .saturating_add(gdp_verify_snaps_bytes)
+                .saturating_add(options.planned_speculator_bytes)
+                .saturating_add(options.planned_extra_uma_bytes);
+            let total_routed_bytes: usize = moe_layer_specs.iter().fold(0usize, |acc, s| {
+                acc.saturating_add(s.num_experts.saturating_mul(s.bytes_per_expert))
+            });
+            let safe_budget = blocks::moe_cache::safe_uma_budget_bytes(
+                working_set,
+                managed_uma,
+                blocks::moe_cache::DEFAULT_PLANNER_SCRATCH_RESERVE_BYTES,
+            );
+            let non_streaming_live_ceiling = startup_vm_snapshot
+                .and_then(|snap| {
+                    metal::os::compute_live_wireable_genie_ceiling_for_device(
+                        snap,
+                        0,
+                        os_reserve,
+                        Some(working_set),
+                        false,
+                    )
+                })
+                .map(|b| usize::try_from(b).unwrap_or(usize::MAX));
+            let non_streaming_ceiling =
+                non_streaming_live_ceiling.map_or(safe_budget, |live| safe_budget.min(live));
+
+            // Zero-copy `MAP_PRIVATE` GGUF shards are read-only file-backed clean
+            // pages (`0 B` anonymous `SlotPool`, `0 B` UBC streaming traffic).
+            // Check whether full-resident zero-copy fits under the non-streaming
+            // physical UMA ceiling BEFORE subtracting `B_ubc_reserve` or clamping
+            // file-backed weights to the 60% anonymous `SlotPool` ceiling.
+            let zero_copy_full_fits =
+                matches!(options.expert_residency, ExpertResidencyPolicy::Auto)
+                    && options.streamed_slots_per_layer.is_none()
+                    && options
+                        .auto_expert_pool_cap_bytes
+                        .is_none_or(|cap| cap >= total_routed_bytes)
+                    && hard_fixed_non_expert_bytes.saturating_add(total_routed_bytes)
+                        <= non_streaming_ceiling;
+
+            if zero_copy_full_fits {
+                moe_layer_specs.iter().map(|s| s.num_experts).collect()
+            } else {
+                let is_streaming_shards =
+                    options.expert_residency != ExpertResidencyPolicy::ForceResident;
+                let live_genie_ceiling = startup_vm_snapshot
+                    .and_then(|snap| {
+                        metal::os::compute_live_wireable_genie_ceiling_for_device(
+                            snap,
+                            0,
+                            os_reserve,
+                            Some(working_set),
+                            is_streaming_shards,
+                        )
+                    })
+                    .map(|b| usize::try_from(b).unwrap_or(usize::MAX));
+                ubc_reserve_active = is_streaming_shards && live_genie_ceiling.is_some();
+                let b_moe_min = blocks::moe_cache::moe_min_working_set_bytes(&moe_layer_specs, 0)?;
+                let elastic_prefix_reserve = if is_streaming_shards {
+                    let anon_ceil =
+                        blocks::moe_cache::anon_vm_ceiling_bytes(working_set, managed_uma);
+                    let mut ceiling = safe_budget.min(anon_ceil);
+                    if let Some(live) = live_genie_ceiling {
+                        ceiling = ceiling.min(live);
+                    }
+                    compute_elastic_prefix_cache_reserve_bytes(
+                        options.planned_prefix_cache_bytes,
+                        ceiling,
+                        hard_fixed_non_expert_bytes,
+                        b_moe_min,
+                    )
+                } else {
+                    options.planned_prefix_cache_bytes
+                };
+                reserved_prefix_cache_bytes = elastic_prefix_reserve;
+                let fixed_non_expert_bytes =
+                    hard_fixed_non_expert_bytes.saturating_add(elastic_prefix_reserve);
+                let effective_policy = match options.expert_residency {
+                    ExpertResidencyPolicy::CappedBytes(cap) => {
+                        ExpertResidencyPolicy::CappedBytes(cap.max(b_moe_min))
+                    }
+                    other => other,
+                };
+                let plan_inputs = ContextFirstResidencyInputs::new(
+                    working_set,
+                    managed_uma,
+                    fixed_non_expert_bytes,
+                    0,
+                    moe_layer_specs,
+                    effective_policy,
+                )
+                .with_auto_expert_pool_cap_bytes(options.auto_expert_pool_cap_bytes)
+                .with_live_genie_ceiling_bytes(live_genie_ceiling);
+                let plan = plan_moe_residency_context_first(&plan_inputs)?;
+                plan.layer_slots
+            }
+        };
+
+        let resolved_slots: Vec<usize> = expert_disk_index
+            .moe_layers
+            .iter()
+            .enumerate()
+            .map(|(ord, (_, bank))| {
+                let planned = planned_slots.get(ord).copied().unwrap_or(bank.num_experts);
+                match options.expert_residency {
+                    ExpertResidencyPolicy::ForceResident => bank.num_experts,
+                    ExpertResidencyPolicy::Auto | ExpertResidencyPolicy::CappedBytes(_) => {
+                        match options.streamed_slots_per_layer {
+                            Some(explicit) => explicit
+                                .min(planned)
+                                .clamp(tc.num_experts_per_tok, bank.num_experts),
+                            None => planned.clamp(tc.num_experts_per_tok, bank.num_experts),
+                        }
+                    }
+                }
+            })
+            .collect();
+        let is_streamed = resolved_slots
+            .iter()
+            .zip(expert_disk_index.moe_layers.iter())
+            .any(|(&slots, (_, bank))| slots < bank.num_experts);
+
+        // Zero-copy map backbone GGUF shards ONLY when full-resident (`!is_streamed`);
+        // in streamed mode, read dense trunk tensors individually so giant multi-shard
+        // MoE files are never wired into `MTLResidencySet`.
+        let shard_buffers: Vec<Option<Buffer>> = if is_streamed {
+            vec![None; gguf.backbone_shard_paths.len()]
+        } else {
+            gguf.backbone_shard_paths
+                .iter()
+                .map(|p| map_gguf_shard_zero_copy(&device, p))
+                .collect()
+        };
+
+        let non_expert_gpu_bytes = std::cell::Cell::new(0usize);
+        let upload_gguf_linear = |name: &str,
+                                  out_f: usize,
+                                  in_f: usize|
+         -> Result<GpuLinearWeight, MistralLarge5ModelError> {
+            let st = gguf
+                .shards
+                .tensor(name)
+                .ok_or_else(|| MistralLarge5WeightsError::MissingTensor(name.to_string()))?;
+            if st.info.dims != [in_f as u64, out_f as u64] {
+                return Err(MistralLarge5WeightsError::ShapeMismatch {
+                    tensor: name.to_string(),
+                    expected: format!("[{in_f}, {out_f}]"),
+                    actual: st.info.dims.iter().map(|&d| d as usize).collect(),
+                }
+                .into());
+            }
+            let byte_len = usize::try_from(st.info.byte_len).map_err(|_| {
+                MistralLarge5ModelError::InvalidInput(format!("{name}: byte_len overflows usize"))
+            })?;
+            let sb = shard_buffers.get(st.shard_index).and_then(Option::as_ref);
+            let weight = match st.info.ggml_type {
+                GgmlType::F32 => {
+                    let buf = if let Some(shard_buf) = sb {
+                        let off = st.info.data_offset as usize;
+                        if off.is_multiple_of(16) && off.saturating_add(byte_len) <= shard_buf.len()
+                        {
+                            shard_buf.byte_slice(off, byte_len)?
+                        } else {
+                            let raw =
+                                gguf.read_file_span(st.shard_index, st.info.data_offset, byte_len)?;
+                            device.buffer_from_bytes(&raw)?
+                        }
+                    } else {
+                        let raw =
+                            gguf.read_file_span(st.shard_index, st.info.data_offset, byte_len)?;
+                        device.buffer_from_bytes(&raw)?
+                    };
+                    GpuLinearWeight::F32 {
+                        weight: buf,
+                        out_features: out_f,
+                        in_features: in_f,
+                    }
+                }
+                GgmlType::Bf16 => {
+                    let buf = if let Some(shard_buf) = sb {
+                        let off = st.info.data_offset as usize;
+                        if off.is_multiple_of(16) && off.saturating_add(byte_len) <= shard_buf.len()
+                        {
+                            shard_buf.byte_slice(off, byte_len)?
+                        } else {
+                            let raw =
+                                gguf.read_file_span(st.shard_index, st.info.data_offset, byte_len)?;
+                            device.buffer_from_bytes(&raw)?
+                        }
+                    } else {
+                        let raw =
+                            gguf.read_file_span(st.shard_index, st.info.data_offset, byte_len)?;
+                        device.buffer_from_bytes(&raw)?
+                    };
+                    GpuLinearWeight::Bf16 {
+                        weight: buf,
+                        out_features: out_f,
+                        in_features: in_f,
+                    }
+                }
+                ty => {
+                    let fmt = ggml_type_to_weight_format(ty).ok_or_else(|| {
+                        MistralLarge5WeightsError::UnsupportedDtype(format!(
+                            "{name}: unsupported GGML linear type {ty:?}"
+                        ))
+                    })?;
+                    let (buf, byte_offset) = if let Some(shard_buf) = sb {
+                        let off = usize::try_from(st.info.data_offset).map_err(|_| {
+                            MistralLarge5WeightsError::InvalidSafetensors(format!(
+                                "{name}: GGUF data offset {} overflows usize",
+                                st.info.data_offset
+                            ))
+                        })?;
+                        if off
+                            .checked_add(byte_len)
+                            .is_none_or(|end| end > shard_buf.len())
+                        {
+                            return Err(MistralLarge5WeightsError::InvalidSafetensors(format!(
+                                "{name}: GGUF span [{off}..+{byte_len}) exceeds mapped shard length {}",
+                                shard_buf.len()
+                            ))
+                            .into());
+                        }
+                        (shard_buf.clone(), st.info.data_offset)
+                    } else {
+                        let raw =
+                            gguf.read_file_span(st.shard_index, st.info.data_offset, byte_len)?;
+                        (device.buffer_from_bytes(&raw)?, 0u64)
+                    };
+                    GpuLinearWeight::Ggml {
+                        format: fmt,
+                        weight: buf,
+                        byte_offset,
+                        byte_len,
+                        out_features: out_f,
+                        in_features: in_f,
+                    }
+                }
+            };
+            non_expert_gpu_bytes.set(
+                non_expert_gpu_bytes
+                    .get()
+                    .saturating_add(weight.gpu_bytes()),
+            );
+            Ok(weight)
+        };
+
+        let upload_f32_vec = |vals: &[f32]| -> Result<Buffer, MistralLarge5ModelError> {
+            let buf = device.buffer_from_bytes(&f32_slice_to_bytes(vals))?;
+            non_expert_gpu_bytes.set(non_expert_gpu_bytes.get().saturating_add(buf.len()));
+            Ok(buf)
+        };
+        let upload_f32_tensor =
+            |name: &str, expected_len: usize| -> Result<Buffer, MistralLarge5ModelError> {
+                let vals = gguf.read_tensor_f32(name)?;
+                if vals.len() != expected_len {
+                    return Err(MistralLarge5WeightsError::ShapeMismatch {
+                        tensor: name.to_string(),
+                        expected: format!("[{expected_len}]"),
+                        actual: vec![vals.len()],
+                    }
+                    .into());
+                }
+                upload_f32_vec(&vals)
+            };
+        let upload_text_norm =
+            |name: &str, expected_len: usize| -> Result<Buffer, MistralLarge5ModelError> {
+                let vals = gguf.read_tensor_f32(name)?;
+                if vals.len() != expected_len {
+                    return Err(MistralLarge5WeightsError::ShapeMismatch {
+                        tensor: name.to_string(),
+                        expected: format!("[{expected_len}]"),
+                        actual: vec![vals.len()],
+                    }
+                    .into());
+                }
+                validate_nemochonk_text_norm_scale(name, &vals)?;
+                upload_f32_vec(&vals)
+            };
+
+        let h = tc.hidden_size;
+        let s = tc.num_residual_streams;
+        let g_heads = tc.linear_num_key_heads;
+        let dk = tc.linear_key_head_dim;
+        let dv = tc.linear_value_head_dim;
+        let steps = tc.linear_num_householder;
+        let q_dim_gdp = g_heads * dk;
+        let k_dim_gdp = g_heads * steps * dk;
+        let v_dim_gdp = g_heads * steps * dv;
+        let gate_dim_gdp = g_heads * dv;
+        let beta_dim_gdp = g_heads * steps;
+        let conv_k = tc.linear_conv_kernel_dim;
+        let full_q_dim = tc.full_attn_q_dim();
+        let full_kv_dim = tc.num_key_value_heads * tc.head_dim;
+
+        let embed_tokens = upload_gguf_linear("token_embd.weight", tc.vocab_size, h)?;
+        let hc_head_read = invert_gguf_hc_read_weights(
+            "hc_head_read.weight",
+            &gguf.read_tensor_f32("hc_head_read.weight")?,
+            s,
+        )?;
+        let wide_residual_readout_logit = upload_f32_vec(&hc_head_read)?;
+        let final_norm = upload_text_norm("output_norm.weight", h)?;
+        let lm_head = if tc.tie_word_embeddings {
+            embed_tokens.clone()
+        } else {
+            upload_gguf_linear("output.weight", tc.vocab_size, h)?
+        };
+
+        let mut layers = Vec::with_capacity(tc.num_hidden_layers);
+        let mut moe_ord = 0usize;
+        for l in 0..tc.num_hidden_layers {
+            let p = format!("blk.{l}.");
+            let attn_wide_res = WideResidualGpuWeights {
+                read_logit: {
+                    let raw = gguf.read_tensor_f32(&format!("{p}hc_attn_read.weight"))?;
+                    upload_f32_vec(&invert_gguf_hc_read_weights(
+                        &format!("{p}hc_attn_read.weight"),
+                        &raw,
+                        s,
+                    )?)?
+                },
+                write_logit: {
+                    let raw = gguf.read_tensor_f32(&format!("{p}hc_attn_write.weight"))?;
+                    upload_f32_vec(&invert_gguf_hc_write_weights(
+                        &format!("{p}hc_attn_write.weight"),
+                        &raw,
+                        s,
+                    )?)?
+                },
+                retention_logit: {
+                    let raw = gguf.read_tensor_f32(&format!("{p}hc_attn_mix.weight"))?;
+                    upload_f32_vec(&invert_gguf_hc_mix_weights(
+                        &format!("{p}hc_attn_mix.weight"),
+                        &raw,
+                        s,
+                    )?)?
+                },
+            };
+            let input_layernorm = upload_text_norm(&format!("{p}attn_norm.weight"), h)?;
+
+            let attn = match tc.layer_types[l] {
+                MistralLarge5LayerType::LinearAttention => {
+                    let wq = upload_gguf_linear(&format!("{p}attn_q.weight"), q_dim_gdp, h)?;
+                    let wk = upload_gguf_linear(&format!("{p}attn_k.weight"), k_dim_gdp, h)?;
+                    let wv = upload_gguf_linear(&format!("{p}attn_v.weight"), v_dim_gdp, h)?;
+                    let wgate =
+                        upload_gguf_linear(&format!("{p}attn_gate.weight"), gate_dim_gdp, h)?;
+                    let w_alpha = upload_gguf_linear(&format!("{p}ssm_alpha.weight"), g_heads, h)?;
+                    let w_beta =
+                        upload_gguf_linear(&format!("{p}ssm_beta.weight"), beta_dim_gdp, h)?;
+                    let raw_conv = gguf.read_tensor_f32(&format!("{p}ssm_conv1d.weight"))?;
+                    let conv_reordered = unreorder_gguf_ssm_conv1d_weights(
+                        &raw_conv, g_heads, steps, dk, dv, conv_k,
+                    )?;
+                    let conv1d_weight = upload_f32_vec(&conv_reordered)?;
+                    let raw_a = gguf.read_tensor_f32(&format!("{p}ssm_a.weight"))?;
+                    let a_log_vals =
+                        invert_gguf_ssm_a_weights(&format!("{p}ssm_a.weight"), &raw_a, g_heads)?;
+                    let a_log = upload_f32_vec(&a_log_vals)?;
+                    let dt_bias = upload_f32_tensor(&format!("{p}ssm_dt.bias"), g_heads)?;
+                    let o_norm = upload_text_norm(&format!("{p}ssm_norm.weight"), gate_dim_gdp)?;
+                    let o_proj =
+                        upload_gguf_linear(&format!("{p}attn_output.weight"), h, gate_dim_gdp)?;
+                    AttnGpuWeights::Linear(Box::new(GdpGpuWeights {
+                        proj: GdpProjGpuWeights::Split(Box::new(GdpSplitProjGpuWeights {
+                            wq,
+                            wk,
+                            wv,
+                            wgate,
+                            w_alpha,
+                            w_beta,
+                        })),
+                        conv1d_weight,
+                        a_log,
+                        dt_bias,
+                        o_norm,
+                        o_proj,
+                    }))
+                }
+                MistralLarge5LayerType::FullAttention => {
+                    let wq = upload_gguf_linear(&format!("{p}attn_q.weight"), full_q_dim, h)?;
+                    let wk = upload_gguf_linear(&format!("{p}attn_k.weight"), full_kv_dim, h)?;
+                    let wv = upload_gguf_linear(&format!("{p}attn_v.weight"), full_kv_dim, h)?;
+                    let o_proj =
+                        upload_gguf_linear(&format!("{p}attn_output.weight"), h, full_q_dim)?;
+                    let indexer = if gguf
+                        .shards
+                        .tensor(&format!("{p}indexer.attn_q_b.weight"))
+                        .is_some()
+                    {
+                        let wq_b = upload_gguf_linear(
+                            &format!("{p}indexer.attn_q_b.weight"),
+                            tc.index_n_heads * tc.index_head_dim,
+                            h,
+                        )?;
+                        let idx_wk = upload_gguf_linear(
+                            &format!("{p}indexer.attn_k.weight"),
+                            tc.index_head_dim,
+                            h,
+                        )?;
+                        let weights_proj = upload_gguf_linear(
+                            &format!("{p}indexer.proj.weight"),
+                            tc.index_n_heads,
+                            h,
+                        )?;
+                        let q_input_norm_w =
+                            upload_f32_tensor(&format!("{p}indexer.q_norm.weight"), h)?;
+                        let q_input_norm_b =
+                            upload_f32_tensor(&format!("{p}indexer.q_norm.bias"), h)?;
+                        let k_norm_w = upload_f32_tensor(
+                            &format!("{p}indexer.k_norm.weight"),
+                            tc.index_head_dim,
+                        )?;
+                        let k_norm_b = upload_f32_tensor(
+                            &format!("{p}indexer.k_norm.bias"),
+                            tc.index_head_dim,
+                        )?;
+                        Some(DsaIndexerGpuWeights {
+                            wq_b,
+                            wk: idx_wk,
+                            weights_proj,
+                            q_input_norm_w,
+                            q_input_norm_b,
+                            k_norm_w,
+                            k_norm_b,
+                        })
+                    } else {
+                        None
+                    };
+                    AttnGpuWeights::Full(Box::new(FullAttnGpuWeights {
+                        qkv: FullAttnQkvGpuWeights::Split(Box::new(FullAttnSplitQkvGpuWeights {
+                            wq,
+                            wk,
+                            wv,
+                        })),
+                        o_proj,
+                        indexer,
+                    }))
+                }
+            };
+
+            let (ffn_wide_res, post_attention_layernorm, ffn) = match tc.ffn_layer_types[l] {
+                FfnLayerType::None => (None, None, FfnGpuWeights::None),
+                FfnLayerType::Dense => {
+                    let fwr = WideResidualGpuWeights {
+                        read_logit: {
+                            let raw = gguf.read_tensor_f32(&format!("{p}hc_ffn_read.weight"))?;
+                            upload_f32_vec(&invert_gguf_hc_read_weights(
+                                &format!("{p}hc_ffn_read.weight"),
+                                &raw,
+                                s,
+                            )?)?
+                        },
+                        write_logit: {
+                            let raw = gguf.read_tensor_f32(&format!("{p}hc_ffn_write.weight"))?;
+                            upload_f32_vec(&invert_gguf_hc_write_weights(
+                                &format!("{p}hc_ffn_write.weight"),
+                                &raw,
+                                s,
+                            )?)?
+                        },
+                        retention_logit: {
+                            let raw = gguf.read_tensor_f32(&format!("{p}hc_ffn_mix.weight"))?;
+                            upload_f32_vec(&invert_gguf_hc_mix_weights(
+                                &format!("{p}hc_ffn_mix.weight"),
+                                &raw,
+                                s,
+                            )?)?
+                        },
+                    };
+                    let pnl = upload_text_norm(&format!("{p}ffn_norm.weight"), h)?;
+                    let w1 =
+                        upload_gguf_linear(&format!("{p}ffn_up.weight"), tc.intermediate_size, h)?;
+                    let w2 = upload_gguf_linear(
+                        &format!("{p}ffn_down.weight"),
+                        h,
+                        tc.intermediate_size,
+                    )?;
+                    (
+                        Some(fwr),
+                        Some(pnl),
+                        FfnGpuWeights::Dense(Box::new(DenseFfnGpuWeights { w1, w2 })),
+                    )
+                }
+                FfnLayerType::Moe => {
+                    let fwr = WideResidualGpuWeights {
+                        read_logit: {
+                            let raw = gguf.read_tensor_f32(&format!("{p}hc_ffn_read.weight"))?;
+                            upload_f32_vec(&invert_gguf_hc_read_weights(
+                                &format!("{p}hc_ffn_read.weight"),
+                                &raw,
+                                s,
+                            )?)?
+                        },
+                        write_logit: {
+                            let raw = gguf.read_tensor_f32(&format!("{p}hc_ffn_write.weight"))?;
+                            upload_f32_vec(&invert_gguf_hc_write_weights(
+                                &format!("{p}hc_ffn_write.weight"),
+                                &raw,
+                                s,
+                            )?)?
+                        },
+                        retention_logit: {
+                            let raw = gguf.read_tensor_f32(&format!("{p}hc_ffn_mix.weight"))?;
+                            upload_f32_vec(&invert_gguf_hc_mix_weights(
+                                &format!("{p}hc_ffn_mix.weight"),
+                                &raw,
+                                s,
+                            )?)?
+                        },
+                    };
+                    let pnl = upload_text_norm(&format!("{p}ffn_norm.weight"), h)?;
+                    let shortcut_read_logit = {
+                        let raw = gguf.read_tensor_f32(&format!("{p}hc_moe_read.weight"))?;
+                        upload_f32_vec(&invert_gguf_hc_read_weights(
+                            &format!("{p}hc_moe_read.weight"),
+                            &raw,
+                            s,
+                        )?)?
+                    };
+                    let shortcut_norm =
+                        upload_text_norm(&format!("{p}ffn_pre_exp_norm.weight"), h)?;
+                    let gate = upload_gguf_linear(
+                        &format!("{p}ffn_gate_inp.weight"),
+                        tc.n_routed_experts,
+                        h,
+                    )?;
+                    let router_biases =
+                        upload_f32_tensor(&format!("{p}exp_probs_b.bias"), tc.n_routed_experts)?;
+                    let routed_expert_down_proj = upload_gguf_linear(
+                        &format!("{p}ffn_latent_down.weight"),
+                        tc.moe_latent_size,
+                        h,
+                    )?;
+                    let routed_expert_norm = upload_text_norm(
+                        &format!("{p}ffn_routed_norm.weight"),
+                        tc.moe_latent_size,
+                    )?;
+                    let routed_expert_up_proj = upload_gguf_linear(
+                        &format!("{p}ffn_latent_up.weight"),
+                        h,
+                        tc.moe_latent_size,
+                    )?;
+                    let shared_inter = tc.moe_intermediate_size * tc.n_shared_experts;
+                    let shared_w1 =
+                        upload_gguf_linear(&format!("{p}ffn_up_shexp.weight"), shared_inter, h)?;
+                    let shared_w2 =
+                        upload_gguf_linear(&format!("{p}ffn_down_shexp.weight"), h, shared_inter)?;
+                    let bank = expert_disk_index.trunk_layers[l].clone().ok_or_else(|| {
+                        MistralLarge5ModelError::InvalidInput(format!(
+                            "missing ExpertBankSpans for GGUF MoE layer {l}"
+                        ))
+                    })?;
+                    let slot_count = resolved_slots
+                        .get(moe_ord)
+                        .copied()
+                        .unwrap_or(bank.num_experts);
+                    moe_ord += 1;
+                    let runtime = init_ggml_moe_layer_runtime(
+                        &device,
+                        &weights_compat,
+                        &mut io_transport,
+                        &shard_buffers,
+                        bank,
+                        slot_count,
+                        !is_streamed,
+                    )?;
+                    (
+                        Some(fwr),
+                        Some(pnl),
+                        FfnGpuWeights::Moe(Box::new(MoeFfnGpuWeights {
+                            shortcut_read_logit,
+                            shortcut_norm,
+                            gate,
+                            router_biases,
+                            routed_expert_down_proj,
+                            routed_expert_norm,
+                            routed_expert_up_proj,
+                            shared_w1,
+                            shared_w2,
+                            runtime,
+                        })),
+                    )
+                }
+            };
+
+            layers.push(TrunkLayerGpu {
+                attn_wide_res,
+                input_layernorm,
+                attn,
+                ffn_wide_res,
+                post_attention_layernorm,
+                ffn,
+            });
+        }
+
+        let has_streamed_moe = layers.iter().any(|l| match &l.ffn {
+            FfnGpuWeights::Moe(m) => !m.runtime.promoted_full,
+            _ => false,
+        });
+        // Keep XNU UBC enabled on `PreadTransport` shards when `B_ubc_reserve`
+        // actively protects `vm_page_filecache_min` on >32 GiB hosts under
+        // normal VM pressure so evicted/adjacent ~50 KiB GGML expert slices hit
+        // RAM page cache instead of raw NVMe. Enforce `F_NOCACHE` on `<= 32 GiB`
+        // hosts, elevated VM pressure, or `GENIE_IO_TRANSPORT=metal`.
+        let metal_io_override = std::env::var(metal::io::IO_TRANSPORT_ENV)
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("metal"));
+        let keep_ubc_for_streamed = ubc_reserve_active
+            && managed_uma > (32u64 << 30)
+            && metal::os::vm_pressure_level().unwrap_or(2) == 1
+            && !metal_io_override;
+        if has_streamed_moe && !keep_ubc_for_streamed {
+            io_transport.set_nocache_hint();
+        }
+
+        let norm_centering = NormCenteringReport {
+            text_centering: NormWeightCentering::OneCentered,
+            text_sample_means: vec![1.0],
+            vision_attention_centering: None,
+            vision_attention_sample_means: Vec::new(),
+            vision_ffn_centering: None,
+            vision_ffn_sample_means: Vec::new(),
+            warnings: Vec::new(),
+        };
+
+        Ok(Self {
+            device,
+            config,
+            options,
+            weights: weights_compat,
+            gguf_weights: Some(gguf),
+            io_transport,
+            expert_disk_index,
+            norm_centering,
+            kv_pool,
+            embed_tokens,
+            layers,
+            wide_residual_readout_logit,
+            final_norm,
+            lm_head,
+            scratch,
+            vision_encoder: None,
+            mtp_module: None,
+            q2_draft_lm_head: None,
+            planned_mtp_slots: 0,
+            reserved_prefix_cache_bytes,
+            warm_hit_streak: 0,
+            last_step_used_optimistic_1cb: false,
+            optimistic_aborts: 0,
+            mtp_aborts: 0,
+            non_expert_gpu_bytes: non_expert_gpu_bytes.get(),
+            routed_tokens_total: 0,
+        })
+    }
+
     pub const fn device(&self) -> &Device {
         &self.device
     }
@@ -2378,6 +3389,62 @@ impl MistralLarge5Model {
 
     pub const fn weights(&self) -> &MistralLarge5Weights {
         &self.weights
+    }
+
+    /// Borrow the underlying [`MistralLarge5GgufWeights`] when opened from a GGUF checkpoint.
+    pub fn gguf_weights(&self) -> Option<&MistralLarge5GgufWeights> {
+        self.gguf_weights.as_ref()
+    }
+
+    /// Whether this model instance was loaded from a `nemochonk` GGUF checkpoint.
+    pub fn is_gguf(&self) -> bool {
+        self.gguf_weights.is_some()
+    }
+
+    /// Stable Cold Tier weight identity covering backbone shards and optional companion `mmproj`.
+    pub fn weight_identity(&self) -> &str {
+        self.weights.weight_identity()
+    }
+
+    /// Path to the companion lazy `pixtral` `mmproj` GGUF, when discovered or supplied.
+    pub fn mmproj_path(&self) -> Option<&Path> {
+        self.weights.mmproj_path()
+    }
+
+    /// Export combined header-level and GPU-resident GGML vocabulary descriptors for T9/T10 `DFlash2`.
+    pub fn ggml_vocabulary_descriptor(&self) -> MistralLarge5GgmlVocabularyDescriptor<'_> {
+        fn wrap_vocab_weight(w: &GpuLinearWeight) -> MistralLarge5GgmlVocabWeight<'_> {
+            match w {
+                GpuLinearWeight::Ggml {
+                    format,
+                    weight,
+                    byte_offset,
+                    byte_len,
+                    out_features,
+                    in_features,
+                } => MistralLarge5GgmlVocabWeight::Ggml {
+                    format: *format,
+                    buffer: weight,
+                    byte_offset: *byte_offset,
+                    byte_len: *byte_len,
+                    vocab_size: *out_features,
+                    hidden_size: *in_features,
+                },
+                other => MistralLarge5GgmlVocabWeight::Dense(other),
+            }
+        }
+        MistralLarge5GgmlVocabularyDescriptor {
+            header: self
+                .gguf_weights
+                .as_ref()
+                .map(MistralLarge5GgufWeights::vocabulary_descriptor),
+            token_embd: wrap_vocab_weight(&self.embed_tokens),
+            output: wrap_vocab_weight(&self.lm_head),
+            final_norm: &self.final_norm,
+            tie_word_embeddings: self.config.text_config.tie_word_embeddings,
+            vocab_size: self.config.text_config.vocab_size,
+            hidden_size: self.config.text_config.hidden_size,
+        }
     }
 
     pub const fn expert_disk_index(&self) -> &ExpertDiskIndex {
@@ -2495,13 +3562,21 @@ impl MistralLarge5Model {
         &mut self,
     ) -> Result<&MistralLarge5VisionEncoder, MistralLarge5ModelError> {
         if self.vision_encoder.is_none() {
-            let enc = MistralLarge5VisionEncoder::load_with_transport(
-                &self.device,
-                &self.config,
-                &self.weights,
-                &self.norm_centering,
-                &mut self.io_transport,
-            )?;
+            let enc = if let Some(mmproj_path) = self.weights.mmproj_path() {
+                MistralLarge5VisionEncoder::load_from_mmproj(
+                    &self.device,
+                    mmproj_path,
+                    self.config.text_config.hidden_size,
+                )?
+            } else {
+                MistralLarge5VisionEncoder::load_with_transport(
+                    &self.device,
+                    &self.config,
+                    &self.weights,
+                    &self.norm_centering,
+                    &mut self.io_transport,
+                )?
+            };
             self.vision_encoder = Some(enc);
         }
         Ok(self.vision_encoder.as_ref().expect("just initialized"))
@@ -2713,7 +3788,7 @@ impl MistralLarge5Model {
             .max(min_pages);
         let mtp_kv_pool = KvPagePool::new(&self.device, kv_layout, pool_pages)?;
 
-        let gpu_bytes = uploaded_bytes + moe_runtime.slot_pool.resident_bytes();
+        let gpu_bytes = uploaded_bytes + moe_runtime.resident_bytes();
         self.mtp_module = Some(MtpGpuModule {
             kv_pool: mtp_kv_pool,
             norm_e,
@@ -2724,7 +3799,7 @@ impl MistralLarge5Model {
             post_attention_layernorm,
             out_norm,
             attn: FullAttnGpuWeights {
-                qkv_proj,
+                qkv: FullAttnQkvGpuWeights::Fused(qkv_proj),
                 o_proj,
                 indexer,
             },
@@ -2811,7 +3886,7 @@ impl MistralLarge5Model {
         self.layers
             .iter()
             .filter_map(|l| match &l.ffn {
-                FfnGpuWeights::Moe(m) => Some(m.runtime.slot_pool.resident_bytes()),
+                FfnGpuWeights::Moe(m) => Some(m.runtime.resident_bytes()),
                 _ => None,
             })
             .fold(0usize, usize::saturating_add)
@@ -2822,7 +3897,7 @@ impl MistralLarge5Model {
         self.layers
             .iter()
             .filter_map(|l| match &l.ffn {
-                FfnGpuWeights::Moe(m) => Some(m.runtime.slot_pool.slot_count()),
+                FfnGpuWeights::Moe(m) => Some(m.runtime.slot_count()),
                 _ => None,
             })
             .fold(0usize, usize::saturating_add)
@@ -3023,7 +4098,7 @@ impl MistralLarge5Model {
             if let FfnGpuWeights::Moe(m) = &mut layer.ffn {
                 if let Some(layer_profile) = profile.layers.get(moe_idx) {
                     if !m.runtime.promoted_full {
-                        let cap = m.runtime.slot_pool.slot_count();
+                        let cap = m.runtime.slot_count();
                         let mut wave_loads: Vec<(u32, u32)> = Vec::new();
                         for &eid in layer_profile.hot_experts.iter().take(cap) {
                             if (eid as usize) >= m.runtime.bank.num_experts {
@@ -3039,11 +4114,12 @@ impl MistralLarge5Model {
                             }
                         }
                         if !wave_loads.is_empty() {
+                            let pool = m.runtime.backing.slot_pool_mut()?;
                             self.io_transport.stream_bank_wave_into_pool_cached(
                                 &self.weights,
                                 &m.runtime.bank,
                                 &wave_loads,
-                                &mut m.runtime.slot_pool,
+                                pool,
                                 Some(&mut m.runtime.validated_scales),
                             )?;
                             loaded += wave_loads.len();
@@ -4009,8 +5085,6 @@ impl MistralLarge5Model {
         let activation = MoeActivationKind::ClampedSquaredRelu {
             tanh_clamp_scale: tc.activation_tanh_clamp_scale,
         };
-        let w1_tiles = moe_mxfp4_w1_tiles_per_expert(n_tok, tc.moe_intermediate_size);
-        let w2_tiles = moe_mxfp4_w2_combine_tiles_per_expert(tc.moe_latent_size);
 
         write_u32_slice_zero_alloc(&mut self.scratch.mtp_anchor_tok_buf, tokens)?;
 
@@ -4129,6 +5203,12 @@ impl MistralLarge5Model {
                             gdp_mode,
                             need_gdp_snaps,
                         }];
+                        let (w1_tiles, w2_tiles) = single_moe_gemv_tiles(
+                            moe.runtime.bank.format,
+                            n_tok,
+                            tc.moe_intermediate_size,
+                            tc.moe_latent_size,
+                        );
                         encode_moe_layer_concurrent_5wave(
                             &self.device,
                             enc,
@@ -4191,21 +5271,21 @@ impl MistralLarge5Model {
                             tc.rms_norm_eps,
                             true,
                         )?;
-                        encode_linear_shared(
+                        encode_gpu_linear_shared(
                             enc,
                             LinearParams::f32_out(n_tok, tc.n_routed_experts, hidden),
                             &self.scratch.shortcut_in,
                             &shortcut_shared,
-                            moe.gate.as_linear_weight(),
+                            &moe.gate,
                             &self.scratch.router_logits,
                             lin_scratch,
                         )?;
-                        encode_linear_shared(
+                        encode_gpu_linear_shared(
                             enc,
                             LinearParams::f32_out(n_tok, tc.moe_latent_size, hidden),
                             &self.scratch.shortcut_in,
                             &shortcut_shared,
-                            moe.routed_expert_down_proj.as_linear_weight(),
+                            &moe.routed_expert_down_proj,
                             &self.scratch.moe_latent,
                             lin_scratch,
                         )?;
@@ -4214,6 +5294,12 @@ impl MistralLarge5Model {
                             .scratch
                             .all_topk_ids_buf
                             .byte_slice(moe_layer_ord * slice_bytes, slice_bytes)?;
+                        let (w1_tiles, w2_tiles) = single_moe_gemv_tiles(
+                            moe.runtime.bank.format,
+                            n_tok,
+                            tc.moe_intermediate_size,
+                            tc.moe_latent_size,
+                        );
                         encode_moe_route_remap_plan_e512_ws(
                             enc,
                             &self.scratch.router_logits,
@@ -4234,12 +5320,12 @@ impl MistralLarge5Model {
                         )?;
                         dispatch_moe_single_planned_combine(
                             enc,
-                            &moe.runtime.slot_pool,
+                            &moe.runtime,
                             &self.scratch.moe_latent,
                             &self.scratch.moe_ws,
                             &self.scratch.moe_mix,
                             n_tok,
-                            moe.runtime.slot_pool.slot_count(),
+                            moe.runtime.slot_count(),
                             tc.num_experts_per_tok,
                             tc.moe_latent_size,
                             tc.moe_intermediate_size,
@@ -4254,11 +5340,11 @@ impl MistralLarge5Model {
                             n_tok,
                             tc.rms_norm_eps,
                         )?;
-                        encode_linear(
+                        encode_gpu_linear(
                             enc,
                             LinearParams::f32_out(n_tok, hidden, tc.moe_latent_size),
                             &self.scratch.moe_mix,
-                            moe.routed_expert_up_proj.as_linear_weight(),
+                            &moe.routed_expert_up_proj,
                             &self.scratch.routed_out,
                             lin_scratch,
                         )?;
@@ -4324,6 +5410,7 @@ impl MistralLarge5Model {
                                 &session.dsa_k_caches[full_idx],
                                 &self.scratch.mqa_qkv,
                                 &self.scratch.mqa_k_slice,
+                                self.scratch.split_gguf.as_ref().map(|s| &s.mqa_v_contig),
                                 &self.scratch.mqa_out,
                                 &self.scratch.idx_q_normed,
                                 &self.scratch.idx_q,
@@ -4387,11 +5474,11 @@ impl MistralLarge5Model {
                                 tc.rms_norm_eps,
                                 abort_flag,
                             )?;
-                            encode_linear(
+                            encode_gpu_linear(
                                 enc,
                                 LinearParams::f32_out(n_tok, ffn_inter, hidden),
                                 &self.scratch.ffn_in,
-                                w1.as_linear_weight(),
+                                w1,
                                 &self.scratch.ffn_hidden,
                                 lin_scratch,
                             )?;
@@ -4401,11 +5488,11 @@ impl MistralLarge5Model {
                                 n_tok * ffn_inter,
                                 tc.activation_tanh_clamp_scale,
                             )?;
-                            encode_linear(
+                            encode_gpu_linear(
                                 enc,
                                 LinearParams::f32_out(n_tok, hidden, ffn_inter),
                                 &self.scratch.ffn_hidden,
-                                w2.as_linear_weight(),
+                                w2,
                                 &self.scratch.ffn_out,
                                 lin_scratch,
                             )?;
@@ -4475,42 +5562,42 @@ impl MistralLarge5Model {
                     match logit_mode {
                         LogitMode::None => {}
                         LogitMode::LastRow => {
-                            encode_linear(
+                            encode_gpu_linear(
                                 enc,
                                 LinearParams::f32_out(1, tc.vocab_size, hidden),
                                 &last_h_view,
-                                self.lm_head.as_linear_weight(),
+                                &self.lm_head,
                                 &self.scratch.logits_buf,
                                 lin_scratch,
                             )?;
                         }
                         LogitMode::AllRows => {
-                            encode_linear(
+                            encode_gpu_linear(
                                 enc,
                                 LinearParams::f32_out(n_tok, tc.vocab_size, hidden),
                                 &self.scratch.final_hidden,
-                                self.lm_head.as_linear_weight(),
+                                &self.lm_head,
                                 &self.scratch.logits_buf,
                                 lin_scratch,
                             )?;
                         }
                         LogitMode::GreedyLastRow => {
-                            encode_linear(
+                            encode_gpu_linear(
                                 enc,
                                 LinearParams::f32_out(1, tc.vocab_size, hidden),
                                 &last_h_view,
-                                self.lm_head.as_linear_weight(),
+                                &self.lm_head,
                                 &self.scratch.logits_buf,
                                 lin_scratch,
                             )?;
                             encode_argmax_rows_into(enc, &self.scratch, tc.vocab_size, 1)?;
                         }
                         LogitMode::GreedyAllRows => {
-                            encode_linear(
+                            encode_gpu_linear(
                                 enc,
                                 LinearParams::f32_out(n_tok, tc.vocab_size, hidden),
                                 &self.scratch.final_hidden,
-                                self.lm_head.as_linear_weight(),
+                                &self.lm_head,
                                 &self.scratch.logits_buf,
                                 lin_scratch,
                             )?;
@@ -4615,7 +5702,7 @@ impl MistralLarge5Model {
             let can_resume_1cb = if let Some(FfnGpuWeights::Moe(moe)) =
                 self.layers.get(miss_layer).map(|l| &l.ffn)
             {
-                misses_in_step < 1 && unique_scratch.len() <= moe.runtime.slot_pool.slot_count()
+                misses_in_step < 1 && unique_scratch.len() <= moe.runtime.slot_count()
             } else {
                 false
             };
@@ -4639,11 +5726,12 @@ impl MistralLarge5Model {
                 let last_idx = waves.len().saturating_sub(1);
                 for (wi, wave) in waves.iter().enumerate() {
                     if !wave.loads.is_empty() {
+                        let pool = moe.runtime.backing.slot_pool_mut()?;
                         self.io_transport.stream_bank_wave_into_pool_cached(
                             &self.weights,
                             &moe.runtime.bank,
                             &wave.loads,
-                            &mut moe.runtime.slot_pool,
+                            pool,
                             Some(&mut moe.runtime.validated_scales),
                         )?;
                     }
@@ -5240,12 +6328,12 @@ impl MistralLarge5Model {
                         hidden,
                         mtp_mod.attn.indexer.is_some(),
                     )?;
-                    encode_linear_shared(
+                    encode_gpu_linear_shared(
                         enc,
                         LinearParams::f32_out(prefix_len, qkv_dim, hidden),
                         &self.scratch.attn_in,
                         &attn_shared,
-                        mtp_mod.attn.qkv_proj.as_linear_weight(),
+                        mtp_mod.attn.qkv.fused_weight()?,
                         &self.scratch.mqa_qkv,
                         lin_scratch,
                     )?;
@@ -5508,12 +6596,12 @@ impl MistralLarge5Model {
                         )?;
                         dispatch_moe_single_planned_combine(
                             enc,
-                            &mtp_mod.moe_runtime.slot_pool,
+                            &mtp_mod.moe_runtime,
                             &self.scratch.moe_latent,
                             &self.scratch.moe_ws,
                             &self.scratch.moe_mix,
                             1,
-                            mtp_mod.moe_runtime.slot_pool.slot_count(),
+                            mtp_mod.moe_runtime.slot_count(),
                             tc.num_experts_per_tok,
                             tc.moe_latent_size,
                             tc.moe_intermediate_size,
@@ -5552,6 +6640,7 @@ impl MistralLarge5Model {
                         dummy_idx_buf,
                         &self.scratch.mqa_qkv,
                         &self.scratch.mqa_k_slice,
+                        self.scratch.split_gguf.as_ref().map(|s| &s.mqa_v_contig),
                         &self.scratch.mqa_out,
                         &self.scratch.idx_q_normed,
                         &self.scratch.idx_q,
@@ -5727,11 +6816,12 @@ impl MistralLarge5Model {
                 }
                 for wave in &waves {
                     if !wave.loads.is_empty() {
+                        let pool = mtp_mod.moe_runtime.backing.slot_pool_mut()?;
                         self.io_transport.stream_bank_wave_into_pool_cached(
                             &self.weights,
                             &mtp_mod.moe_runtime.bank,
                             &wave.loads,
-                            &mut mtp_mod.moe_runtime.slot_pool,
+                            pool,
                             Some(&mut mtp_mod.moe_runtime.validated_scales),
                         )?;
                     }
@@ -5900,12 +6990,12 @@ impl MistralLarge5Model {
             hidden,
             mtp_mod.attn.indexer.is_some(),
         )?;
-        encode_linear_shared(
+        encode_gpu_linear_shared(
             &enc,
             LinearParams::f32_out(n_tok, qkv_dim, hidden),
             &self.scratch.attn_in,
             &attn_shared,
-            mtp_mod.attn.qkv_proj.as_linear_weight(),
+            mtp_mod.attn.qkv.fused_weight()?,
             &self.scratch.mqa_qkv,
             lin_scratch,
         )?;
@@ -6236,6 +7326,7 @@ impl MistralLarge5Model {
             dummy_idx_buf,
             &self.scratch.mqa_qkv,
             &self.scratch.mqa_k_slice,
+            self.scratch.split_gguf.as_ref().map(|s| &s.mqa_v_contig),
             &self.scratch.mqa_out,
             &self.scratch.idx_q_normed,
             &self.scratch.idx_q,
@@ -6901,12 +7992,12 @@ impl MistralLarge5Model {
                                 hidden,
                                 mtp_mod.attn.indexer.is_some(),
                             )?;
-                            encode_linear_shared(
+                            encode_gpu_linear_shared(
                                 enc,
                                 LinearParams::f32_out(plen, qkv_dim, hidden),
                                 &self.scratch.attn_in,
                                 &attn_shared,
-                                mtp_mod.attn.qkv_proj.as_linear_weight(),
+                                mtp_mod.attn.qkv.fused_weight()?,
                                 &self.scratch.mqa_qkv,
                                 lin_scratch,
                             )?;
@@ -7176,12 +8267,12 @@ impl MistralLarge5Model {
                     )?;
                     dispatch_moe_single_planned_combine(
                         enc,
-                        &mtp_mod.moe_runtime.slot_pool,
+                        &mtp_mod.moe_runtime,
                         &self.scratch.moe_latent,
                         &self.scratch.moe_ws,
                         &self.scratch.moe_mix,
                         num_lanes,
-                        mtp_mod.moe_runtime.slot_pool.slot_count(),
+                        mtp_mod.moe_runtime.slot_count(),
                         tc.num_experts_per_tok,
                         tc.moe_latent_size,
                         tc.moe_intermediate_size,
@@ -7215,12 +8306,12 @@ impl MistralLarge5Model {
                         hidden,
                         mtp_mod.attn.indexer.is_some(),
                     )?;
-                    encode_linear_shared(
+                    encode_gpu_linear_shared(
                         enc,
                         LinearParams::f32_out(num_lanes, qkv_dim, hidden),
                         &self.scratch.attn_in,
                         &attn_shared,
-                        mtp_mod.attn.qkv_proj.as_linear_weight(),
+                        mtp_mod.attn.qkv.fused_weight()?,
                         &self.scratch.mqa_qkv,
                         lin_scratch,
                     )?;
@@ -7645,11 +8736,12 @@ impl MistralLarge5Model {
                 }
                 for wave in &waves {
                     if !wave.loads.is_empty() {
+                        let pool = mtp_mod.moe_runtime.backing.slot_pool_mut()?;
                         self.io_transport.stream_bank_wave_into_pool_cached(
                             &self.weights,
                             &mtp_mod.moe_runtime.bank,
                             &wave.loads,
-                            &mut mtp_mod.moe_runtime.slot_pool,
+                            pool,
                             Some(&mut mtp_mod.moe_runtime.validated_scales),
                         )?;
                     }
@@ -7897,8 +8989,6 @@ impl MistralLarge5Model {
         let activation = MoeActivationKind::ClampedSquaredRelu {
             tanh_clamp_scale: tc.activation_tanh_clamp_scale,
         };
-        let w1_tiles = moe_mxfp4_w1_tiles_per_expert(total_tokens, tc.moe_intermediate_size);
-        let w2_tiles = moe_mxfp4_w2_combine_tiles_per_expert(tc.moe_latent_size);
         write_u32_slice_zero_alloc(&mut self.scratch.mtp_anchor_tok_buf, &all_tokens)?;
 
         let last_row_offsets: Vec<usize> = (0..lanes.len()).collect();
@@ -7931,22 +9021,22 @@ impl MistralLarge5Model {
             let num_lanes = lanes_slice.len();
             match logit_mode {
                 BatchedLogitMode::GreedyAllRows => {
-                    encode_linear(
+                    encode_gpu_linear(
                         enc,
                         LinearParams::f32_out(total_tokens, tc.vocab_size, hidden),
                         &scratch.final_hidden,
-                        self.lm_head.as_linear_weight(),
+                        &self.lm_head,
                         &scratch.logits_buf,
                         LinearScratch::new().with_activation(Some(&scratch.linear_act)),
                     )?;
                     encode_argmax_rows_into(enc, scratch, tc.vocab_size, total_tokens)?;
                 }
                 BatchedLogitMode::AllRows | BatchedLogitMode::GpuOnlyAllRows => {
-                    encode_linear(
+                    encode_gpu_linear(
                         enc,
                         LinearParams::f32_out(total_tokens, tc.vocab_size, hidden),
                         &scratch.final_hidden,
-                        self.lm_head.as_linear_weight(),
+                        &self.lm_head,
                         &scratch.logits_buf,
                         LinearScratch::new().with_activation(Some(&scratch.linear_act)),
                     )?;
@@ -7973,11 +9063,11 @@ impl MistralLarge5Model {
                         }
                         &scratch.tap_buf
                     };
-                    encode_linear(
+                    encode_gpu_linear(
                         enc,
                         LinearParams::f32_out(num_lanes, tc.vocab_size, hidden),
                         h_in,
-                        self.lm_head.as_linear_weight(),
+                        &self.lm_head,
                         &scratch.logits_buf,
                         LinearScratch::new().with_activation(Some(&scratch.linear_act)),
                     )?;
@@ -8104,6 +9194,12 @@ impl MistralLarge5Model {
                             };
                             let enc =
                                 open_active_encoder(&self.device, &mut active_enc, use_plain)?;
+                            let (w1_tiles, w2_tiles) = single_moe_gemv_tiles(
+                                moe.runtime.bank.format,
+                                total_tokens,
+                                tc.moe_intermediate_size,
+                                tc.moe_latent_size,
+                            );
                             encode_moe_layer_concurrent_5wave(
                                 &self.device,
                                 enc,
@@ -8149,21 +9245,21 @@ impl MistralLarge5Model {
                                 tc.rms_norm_eps,
                                 true,
                             )?;
-                            encode_linear_shared(
+                            encode_gpu_linear_shared(
                                 enc,
                                 LinearParams::f32_out(total_tokens, tc.n_routed_experts, hidden),
                                 &self.scratch.shortcut_in,
                                 &shortcut_shared,
-                                moe.gate.as_linear_weight(),
+                                &moe.gate,
                                 &self.scratch.router_logits,
                                 lin_scratch,
                             )?;
-                            encode_linear_shared(
+                            encode_gpu_linear_shared(
                                 enc,
                                 LinearParams::f32_out(total_tokens, tc.moe_latent_size, hidden),
                                 &self.scratch.shortcut_in,
                                 &shortcut_shared,
-                                moe.routed_expert_down_proj.as_linear_weight(),
+                                &moe.routed_expert_down_proj,
                                 &self.scratch.moe_latent,
                                 lin_scratch,
                             )?;
@@ -8173,6 +9269,12 @@ impl MistralLarge5Model {
                                 .scratch
                                 .all_topk_ids_buf
                                 .byte_slice(moe_layer_ord * slice_bytes, slice_bytes)?;
+                            let (w1_tiles, w2_tiles) = single_moe_gemv_tiles(
+                                moe.runtime.bank.format,
+                                total_tokens,
+                                tc.moe_intermediate_size,
+                                tc.moe_latent_size,
+                            );
                             encode_moe_route_remap_plan_e512_ws(
                                 enc,
                                 &self.scratch.router_logits,
@@ -8193,12 +9295,12 @@ impl MistralLarge5Model {
                             )?;
                             dispatch_moe_single_planned_combine(
                                 enc,
-                                &moe.runtime.slot_pool,
+                                &moe.runtime,
                                 &self.scratch.moe_latent,
                                 &self.scratch.moe_ws,
                                 &self.scratch.moe_mix,
                                 total_tokens,
-                                moe.runtime.slot_pool.slot_count(),
+                                moe.runtime.slot_count(),
                                 tc.num_experts_per_tok,
                                 tc.moe_latent_size,
                                 tc.moe_intermediate_size,
@@ -8213,11 +9315,11 @@ impl MistralLarge5Model {
                                 total_tokens,
                                 tc.rms_norm_eps,
                             )?;
-                            encode_linear(
+                            encode_gpu_linear(
                                 enc,
                                 LinearParams::f32_out(total_tokens, hidden, tc.moe_latent_size),
                                 &self.scratch.moe_mix,
-                                moe.routed_expert_up_proj.as_linear_weight(),
+                                &moe.routed_expert_up_proj,
                                 &self.scratch.routed_out,
                                 lin_scratch,
                             )?;
@@ -8332,11 +9434,11 @@ impl MistralLarge5Model {
                                     tc.rms_norm_eps,
                                     abort_flag,
                                 )?;
-                                encode_linear(
+                                encode_gpu_linear(
                                     enc,
                                     LinearParams::f32_out(total_tokens, ffn_inter, hidden),
                                     &self.scratch.ffn_in,
-                                    w1.as_linear_weight(),
+                                    w1,
                                     &self.scratch.ffn_hidden,
                                     lin_scratch,
                                 )?;
@@ -8346,11 +9448,11 @@ impl MistralLarge5Model {
                                     total_tokens * ffn_inter,
                                     tc.activation_tanh_clamp_scale,
                                 )?;
-                                encode_linear(
+                                encode_gpu_linear(
                                     enc,
                                     LinearParams::f32_out(total_tokens, hidden, ffn_inter),
                                     &self.scratch.ffn_hidden,
-                                    w2.as_linear_weight(),
+                                    w2,
                                     &self.scratch.ffn_out,
                                     lin_scratch,
                                 )?;
@@ -8437,7 +9539,7 @@ impl MistralLarge5Model {
                 let can_resume_1cb = if let Some(FfnGpuWeights::Moe(moe)) =
                     self.layers.get(miss_layer).map(|l| &l.ffn)
                 {
-                    misses_in_step < 1 && unique_scratch.len() <= moe.runtime.slot_pool.slot_count()
+                    misses_in_step < 1 && unique_scratch.len() <= moe.runtime.slot_count()
                 } else {
                     false
                 };
@@ -8460,11 +9562,12 @@ impl MistralLarge5Model {
                     let last_idx = waves.len().saturating_sub(1);
                     for (wi, wave) in waves.iter().enumerate() {
                         if !wave.loads.is_empty() {
+                            let pool = moe.runtime.backing.slot_pool_mut()?;
                             self.io_transport.stream_bank_wave_into_pool_cached(
                                 &self.weights,
                                 &moe.runtime.bank,
                                 &wave.loads,
-                                &mut moe.runtime.slot_pool,
+                                pool,
                                 Some(&mut moe.runtime.validated_scales),
                             )?;
                         }
@@ -8618,21 +9721,21 @@ impl MistralLarge5Model {
                                 hidden,
                                 true,
                             )?;
-                            encode_linear_shared(
+                            encode_gpu_linear_shared(
                                 enc,
                                 LinearParams::f32_out(total_tokens, tc.n_routed_experts, hidden),
                                 &self.scratch.shortcut_in,
                                 &shortcut_shared,
-                                moe.gate.as_linear_weight(),
+                                &moe.gate,
                                 &self.scratch.router_logits,
                                 lin_scratch,
                             )?;
-                            encode_linear_shared(
+                            encode_gpu_linear_shared(
                                 enc,
                                 LinearParams::f32_out(total_tokens, tc.moe_latent_size, hidden),
                                 &self.scratch.shortcut_in,
                                 &shortcut_shared,
-                                moe.routed_expert_down_proj.as_linear_weight(),
+                                &moe.routed_expert_down_proj,
                                 &self.scratch.moe_latent,
                                 lin_scratch,
                             )?;
@@ -8736,11 +9839,11 @@ impl MistralLarge5Model {
                                 tc.wide_residual_max_forget,
                                 tc.rms_norm_eps,
                             )?;
-                            encode_linear(
+                            encode_gpu_linear(
                                 enc,
                                 LinearParams::f32_out(total_tokens, ffn_inter, hidden),
                                 &self.scratch.ffn_in,
-                                moe.shared_w1.as_linear_weight(),
+                                &moe.shared_w1,
                                 &self.scratch.ffn_hidden,
                                 lin_scratch,
                             )?;
@@ -8750,11 +9853,11 @@ impl MistralLarge5Model {
                                 total_tokens * ffn_inter,
                                 tc.activation_tanh_clamp_scale,
                             )?;
-                            encode_linear(
+                            encode_gpu_linear(
                                 enc,
                                 LinearParams::f32_out(total_tokens, hidden, ffn_inter),
                                 &self.scratch.ffn_hidden,
-                                moe.shared_w2.as_linear_weight(),
+                                &moe.shared_w2,
                                 &self.scratch.ffn_out,
                                 lin_scratch,
                             )?;
@@ -8784,7 +9887,7 @@ impl MistralLarge5Model {
                         if let Some(last) = waves.last() {
                             moe.runtime.epoch = last.wave_epoch;
                         }
-                        let slot_count = moe.runtime.slot_pool.slot_count();
+                        let slot_count = moe.runtime.slot_count();
                         let last_wave_idx = waves.len().saturating_sub(1);
                         let mut combined_in_wave = false;
                         let mut layer_loaded = false;
@@ -8808,15 +9911,19 @@ impl MistralLarge5Model {
                                     layer_loaded = true;
                                     loaded_moe_layers += 1;
                                 }
-                                if let Err(err) =
-                                    self.io_transport.stream_bank_wave_into_pool_cached(
-                                        &self.weights,
-                                        &moe.runtime.bank,
-                                        &wave.loads,
-                                        &mut moe.runtime.slot_pool,
-                                        Some(&mut moe.runtime.validated_scales),
-                                    )
-                                {
+                                let stream_res =
+                                    moe.runtime.backing.slot_pool_mut().and_then(|pool| {
+                                        self.io_transport
+                                            .stream_bank_wave_into_pool_cached(
+                                                &self.weights,
+                                                &moe.runtime.bank,
+                                                &wave.loads,
+                                                pool,
+                                                Some(&mut moe.runtime.validated_scales),
+                                            )
+                                            .map_err(MistralLarge5ModelError::from)
+                                    });
+                                if let Err(err) = stream_res {
                                     if let Some((ckpt, prev_epoch)) = pending_wave_ckpt.take() {
                                         if let Ok(enc) = open_active_encoder(
                                             &self.device,
@@ -8827,7 +9934,7 @@ impl MistralLarge5Model {
                                         }
                                         moe.runtime.cache.advance_completed_epoch(prev_epoch);
                                     }
-                                    return Err(err.into());
+                                    return Err(err);
                                 }
                             }
                             let (remapped, wave_assign) =
@@ -8867,7 +9974,7 @@ impl MistralLarge5Model {
                             if waves.len() == 1 && wave_assign == total_assign {
                                 dispatch_moe_single_with_ids(
                                     enc,
-                                    &moe.runtime.slot_pool,
+                                    &moe.runtime,
                                     wave_ids_buf,
                                     &self.scratch.moe_latent,
                                     &self.scratch.moe_ws,
@@ -8887,7 +9994,7 @@ impl MistralLarge5Model {
                             } else {
                                 dispatch_moe_single_wave(
                                     enc,
-                                    &moe.runtime.slot_pool,
+                                    &moe.runtime,
                                     wave_ids_buf,
                                     &self.scratch.moe_latent,
                                     &self.scratch.moe_ws,
@@ -8966,11 +10073,11 @@ impl MistralLarge5Model {
                                 total_tokens,
                                 tc.rms_norm_eps,
                             )?;
-                            encode_linear(
+                            encode_gpu_linear(
                                 enc,
                                 LinearParams::f32_out(total_tokens, hidden, tc.moe_latent_size),
                                 &self.scratch.moe_mix,
-                                moe.routed_expert_up_proj.as_linear_weight(),
+                                &moe.routed_expert_up_proj,
                                 &self.scratch.routed_out,
                                 lin_scratch,
                             )?;
@@ -9012,21 +10119,21 @@ impl MistralLarge5Model {
                                 hidden,
                                 true,
                             )?;
-                            encode_linear_shared(
+                            encode_gpu_linear_shared(
                                 enc,
                                 LinearParams::f32_out(total_tokens, tc.n_routed_experts, hidden),
                                 &self.scratch.shortcut_in,
                                 &shortcut_shared,
-                                moe.gate.as_linear_weight(),
+                                &moe.gate,
                                 &self.scratch.router_logits,
                                 lin_scratch,
                             )?;
-                            encode_linear_shared(
+                            encode_gpu_linear_shared(
                                 enc,
                                 LinearParams::f32_out(total_tokens, tc.moe_latent_size, hidden),
                                 &self.scratch.shortcut_in,
                                 &shortcut_shared,
-                                moe.routed_expert_down_proj.as_linear_weight(),
+                                &moe.routed_expert_down_proj,
                                 &self.scratch.moe_latent,
                                 lin_scratch,
                             )?;
@@ -9094,11 +10201,11 @@ impl MistralLarge5Model {
                                 total_tokens,
                                 tc.rms_norm_eps,
                             )?;
-                            encode_linear(
+                            encode_gpu_linear(
                                 enc2,
                                 LinearParams::f32_out(total_tokens, hidden, tc.moe_latent_size),
                                 &self.scratch.moe_mix,
-                                moe.routed_expert_up_proj.as_linear_weight(),
+                                &moe.routed_expert_up_proj,
                                 &self.scratch.routed_out,
                                 lin_scratch,
                             )?;
@@ -9211,11 +10318,11 @@ impl MistralLarge5Model {
                                 tc.wide_residual_max_forget,
                                 tc.rms_norm_eps,
                             )?;
-                            encode_linear(
+                            encode_gpu_linear(
                                 enc,
                                 LinearParams::f32_out(total_tokens, ffn_inter, hidden),
                                 &self.scratch.ffn_in,
-                                w1.as_linear_weight(),
+                                w1,
                                 &self.scratch.ffn_hidden,
                                 lin_scratch,
                             )?;
@@ -9225,11 +10332,11 @@ impl MistralLarge5Model {
                                 total_tokens * ffn_inter,
                                 tc.activation_tanh_clamp_scale,
                             )?;
-                            encode_linear(
+                            encode_gpu_linear(
                                 enc,
                                 LinearParams::f32_out(total_tokens, hidden, ffn_inter),
                                 &self.scratch.ffn_hidden,
-                                w2.as_linear_weight(),
+                                w2,
                                 &self.scratch.ffn_out,
                                 lin_scratch,
                             )?;
@@ -9871,6 +10978,88 @@ fn encode_linear_shared(
     Ok(())
 }
 
+/// Dispatch any [`GpuLinearWeight`] (including zero-copy `Ggml`) on FP32 activations.
+fn encode_gpu_linear(
+    enc: &Encoder<'_>,
+    params: LinearParams,
+    input_f32: &Buffer,
+    weight: &GpuLinearWeight,
+    out: &Buffer,
+    lin_scratch: LinearScratch<'_>,
+) -> Result<(), MistralLarge5ModelError> {
+    weight.encode(enc, params, input_f32, out, lin_scratch)?;
+    Ok(())
+}
+
+/// Dispatch any [`GpuLinearWeight`], reusing `SharedLinearAct` for non-GGML weights and
+/// routing `Ggml` directly through `encode_ggml_linear`.
+fn encode_gpu_linear_shared(
+    enc: &Encoder<'_>,
+    params: LinearParams,
+    input_f32: &Buffer,
+    shared: &SharedLinearAct,
+    weight: &GpuLinearWeight,
+    out: &Buffer,
+    lin_scratch: LinearScratch<'_>,
+) -> Result<(), MistralLarge5ModelError> {
+    if weight.is_ggml() {
+        weight.encode(enc, params, input_f32, out, lin_scratch)?;
+        return Ok(());
+    }
+    encode_linear_shared(
+        enc,
+        params,
+        input_f32,
+        shared,
+        weight.as_linear_weight(),
+        out,
+        lin_scratch,
+    )
+}
+
+/// Compute per-expert indirect GEMV tile counts for `encode_moe_route_remap_plan_e512_ws`.
+fn single_moe_gemv_tiles(
+    format: ExpertBankFormat,
+    num_tokens: usize,
+    moe_intermediate_size: usize,
+    moe_latent_size: usize,
+) -> (usize, usize) {
+    match format {
+        ExpertBankFormat::Ggml { .. } => (
+            ggml_moe_gemv_tiles_per_expert(moe_intermediate_size),
+            ggml_moe_gemv_tiles_per_expert(moe_latent_size),
+        ),
+        _ => (
+            moe_mxfp4_w1_tiles_per_expert(num_tokens, moe_intermediate_size),
+            moe_mxfp4_w2_combine_tiles_per_expert(moe_latent_size),
+        ),
+    }
+}
+
+/// `O(1)`-dispatch GPU transpose `[T, S, H, D] -> [T, H, S, D]` for GGUF split GDP
+/// `attn_k` / `attn_v` / `ssm_beta` projections:
+/// - `T == 1`: 1 dispatch (`transpose_tgd_to_gtd_f32(S, H, D)`)
+/// - `T > 1`: 2 dispatches (`transpose_tgd_to_gtd_f32(T*S, H, D)` -> `transpose_gtd_to_tgd_f32(T, H, S*D)`).
+#[allow(clippy::too_many_arguments)]
+fn encode_transpose_tshd_to_thsd(
+    enc: &Encoder<'_>,
+    tokens: usize,
+    steps: usize,
+    heads: usize,
+    dim: usize,
+    src: &Buffer,
+    tmp: &Buffer,
+    dst: &Buffer,
+) -> Result<(), MistralLarge5ModelError> {
+    if tokens == 1 {
+        encode_transpose_tgd_to_gtd_f32(enc, steps, heads, dim, src, dst)?;
+    } else {
+        encode_transpose_tgd_to_gtd_f32(enc, tokens * steps, heads, dim, src, tmp)?;
+        encode_transpose_gtd_to_tgd_f32(enc, tokens, heads, steps * dim, tmp, dst)?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum GdpExecMode<'a> {
     Normal,
@@ -9988,7 +11177,9 @@ fn ensure_gdp_snap_capacity(
         return Ok(());
     }
     let new_slots = needed_slots.max(4);
-    let conv_bytes = (conv_elems.max(1) * new_slots) * size_of::<f32>();
+    // Pad by `+ 1` slot so 3-band split-GDP conv1d snapshot slices at `ch_off * past * 4`
+    // always satisfy `snap.len() >= (tokens + 1) * snap_stride * 4` for every band.
+    let conv_bytes = (conv_elems.max(1) * (new_slots + 1)) * size_of::<f32>();
     let state_bytes = (state_elems * new_slots) * size_of::<f32>();
     conv_snaps.clear();
     state_snaps.clear();
@@ -10121,7 +11312,140 @@ fn init_moe_layer_runtime(
 
     Ok(MoeLayerRuntime {
         bank,
-        slot_pool,
+        backing: MoePoolBacking::SlotPool(Box::new(slot_pool)),
+        cache,
+        expert_to_slot_buf,
+        expert_to_slot_host,
+        promoted_full,
+        residency_registered,
+        epoch: 0,
+        pending_gpu_epoch: None,
+        validated_scales: [0u64; 8],
+    })
+}
+
+/// Initialize one GGML 2-matrix MoE layer runtime:
+/// - FullResident + zero-copy mapped shards -> `MoePoolBacking::ZeroCopyGgml` (`0 B` duplicate allocation!)
+/// - Streamed or unmapped fallback -> 2-matrix `SingleRaw` `MoeLayerSlotPool`.
+fn init_ggml_moe_layer_runtime(
+    device: &Device,
+    weights: &MistralLarge5Weights,
+    io_transport: &mut PersistentWeightTransport,
+    shard_buffers: &[Option<Buffer>],
+    bank: ExpertBankSpans,
+    slot_count: usize,
+    prefer_full_resident: bool,
+) -> Result<MoeLayerRuntime, MistralLarge5ModelError> {
+    let ExpertBankFormat::Ggml {
+        up_format,
+        down_format,
+    } = bank.format
+    else {
+        return Err(MistralLarge5ModelError::InvalidInput(format!(
+            "init_ggml_moe_layer_runtime expected ExpertBankFormat::Ggml, got {:?}",
+            bank.format
+        )));
+    };
+    let slot_count = slot_count.clamp(1, bank.num_experts);
+    let up_sb = shard_buffers
+        .get(bank.w1.weight_shard)
+        .and_then(Option::as_ref);
+    let down_sb = shard_buffers
+        .get(bank.w2.weight_shard)
+        .and_then(Option::as_ref);
+
+    if prefer_full_resident && slot_count == bank.num_experts {
+        if let (Some(up_buf), Some(down_buf)) = (up_sb, down_sb) {
+            let up_row_stride = up_format.row_stride_bytes(bank.latent_size)?;
+            let down_row_stride = down_format.row_stride_bytes(bank.moe_intermediate_size)?;
+            let mut cache = MoeLayerCache::new(bank.num_experts, bank.num_experts)?;
+            for eid in 0..bank.num_experts {
+                let _ = cache.seed_probation(eid as u32)?;
+            }
+            let expert_to_slot_host = cache.slot_table().to_vec();
+            let expert_to_slot_bytes: Vec<u8> = expert_to_slot_host
+                .iter()
+                .flat_map(|s| s.to_le_bytes())
+                .collect();
+            let expert_to_slot_buf = device.buffer_from_bytes(&expert_to_slot_bytes)?;
+            let total_bytes = bank.total_bank_bytes();
+            return Ok(MoeLayerRuntime {
+                backing: MoePoolBacking::ZeroCopyGgml {
+                    up_buf: up_buf.clone(),
+                    up_format,
+                    up_base_offset: bank.w1.weight_base_offset,
+                    up_expert_stride: bank.w1.weight_expert_bytes as u64,
+                    up_row_stride,
+                    down_buf: down_buf.clone(),
+                    down_format,
+                    down_base_offset: bank.w2.weight_base_offset,
+                    down_expert_stride: bank.w2.weight_expert_bytes as u64,
+                    down_row_stride,
+                    total_bytes,
+                    slot_count: bank.num_experts,
+                },
+                bank,
+                cache,
+                expert_to_slot_buf,
+                expert_to_slot_host,
+                promoted_full: true,
+                residency_registered: true,
+                epoch: 0,
+                pending_gpu_epoch: None,
+                validated_scales: [0u64; 8],
+            });
+        }
+    }
+
+    let precision = bank
+        .format
+        .slot_precision(bank.latent_size, bank.moe_intermediate_size)?;
+    let backing_policy = if slot_count < bank.num_experts {
+        MoePoolBackingPolicy::BoundedStreamed
+    } else {
+        MoePoolBackingPolicy::DemandPagedIdentity
+    };
+    let mut slot_pool = MoeLayerSlotPool::allocate_single_with_backing(
+        device,
+        slot_count,
+        precision,
+        backing_policy,
+    )?;
+    let mut cache = MoeLayerCache::new(bank.num_experts, slot_count)?;
+    let mut promoted_full = false;
+    let mut residency_registered = false;
+
+    if prefer_full_resident && slot_count == bank.num_experts {
+        if io_transport.stream_full_bank_into_pool(weights, &bank, &mut slot_pool)? {
+            for eid in 0..bank.num_experts {
+                let _ = cache.seed_probation(eid as u32)?;
+            }
+        } else {
+            for eid in 0..bank.num_experts {
+                io_transport.stream_expert_into_slot(weights, &bank, eid, &mut slot_pool, eid)?;
+                let _ = cache.seed_probation(eid as u32)?;
+            }
+        }
+        slot_pool.include_in_residency(device);
+        promoted_full = true;
+        residency_registered = true;
+    } else if backing_policy == MoePoolBackingPolicy::BoundedStreamed
+        && metal::os::vm_pressure_level().unwrap_or(1) == 1
+    {
+        slot_pool.include_in_residency(device);
+        residency_registered = true;
+    }
+
+    let expert_to_slot_host = cache.slot_table().to_vec();
+    let expert_to_slot_bytes: Vec<u8> = expert_to_slot_host
+        .iter()
+        .flat_map(|s| s.to_le_bytes())
+        .collect();
+    let expert_to_slot_buf = device.buffer_from_bytes(&expert_to_slot_bytes)?;
+
+    Ok(MoeLayerRuntime {
+        bank,
+        backing: MoePoolBacking::SlotPool(Box::new(slot_pool)),
         cache,
         expert_to_slot_buf,
         expert_to_slot_host,
@@ -10142,7 +11466,7 @@ fn maybe_register_moe_pool_residency(device: &Device, runtime: &mut MoeLayerRunt
         && runtime.cache.is_identity_mode()
     {
         if !runtime.residency_registered && metal::os::vm_pressure_level().unwrap_or(1) == 1 {
-            runtime.slot_pool.include_in_residency(device);
+            runtime.backing.include_in_residency(device);
             runtime.residency_registered = true;
         }
         if runtime.residency_registered {
@@ -10167,21 +11491,19 @@ fn promote_moe_runtime_in_place(
             .bank
             .format
             .slot_precision(runtime.bank.latent_size, runtime.bank.moe_intermediate_size)?;
-        runtime.slot_pool = MoeLayerSlotPool::allocate_single_with_backing(
+        let pool = MoeLayerSlotPool::allocate_single_with_backing(
             device,
             num_experts,
             precision,
             MoePoolBackingPolicy::DemandPagedIdentity,
         )?;
+        runtime.backing = MoePoolBacking::SlotPool(Box::new(pool));
         runtime.cache = MoeLayerCache::new(num_experts, num_experts)?;
         runtime.residency_registered = false;
     }
+    let pool = runtime.backing.slot_pool_mut()?;
     let bulk_loaded = runtime.cache.resident_count() == 0
-        && io_transport.stream_full_bank_into_pool(
-            weights,
-            &runtime.bank,
-            &mut runtime.slot_pool,
-        )?;
+        && io_transport.stream_full_bank_into_pool(weights, &runtime.bank, pool)?;
     if bulk_loaded {
         for eid in 0..num_experts {
             let _ = runtime.cache.seed_probation(eid as u32)?;
@@ -10189,19 +11511,13 @@ fn promote_moe_runtime_in_place(
     } else {
         for eid in 0..num_experts {
             if runtime.cache.slot_of(eid as u32).is_none() {
-                io_transport.stream_expert_into_slot(
-                    weights,
-                    &runtime.bank,
-                    eid,
-                    &mut runtime.slot_pool,
-                    eid,
-                )?;
+                io_transport.stream_expert_into_slot(weights, &runtime.bank, eid, pool, eid)?;
                 let _ = runtime.cache.seed_probation(eid as u32)?;
             }
         }
     }
     if !runtime.residency_registered {
-        runtime.slot_pool.include_in_residency(device);
+        runtime.backing.include_in_residency(device);
         runtime.residency_registered = true;
     }
     runtime.promoted_full = true;
@@ -10275,6 +11591,9 @@ struct ConcurrentLinearActs {
     a0: Option<Buffer>,
     a1: Option<Buffer>,
     a2: Option<Buffer>,
+    a3: Option<Buffer>,
+    a4: Option<Buffer>,
+    a5: Option<Buffer>,
     s0: Buffer,
     s1: Buffer,
 }
@@ -10283,20 +11602,138 @@ fn split_concurrent_linear_acts(
     linear_act: &Buffer,
     shortcut_linear_act: &Buffer,
 ) -> Result<ConcurrentLinearActs, MistralLarge5ModelError> {
-    let third = (linear_act.len() / 3) & !15usize;
-    let (a0, a1, a2) = if third >= 64 * 1024 {
+    let sixth = (linear_act.len() / 6) & !15usize;
+    let (a0, a1, a2, a3, a4, a5) = if sixth >= 64 {
         (
-            Some(linear_act.byte_slice(0, third)?),
-            Some(linear_act.byte_slice(third, third)?),
-            Some(linear_act.byte_slice(2 * third, third)?),
+            Some(linear_act.byte_slice(0, sixth)?),
+            Some(linear_act.byte_slice(sixth, sixth)?),
+            Some(linear_act.byte_slice(2 * sixth, sixth)?),
+            Some(linear_act.byte_slice(3 * sixth, sixth)?),
+            Some(linear_act.byte_slice(4 * sixth, sixth)?),
+            Some(linear_act.byte_slice(5 * sixth, sixth)?),
         )
     } else {
-        (None, None, None)
+        (None, None, None, None, None, None)
     };
     let sc_half = (shortcut_linear_act.len() / 2) & !15usize;
     let s0 = shortcut_linear_act.byte_slice(0, sc_half)?;
     let s1 = shortcut_linear_act.byte_slice(sc_half, sc_half)?;
-    Ok(ConcurrentLinearActs { a0, a1, a2, s0, s1 })
+    Ok(ConcurrentLinearActs {
+        a0,
+        a1,
+        a2,
+        a3,
+        a4,
+        a5,
+        s0,
+        s1,
+    })
+}
+
+/// Encode 3-band depthwise `conv1d + SiLU` (`Q`, `K`, `V` separately) for split GGUF GDP.
+#[allow(clippy::too_many_arguments)]
+fn encode_split_gdp_conv1d_3band(
+    enc: &Encoder<'_>,
+    tc: &crate::config::MistralLarge5TextConfig,
+    gdp: &GdpGpuWeights,
+    session: &MistralLarge5SessionState,
+    split: &SplitGgufScratch,
+    lin_idx: usize,
+    row_off: usize,
+    n_tok: usize,
+    need_gdp_snaps: bool,
+    abort_flag: Option<&Buffer>,
+) -> Result<(), MistralLarge5ModelError> {
+    let heads = tc.linear_num_key_heads;
+    let dk = tc.linear_key_head_dim;
+    let dv = tc.linear_value_head_dim;
+    let steps = tc.linear_num_householder;
+    let q_dim = heads * dk;
+    let k_dim = heads * steps * dk;
+    let v_dim = heads * steps * dv;
+    let ksize = tc.linear_conv_kernel_dim;
+    let past = ksize - 1;
+    let f32b = size_of::<f32>();
+    let conv_snap_stride = if need_gdp_snaps {
+        tc.gdp_conv_history_elems_per_layer()
+    } else {
+        0
+    };
+
+    let q_in = split
+        .q_raw
+        .byte_slice(row_off * q_dim * f32b, n_tok * q_dim * f32b)?;
+    let k_in = split
+        .k_reordered
+        .byte_slice(row_off * k_dim * f32b, n_tok * k_dim * f32b)?;
+    let v_in = split
+        .v_reordered
+        .byte_slice(row_off * v_dim * f32b, n_tok * v_dim * f32b)?;
+    let q_out = split
+        .conv_q
+        .byte_slice(row_off * q_dim * f32b, n_tok * q_dim * f32b)?;
+    let k_out = split
+        .conv_k
+        .byte_slice(row_off * k_dim * f32b, n_tok * k_dim * f32b)?;
+    let v_out = split
+        .conv_v
+        .byte_slice(row_off * v_dim * f32b, n_tok * v_dim * f32b)?;
+
+    let bands: [(usize, usize, &Buffer, &Buffer); 3] = [
+        (0, q_dim, &q_in, &q_out),
+        (q_dim, k_dim, &k_in, &k_out),
+        (q_dim + k_dim, v_dim, &v_in, &v_out),
+    ];
+
+    for (ch_off, band_ch, band_in, band_out) in bands {
+        let w_slice = gdp
+            .conv1d_weight
+            .byte_slice(ch_off * ksize * f32b, band_ch * ksize * f32b)?;
+        let hist_slice = if past > 0 {
+            session.gdp_conv_histories[lin_idx]
+                .byte_slice(ch_off * past * f32b, band_ch * past * f32b)?
+        } else {
+            session.gdp_conv_histories[lin_idx].clone()
+        };
+        let snap_slice = if need_gdp_snaps {
+            let full_snap = &session.gdp_conv_snaps[lin_idx];
+            let byte_off = ch_off * past * f32b;
+            Some(full_snap.byte_slice(byte_off, full_snap.len() - byte_off)?)
+        } else {
+            None
+        };
+        let conv_shape = GdpConv1dShape {
+            channels: band_ch,
+            tokens: n_tok,
+            kernel_size: ksize,
+            input_stride: band_ch,
+            output_stride: band_ch,
+            snap_stride: conv_snap_stride,
+        };
+        if abort_flag.is_some() {
+            encode_gdp_conv1d_silu_predicated(
+                enc,
+                conv_shape,
+                band_in,
+                &w_slice,
+                &hist_slice,
+                band_out,
+                snap_slice.as_ref(),
+                abort_flag,
+            )?;
+        } else {
+            encode_gdp_conv1d_silu(
+                enc,
+                conv_shape,
+                band_in,
+                &w_slice,
+                &hist_slice,
+                band_out,
+                snap_slice.as_ref(),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10326,77 +11763,157 @@ fn encode_gdp_lane_recurrence_into(
     let f32b = size_of::<f32>();
     let n_tok = lane.tokens;
     let row_off = lane.row_off;
+    let is_split = matches!(gdp.proj, GdpProjGpuWeights::Split(_));
 
-    let qkv_gate_lane = scratch
-        .gdp_qkv_gate
-        .byte_slice(row_off * wqkv_dim * f32b, n_tok * wqkv_dim * f32b)?;
-    let qkv_conv_lane = scratch
-        .gdp_qkv_conv
-        .byte_slice(row_off * channels * f32b, n_tok * channels * f32b)?;
-    let decay_beta_lane = scratch
-        .gdp_decay_beta
-        .byte_slice(row_off * db_dim * f32b, n_tok * db_dim * f32b)?;
     let gdp_out_lane = scratch
         .gdp_out
         .byte_slice(row_off * gate_dim * f32b, n_tok * gate_dim * f32b)?;
 
-    let conv_snap_stride = if lane.need_gdp_snaps {
-        tc.gdp_conv_history_elems_per_layer()
-    } else {
-        0
-    };
-    let conv_snap_buf = if lane.need_gdp_snaps {
-        Some(&lane.session.gdp_conv_snaps[lin_idx])
-    } else {
-        None
-    };
-
     if run_conv1d {
-        let conv_shape = GdpConv1dShape {
-            channels,
-            tokens: n_tok,
-            kernel_size: tc.linear_conv_kernel_dim,
-            input_stride: wqkv_dim,
-            output_stride: channels,
-            snap_stride: conv_snap_stride,
-        };
-        if abort_flag.is_some() {
-            encode_gdp_conv1d_silu_predicated(
+        if is_split {
+            let split = scratch.split_gguf.as_ref().ok_or_else(|| {
+                MistralLarge5ModelError::InvalidInput(
+                    "missing SplitGgufScratch for split GDP".into(),
+                )
+            })?;
+            encode_split_gdp_conv1d_3band(
                 enc,
-                conv_shape,
-                &qkv_gate_lane,
-                &gdp.conv1d_weight,
-                &lane.session.gdp_conv_histories[lin_idx],
-                &qkv_conv_lane,
-                conv_snap_buf,
+                tc,
+                gdp,
+                lane.session,
+                split,
+                lin_idx,
+                row_off,
+                n_tok,
+                lane.need_gdp_snaps,
                 abort_flag,
             )?;
         } else {
-            encode_gdp_conv1d_silu(
-                enc,
-                conv_shape,
-                &qkv_gate_lane,
-                &gdp.conv1d_weight,
-                &lane.session.gdp_conv_histories[lin_idx],
-                &qkv_conv_lane,
-                conv_snap_buf,
-            )?;
+            let qkv_gate_lane = scratch
+                .gdp_qkv_gate
+                .byte_slice(row_off * wqkv_dim * f32b, n_tok * wqkv_dim * f32b)?;
+            let qkv_conv_lane = scratch
+                .gdp_qkv_conv
+                .byte_slice(row_off * channels * f32b, n_tok * channels * f32b)?;
+            let conv_snap_stride = if lane.need_gdp_snaps {
+                tc.gdp_conv_history_elems_per_layer()
+            } else {
+                0
+            };
+            let conv_snap_buf = if lane.need_gdp_snaps {
+                Some(&lane.session.gdp_conv_snaps[lin_idx])
+            } else {
+                None
+            };
+            let conv_shape = GdpConv1dShape {
+                channels,
+                tokens: n_tok,
+                kernel_size: tc.linear_conv_kernel_dim,
+                input_stride: wqkv_dim,
+                output_stride: channels,
+                snap_stride: conv_snap_stride,
+            };
+            if abort_flag.is_some() {
+                encode_gdp_conv1d_silu_predicated(
+                    enc,
+                    conv_shape,
+                    &qkv_gate_lane,
+                    &gdp.conv1d_weight,
+                    &lane.session.gdp_conv_histories[lin_idx],
+                    &qkv_conv_lane,
+                    conv_snap_buf,
+                    abort_flag,
+                )?;
+            } else {
+                encode_gdp_conv1d_silu(
+                    enc,
+                    conv_shape,
+                    &qkv_gate_lane,
+                    &gdp.conv1d_weight,
+                    &lane.session.gdp_conv_histories[lin_idx],
+                    &qkv_conv_lane,
+                    conv_snap_buf,
+                )?;
+            }
         }
     }
 
     if run_step {
-        let q_view = qkv_conv_lane.byte_slice(0, ((n_tok - 1) * channels + q_dim) * f32b)?;
-        let k_view =
-            qkv_conv_lane.byte_slice(q_dim * f32b, ((n_tok - 1) * channels + k_dim) * f32b)?;
-        let v_view = qkv_conv_lane.byte_slice(
-            (q_dim + k_dim) * f32b,
-            ((n_tok - 1) * channels + v_dim) * f32b,
-        )?;
-        let gate_view = qkv_gate_lane
-            .byte_slice(channels * f32b, ((n_tok - 1) * wqkv_dim + gate_dim) * f32b)?;
-        let decay_view = decay_beta_lane.byte_slice(0, ((n_tok - 1) * db_dim + heads) * f32b)?;
-        let beta_view =
-            decay_beta_lane.byte_slice(heads * f32b, ((n_tok - 1) * db_dim + beta_dim) * f32b)?;
+        let (
+            q_view,
+            k_view,
+            v_view,
+            gate_view,
+            decay_view,
+            beta_view,
+            q_stride,
+            k_stride,
+            v_stride,
+            gate_stride,
+            decay_stride,
+            beta_stride,
+        ) = if is_split {
+            let split = scratch.split_gguf.as_ref().ok_or_else(|| {
+                MistralLarge5ModelError::InvalidInput(
+                    "missing SplitGgufScratch for split GDP".into(),
+                )
+            })?;
+            (
+                split
+                    .conv_q
+                    .byte_slice(row_off * q_dim * f32b, n_tok * q_dim * f32b)?,
+                split
+                    .conv_k
+                    .byte_slice(row_off * k_dim * f32b, n_tok * k_dim * f32b)?,
+                split
+                    .conv_v
+                    .byte_slice(row_off * v_dim * f32b, n_tok * v_dim * f32b)?,
+                split
+                    .gate_raw
+                    .byte_slice(row_off * gate_dim * f32b, n_tok * gate_dim * f32b)?,
+                split
+                    .alpha_raw
+                    .byte_slice(row_off * heads * f32b, n_tok * heads * f32b)?,
+                split
+                    .beta_reordered
+                    .byte_slice(row_off * beta_dim * f32b, n_tok * beta_dim * f32b)?,
+                q_dim,
+                k_dim,
+                v_dim,
+                gate_dim,
+                heads,
+                beta_dim,
+            )
+        } else {
+            let qkv_gate_lane = scratch
+                .gdp_qkv_gate
+                .byte_slice(row_off * wqkv_dim * f32b, n_tok * wqkv_dim * f32b)?;
+            let qkv_conv_lane = scratch
+                .gdp_qkv_conv
+                .byte_slice(row_off * channels * f32b, n_tok * channels * f32b)?;
+            let decay_beta_lane = scratch
+                .gdp_decay_beta
+                .byte_slice(row_off * db_dim * f32b, n_tok * db_dim * f32b)?;
+            (
+                qkv_conv_lane.byte_slice(0, ((n_tok - 1) * channels + q_dim) * f32b)?,
+                qkv_conv_lane.byte_slice(q_dim * f32b, ((n_tok - 1) * channels + k_dim) * f32b)?,
+                qkv_conv_lane.byte_slice(
+                    (q_dim + k_dim) * f32b,
+                    ((n_tok - 1) * channels + v_dim) * f32b,
+                )?,
+                qkv_gate_lane
+                    .byte_slice(channels * f32b, ((n_tok - 1) * wqkv_dim + gate_dim) * f32b)?,
+                decay_beta_lane.byte_slice(0, ((n_tok - 1) * db_dim + heads) * f32b)?,
+                decay_beta_lane
+                    .byte_slice(heads * f32b, ((n_tok - 1) * db_dim + beta_dim) * f32b)?,
+                channels,
+                channels,
+                channels,
+                wqkv_dim,
+                db_dim,
+                db_dim,
+            )
+        };
         let state_snap_stride = match lane.gdp_mode {
             GdpExecMode::Normal => 0,
             GdpExecMode::RecordSequentialSnaps | GdpExecMode::TreeNonDestructive(_) => {
@@ -10414,12 +11931,12 @@ fn encode_gdp_lane_recurrence_into(
             dv,
             num_householder: steps,
             tokens: n_tok,
-            q_stride: channels,
-            k_stride: channels,
-            v_stride: channels,
-            gate_stride: wqkv_dim,
-            decay_stride: db_dim,
-            beta_stride: db_dim,
+            q_stride,
+            k_stride,
+            v_stride,
+            gate_stride,
+            decay_stride,
+            beta_stride,
             out_stride: gate_dim,
             eps: tc.rms_norm_eps,
             snap_stride: if matches!(lane.gdp_mode, GdpExecMode::RecordSequentialSnaps) {
@@ -10496,38 +12013,153 @@ fn encode_gdp_attention_batched_into(
     abort_flag: Option<&Buffer>,
 ) -> Result<(), MistralLarge5ModelError> {
     let hidden = tc.hidden_size;
-    let wqkv_dim = tc.gdp_wqkv_gate_dim();
-    let db_dim = tc.gdp_decay_beta_dim();
-    let gate_dim = tc.linear_num_key_heads * tc.linear_value_head_dim;
+    let heads = tc.linear_num_key_heads;
+    let dk = tc.linear_key_head_dim;
+    let dv = tc.linear_value_head_dim;
+    let steps = tc.linear_num_householder;
+    let gate_dim = heads * dv;
 
-    encode_linear_shared(
-        enc,
-        LinearParams::f32_out(total_tokens, wqkv_dim, hidden),
-        &scratch.attn_in,
-        attn_shared,
-        gdp.wqkv_gate.as_linear_weight(),
-        &scratch.gdp_qkv_gate,
-        lin_scratch,
-    )?;
-    encode_linear_shared(
-        enc,
-        LinearParams::f32_out(total_tokens, db_dim, hidden),
-        &scratch.attn_in,
-        attn_shared,
-        gdp.w_decay_beta.as_linear_weight(),
-        &scratch.gdp_decay_beta,
-        lin_scratch,
-    )?;
+    match &gdp.proj {
+        GdpProjGpuWeights::Fused(fp) => {
+            let GdpFusedProjGpuWeights {
+                wqkv_gate,
+                w_decay_beta,
+            } = fp.as_ref();
+            let wqkv_dim = tc.gdp_wqkv_gate_dim();
+            let db_dim = tc.gdp_decay_beta_dim();
+            encode_gpu_linear_shared(
+                enc,
+                LinearParams::f32_out(total_tokens, wqkv_dim, hidden),
+                &scratch.attn_in,
+                attn_shared,
+                wqkv_gate,
+                &scratch.gdp_qkv_gate,
+                lin_scratch,
+            )?;
+            encode_gpu_linear_shared(
+                enc,
+                LinearParams::f32_out(total_tokens, db_dim, hidden),
+                &scratch.attn_in,
+                attn_shared,
+                w_decay_beta,
+                &scratch.gdp_decay_beta,
+                lin_scratch,
+            )?;
+        }
+        GdpProjGpuWeights::Split(sp) => {
+            let GdpSplitProjGpuWeights {
+                wq,
+                wk,
+                wv,
+                wgate,
+                w_alpha,
+                w_beta,
+            } = sp.as_ref();
+            let split = scratch.split_gguf.as_ref().ok_or_else(|| {
+                MistralLarge5ModelError::InvalidInput(
+                    "missing SplitGgufScratch for batched split GDP".into(),
+                )
+            })?;
+            let q_dim = heads * dk;
+            let k_dim = heads * steps * dk;
+            let v_dim = heads * steps * dv;
+            let beta_dim = heads * steps;
+            encode_gpu_linear_shared(
+                enc,
+                LinearParams::f32_out(total_tokens, q_dim, hidden),
+                &scratch.attn_in,
+                attn_shared,
+                wq,
+                &split.q_raw,
+                lin_scratch,
+            )?;
+            encode_gpu_linear_shared(
+                enc,
+                LinearParams::f32_out(total_tokens, k_dim, hidden),
+                &scratch.attn_in,
+                attn_shared,
+                wk,
+                &split.k_raw,
+                lin_scratch,
+            )?;
+            encode_gpu_linear_shared(
+                enc,
+                LinearParams::f32_out(total_tokens, v_dim, hidden),
+                &scratch.attn_in,
+                attn_shared,
+                wv,
+                &split.v_raw,
+                lin_scratch,
+            )?;
+            encode_gpu_linear_shared(
+                enc,
+                LinearParams::f32_out(total_tokens, gate_dim, hidden),
+                &scratch.attn_in,
+                attn_shared,
+                wgate,
+                &split.gate_raw,
+                lin_scratch,
+            )?;
+            encode_gpu_linear_shared(
+                enc,
+                LinearParams::f32_out(total_tokens, heads, hidden),
+                &scratch.attn_in,
+                attn_shared,
+                w_alpha,
+                &split.alpha_raw,
+                lin_scratch,
+            )?;
+            encode_gpu_linear_shared(
+                enc,
+                LinearParams::f32_out(total_tokens, beta_dim, hidden),
+                &scratch.attn_in,
+                attn_shared,
+                w_beta,
+                &split.beta_raw,
+                lin_scratch,
+            )?;
+            encode_transpose_tshd_to_thsd(
+                enc,
+                total_tokens,
+                steps,
+                heads,
+                dk,
+                &split.k_raw,
+                &split.transpose_tmp_k,
+                &split.k_reordered,
+            )?;
+            encode_transpose_tshd_to_thsd(
+                enc,
+                total_tokens,
+                steps,
+                heads,
+                dv,
+                &split.v_raw,
+                &split.transpose_tmp_v,
+                &split.v_reordered,
+            )?;
+            encode_transpose_tshd_to_thsd(
+                enc,
+                total_tokens,
+                steps,
+                heads,
+                1,
+                &split.beta_raw,
+                &split.transpose_tmp_beta,
+                &split.beta_reordered,
+            )?;
+        }
+    }
     for lane in lanes {
         encode_gdp_lane_recurrence_into(
             enc, tc, gdp, lane, scratch, lin_idx, abort_flag, true, true,
         )?;
     }
-    encode_linear(
+    encode_gpu_linear(
         enc,
         LinearParams::f32_out(total_tokens, hidden, gate_dim),
         &scratch.gdp_out,
-        gdp.o_proj.as_linear_weight(),
+        &gdp.o_proj,
         &scratch.attn_out,
         lin_scratch,
     )?;
@@ -10553,43 +12185,85 @@ fn execute_full_mqa_dsa_attention_batched_with_encoder<'dev>(
 ) -> Result<(), MistralLarge5ModelError> {
     let qkv_dim = tc.full_attn_qkv_dim();
     let q_dim = tc.full_attn_q_dim();
+    let kv_dim = tc.num_key_value_heads * tc.head_dim;
     let hd = tc.head_dim;
     let layout = kv_pool.layout();
     let f32b = size_of::<f32>();
+    let is_split = matches!(full.qkv, FullAttnQkvGpuWeights::Split(_));
+    let q_stride = if is_split { q_dim } else { qkv_dim };
     let any_need_sparse =
         full.indexer.is_some() && lanes.iter().any(|l| l.p0 + l.tokens > tc.index_topk);
 
     {
         let enc = open_active_encoder(device, active_enc, use_plain)?;
-        encode_linear_shared(
-            enc,
-            LinearParams::f32_out(total_tokens, qkv_dim, tc.hidden_size),
-            &scratch.attn_in,
-            attn_shared,
-            full.qkv_proj.as_linear_weight(),
-            &scratch.mqa_qkv,
-            lin_scratch,
-        )?;
-        if total_tokens > 1 {
-            let k_shifted = scratch
-                .mqa_qkv
-                .byte_slice(q_dim * f32b, total_tokens * qkv_dim * f32b)?;
-            encode_slice_cols_f32(
-                enc,
-                &k_shifted,
-                &scratch.mqa_k_slice,
-                total_tokens,
-                qkv_dim,
-                hd,
-            )?;
+        match &full.qkv {
+            FullAttnQkvGpuWeights::Fused(qkv_proj) => {
+                encode_gpu_linear_shared(
+                    enc,
+                    LinearParams::f32_out(total_tokens, qkv_dim, tc.hidden_size),
+                    &scratch.attn_in,
+                    attn_shared,
+                    qkv_proj,
+                    &scratch.mqa_qkv,
+                    lin_scratch,
+                )?;
+                if total_tokens > 1 {
+                    let k_shifted = scratch
+                        .mqa_qkv
+                        .byte_slice(q_dim * f32b, total_tokens * qkv_dim * f32b)?;
+                    encode_slice_cols_f32(
+                        enc,
+                        &k_shifted,
+                        &scratch.mqa_k_slice,
+                        total_tokens,
+                        qkv_dim,
+                        hd,
+                    )?;
+                }
+            }
+            FullAttnQkvGpuWeights::Split(sp) => {
+                let FullAttnSplitQkvGpuWeights { wq, wk, wv } = sp.as_ref();
+                let split = scratch.split_gguf.as_ref().ok_or_else(|| {
+                    MistralLarge5ModelError::InvalidInput(
+                        "missing SplitGgufScratch for batched split FullAttn".into(),
+                    )
+                })?;
+                encode_gpu_linear_shared(
+                    enc,
+                    LinearParams::f32_out(total_tokens, q_dim, tc.hidden_size),
+                    &scratch.attn_in,
+                    attn_shared,
+                    wq,
+                    &scratch.mqa_qkv,
+                    lin_scratch,
+                )?;
+                encode_gpu_linear_shared(
+                    enc,
+                    LinearParams::f32_out(total_tokens, kv_dim, tc.hidden_size),
+                    &scratch.attn_in,
+                    attn_shared,
+                    wk,
+                    &scratch.mqa_k_slice,
+                    lin_scratch,
+                )?;
+                encode_gpu_linear_shared(
+                    enc,
+                    LinearParams::f32_out(total_tokens, kv_dim, tc.hidden_size),
+                    &scratch.attn_in,
+                    attn_shared,
+                    wv,
+                    &split.mqa_v_contig,
+                    lin_scratch,
+                )?;
+            }
         }
         if let Some(idx) = &full.indexer {
-            encode_linear_shared(
+            encode_gpu_linear_shared(
                 enc,
                 LinearParams::f32_out(total_tokens, tc.index_head_dim, tc.hidden_size),
                 &scratch.attn_in,
                 attn_shared,
-                idx.wk.as_linear_weight(),
+                &idx.wk,
                 &scratch.idx_k,
                 lin_scratch,
             )?;
@@ -10604,7 +12278,7 @@ fn execute_full_mqa_dsa_attention_batched_with_encoder<'dev>(
                     tc.hidden_size,
                     tc.indexer_norm_eps,
                 )?;
-                encode_linear(
+                encode_gpu_linear(
                     enc,
                     LinearParams::f32_out(
                         total_tokens,
@@ -10612,16 +12286,16 @@ fn execute_full_mqa_dsa_attention_batched_with_encoder<'dev>(
                         tc.hidden_size,
                     ),
                     &scratch.idx_q_normed,
-                    idx.wq_b.as_linear_weight(),
+                    &idx.wq_b,
                     &scratch.idx_q,
                     lin_scratch,
                 )?;
-                encode_linear_shared(
+                encode_gpu_linear_shared(
                     enc,
                     LinearParams::f32_out(total_tokens, tc.index_n_heads, tc.hidden_size),
                     &scratch.attn_in,
                     attn_shared,
-                    idx.weights_proj.as_linear_weight(),
+                    &idx.weights_proj,
                     &scratch.idx_w,
                     lin_scratch,
                 )?;
@@ -10636,7 +12310,7 @@ fn execute_full_mqa_dsa_attention_batched_with_encoder<'dev>(
         let p0_i = lane.p0;
         let mqa_qkv_lane = scratch
             .mqa_qkv
-            .byte_slice(row_off * qkv_dim * f32b, m_i * qkv_dim * f32b)?;
+            .byte_slice(row_off * q_stride * f32b, m_i * q_stride * f32b)?;
         let mqa_out_lane = scratch
             .mqa_out
             .byte_slice(row_off * q_dim * f32b, m_i * q_dim * f32b)?;
@@ -10652,47 +12326,38 @@ fn execute_full_mqa_dsa_attention_batched_with_encoder<'dev>(
 
         {
             let enc = open_active_encoder(device, active_enc, use_plain)?;
-            if abort_flag.is_some() {
-                encode_cache_write_v_paged_strided_predicated(
-                    enc,
-                    layout,
-                    attn_layer_idx,
-                    &mqa_qkv_lane,
-                    0,
-                    qkv_dim,
-                    q_dim + hd,
-                    kv_pool.buffer(),
-                    &lane.session.page_table_buf,
-                    m_i,
-                    p0_i,
-                    abort_flag,
-                )?;
-            } else {
-                encode_cache_write_v_paged_strided(
-                    enc,
-                    layout,
-                    attn_layer_idx,
-                    &mqa_qkv_lane,
-                    0,
-                    qkv_dim,
-                    q_dim + hd,
-                    kv_pool.buffer(),
-                    &lane.session.page_table_buf,
-                    m_i,
-                    p0_i,
-                )?;
-            }
-            if total_tokens == 1 {
+            if is_split {
+                let split = scratch.split_gguf.as_ref().expect("checked");
+                let v_lane = split
+                    .mqa_v_contig
+                    .byte_slice(row_off * kv_dim * f32b, m_i * kv_dim * f32b)?;
+                let k_lane = scratch
+                    .mqa_k_slice
+                    .byte_slice(row_off * kv_dim * f32b, m_i * kv_dim * f32b)?;
                 if abort_flag.is_some() {
+                    encode_cache_write_v_paged_strided_predicated(
+                        enc,
+                        layout,
+                        attn_layer_idx,
+                        &v_lane,
+                        0,
+                        kv_dim,
+                        0,
+                        kv_pool.buffer(),
+                        &lane.session.page_table_buf,
+                        m_i,
+                        p0_i,
+                        abort_flag,
+                    )?;
                     encode_rope_k_paged_predicated(
                         enc,
                         layout,
                         attn_layer_idx,
-                        &mqa_qkv_lane,
-                        q_dim * f32b,
+                        &k_lane,
+                        0,
                         kv_pool.buffer(),
                         &lane.session.page_table_buf,
-                        1,
+                        m_i,
                         p0_i,
                         0,
                         0,
@@ -10700,15 +12365,28 @@ fn execute_full_mqa_dsa_attention_batched_with_encoder<'dev>(
                         abort_flag,
                     )?;
                 } else {
+                    encode_cache_write_v_paged_strided(
+                        enc,
+                        layout,
+                        attn_layer_idx,
+                        &v_lane,
+                        0,
+                        kv_dim,
+                        0,
+                        kv_pool.buffer(),
+                        &lane.session.page_table_buf,
+                        m_i,
+                        p0_i,
+                    )?;
                     encode_rope_k_paged(
                         enc,
                         layout,
                         attn_layer_idx,
-                        &mqa_qkv_lane,
-                        q_dim * f32b,
+                        &k_lane,
+                        0,
                         kv_pool.buffer(),
                         &lane.session.page_table_buf,
-                        1,
+                        m_i,
                         p0_i,
                         0,
                         0,
@@ -10716,40 +12394,105 @@ fn execute_full_mqa_dsa_attention_batched_with_encoder<'dev>(
                     )?;
                 }
             } else {
-                let k_lane = scratch
-                    .mqa_k_slice
-                    .byte_slice(row_off * hd * f32b, m_i * hd * f32b)?;
                 if abort_flag.is_some() {
-                    encode_rope_k_paged_predicated(
+                    encode_cache_write_v_paged_strided_predicated(
                         enc,
                         layout,
                         attn_layer_idx,
-                        &k_lane,
+                        &mqa_qkv_lane,
                         0,
+                        qkv_dim,
+                        q_dim + hd,
                         kv_pool.buffer(),
                         &lane.session.page_table_buf,
                         m_i,
                         p0_i,
-                        0,
-                        0,
-                        1.0,
                         abort_flag,
                     )?;
                 } else {
-                    encode_rope_k_paged(
+                    encode_cache_write_v_paged_strided(
                         enc,
                         layout,
                         attn_layer_idx,
-                        &k_lane,
+                        &mqa_qkv_lane,
                         0,
+                        qkv_dim,
+                        q_dim + hd,
                         kv_pool.buffer(),
                         &lane.session.page_table_buf,
                         m_i,
                         p0_i,
-                        0,
-                        0,
-                        1.0,
                     )?;
+                }
+                if total_tokens == 1 {
+                    if abort_flag.is_some() {
+                        encode_rope_k_paged_predicated(
+                            enc,
+                            layout,
+                            attn_layer_idx,
+                            &mqa_qkv_lane,
+                            q_dim * f32b,
+                            kv_pool.buffer(),
+                            &lane.session.page_table_buf,
+                            1,
+                            p0_i,
+                            0,
+                            0,
+                            1.0,
+                            abort_flag,
+                        )?;
+                    } else {
+                        encode_rope_k_paged(
+                            enc,
+                            layout,
+                            attn_layer_idx,
+                            &mqa_qkv_lane,
+                            q_dim * f32b,
+                            kv_pool.buffer(),
+                            &lane.session.page_table_buf,
+                            1,
+                            p0_i,
+                            0,
+                            0,
+                            1.0,
+                        )?;
+                    }
+                } else {
+                    let k_lane = scratch
+                        .mqa_k_slice
+                        .byte_slice(row_off * hd * f32b, m_i * hd * f32b)?;
+                    if abort_flag.is_some() {
+                        encode_rope_k_paged_predicated(
+                            enc,
+                            layout,
+                            attn_layer_idx,
+                            &k_lane,
+                            0,
+                            kv_pool.buffer(),
+                            &lane.session.page_table_buf,
+                            m_i,
+                            p0_i,
+                            0,
+                            0,
+                            1.0,
+                            abort_flag,
+                        )?;
+                    } else {
+                        encode_rope_k_paged(
+                            enc,
+                            layout,
+                            attn_layer_idx,
+                            &k_lane,
+                            0,
+                            kv_pool.buffer(),
+                            &lane.session.page_table_buf,
+                            m_i,
+                            p0_i,
+                            0,
+                            0,
+                            1.0,
+                        )?;
+                    }
                 }
             }
             if let Some(idx) = &full.indexer {
@@ -10823,7 +12566,7 @@ fn execute_full_mqa_dsa_attention_batched_with_encoder<'dev>(
                     layer: attn_layer_idx,
                     qheads: tc.num_attention_heads,
                     tokens: m_i,
-                    q_stride: qkv_dim,
+                    q_stride,
                     out_stride: q_dim,
                     p0: p0_i,
                     topk: tc.index_topk,
@@ -10839,7 +12582,7 @@ fn execute_full_mqa_dsa_attention_batched_with_encoder<'dev>(
             )?;
         } else {
             flush_active_encoder(active_enc)?;
-            let qkv_host = read_f32_buf(&mqa_qkv_lane, m_i * qkv_dim)?;
+            let qkv_host = read_f32_buf(&mqa_qkv_lane, m_i * q_stride)?;
             let indices_host = if lane_need_sparse {
                 Some((
                     read_i32_buf(&idx_topk_lane, m_i * tc.index_topk)?,
@@ -10868,7 +12611,7 @@ fn execute_full_mqa_dsa_attention_batched_with_encoder<'dev>(
                     (0..max_k).collect()
                 };
                 for h in 0..tc.num_attention_heads {
-                    let q_row = &qkv_host[t * qkv_dim + h * hd..t * qkv_dim + (h + 1) * hd];
+                    let q_row = &qkv_host[t * q_stride + h * hd..t * q_stride + (h + 1) * hd];
                     let mut scores = Vec::with_capacity(selected.len());
                     let mut max_s = f64::NEG_INFINITY;
                     for &j in &selected {
@@ -10905,11 +12648,11 @@ fn execute_full_mqa_dsa_attention_batched_with_encoder<'dev>(
     }
 
     let enc = open_active_encoder(device, active_enc, use_plain)?;
-    encode_linear(
+    encode_gpu_linear(
         enc,
         LinearParams::f32_out(total_tokens, tc.hidden_size, q_dim),
         &scratch.mqa_out,
-        full.o_proj.as_linear_weight(),
+        &full.o_proj,
         &scratch.attn_out,
         lin_scratch,
     )?;
@@ -10949,11 +12692,22 @@ fn encode_moe_layer_concurrent_5wave(
     };
     let hidden = tc.hidden_size;
     let wr_shape = WideResidualShape::new(hidden, total_tokens, tc.num_residual_streams)?;
-    let ConcurrentLinearActs { a0, a1, a2, s0, s1 } =
-        split_concurrent_linear_acts(&scratch.linear_act, &scratch.shortcut_linear_act)?;
+    let ConcurrentLinearActs {
+        a0,
+        a1,
+        a2,
+        a3,
+        a4,
+        a5,
+        s0,
+        s1,
+    } = split_concurrent_linear_acts(&scratch.linear_act, &scratch.shortcut_linear_act)?;
     let attn_lin_0 = LinearScratch::new().with_activation(a0.as_ref());
     let attn_lin_1 = LinearScratch::new().with_activation(a1.as_ref());
     let attn_lin_2 = LinearScratch::new().with_activation(a2.as_ref());
+    let attn_lin_3 = LinearScratch::new().with_activation(a3.as_ref());
+    let attn_lin_4 = LinearScratch::new().with_activation(a4.as_ref());
+    let attn_lin_5 = LinearScratch::new().with_activation(a5.as_ref());
     let sc_lin_0 = LinearScratch::new().with_activation(Some(&s0));
     let sc_lin_1 = LinearScratch::new().with_activation(Some(&s1));
     let serial_lin_scratch = LinearScratch::new().with_activation(Some(&scratch.linear_act));
@@ -10965,9 +12719,11 @@ fn encode_moe_layer_concurrent_5wave(
 
     match &layer.attn {
         AttnGpuWeights::Linear(gdp) => {
-            let wqkv_dim = tc.gdp_wqkv_gate_dim();
-            let db_dim = tc.gdp_decay_beta_dim();
-            let gate_dim = tc.linear_num_key_heads * tc.linear_value_head_dim;
+            let heads = tc.linear_num_key_heads;
+            let dk = tc.linear_key_head_dim;
+            let dv = tc.linear_value_head_dim;
+            let steps = tc.linear_num_householder;
+            let gate_dim = heads * dv;
 
             enc.with_concurrent(|| {
                 // Pre-wave: wide-residual reads + RMSNorms + FP16 staging into disjoint buffers.
@@ -10994,47 +12750,212 @@ fn encode_moe_layer_concurrent_5wave(
                 enc.memory_barrier_buffers();
 
                 // Wave 1: GDP input projections || Shortcut gate + routed_expert_down_proj.
-                encode_linear_shared(
-                    enc,
-                    LinearParams::f32_out(total_tokens, wqkv_dim, hidden),
-                    &scratch.attn_in,
-                    &attn_shared,
-                    gdp.wqkv_gate.as_linear_weight(),
-                    &scratch.gdp_qkv_gate,
-                    attn_lin_0,
-                )
-                .map_err(|e| GpuError::Encode(e.to_string()))?;
-                encode_linear_shared(
-                    enc,
-                    LinearParams::f32_out(total_tokens, db_dim, hidden),
-                    &scratch.attn_in,
-                    &attn_shared,
-                    gdp.w_decay_beta.as_linear_weight(),
-                    &scratch.gdp_decay_beta,
-                    attn_lin_1,
-                )
-                .map_err(|e| GpuError::Encode(e.to_string()))?;
-                encode_linear_shared(
+                match &gdp.proj {
+                    GdpProjGpuWeights::Fused(fp) => {
+                        let GdpFusedProjGpuWeights {
+                            wqkv_gate,
+                            w_decay_beta,
+                        } = fp.as_ref();
+                        let wqkv_dim = tc.gdp_wqkv_gate_dim();
+                        let db_dim = tc.gdp_decay_beta_dim();
+                        encode_gpu_linear_shared(
+                            enc,
+                            LinearParams::f32_out(total_tokens, wqkv_dim, hidden),
+                            &scratch.attn_in,
+                            &attn_shared,
+                            wqkv_gate,
+                            &scratch.gdp_qkv_gate,
+                            attn_lin_0,
+                        )
+                        .map_err(|e| GpuError::Encode(e.to_string()))?;
+                        encode_gpu_linear_shared(
+                            enc,
+                            LinearParams::f32_out(total_tokens, db_dim, hidden),
+                            &scratch.attn_in,
+                            &attn_shared,
+                            w_decay_beta,
+                            &scratch.gdp_decay_beta,
+                            attn_lin_1,
+                        )
+                        .map_err(|e| GpuError::Encode(e.to_string()))?;
+                    }
+                    GdpProjGpuWeights::Split(sp) => {
+                        let GdpSplitProjGpuWeights {
+                            wq,
+                            wk,
+                            wv,
+                            wgate,
+                            w_alpha,
+                            w_beta,
+                        } = sp.as_ref();
+                        let split = scratch.split_gguf.as_ref().ok_or_else(|| {
+                            GpuError::Encode("missing SplitGgufScratch for concurrent GDP".into())
+                        })?;
+                        encode_gpu_linear_shared(
+                            enc,
+                            LinearParams::f32_out(total_tokens, heads * dk, hidden),
+                            &scratch.attn_in,
+                            &attn_shared,
+                            wq,
+                            &split.q_raw,
+                            attn_lin_0,
+                        )
+                        .map_err(|e| GpuError::Encode(e.to_string()))?;
+                        encode_gpu_linear_shared(
+                            enc,
+                            LinearParams::f32_out(total_tokens, heads * steps * dk, hidden),
+                            &scratch.attn_in,
+                            &attn_shared,
+                            wk,
+                            &split.k_raw,
+                            attn_lin_1,
+                        )
+                        .map_err(|e| GpuError::Encode(e.to_string()))?;
+                        encode_gpu_linear_shared(
+                            enc,
+                            LinearParams::f32_out(total_tokens, heads * steps * dv, hidden),
+                            &scratch.attn_in,
+                            &attn_shared,
+                            wv,
+                            &split.v_raw,
+                            attn_lin_2,
+                        )
+                        .map_err(|e| GpuError::Encode(e.to_string()))?;
+                        encode_gpu_linear_shared(
+                            enc,
+                            LinearParams::f32_out(total_tokens, gate_dim, hidden),
+                            &scratch.attn_in,
+                            &attn_shared,
+                            wgate,
+                            &split.gate_raw,
+                            attn_lin_3,
+                        )
+                        .map_err(|e| GpuError::Encode(e.to_string()))?;
+                        encode_gpu_linear_shared(
+                            enc,
+                            LinearParams::f32_out(total_tokens, heads, hidden),
+                            &scratch.attn_in,
+                            &attn_shared,
+                            w_alpha,
+                            &split.alpha_raw,
+                            attn_lin_4,
+                        )
+                        .map_err(|e| GpuError::Encode(e.to_string()))?;
+                        encode_gpu_linear_shared(
+                            enc,
+                            LinearParams::f32_out(total_tokens, heads * steps, hidden),
+                            &scratch.attn_in,
+                            &attn_shared,
+                            w_beta,
+                            &split.beta_raw,
+                            attn_lin_5,
+                        )
+                        .map_err(|e| GpuError::Encode(e.to_string()))?;
+                    }
+                }
+                encode_gpu_linear_shared(
                     enc,
                     LinearParams::f32_out(total_tokens, tc.n_routed_experts, hidden),
                     &scratch.shortcut_in,
                     &shortcut_shared,
-                    moe.gate.as_linear_weight(),
+                    &moe.gate,
                     &scratch.router_logits,
                     sc_lin_0,
                 )
                 .map_err(|e| GpuError::Encode(e.to_string()))?;
-                encode_linear_shared(
+                encode_gpu_linear_shared(
                     enc,
                     LinearParams::f32_out(total_tokens, tc.moe_latent_size, hidden),
                     &scratch.shortcut_in,
                     &shortcut_shared,
-                    moe.routed_expert_down_proj.as_linear_weight(),
+                    &moe.routed_expert_down_proj,
                     &scratch.moe_latent,
                     sc_lin_1,
                 )
                 .map_err(|e| GpuError::Encode(e.to_string()))?;
                 enc.memory_barrier_buffers();
+
+                // Split GDP `[T, S, H, D] -> [T, H, S, D]` transpose before Wave 2 conv1d.
+                if matches!(gdp.proj, GdpProjGpuWeights::Split(_)) {
+                    let split = scratch.split_gguf.as_ref().expect("checked");
+                    if total_tokens == 1 {
+                        encode_transpose_tgd_to_gtd_f32(
+                            enc,
+                            steps,
+                            heads,
+                            dk,
+                            &split.k_raw,
+                            &split.k_reordered,
+                        )?;
+                        encode_transpose_tgd_to_gtd_f32(
+                            enc,
+                            steps,
+                            heads,
+                            dv,
+                            &split.v_raw,
+                            &split.v_reordered,
+                        )?;
+                        encode_transpose_tgd_to_gtd_f32(
+                            enc,
+                            steps,
+                            heads,
+                            1,
+                            &split.beta_raw,
+                            &split.beta_reordered,
+                        )?;
+                    } else {
+                        encode_transpose_tgd_to_gtd_f32(
+                            enc,
+                            total_tokens * steps,
+                            heads,
+                            dk,
+                            &split.k_raw,
+                            &split.transpose_tmp_k,
+                        )?;
+                        encode_transpose_tgd_to_gtd_f32(
+                            enc,
+                            total_tokens * steps,
+                            heads,
+                            dv,
+                            &split.v_raw,
+                            &split.transpose_tmp_v,
+                        )?;
+                        encode_transpose_tgd_to_gtd_f32(
+                            enc,
+                            total_tokens * steps,
+                            heads,
+                            1,
+                            &split.beta_raw,
+                            &split.transpose_tmp_beta,
+                        )?;
+                        enc.memory_barrier_buffers();
+                        encode_transpose_gtd_to_tgd_f32(
+                            enc,
+                            total_tokens,
+                            heads,
+                            steps * dk,
+                            &split.transpose_tmp_k,
+                            &split.k_reordered,
+                        )?;
+                        encode_transpose_gtd_to_tgd_f32(
+                            enc,
+                            total_tokens,
+                            heads,
+                            steps * dv,
+                            &split.transpose_tmp_v,
+                            &split.v_reordered,
+                        )?;
+                        encode_transpose_gtd_to_tgd_f32(
+                            enc,
+                            total_tokens,
+                            heads,
+                            steps,
+                            &split.transpose_tmp_beta,
+                            &split.beta_reordered,
+                        )?;
+                    }
+                    enc.memory_barrier_buffers();
+                }
 
                 // Wave 2: MoE route+remap+plan, then per-lane GDP conv1d (barrier between
                 // them when `abort_flag` is active so a miss on this layer sets `abort_flag`
@@ -11068,7 +12989,7 @@ fn encode_moe_layer_concurrent_5wave(
                 }
                 enc.memory_barrier_buffers();
 
-                // Wave 3: per-lane GDP step/tree || indirect MXFP4 MoE GEMV+combine.
+                // Wave 3: per-lane GDP step/tree || indirect MoE GEMV+combine.
                 for lane in lanes {
                     encode_gdp_lane_recurrence_into(
                         enc, tc, gdp, lane, scratch, lin_idx, abort_flag, false, true,
@@ -11077,12 +12998,12 @@ fn encode_moe_layer_concurrent_5wave(
                 }
                 dispatch_moe_single_planned_combine(
                     enc,
-                    &moe.runtime.slot_pool,
+                    &moe.runtime,
                     &scratch.moe_latent,
                     &scratch.moe_ws,
                     &scratch.moe_mix,
                     total_tokens,
-                    moe.runtime.slot_pool.slot_count(),
+                    moe.runtime.slot_count(),
                     tc.num_experts_per_tok,
                     tc.moe_latent_size,
                     tc.moe_intermediate_size,
@@ -11092,14 +13013,15 @@ fn encode_moe_layer_concurrent_5wave(
                 enc.memory_barrier_buffers();
 
                 // Wave 4: gdp.o_proj || routed_expert_norm.
-                encode_linear(
+                encode_gpu_linear(
                     enc,
                     LinearParams::f32_out(total_tokens, hidden, gate_dim),
                     &scratch.gdp_out,
-                    gdp.o_proj.as_linear_weight(),
+                    &gdp.o_proj,
                     &scratch.attn_out,
                     attn_lin_0,
-                )?;
+                )
+                .map_err(|e| GpuError::Encode(e.to_string()))?;
                 encode_rmsnorm(
                     enc,
                     &scratch.moe_mix,
@@ -11127,24 +13049,28 @@ fn encode_moe_layer_concurrent_5wave(
                     tc.rms_norm_eps,
                     abort_flag,
                 )?;
-                encode_linear(
+                encode_gpu_linear(
                     enc,
                     LinearParams::f32_out(total_tokens, hidden, tc.moe_latent_size),
                     &scratch.moe_mix,
-                    moe.routed_expert_up_proj.as_linear_weight(),
+                    &moe.routed_expert_up_proj,
                     &scratch.routed_out,
                     sc_lin_0,
-                )?;
+                )
+                .map_err(|e| GpuError::Encode(e.to_string()))?;
                 Ok(())
             })?;
         }
         AttnGpuWeights::Full(full) => {
             let qkv_dim = tc.full_attn_qkv_dim();
             let q_dim = tc.full_attn_q_dim();
+            let kv_dim = tc.num_key_value_heads * tc.head_dim;
             let hd = tc.head_dim;
             let layout = kv_pool.layout();
             let f32b = size_of::<f32>();
             let scale = (hd as f32).sqrt().recip();
+            let is_split = matches!(full.qkv, FullAttnQkvGpuWeights::Split(_));
+            let q_stride = if is_split { q_dim } else { qkv_dim };
             let any_need_sparse =
                 full.indexer.is_some() && lanes.iter().any(|l| l.p0 + l.tokens > tc.index_topk);
 
@@ -11160,7 +13086,7 @@ fn encode_moe_layer_concurrent_5wave(
                     &scratch.attn_in,
                     &scratch.shared_act_f16,
                     &scratch.shared_act_row_sums,
-                    full.indexer.is_some(),
+                    full.indexer.is_some() || is_split,
                     &moe.shortcut_read_logit,
                     &moe.shortcut_norm,
                     &scratch.shortcut_in,
@@ -11173,23 +13099,65 @@ fn encode_moe_layer_concurrent_5wave(
                 enc.memory_barrier_buffers();
 
                 // Wave 1: FullAttn projections || Shortcut gate + routed_expert_down_proj.
-                encode_linear_shared(
-                    enc,
-                    LinearParams::f32_out(total_tokens, qkv_dim, hidden),
-                    &scratch.attn_in,
-                    &attn_shared,
-                    full.qkv_proj.as_linear_weight(),
-                    &scratch.mqa_qkv,
-                    attn_lin_0,
-                )
-                .map_err(|e| GpuError::Encode(e.to_string()))?;
+                match &full.qkv {
+                    FullAttnQkvGpuWeights::Fused(qkv_proj) => {
+                        encode_gpu_linear_shared(
+                            enc,
+                            LinearParams::f32_out(total_tokens, qkv_dim, hidden),
+                            &scratch.attn_in,
+                            &attn_shared,
+                            qkv_proj,
+                            &scratch.mqa_qkv,
+                            attn_lin_0,
+                        )
+                        .map_err(|e| GpuError::Encode(e.to_string()))?;
+                    }
+                    FullAttnQkvGpuWeights::Split(sp) => {
+                        let FullAttnSplitQkvGpuWeights { wq, wk, wv } = sp.as_ref();
+                        let split = scratch.split_gguf.as_ref().ok_or_else(|| {
+                            GpuError::Encode(
+                                "missing SplitGgufScratch for concurrent FullAttn".into(),
+                            )
+                        })?;
+                        encode_gpu_linear_shared(
+                            enc,
+                            LinearParams::f32_out(total_tokens, q_dim, hidden),
+                            &scratch.attn_in,
+                            &attn_shared,
+                            wq,
+                            &scratch.mqa_qkv,
+                            attn_lin_0,
+                        )
+                        .map_err(|e| GpuError::Encode(e.to_string()))?;
+                        encode_gpu_linear_shared(
+                            enc,
+                            LinearParams::f32_out(total_tokens, kv_dim, hidden),
+                            &scratch.attn_in,
+                            &attn_shared,
+                            wk,
+                            &scratch.mqa_k_slice,
+                            attn_lin_3,
+                        )
+                        .map_err(|e| GpuError::Encode(e.to_string()))?;
+                        encode_gpu_linear_shared(
+                            enc,
+                            LinearParams::f32_out(total_tokens, kv_dim, hidden),
+                            &scratch.attn_in,
+                            &attn_shared,
+                            wv,
+                            &split.mqa_v_contig,
+                            attn_lin_4,
+                        )
+                        .map_err(|e| GpuError::Encode(e.to_string()))?;
+                    }
+                }
                 if let Some(idx) = &full.indexer {
-                    encode_linear_shared(
+                    encode_gpu_linear_shared(
                         enc,
                         LinearParams::f32_out(total_tokens, tc.index_head_dim, hidden),
                         &scratch.attn_in,
                         &attn_shared,
-                        idx.wk.as_linear_weight(),
+                        &idx.wk,
                         &scratch.idx_k,
                         attn_lin_1,
                     )
@@ -11205,34 +13173,34 @@ fn encode_moe_layer_concurrent_5wave(
                             hidden,
                             tc.indexer_norm_eps,
                         )?;
-                        encode_linear_shared(
+                        encode_gpu_linear_shared(
                             enc,
                             LinearParams::f32_out(total_tokens, tc.index_n_heads, hidden),
                             &scratch.attn_in,
                             &attn_shared,
-                            idx.weights_proj.as_linear_weight(),
+                            &idx.weights_proj,
                             &scratch.idx_w,
                             attn_lin_2,
                         )
                         .map_err(|e| GpuError::Encode(e.to_string()))?;
                     }
                 }
-                encode_linear_shared(
+                encode_gpu_linear_shared(
                     enc,
                     LinearParams::f32_out(total_tokens, tc.n_routed_experts, hidden),
                     &scratch.shortcut_in,
                     &shortcut_shared,
-                    moe.gate.as_linear_weight(),
+                    &moe.gate,
                     &scratch.router_logits,
                     sc_lin_0,
                 )
                 .map_err(|e| GpuError::Encode(e.to_string()))?;
-                encode_linear_shared(
+                encode_gpu_linear_shared(
                     enc,
                     LinearParams::f32_out(total_tokens, tc.moe_latent_size, hidden),
                     &scratch.shortcut_in,
                     &shortcut_shared,
-                    moe.routed_expert_down_proj.as_linear_weight(),
+                    &moe.routed_expert_down_proj,
                     &scratch.moe_latent,
                     sc_lin_1,
                 )
@@ -11241,7 +13209,7 @@ fn encode_moe_layer_concurrent_5wave(
 
                 // Wave 2: non-mutating slice / idx.wq_b || MoE route+remap+plan, then
                 // predicated KV/DSA writes (barrier before writes when `abort_flag` is active).
-                if total_tokens > 1 {
+                if !is_split && total_tokens > 1 {
                     let k_shifted = scratch
                         .mqa_qkv
                         .byte_slice(q_dim * f32b, total_tokens * qkv_dim * f32b)?;
@@ -11256,7 +13224,7 @@ fn encode_moe_layer_concurrent_5wave(
                 }
                 if let Some(idx) = &full.indexer {
                     if any_need_sparse {
-                        encode_linear(
+                        encode_gpu_linear(
                             enc,
                             LinearParams::f32_out(
                                 total_tokens,
@@ -11264,10 +13232,11 @@ fn encode_moe_layer_concurrent_5wave(
                                 hidden,
                             ),
                             &scratch.idx_q_normed,
-                            idx.wq_b.as_linear_weight(),
+                            &idx.wq_b,
                             &scratch.idx_q,
                             attn_lin_0,
-                        )?;
+                        )
+                        .map_err(|e| GpuError::Encode(e.to_string()))?;
                     }
                 }
                 encode_moe_route_remap_plan_e512_ws(
@@ -11295,39 +13264,78 @@ fn encode_moe_layer_concurrent_5wave(
                     let m_i = lane.tokens;
                     let row_off = lane.row_off;
                     let p0_i = lane.p0;
-                    let mqa_qkv_lane = scratch
-                        .mqa_qkv
-                        .byte_slice(row_off * qkv_dim * f32b, m_i * qkv_dim * f32b)?;
-                    encode_cache_write_v_paged_strided_predicated(
-                        enc,
-                        layout,
-                        full_idx,
-                        &mqa_qkv_lane,
-                        0,
-                        qkv_dim,
-                        q_dim + hd,
-                        kv_pool.buffer(),
-                        &lane.session.page_table_buf,
-                        m_i,
-                        p0_i,
-                        abort_flag,
-                    )?;
-                    if total_tokens == 1 {
+                    if is_split {
+                        let split = scratch.split_gguf.as_ref().expect("checked");
+                        let v_lane = split
+                            .mqa_v_contig
+                            .byte_slice(row_off * kv_dim * f32b, m_i * kv_dim * f32b)?;
+                        let k_lane = scratch
+                            .mqa_k_slice
+                            .byte_slice(row_off * kv_dim * f32b, m_i * kv_dim * f32b)?;
+                        encode_cache_write_v_paged_strided_predicated(
+                            enc,
+                            layout,
+                            full_idx,
+                            &v_lane,
+                            0,
+                            kv_dim,
+                            0,
+                            kv_pool.buffer(),
+                            &lane.session.page_table_buf,
+                            m_i,
+                            p0_i,
+                            abort_flag,
+                        )?;
                         encode_rope_k_paged_predicated(
                             enc,
                             layout,
                             full_idx,
-                            &mqa_qkv_lane,
-                            q_dim * f32b,
+                            &k_lane,
+                            0,
                             kv_pool.buffer(),
                             &lane.session.page_table_buf,
-                            1,
+                            m_i,
                             p0_i,
                             0,
                             0,
                             1.0,
                             abort_flag,
                         )?;
+                    } else {
+                        let mqa_qkv_lane = scratch
+                            .mqa_qkv
+                            .byte_slice(row_off * qkv_dim * f32b, m_i * qkv_dim * f32b)?;
+                        encode_cache_write_v_paged_strided_predicated(
+                            enc,
+                            layout,
+                            full_idx,
+                            &mqa_qkv_lane,
+                            0,
+                            qkv_dim,
+                            q_dim + hd,
+                            kv_pool.buffer(),
+                            &lane.session.page_table_buf,
+                            m_i,
+                            p0_i,
+                            abort_flag,
+                        )?;
+                        if total_tokens == 1 {
+                            encode_rope_k_paged_predicated(
+                                enc,
+                                layout,
+                                full_idx,
+                                &mqa_qkv_lane,
+                                q_dim * f32b,
+                                kv_pool.buffer(),
+                                &lane.session.page_table_buf,
+                                1,
+                                p0_i,
+                                0,
+                                0,
+                                1.0,
+                                abort_flag,
+                            )?;
+                        }
                     }
                     if let Some(idx) = &full.indexer {
                         let idx_k_lane = scratch.idx_k.byte_slice(
@@ -11350,8 +13358,8 @@ fn encode_moe_layer_concurrent_5wave(
                 }
                 enc.memory_barrier_buffers();
 
-                // Wave 3: multi-row rope_k || indirect MXFP4 MoE GEMV+combine.
-                if total_tokens > 1 {
+                // Wave 3: multi-row rope_k (fused only) || indirect MoE GEMV+combine.
+                if !is_split && total_tokens > 1 {
                     for lane in lanes {
                         let m_i = lane.tokens;
                         let row_off = lane.row_off;
@@ -11377,12 +13385,12 @@ fn encode_moe_layer_concurrent_5wave(
                 }
                 dispatch_moe_single_planned_combine(
                     enc,
-                    &moe.runtime.slot_pool,
+                    &moe.runtime,
                     &scratch.moe_latent,
                     &scratch.moe_ws,
                     &scratch.moe_mix,
                     total_tokens,
-                    moe.runtime.slot_pool.slot_count(),
+                    moe.runtime.slot_count(),
                     tc.num_experts_per_tok,
                     tc.moe_latent_size,
                     tc.moe_intermediate_size,
@@ -11400,7 +13408,7 @@ fn encode_moe_layer_concurrent_5wave(
                 let p0_i = lane.p0;
                 let mqa_qkv_lane = scratch
                     .mqa_qkv
-                    .byte_slice(row_off * qkv_dim * f32b, m_i * qkv_dim * f32b)?;
+                    .byte_slice(row_off * q_stride * f32b, m_i * q_stride * f32b)?;
                 let mqa_out_lane = scratch
                     .mqa_out
                     .byte_slice(row_off * q_dim * f32b, m_i * q_dim * f32b)?;
@@ -11448,7 +13456,7 @@ fn encode_moe_layer_concurrent_5wave(
                         layer: full_idx,
                         qheads: tc.num_attention_heads,
                         tokens: m_i,
-                        q_stride: qkv_dim,
+                        q_stride,
                         out_stride: q_dim,
                         p0: p0_i,
                         topk: tc.index_topk,
@@ -11466,14 +13474,15 @@ fn encode_moe_layer_concurrent_5wave(
 
             // Wave 4/5: full.o_proj || (routed_expert_norm -> barrier -> routed_expert_up_proj).
             enc.with_concurrent(|| {
-                encode_linear(
+                encode_gpu_linear(
                     enc,
                     LinearParams::f32_out(total_tokens, hidden, q_dim),
                     &scratch.mqa_out,
-                    full.o_proj.as_linear_weight(),
+                    &full.o_proj,
                     &scratch.attn_out,
                     attn_lin_0,
-                )?;
+                )
+                .map_err(|e| GpuError::Encode(e.to_string()))?;
                 encode_rmsnorm(
                     enc,
                     &scratch.moe_mix,
@@ -11484,14 +13493,15 @@ fn encode_moe_layer_concurrent_5wave(
                     tc.rms_norm_eps,
                 )?;
                 enc.memory_barrier_buffers();
-                encode_linear(
+                encode_gpu_linear(
                     enc,
                     LinearParams::f32_out(total_tokens, hidden, tc.moe_latent_size),
                     &scratch.moe_mix,
-                    moe.routed_expert_up_proj.as_linear_weight(),
+                    &moe.routed_expert_up_proj,
                     &scratch.routed_out,
                     sc_lin_0,
-                )?;
+                )
+                .map_err(|e| GpuError::Encode(e.to_string()))?;
                 Ok(())
             })?;
 
@@ -11515,11 +13525,11 @@ fn encode_moe_layer_concurrent_5wave(
 
     // Serial shared-expert tail + final wide-residual write.
     let ffn_inter = moe.shared_w1.out_features();
-    encode_linear(
+    encode_gpu_linear(
         enc,
         LinearParams::f32_out(total_tokens, ffn_inter, hidden),
         &scratch.ffn_in,
-        moe.shared_w1.as_linear_weight(),
+        &moe.shared_w1,
         &scratch.ffn_hidden,
         serial_lin_scratch,
     )?;
@@ -11529,11 +13539,11 @@ fn encode_moe_layer_concurrent_5wave(
         total_tokens * ffn_inter,
         tc.activation_tanh_clamp_scale,
     )?;
-    encode_linear(
+    encode_gpu_linear(
         enc,
         LinearParams::f32_out(total_tokens, hidden, ffn_inter),
         &scratch.ffn_hidden,
-        moe.shared_w2.as_linear_weight(),
+        &moe.shared_w2,
         &scratch.ffn_out,
         serial_lin_scratch,
     )?;
@@ -11602,191 +13612,26 @@ fn encode_gdp_attention_into(
     gdp_mode: GdpExecMode<'_>,
     abort_flag: Option<&Buffer>,
 ) -> Result<(), MistralLarge5ModelError> {
-    let hidden = tc.hidden_size;
-    let channels = tc.gdp_conv_channels();
-    let wqkv_dim = tc.gdp_wqkv_gate_dim();
-    let db_dim = tc.gdp_decay_beta_dim();
-    let heads = tc.linear_num_key_heads;
-    let dk = tc.linear_key_head_dim;
-    let dv = tc.linear_value_head_dim;
-    let steps = tc.linear_num_householder;
-    let q_dim = heads * dk;
-    let k_dim = heads * steps * dk;
-    let v_dim = heads * steps * dv;
-    let gate_dim = heads * dv;
-    let beta_dim = heads * steps;
-    let f32b = size_of::<f32>();
-
-    let q_view = scratch
-        .gdp_qkv_conv
-        .byte_slice(0, ((n_tok - 1) * channels + q_dim) * f32b)?;
-    let k_view = scratch
-        .gdp_qkv_conv
-        .byte_slice(q_dim * f32b, ((n_tok - 1) * channels + k_dim) * f32b)?;
-    let v_view = scratch.gdp_qkv_conv.byte_slice(
-        (q_dim + k_dim) * f32b,
-        ((n_tok - 1) * channels + v_dim) * f32b,
-    )?;
-    let gate_view = scratch
-        .gdp_qkv_gate
-        .byte_slice(channels * f32b, ((n_tok - 1) * wqkv_dim + gate_dim) * f32b)?;
-    let decay_view = scratch
-        .gdp_decay_beta
-        .byte_slice(0, ((n_tok - 1) * db_dim + heads) * f32b)?;
-    let beta_view = scratch
-        .gdp_decay_beta
-        .byte_slice(heads * f32b, ((n_tok - 1) * db_dim + beta_dim) * f32b)?;
-
-    let conv_snap_stride = if need_gdp_snaps {
-        tc.gdp_conv_history_elems_per_layer()
-    } else {
-        0
-    };
-    let conv_snap_buf = if need_gdp_snaps {
-        Some(&session.gdp_conv_snaps[lin_idx])
-    } else {
-        None
-    };
-    let state_snap_stride = match gdp_mode {
-        GdpExecMode::Normal => 0,
-        GdpExecMode::RecordSequentialSnaps | GdpExecMode::TreeNonDestructive(_) => {
-            tc.gdp_state_elems_per_layer()
-        }
-    };
-    let state_snap_buf = if need_gdp_snaps {
-        Some(&session.gdp_state_snaps[lin_idx])
-    } else {
-        None
-    };
-
-    let conv_shape = GdpConv1dShape {
-        channels,
+    let lane = [BatchedLaneView {
+        session,
+        p0: session.position,
+        row_off: 0,
         tokens: n_tok,
-        kernel_size: tc.linear_conv_kernel_dim,
-        input_stride: wqkv_dim,
-        output_stride: channels,
-        snap_stride: conv_snap_stride,
-    };
-    let gdp_shape = GdpShape {
-        num_heads: heads,
-        dk,
-        dv,
-        num_householder: steps,
-        tokens: n_tok,
-        q_stride: channels,
-        k_stride: channels,
-        v_stride: channels,
-        gate_stride: wqkv_dim,
-        decay_stride: db_dim,
-        beta_stride: db_dim,
-        out_stride: gate_dim,
-        eps: tc.rms_norm_eps,
-        snap_stride: if matches!(gdp_mode, GdpExecMode::RecordSequentialSnaps) {
-            state_snap_stride
-        } else {
-            0
-        },
-    };
-    let gdp_bufs = GdpBuffers {
-        q: &q_view,
-        k: &k_view,
-        v: &v_view,
-        gate: &gate_view,
-        decay: &decay_view,
-        beta: &beta_view,
-        a_log: &gdp.a_log,
-        dt_bias: &gdp.dt_bias,
-        o_norm: &gdp.o_norm,
-        state: &session.gdp_states[lin_idx],
-        output: &scratch.gdp_out,
-        snap_states: state_snap_buf,
-    };
-
-    encode_linear_shared(
+        gdp_mode,
+        need_gdp_snaps,
+    }];
+    encode_gdp_attention_batched_into(
         enc,
-        LinearParams::f32_out(n_tok, wqkv_dim, hidden),
-        &scratch.attn_in,
+        tc,
+        gdp,
+        scratch,
+        &lane,
         attn_shared,
-        gdp.wqkv_gate.as_linear_weight(),
-        &scratch.gdp_qkv_gate,
+        lin_idx,
         lin_scratch,
-    )?;
-    encode_linear_shared(
-        enc,
-        LinearParams::f32_out(n_tok, db_dim, hidden),
-        &scratch.attn_in,
-        attn_shared,
-        gdp.w_decay_beta.as_linear_weight(),
-        &scratch.gdp_decay_beta,
-        lin_scratch,
-    )?;
-    if abort_flag.is_some() {
-        encode_gdp_conv1d_silu_predicated(
-            enc,
-            conv_shape,
-            &scratch.gdp_qkv_gate,
-            &gdp.conv1d_weight,
-            &session.gdp_conv_histories[lin_idx],
-            &scratch.gdp_qkv_conv,
-            conv_snap_buf,
-            abort_flag,
-        )?;
-    } else {
-        encode_gdp_conv1d_silu(
-            enc,
-            conv_shape,
-            &scratch.gdp_qkv_gate,
-            &gdp.conv1d_weight,
-            &session.gdp_conv_histories[lin_idx],
-            &scratch.gdp_qkv_conv,
-            conv_snap_buf,
-        )?;
-    }
-    match gdp_mode {
-        GdpExecMode::Normal => {
-            if abort_flag.is_some() {
-                encode_gdp_step_predicated(enc, gdp_shape, gdp_bufs, abort_flag)?;
-            } else if n_tok >= 2 && dk == 128 && dv == 64 && steps <= 24 {
-                encode_gdp_wy_prefill(enc, gdp_shape, gdp_bufs)?;
-            } else {
-                encode_gdp_step(enc, gdp_shape, gdp_bufs)?;
-            }
-        }
-        GdpExecMode::RecordSequentialSnaps => {
-            if abort_flag.is_some() {
-                encode_gdp_step_predicated(enc, gdp_shape, gdp_bufs, abort_flag)?;
-            } else {
-                encode_gdp_step(enc, gdp_shape, gdp_bufs)?;
-            }
-        }
-        GdpExecMode::TreeNonDestructive(parents) => {
-            let conv_elems = tc.gdp_conv_history_elems_per_layer();
-            if conv_elems > 0 {
-                encode_gdp_commit_state(
-                    enc,
-                    &session.gdp_conv_snaps[lin_idx],
-                    &session.gdp_conv_histories[lin_idx],
-                    conv_elems,
-                    conv_elems,
-                    0,
-                )?;
-            }
-            if abort_flag.is_some() {
-                encode_gdp_step_tree_predicated(enc, gdp_shape, gdp_bufs, parents, abort_flag)?;
-            } else {
-                encode_gdp_step_tree(enc, gdp_shape, gdp_bufs, parents)?;
-            }
-        }
-    }
-    encode_linear(
-        enc,
-        LinearParams::f32_out(n_tok, hidden, gate_dim),
-        &scratch.gdp_out,
-        gdp.o_proj.as_linear_weight(),
-        &scratch.attn_out,
-        lin_scratch,
-    )?;
-    Ok(())
+        n_tok,
+        abort_flag,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -12006,21 +13851,21 @@ fn run_forward_chunk_body<'dev>(
                     hidden,
                     true,
                 )?;
-                encode_linear_shared(
+                encode_gpu_linear_shared(
                     enc,
                     LinearParams::f32_out(n_tok, tc.n_routed_experts, hidden),
                     &scratch.shortcut_in,
                     &shortcut_shared,
-                    moe.gate.as_linear_weight(),
+                    &moe.gate,
                     &scratch.router_logits,
                     lin_scratch,
                 )?;
-                encode_linear_shared(
+                encode_gpu_linear_shared(
                     enc,
                     LinearParams::f32_out(n_tok, tc.moe_latent_size, hidden),
                     &scratch.shortcut_in,
                     &shortcut_shared,
-                    moe.routed_expert_down_proj.as_linear_weight(),
+                    &moe.routed_expert_down_proj,
                     &scratch.moe_latent,
                     lin_scratch,
                 )?;
@@ -12098,6 +13943,7 @@ fn run_forward_chunk_body<'dev>(
                         &session.dsa_k_caches[full_idx],
                         &scratch.mqa_qkv,
                         &scratch.mqa_k_slice,
+                        scratch.split_gguf.as_ref().map(|s| &s.mqa_v_contig),
                         &scratch.mqa_out,
                         &scratch.idx_q_normed,
                         &scratch.idx_q,
@@ -12133,11 +13979,11 @@ fn run_forward_chunk_body<'dev>(
                     tc.wide_residual_max_forget,
                     tc.rms_norm_eps,
                 )?;
-                encode_linear(
+                encode_gpu_linear(
                     enc,
                     LinearParams::f32_out(n_tok, ffn_inter, hidden),
                     &scratch.ffn_in,
-                    moe.shared_w1.as_linear_weight(),
+                    &moe.shared_w1,
                     &scratch.ffn_hidden,
                     lin_scratch,
                 )?;
@@ -12147,11 +13993,11 @@ fn run_forward_chunk_body<'dev>(
                     n_tok * ffn_inter,
                     tc.activation_tanh_clamp_scale,
                 )?;
-                encode_linear(
+                encode_gpu_linear(
                     enc,
                     LinearParams::f32_out(n_tok, hidden, ffn_inter),
                     &scratch.ffn_hidden,
-                    moe.shared_w2.as_linear_weight(),
+                    &moe.shared_w2,
                     &scratch.ffn_out,
                     lin_scratch,
                 )?;
@@ -12184,7 +14030,7 @@ fn run_forward_chunk_body<'dev>(
             if let Some(last) = waves.last() {
                 moe.runtime.epoch = last.wave_epoch;
             }
-            let slot_count = moe.runtime.slot_pool.slot_count();
+            let slot_count = moe.runtime.slot_count();
             let last_wave_idx = waves.len().saturating_sub(1);
             let mut combined_in_wave = false;
             let mut layer_loaded = false;
@@ -12204,20 +14050,25 @@ fn run_forward_chunk_body<'dev>(
                         layer_loaded = true;
                         *loaded_moe_layers += 1;
                     }
-                    if let Err(err) = io_transport.stream_bank_wave_into_pool_cached(
-                        weights,
-                        &moe.runtime.bank,
-                        &wave.loads,
-                        &mut moe.runtime.slot_pool,
-                        Some(&mut moe.runtime.validated_scales),
-                    ) {
+                    let stream_res = moe.runtime.backing.slot_pool_mut().and_then(|pool| {
+                        io_transport
+                            .stream_bank_wave_into_pool_cached(
+                                weights,
+                                &moe.runtime.bank,
+                                &wave.loads,
+                                pool,
+                                Some(&mut moe.runtime.validated_scales),
+                            )
+                            .map_err(MistralLarge5ModelError::from)
+                    });
+                    if let Err(err) = stream_res {
                         if let Some((ckpt, prev_epoch)) = pending_wave_ckpt.take() {
                             if let Ok(enc) = open_active_encoder(device, active_enc, use_plain) {
                                 let _ = enc.wait_checkpoint(ckpt);
                             }
                             moe.runtime.cache.advance_completed_epoch(prev_epoch);
                         }
-                        return Err(err.into());
+                        return Err(err);
                     }
                 }
                 let (remapped, wave_assign) =
@@ -12254,7 +14105,7 @@ fn run_forward_chunk_body<'dev>(
                     // Single-wave zero-scatter fused-combine path (0 scatter, 0 standalone combine, 0 wait!).
                     dispatch_moe_single_with_ids(
                         enc,
-                        &moe.runtime.slot_pool,
+                        &moe.runtime,
                         wave_ids_buf,
                         &scratch.moe_latent,
                         &scratch.moe_ws,
@@ -12278,7 +14129,7 @@ fn run_forward_chunk_body<'dev>(
                     // via `flush_and_wait()` before overwriting evicted slots.
                     dispatch_moe_single_wave(
                         enc,
-                        &moe.runtime.slot_pool,
+                        &moe.runtime,
                         wave_ids_buf,
                         &scratch.moe_latent,
                         &scratch.moe_ws,
@@ -12356,11 +14207,11 @@ fn run_forward_chunk_body<'dev>(
                     n_tok,
                     tc.rms_norm_eps,
                 )?;
-                encode_linear(
+                encode_gpu_linear(
                     enc,
                     LinearParams::f32_out(n_tok, hidden, tc.moe_latent_size),
                     &scratch.moe_mix,
-                    moe.routed_expert_up_proj.as_linear_weight(),
+                    &moe.routed_expert_up_proj,
                     &scratch.routed_out,
                     lin_scratch,
                 )?;
@@ -12410,21 +14261,21 @@ fn run_forward_chunk_body<'dev>(
                         hidden,
                         true,
                     )?;
-                    encode_linear_shared(
+                    encode_gpu_linear_shared(
                         enc,
                         LinearParams::f32_out(n_tok, tc.n_routed_experts, hidden),
                         &scratch.shortcut_in,
                         &shortcut_shared,
-                        moe.gate.as_linear_weight(),
+                        &moe.gate,
                         &scratch.router_logits,
                         lin_scratch,
                     )?;
-                    encode_linear_shared(
+                    encode_gpu_linear_shared(
                         enc,
                         LinearParams::f32_out(n_tok, tc.moe_latent_size, hidden),
                         &scratch.shortcut_in,
                         &shortcut_shared,
-                        moe.routed_expert_down_proj.as_linear_weight(),
+                        &moe.routed_expert_down_proj,
                         &scratch.moe_latent,
                         lin_scratch,
                     )?;
@@ -12465,11 +14316,11 @@ fn run_forward_chunk_body<'dev>(
                             n_tok,
                             tc.rms_norm_eps,
                         )?;
-                        encode_linear(
+                        encode_gpu_linear(
                             enc,
                             LinearParams::f32_out(n_tok, hidden, tc.moe_latent_size),
                             &scratch.moe_mix,
-                            moe.routed_expert_up_proj.as_linear_weight(),
+                            &moe.routed_expert_up_proj,
                             &scratch.routed_out,
                             lin_scratch,
                         )?;
@@ -12507,11 +14358,11 @@ fn run_forward_chunk_body<'dev>(
                             n_tok,
                             tc.rms_norm_eps,
                         )?;
-                        encode_linear(
+                        encode_gpu_linear(
                             enc2,
                             LinearParams::f32_out(n_tok, hidden, tc.moe_latent_size),
                             &scratch.moe_mix,
-                            moe.routed_expert_up_proj.as_linear_weight(),
+                            &moe.routed_expert_up_proj,
                             &scratch.routed_out,
                             lin_scratch,
                         )?;
@@ -12590,6 +14441,7 @@ fn run_forward_chunk_body<'dev>(
                         &session.dsa_k_caches[full_idx],
                         &scratch.mqa_qkv,
                         &scratch.mqa_k_slice,
+                        scratch.split_gguf.as_ref().map(|s| &s.mqa_v_contig),
                         &scratch.mqa_out,
                         &scratch.idx_q_normed,
                         &scratch.idx_q,
@@ -12649,11 +14501,11 @@ fn run_forward_chunk_body<'dev>(
                         tc.wide_residual_max_forget,
                         tc.rms_norm_eps,
                     )?;
-                    encode_linear(
+                    encode_gpu_linear(
                         enc,
                         LinearParams::f32_out(n_tok, ffn_inter, hidden),
                         &scratch.ffn_in,
-                        w1.as_linear_weight(),
+                        w1,
                         &scratch.ffn_hidden,
                         lin_scratch,
                     )?;
@@ -12663,11 +14515,11 @@ fn run_forward_chunk_body<'dev>(
                         n_tok * ffn_inter,
                         tc.activation_tanh_clamp_scale,
                     )?;
-                    encode_linear(
+                    encode_gpu_linear(
                         enc,
                         LinearParams::f32_out(n_tok, hidden, ffn_inter),
                         &scratch.ffn_hidden,
-                        w2.as_linear_weight(),
+                        w2,
                         &scratch.ffn_out,
                         lin_scratch,
                     )?;
@@ -12752,42 +14604,42 @@ fn run_forward_chunk_body<'dev>(
             match logit_mode {
                 LogitMode::None => {}
                 LogitMode::LastRow => {
-                    encode_linear(
+                    encode_gpu_linear(
                         enc,
                         LinearParams::f32_out(1, tc.vocab_size, hidden),
                         &last_h_view,
-                        lm_head.as_linear_weight(),
+                        lm_head,
                         &scratch.logits_buf,
                         lin_scratch,
                     )?;
                 }
                 LogitMode::AllRows => {
-                    encode_linear(
+                    encode_gpu_linear(
                         enc,
                         LinearParams::f32_out(n_tok, tc.vocab_size, hidden),
                         &scratch.final_hidden,
-                        lm_head.as_linear_weight(),
+                        lm_head,
                         &scratch.logits_buf,
                         lin_scratch,
                     )?;
                 }
                 LogitMode::GreedyLastRow => {
-                    encode_linear(
+                    encode_gpu_linear(
                         enc,
                         LinearParams::f32_out(1, tc.vocab_size, hidden),
                         &last_h_view,
-                        lm_head.as_linear_weight(),
+                        lm_head,
                         &scratch.logits_buf,
                         lin_scratch,
                     )?;
                     encode_argmax_rows_into(enc, scratch, tc.vocab_size, 1)?;
                 }
                 LogitMode::GreedyAllRows => {
-                    encode_linear(
+                    encode_gpu_linear(
                         enc,
                         LinearParams::f32_out(n_tok, tc.vocab_size, hidden),
                         &scratch.final_hidden,
-                        lm_head.as_linear_weight(),
+                        lm_head,
                         &scratch.logits_buf,
                         lin_scratch,
                     )?;
@@ -12831,11 +14683,11 @@ fn run_forward_chunk_body<'dev>(
                 .f32_rows(row_start, chunk_rows, hidden)?;
             {
                 let enc = open_active_encoder(device, active_enc, use_plain)?;
-                encode_linear(
+                encode_gpu_linear(
                     enc,
                     LinearParams::f32_out(chunk_rows, tc.vocab_size, hidden),
                     &h_slice,
-                    lm_head.as_linear_weight(),
+                    lm_head,
                     &scratch.logits_buf,
                     lin_scratch,
                 )?;
@@ -12894,7 +14746,10 @@ const fn is_q3_g64_bf16(format: ExpertBankFormat) -> bool {
 }
 
 const fn is_gpu_single_moe_format(format: ExpertBankFormat) -> bool {
-    matches!(format, ExpertBankFormat::Mxfp4) || is_q3_g64_bf16(format)
+    matches!(
+        format,
+        ExpertBankFormat::Mxfp4 | ExpertBankFormat::Ggml { .. }
+    ) || is_q3_g64_bf16(format)
 }
 
 enum SingleMoeSlotViews<'a> {
@@ -12912,53 +14767,110 @@ enum SingleMoeSlotViews<'a> {
         w2_scales: &'a Buffer,
         w2_biases: &'a Buffer,
     },
+    Ggml {
+        up: GgmlMoeWeightSlice<'a>,
+        down: GgmlMoeWeightSlice<'a>,
+    },
 }
 
 fn extract_single_moe_slot_views(
-    pool: &MoeLayerSlotPool,
+    runtime: &MoeLayerRuntime,
 ) -> Result<SingleMoeSlotViews<'_>, MistralLarge5ModelError> {
-    match (pool.w1_view()?, pool.w2_view()) {
-        (
-            MoeExpertWeights::Mxfp4 {
-                packed: w1_packed,
-                scales: w1_scales,
+    match &runtime.backing {
+        MoePoolBacking::ZeroCopyGgml {
+            up_buf,
+            up_format,
+            up_base_offset,
+            up_expert_stride,
+            up_row_stride,
+            down_buf,
+            down_format,
+            down_base_offset,
+            down_expert_stride,
+            down_row_stride,
+            ..
+        } => Ok(SingleMoeSlotViews::Ggml {
+            up: GgmlMoeWeightSlice {
+                buffer: up_buf,
+                format: *up_format,
+                base_byte_offset: *up_base_offset,
+                expert_stride_bytes: *up_expert_stride,
+                row_stride_bytes: *up_row_stride,
             },
-            MoeExpertWeights::Mxfp4 {
-                packed: w2_packed,
-                scales: w2_scales,
+            down: GgmlMoeWeightSlice {
+                buffer: down_buf,
+                format: *down_format,
+                base_byte_offset: *down_base_offset,
+                expert_stride_bytes: *down_expert_stride,
+                row_stride_bytes: *down_row_stride,
             },
-        ) => Ok(SingleMoeSlotViews::Mxfp4 {
-            w1_packed,
-            w1_scales,
-            w2_packed,
-            w2_scales,
         }),
-        (
-            MoeExpertWeights::Affine {
-                bits: 3,
-                packed: w1_packed,
-                scales: w1_scales,
-                biases: w1_biases,
-            },
-            MoeExpertWeights::Affine {
-                bits: 3,
-                packed: w2_packed,
-                scales: w2_scales,
-                biases: w2_biases,
-            },
-        ) => Ok(SingleMoeSlotViews::Q3G64 {
-            w1_packed,
-            w1_scales,
-            w1_biases,
-            w2_packed,
-            w2_scales,
-            w2_biases,
-        }),
-        _ => Err(MistralLarge5ModelError::Weights(
-            MistralLarge5WeightsError::UnsupportedQuantization(
-                "single-matrix GPU MoE dispatch requires MXFP4 or Q3G64 slot pool".to_string(),
-            ),
-        )),
+        MoePoolBacking::SlotPool(pool) => {
+            if let ExpertBankFormat::Ggml {
+                up_format,
+                down_format,
+            } = runtime.bank.format
+            {
+                let (up_buf, down_buf) = pool.raw_single_buffers()?;
+                let up = GgmlMoeWeightSlice::new(
+                    up_buf,
+                    up_format,
+                    runtime.bank.moe_intermediate_size,
+                    runtime.bank.latent_size,
+                )?;
+                let down = GgmlMoeWeightSlice::new(
+                    down_buf,
+                    down_format,
+                    runtime.bank.latent_size,
+                    runtime.bank.moe_intermediate_size,
+                )?;
+                return Ok(SingleMoeSlotViews::Ggml { up, down });
+            }
+            match (pool.w1_view()?, pool.w2_view()) {
+                (
+                    MoeExpertWeights::Mxfp4 {
+                        packed: w1_packed,
+                        scales: w1_scales,
+                    },
+                    MoeExpertWeights::Mxfp4 {
+                        packed: w2_packed,
+                        scales: w2_scales,
+                    },
+                ) => Ok(SingleMoeSlotViews::Mxfp4 {
+                    w1_packed,
+                    w1_scales,
+                    w2_packed,
+                    w2_scales,
+                }),
+                (
+                    MoeExpertWeights::Affine {
+                        bits: 3,
+                        packed: w1_packed,
+                        scales: w1_scales,
+                        biases: w1_biases,
+                    },
+                    MoeExpertWeights::Affine {
+                        bits: 3,
+                        packed: w2_packed,
+                        scales: w2_scales,
+                        biases: w2_biases,
+                    },
+                ) => Ok(SingleMoeSlotViews::Q3G64 {
+                    w1_packed,
+                    w1_scales,
+                    w1_biases,
+                    w2_packed,
+                    w2_scales,
+                    w2_biases,
+                }),
+                _ => Err(MistralLarge5ModelError::Weights(
+                    MistralLarge5WeightsError::UnsupportedQuantization(
+                        "single-matrix GPU MoE dispatch requires MXFP4, Q3G64, or GGML slot pool"
+                            .to_string(),
+                    ),
+                )),
+            }
+        }
     }
 }
 
@@ -13114,7 +15026,7 @@ fn dispatch_moe_q3_prefill_wave(
 #[allow(clippy::too_many_arguments)]
 fn dispatch_moe_single_planned_combine(
     enc: &Encoder<'_>,
-    pool: &MoeLayerSlotPool,
+    runtime: &MoeLayerRuntime,
     x: &Buffer,
     ws: &MoeGroupedWorkspace,
     out: &Buffer,
@@ -13125,7 +15037,7 @@ fn dispatch_moe_single_planned_combine(
     intermediate_size: usize,
     activation: MoeActivationKind,
 ) -> Result<(), MistralLarge5ModelError> {
-    match extract_single_moe_slot_views(pool)? {
+    match extract_single_moe_slot_views(runtime)? {
         SingleMoeSlotViews::Mxfp4 {
             w1_packed,
             w1_scales,
@@ -13175,13 +15087,30 @@ fn dispatch_moe_single_planned_combine(
             intermediate_size,
             activation,
         ),
+        SingleMoeSlotViews::Ggml { up, down } => {
+            encode_ggml_moe_single_indirect_gemv_planned_combine(
+                enc,
+                x,
+                up,
+                down,
+                ws,
+                num_tokens,
+                slot_count,
+                top_k,
+                hidden_size,
+                intermediate_size,
+                activation,
+                MoeCombineEpilogue::PlainOut(out),
+            )?;
+            Ok(())
+        }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn dispatch_moe_single_wave(
     enc: &Encoder<'_>,
-    pool: &MoeLayerSlotPool,
+    runtime: &MoeLayerRuntime,
     topk_ids_buf: &Buffer,
     x: &Buffer,
     ws: &MoeGroupedWorkspace,
@@ -13196,7 +15125,7 @@ fn dispatch_moe_single_wave(
     max_gemv_tokens: usize,
     use_tensor_moe: bool,
 ) -> Result<(), MistralLarge5ModelError> {
-    match extract_single_moe_slot_views(pool)? {
+    match extract_single_moe_slot_views(runtime)? {
         SingleMoeSlotViews::Mxfp4 {
             w1_packed,
             w1_scales,
@@ -13313,13 +15242,31 @@ fn dispatch_moe_single_wave(
                 )
             }
         }
+        SingleMoeSlotViews::Ggml { up, down } => {
+            encode_ggml_moe_single_wave(
+                enc,
+                topk_ids_buf,
+                x,
+                up,
+                down,
+                ws,
+                num_tokens,
+                slot_count,
+                top_k,
+                wave_assign,
+                hidden_size,
+                intermediate_size,
+                activation,
+            )?;
+            Ok(())
+        }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn dispatch_moe_single_with_ids(
     enc: &Encoder<'_>,
-    pool: &MoeLayerSlotPool,
+    runtime: &MoeLayerRuntime,
     topk_ids_buf: &Buffer,
     x: &Buffer,
     ws: &MoeGroupedWorkspace,
@@ -13337,7 +15284,7 @@ fn dispatch_moe_single_with_ids(
     let total_assign = num_tokens * top_k;
     dispatch_moe_single_wave(
         enc,
-        pool,
+        runtime,
         topk_ids_buf,
         x,
         ws,
@@ -13386,7 +15333,7 @@ fn encode_moe_single_full_resident_into(
     let max_gemv_tokens = if use_tensor { 8 } else { 16 };
     dispatch_moe_single_with_ids(
         enc,
-        &runtime.slot_pool,
+        runtime,
         &ws.topk_ids,
         latent_in,
         ws,
@@ -13464,7 +15411,7 @@ fn execute_moe_routed_experts(
         if let Some(last) = waves.last() {
             runtime.epoch = last.wave_epoch;
         }
-        let slot_count = runtime.slot_pool.slot_count();
+        let slot_count = runtime.slot_count();
         let last_wave_idx = waves.len().saturating_sub(1);
         let mut combined_in_wave = false;
         let mut loaded_any = false;
@@ -13472,11 +15419,12 @@ fn execute_moe_routed_experts(
         for (wave_idx, wave) in waves.iter().enumerate() {
             if !wave.loads.is_empty() {
                 loaded_any = true;
+                let pool = runtime.backing.slot_pool_mut()?;
                 io_transport.stream_bank_wave_into_pool_cached(
                     weights,
                     &runtime.bank,
                     &wave.loads,
-                    &mut runtime.slot_pool,
+                    pool,
                     Some(&mut runtime.validated_scales),
                 )?;
             }
@@ -13490,7 +15438,7 @@ fn execute_moe_routed_experts(
             if waves.len() == 1 && wave_assign == total_assign {
                 dispatch_moe_single_with_ids(
                     &enc,
-                    &runtime.slot_pool,
+                    runtime,
                     wave_slot_ids_buf,
                     latent_in,
                     ws,
@@ -13509,7 +15457,7 @@ fn execute_moe_routed_experts(
             } else {
                 dispatch_moe_single_wave(
                     &enc,
-                    &runtime.slot_pool,
+                    runtime,
                     wave_slot_ids_buf,
                     latent_in,
                     ws,
@@ -13652,6 +15600,7 @@ fn execute_full_mqa_dsa_attention_with_encoder<'dev>(
     dsa_k_cache: &Buffer,
     mqa_qkv: &Buffer,
     mqa_k_slice: &Buffer,
+    mqa_v_contig: Option<&Buffer>,
     mqa_out: &Buffer,
     idx_q_normed: &Buffer,
     idx_q: &Buffer,
@@ -13669,8 +15618,11 @@ fn execute_full_mqa_dsa_attention_with_encoder<'dev>(
 ) -> Result<(), MistralLarge5ModelError> {
     let qkv_dim = tc.full_attn_qkv_dim();
     let q_dim = tc.full_attn_q_dim();
+    let kv_dim = tc.num_key_value_heads * tc.head_dim;
     let hd = tc.head_dim;
     let layout = kv_pool.layout();
+    let is_split = matches!(full.qkv, FullAttnQkvGpuWeights::Split(_));
+    let q_stride = if is_split { q_dim } else { qkv_dim };
     let need_sparse = full.indexer.is_some() && (p0 + n_tok > tc.index_topk);
 
     // Coalesced inside the caller's open GPU compute encoder: QKV -> V strided write ->
@@ -13678,124 +15630,222 @@ fn execute_full_mqa_dsa_attention_with_encoder<'dev>(
     // (ZERO CPU syncs and ZERO extra command buffers on canonical `hd=256` `Bf16`/`Int8`!).
     {
         let enc = open_active_encoder(device, active_enc, use_plain)?;
-        encode_linear_shared(
-            enc,
-            LinearParams::f32_out(n_tok, qkv_dim, tc.hidden_size),
-            attn_in,
-            attn_shared,
-            full.qkv_proj.as_linear_weight(),
-            mqa_qkv,
-            lin_scratch,
-        )?;
-        if abort_flag.is_some() {
-            encode_cache_write_v_paged_strided_predicated(
-                enc,
-                layout,
-                attn_layer_idx,
-                mqa_qkv,
-                0,
-                qkv_dim,
-                q_dim + hd,
-                kv_pool.buffer(),
-                page_table_buf,
-                n_tok,
-                p0,
-                abort_flag,
-            )?;
-        } else {
-            encode_cache_write_v_paged_strided(
-                enc,
-                layout,
-                attn_layer_idx,
-                mqa_qkv,
-                0,
-                qkv_dim,
-                q_dim + hd,
-                kv_pool.buffer(),
-                page_table_buf,
-                n_tok,
-                p0,
-            )?;
-        }
-        if n_tok == 1 {
-            if abort_flag.is_some() {
-                encode_rope_k_paged_predicated(
+        match &full.qkv {
+            FullAttnQkvGpuWeights::Fused(qkv_proj) => {
+                encode_gpu_linear_shared(
                     enc,
-                    layout,
-                    attn_layer_idx,
+                    LinearParams::f32_out(n_tok, qkv_dim, tc.hidden_size),
+                    attn_in,
+                    attn_shared,
+                    qkv_proj,
                     mqa_qkv,
-                    q_dim * size_of::<f32>(),
-                    kv_pool.buffer(),
-                    page_table_buf,
-                    1,
-                    p0,
-                    0,
-                    0,
-                    1.0,
-                    abort_flag,
+                    lin_scratch,
                 )?;
-            } else {
-                encode_rope_k_paged(
-                    enc,
-                    layout,
-                    attn_layer_idx,
-                    mqa_qkv,
-                    q_dim * size_of::<f32>(),
-                    kv_pool.buffer(),
-                    page_table_buf,
-                    1,
-                    p0,
-                    0,
-                    0,
-                    1.0,
-                )?;
+                if abort_flag.is_some() {
+                    encode_cache_write_v_paged_strided_predicated(
+                        enc,
+                        layout,
+                        attn_layer_idx,
+                        mqa_qkv,
+                        0,
+                        qkv_dim,
+                        q_dim + hd,
+                        kv_pool.buffer(),
+                        page_table_buf,
+                        n_tok,
+                        p0,
+                        abort_flag,
+                    )?;
+                } else {
+                    encode_cache_write_v_paged_strided(
+                        enc,
+                        layout,
+                        attn_layer_idx,
+                        mqa_qkv,
+                        0,
+                        qkv_dim,
+                        q_dim + hd,
+                        kv_pool.buffer(),
+                        page_table_buf,
+                        n_tok,
+                        p0,
+                    )?;
+                }
+                if n_tok == 1 {
+                    if abort_flag.is_some() {
+                        encode_rope_k_paged_predicated(
+                            enc,
+                            layout,
+                            attn_layer_idx,
+                            mqa_qkv,
+                            q_dim * size_of::<f32>(),
+                            kv_pool.buffer(),
+                            page_table_buf,
+                            1,
+                            p0,
+                            0,
+                            0,
+                            1.0,
+                            abort_flag,
+                        )?;
+                    } else {
+                        encode_rope_k_paged(
+                            enc,
+                            layout,
+                            attn_layer_idx,
+                            mqa_qkv,
+                            q_dim * size_of::<f32>(),
+                            kv_pool.buffer(),
+                            page_table_buf,
+                            1,
+                            p0,
+                            0,
+                            0,
+                            1.0,
+                        )?;
+                    }
+                } else {
+                    // GPU strided K slice (`mqa_qkv` is allocated with `+ q_dim` floats trailing padding
+                    // so `byte_slice(q_dim * 4, n_tok * qkv_dim * 4)` is strictly in-bounds and 16B-aligned).
+                    let k_shifted = mqa_qkv
+                        .byte_slice(q_dim * size_of::<f32>(), n_tok * qkv_dim * size_of::<f32>())?;
+                    encode_slice_cols_f32(enc, &k_shifted, mqa_k_slice, n_tok, qkv_dim, hd)?;
+                    if abort_flag.is_some() {
+                        encode_rope_k_paged_predicated(
+                            enc,
+                            layout,
+                            attn_layer_idx,
+                            mqa_k_slice,
+                            0,
+                            kv_pool.buffer(),
+                            page_table_buf,
+                            n_tok,
+                            p0,
+                            0,
+                            0,
+                            1.0,
+                            abort_flag,
+                        )?;
+                    } else {
+                        encode_rope_k_paged(
+                            enc,
+                            layout,
+                            attn_layer_idx,
+                            mqa_k_slice,
+                            0,
+                            kv_pool.buffer(),
+                            page_table_buf,
+                            n_tok,
+                            p0,
+                            0,
+                            0,
+                            1.0,
+                        )?;
+                    }
+                }
             }
-        } else {
-            // GPU strided K slice (`mqa_qkv` is allocated with `+ q_dim` floats trailing padding
-            // so `byte_slice(q_dim * 4, n_tok * qkv_dim * 4)` is strictly in-bounds and 16B-aligned).
-            let k_shifted =
-                mqa_qkv.byte_slice(q_dim * size_of::<f32>(), n_tok * qkv_dim * size_of::<f32>())?;
-            encode_slice_cols_f32(enc, &k_shifted, mqa_k_slice, n_tok, qkv_dim, hd)?;
-            if abort_flag.is_some() {
-                encode_rope_k_paged_predicated(
+            FullAttnQkvGpuWeights::Split(sp) => {
+                let FullAttnSplitQkvGpuWeights { wq, wk, wv } = sp.as_ref();
+                let v_buf = mqa_v_contig.ok_or_else(|| {
+                    MistralLarge5ModelError::InvalidInput(
+                        "missing mqa_v_contig scratch for split FullAttn".into(),
+                    )
+                })?;
+                encode_gpu_linear_shared(
                     enc,
-                    layout,
-                    attn_layer_idx,
-                    mqa_k_slice,
-                    0,
-                    kv_pool.buffer(),
-                    page_table_buf,
-                    n_tok,
-                    p0,
-                    0,
-                    0,
-                    1.0,
-                    abort_flag,
+                    LinearParams::f32_out(n_tok, q_dim, tc.hidden_size),
+                    attn_in,
+                    attn_shared,
+                    wq,
+                    mqa_qkv,
+                    lin_scratch,
                 )?;
-            } else {
-                encode_rope_k_paged(
+                encode_gpu_linear_shared(
                     enc,
-                    layout,
-                    attn_layer_idx,
+                    LinearParams::f32_out(n_tok, kv_dim, tc.hidden_size),
+                    attn_in,
+                    attn_shared,
+                    wk,
                     mqa_k_slice,
-                    0,
-                    kv_pool.buffer(),
-                    page_table_buf,
-                    n_tok,
-                    p0,
-                    0,
-                    0,
-                    1.0,
+                    lin_scratch,
                 )?;
+                encode_gpu_linear_shared(
+                    enc,
+                    LinearParams::f32_out(n_tok, kv_dim, tc.hidden_size),
+                    attn_in,
+                    attn_shared,
+                    wv,
+                    v_buf,
+                    lin_scratch,
+                )?;
+                if abort_flag.is_some() {
+                    encode_cache_write_v_paged_strided_predicated(
+                        enc,
+                        layout,
+                        attn_layer_idx,
+                        v_buf,
+                        0,
+                        kv_dim,
+                        0,
+                        kv_pool.buffer(),
+                        page_table_buf,
+                        n_tok,
+                        p0,
+                        abort_flag,
+                    )?;
+                    encode_rope_k_paged_predicated(
+                        enc,
+                        layout,
+                        attn_layer_idx,
+                        mqa_k_slice,
+                        0,
+                        kv_pool.buffer(),
+                        page_table_buf,
+                        n_tok,
+                        p0,
+                        0,
+                        0,
+                        1.0,
+                        abort_flag,
+                    )?;
+                } else {
+                    encode_cache_write_v_paged_strided(
+                        enc,
+                        layout,
+                        attn_layer_idx,
+                        v_buf,
+                        0,
+                        kv_dim,
+                        0,
+                        kv_pool.buffer(),
+                        page_table_buf,
+                        n_tok,
+                        p0,
+                    )?;
+                    encode_rope_k_paged(
+                        enc,
+                        layout,
+                        attn_layer_idx,
+                        mqa_k_slice,
+                        0,
+                        kv_pool.buffer(),
+                        page_table_buf,
+                        n_tok,
+                        p0,
+                        0,
+                        0,
+                        1.0,
+                    )?;
+                }
             }
         }
         if let Some(idx) = &full.indexer {
-            encode_linear_shared(
+            encode_gpu_linear_shared(
                 enc,
                 LinearParams::f32_out(n_tok, tc.index_head_dim, tc.hidden_size),
                 attn_in,
                 attn_shared,
-                idx.wk.as_linear_weight(),
+                &idx.wk,
                 idx_k,
                 lin_scratch,
             )?;
@@ -13836,7 +15886,7 @@ fn execute_full_mqa_dsa_attention_with_encoder<'dev>(
                     tc.hidden_size,
                     tc.indexer_norm_eps,
                 )?;
-                encode_linear(
+                encode_gpu_linear(
                     enc,
                     LinearParams::f32_out(
                         n_tok,
@@ -13844,16 +15894,16 @@ fn execute_full_mqa_dsa_attention_with_encoder<'dev>(
                         tc.hidden_size,
                     ),
                     idx_q_normed,
-                    idx.wq_b.as_linear_weight(),
+                    &idx.wq_b,
                     idx_q,
                     lin_scratch,
                 )?;
-                encode_linear_shared(
+                encode_gpu_linear_shared(
                     enc,
                     LinearParams::f32_out(n_tok, tc.index_n_heads, tc.hidden_size),
                     attn_in,
                     attn_shared,
-                    idx.weights_proj.as_linear_weight(),
+                    &idx.weights_proj,
                     idx_w,
                     lin_scratch,
                 )?;
@@ -13889,7 +15939,7 @@ fn execute_full_mqa_dsa_attention_with_encoder<'dev>(
                 layer: attn_layer_idx,
                 qheads: tc.num_attention_heads,
                 tokens: n_tok,
-                q_stride: qkv_dim,
+                q_stride,
                 out_stride: q_dim,
                 p0,
                 topk: tc.index_topk,
@@ -13903,11 +15953,11 @@ fn execute_full_mqa_dsa_attention_with_encoder<'dev>(
             idx_key_counts,
             mqa_out,
         )?;
-        encode_linear(
+        encode_gpu_linear(
             enc,
             LinearParams::f32_out(n_tok, tc.hidden_size, q_dim),
             mqa_out,
-            full.o_proj.as_linear_weight(),
+            &full.o_proj,
             attn_out,
             lin_scratch,
         )?;
@@ -13916,7 +15966,7 @@ fn execute_full_mqa_dsa_attention_with_encoder<'dev>(
         // specializes on canonical `head_dim = 256` `Bf16`/`Int8`. Fall back to exact host MQA
         // over the paged pool for smaller synthetic unit-test geometries.
         flush_active_encoder(active_enc)?;
-        let qkv_host = read_f32_buf(mqa_qkv, n_tok * qkv_dim)?;
+        let qkv_host = read_f32_buf(mqa_qkv, n_tok * q_stride)?;
         let indices_host = if need_sparse {
             Some((
                 read_i32_buf(idx_topk_indices, n_tok * tc.index_topk)?,
@@ -13940,7 +15990,7 @@ fn execute_full_mqa_dsa_attention_with_encoder<'dev>(
                 (0..max_k).collect()
             };
             for h in 0..tc.num_attention_heads {
-                let q_row = &qkv_host[t * qkv_dim + h * hd..t * qkv_dim + (h + 1) * hd];
+                let q_row = &qkv_host[t * q_stride + h * hd..t * q_stride + (h + 1) * hd];
                 let mut scores = Vec::with_capacity(selected.len());
                 let mut max_s = f64::NEG_INFINITY;
                 for &j in &selected {
@@ -13974,11 +16024,11 @@ fn execute_full_mqa_dsa_attention_with_encoder<'dev>(
         let mut mqa_out_mut = mqa_out.clone();
         mqa_out_mut.write_range(0, &f32_slice_to_bytes(&mixed))?;
         let enc2 = open_active_encoder(device, active_enc, use_plain)?;
-        encode_linear(
+        encode_gpu_linear(
             enc2,
             LinearParams::f32_out(n_tok, tc.hidden_size, q_dim),
             mqa_out,
-            full.o_proj.as_linear_weight(),
+            &full.o_proj,
             attn_out,
             lin_scratch,
         )?;
@@ -14006,6 +16056,7 @@ fn allocate_scratch(
     cfg: &MistralLarge5Config,
     options: &MistralLarge5RuntimeOptions,
     max_batch: usize,
+    has_split_projs: bool,
 ) -> Result<ScratchArena, MistralLarge5ModelError> {
     let tc = &cfg.text_config;
     let f32b = size_of::<f32>();
@@ -14014,9 +16065,13 @@ fn allocate_scratch(
     let wqkv_dim = tc.gdp_wqkv_gate_dim();
     let db_dim = tc.gdp_decay_beta_dim();
     let heads = tc.linear_num_key_heads;
-    let gate_dim = heads * tc.linear_value_head_dim;
+    let dk = tc.linear_key_head_dim;
+    let dv = tc.linear_value_head_dim;
+    let steps = tc.linear_num_householder;
+    let gate_dim = heads * dv;
     let mqa_qkv_dim = tc.full_attn_qkv_dim();
     let mqa_q_dim = tc.full_attn_q_dim();
+    let mqa_kv_dim = tc.num_key_value_heads * tc.head_dim;
 
     let max_score_stride = options.max_context.div_ceil(4) * 4;
     let score_rows = max_batch.min(options.dsa_micro_batch_rows.clamp(16, 64));
@@ -14052,7 +16107,10 @@ fn allocate_scratch(
         .max(gate_dim)
         .max(tc.moe_latent_size);
     let padded_rows = max_batch.div_ceil(64) * 64;
-    let linear_act = device.buffer(padded_rows * max_linear_in * 2)?;
+    let concurrent_min_linear_act =
+        6 * (SHARED_SIBLING_MAX_ROWS * max_linear_in * 2).next_multiple_of(16);
+    let linear_act_bytes = (padded_rows * max_linear_in * 2).max(concurrent_min_linear_act);
+    let linear_act = device.buffer(linear_act_bytes)?;
     let shared_act_rows = q4_tensor_padded_rows(SHARED_SIBLING_MAX_ROWS)
         .max(skinny_padded_rows(SHARED_SIBLING_MAX_ROWS));
     let shared_act_f16 = device.buffer(shared_act_rows * hidden * size_of::<u16>())?;
@@ -14092,6 +16150,33 @@ fn allocate_scratch(
     let mtp_anchor_tok_buf = device.buffer(max_batch * size_of::<u32>())?;
     let mtp_single_tok_buf = device.buffer(SHARED_SIBLING_MAX_ROWS * size_of::<u32>())?;
 
+    let split_gguf = if has_split_projs {
+        let q_dim_gdp = (heads * dk).max(1);
+        let k_dim_gdp = (heads * steps * dk).max(1);
+        let v_dim_gdp = (heads * steps * dv).max(1);
+        let beta_dim_gdp = (heads * steps).max(1);
+        Some(SplitGgufScratch {
+            q_raw: device.buffer(max_batch * q_dim_gdp * f32b)?,
+            k_raw: device.buffer(max_batch * k_dim_gdp * f32b)?,
+            k_reordered: device.buffer(max_batch * k_dim_gdp * f32b)?,
+            v_raw: device.buffer(max_batch * v_dim_gdp * f32b)?,
+            v_reordered: device.buffer(max_batch * v_dim_gdp * f32b)?,
+            gate_raw: device.buffer(max_batch * gate_dim.max(1) * f32b)?,
+            alpha_raw: device.buffer(max_batch * heads.max(1) * f32b)?,
+            beta_raw: device.buffer(max_batch * beta_dim_gdp * f32b)?,
+            beta_reordered: device.buffer(max_batch * beta_dim_gdp * f32b)?,
+            conv_q: device.buffer(max_batch * q_dim_gdp * f32b)?,
+            conv_k: device.buffer(max_batch * k_dim_gdp * f32b)?,
+            conv_v: device.buffer(max_batch * v_dim_gdp * f32b)?,
+            transpose_tmp_k: device.buffer(max_batch * k_dim_gdp * f32b)?,
+            transpose_tmp_v: device.buffer(max_batch * v_dim_gdp * f32b)?,
+            transpose_tmp_beta: device.buffer(max_batch * beta_dim_gdp * f32b)?,
+            mqa_v_contig: device.buffer(max_batch * mqa_kv_dim.max(1) * f32b)?,
+        })
+    } else {
+        None
+    };
+
     Ok(ScratchArena {
         max_batch,
         embed_out: device.buffer(max_batch * hidden * f32b)?,
@@ -14106,7 +16191,7 @@ fn allocate_scratch(
         // Pad `+ mqa_q_dim` floats so shifted `byte_slice(q_dim * 4, n_tok * qkv_dim * 4)`
         // stays strictly in-bounds for GPU `encode_slice_cols_f32`!
         mqa_qkv: device.buffer((max_batch * mqa_qkv_dim + mqa_q_dim) * f32b)?,
-        mqa_k_slice: device.buffer(max_batch * tc.head_dim * f32b)?,
+        mqa_k_slice: device.buffer(max_batch * mqa_kv_dim.max(tc.head_dim) * f32b)?,
         mqa_out: device.buffer(max_batch * mqa_q_dim * f32b)?,
         idx_q_normed: device.buffer(max_batch * hidden * f32b)?,
         idx_q: device.buffer(max_batch * tc.index_n_heads * tc.index_head_dim * f32b)?,
@@ -14158,6 +16243,7 @@ fn allocate_scratch(
         mtp_h: device.buffer(max_batch * hidden * f32b)?,
         mtp_cat: device.buffer(max_batch * 2 * hidden * f32b)?,
         mtp_x: device.buffer(max_batch * hidden * f32b)?,
+        split_gguf,
     })
 }
 
@@ -14312,6 +16398,23 @@ fn decode_expert_matrix(
         }
         ExpertBankFormat::Bf16 => Ok(decode_bytes_to_f32(crate::weights::Dtype::Bf16, &w)?),
         ExpertBankFormat::F32 => Ok(decode_bytes_to_f32(crate::weights::Dtype::F32, &w)?),
+        ExpertBankFormat::Ggml {
+            up_format,
+            down_format,
+        } => {
+            let fmt = if is_w1 { up_format } else { down_format };
+            Ok(crate::ggml_dequant::dequantize_ggml_moe_expert_to_f32(
+                fmt,
+                &w,
+                out_f,
+                in_f,
+                if is_w1 {
+                    &bank.w1.weight_name
+                } else {
+                    &bank.w2.weight_name
+                },
+            )?)
+        }
     }
 }
 
@@ -14369,6 +16472,20 @@ impl CpuLinear {
         })
     }
 
+    fn from_gguf(
+        gguf: &MistralLarge5GgufWeights,
+        name: &str,
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<Self, MistralLarge5ModelError> {
+        let data = gguf.read_tensor_dequant_f32(name, out_features, in_features)?;
+        Ok(Self {
+            out_features,
+            in_features,
+            data,
+        })
+    }
+
     fn project_vec(&self, x: &[f32]) -> Vec<f32> {
         assert_eq!(x.len(), self.in_features);
         let mut out = vec![0.0f32; self.out_features];
@@ -14395,9 +16512,23 @@ struct CpuWideRes {
     retention: Vec<f32>,
 }
 
+enum CpuGdpProj {
+    Fused {
+        wqkv_gate: CpuLinear,
+        w_decay_beta: CpuLinear,
+    },
+    Split {
+        wq: CpuLinear,
+        wk: CpuLinear,
+        wv: CpuLinear,
+        wgate: CpuLinear,
+        w_alpha: CpuLinear,
+        w_beta: CpuLinear,
+    },
+}
+
 struct CpuGdp {
-    wqkv_gate: CpuLinear,
-    w_decay_beta: CpuLinear,
+    proj: CpuGdpProj,
     conv: Vec<f32>,
     a_log: Vec<f32>,
     dt_bias: Vec<f32>,
@@ -14415,8 +16546,17 @@ struct CpuDsaIndexer {
     k_norm_b: Vec<f32>,
 }
 
+enum CpuFullAttnQkv {
+    Fused(CpuLinear),
+    Split {
+        wq: CpuLinear,
+        wk: CpuLinear,
+        wv: CpuLinear,
+    },
+}
+
 struct CpuFullAttn {
-    qkv_proj: CpuLinear,
+    qkv: CpuFullAttnQkv,
     o_proj: CpuLinear,
     indexer: Option<CpuDsaIndexer>,
 }
@@ -14520,18 +16660,20 @@ impl MistralLarge5CpuModel {
             let input_norm = weights.read_tensor_f32(&format!("{p}input_layernorm.weight"))?;
             let attn = match tc.layer_types[l] {
                 MistralLarge5LayerType::LinearAttention => CpuAttn::Linear(CpuGdp {
-                    wqkv_gate: CpuLinear::load(
-                        &weights,
-                        &format!("{p}self_attn.wqkv_gate"),
-                        tc.gdp_wqkv_gate_dim(),
-                        tc.hidden_size,
-                    )?,
-                    w_decay_beta: CpuLinear::load(
-                        &weights,
-                        &format!("{p}self_attn.w_decay_beta"),
-                        tc.gdp_decay_beta_dim(),
-                        tc.hidden_size,
-                    )?,
+                    proj: CpuGdpProj::Fused {
+                        wqkv_gate: CpuLinear::load(
+                            &weights,
+                            &format!("{p}self_attn.wqkv_gate"),
+                            tc.gdp_wqkv_gate_dim(),
+                            tc.hidden_size,
+                        )?,
+                        w_decay_beta: CpuLinear::load(
+                            &weights,
+                            &format!("{p}self_attn.w_decay_beta"),
+                            tc.gdp_decay_beta_dim(),
+                            tc.hidden_size,
+                        )?,
+                    },
                     conv: {
                         let conv_name = format!("{p}self_attn.conv1d.weight");
                         let conv_meta = weights.tensor(&conv_name)?;
@@ -14586,12 +16728,12 @@ impl MistralLarge5CpuModel {
                         None
                     };
                     CpuAttn::Full(CpuFullAttn {
-                        qkv_proj: CpuLinear::load(
+                        qkv: CpuFullAttnQkv::Fused(CpuLinear::load(
                             &weights,
                             &format!("{p}self_attn.qkv_proj"),
                             tc.full_attn_qkv_dim(),
                             tc.hidden_size,
-                        )?,
+                        )?),
                         o_proj: CpuLinear::load(
                             &weights,
                             &format!("{p}self_attn.o_proj"),
@@ -14732,6 +16874,324 @@ impl MistralLarge5CpuModel {
         })
     }
 
+    /// Load an independent FP64/FP32 CPU reference oracle directly from a `nemochonk` GGUF path.
+    pub fn load_gguf(path: impl AsRef<Path>) -> Result<Self, MistralLarge5ModelError> {
+        let gguf = MistralLarge5GgufWeights::open(path)?;
+        Self::from_gguf_weights(&gguf)
+    }
+
+    /// Build an independent FP64/FP32 CPU reference oracle from header-validated [`MistralLarge5GgufWeights`].
+    pub fn from_gguf_weights(
+        gguf: &MistralLarge5GgufWeights,
+    ) -> Result<Self, MistralLarge5ModelError> {
+        let config = gguf.config.clone();
+        let tc = &config.text_config;
+        let h = tc.hidden_size;
+        let s = tc.num_residual_streams;
+        let g_heads = tc.linear_num_key_heads;
+        let dk = tc.linear_key_head_dim;
+        let dv = tc.linear_value_head_dim;
+        let steps = tc.linear_num_householder;
+        let q_dim_gdp = g_heads * dk;
+        let k_dim_gdp = g_heads * steps * dk;
+        let v_dim_gdp = g_heads * steps * dv;
+        let gate_dim_gdp = g_heads * dv;
+        let beta_dim_gdp = g_heads * steps;
+        let conv_k = tc.linear_conv_kernel_dim;
+        let full_q_dim = tc.full_attn_q_dim();
+        let full_kv_dim = tc.num_key_value_heads * tc.head_dim;
+
+        let read_norm = |name: &str| -> Result<Vec<f32>, MistralLarge5ModelError> {
+            let vals = gguf.read_tensor_f32(name)?;
+            validate_nemochonk_text_norm_scale(name, &vals)?;
+            Ok(vals)
+        };
+
+        let embed_tokens = CpuLinear::from_gguf(gguf, "token_embd.weight", tc.vocab_size, h)?;
+        let readout_logit = invert_gguf_hc_read_weights(
+            "hc_head_read.weight",
+            &gguf.read_tensor_f32("hc_head_read.weight")?,
+            s,
+        )?;
+        let final_norm = read_norm("output_norm.weight")?;
+        let lm_head = if tc.tie_word_embeddings {
+            CpuLinear::from_gguf(gguf, "token_embd.weight", tc.vocab_size, h)?
+        } else {
+            CpuLinear::from_gguf(gguf, "output.weight", tc.vocab_size, h)?
+        };
+
+        let mut layers = Vec::with_capacity(tc.num_hidden_layers);
+        for l in 0..tc.num_hidden_layers {
+            let p = format!("blk.{l}.");
+            let attn_wr = CpuWideRes {
+                read: invert_gguf_hc_read_weights(
+                    &format!("{p}hc_attn_read.weight"),
+                    &gguf.read_tensor_f32(&format!("{p}hc_attn_read.weight"))?,
+                    s,
+                )?,
+                write: invert_gguf_hc_write_weights(
+                    &format!("{p}hc_attn_write.weight"),
+                    &gguf.read_tensor_f32(&format!("{p}hc_attn_write.weight"))?,
+                    s,
+                )?,
+                retention: invert_gguf_hc_mix_weights(
+                    &format!("{p}hc_attn_mix.weight"),
+                    &gguf.read_tensor_f32(&format!("{p}hc_attn_mix.weight"))?,
+                    s,
+                )?,
+            };
+            let input_norm = read_norm(&format!("{p}attn_norm.weight"))?;
+
+            let attn = match tc.layer_types[l] {
+                MistralLarge5LayerType::LinearAttention => CpuAttn::Linear(CpuGdp {
+                    proj: CpuGdpProj::Split {
+                        wq: CpuLinear::from_gguf(gguf, &format!("{p}attn_q.weight"), q_dim_gdp, h)?,
+                        wk: CpuLinear::from_gguf(gguf, &format!("{p}attn_k.weight"), k_dim_gdp, h)?,
+                        wv: CpuLinear::from_gguf(gguf, &format!("{p}attn_v.weight"), v_dim_gdp, h)?,
+                        wgate: CpuLinear::from_gguf(
+                            gguf,
+                            &format!("{p}attn_gate.weight"),
+                            gate_dim_gdp,
+                            h,
+                        )?,
+                        w_alpha: CpuLinear::from_gguf(
+                            gguf,
+                            &format!("{p}ssm_alpha.weight"),
+                            g_heads,
+                            h,
+                        )?,
+                        w_beta: CpuLinear::from_gguf(
+                            gguf,
+                            &format!("{p}ssm_beta.weight"),
+                            beta_dim_gdp,
+                            h,
+                        )?,
+                    },
+                    conv: unreorder_gguf_ssm_conv1d_weights(
+                        &gguf.read_tensor_f32(&format!("{p}ssm_conv1d.weight"))?,
+                        g_heads,
+                        steps,
+                        dk,
+                        dv,
+                        conv_k,
+                    )?,
+                    a_log: invert_gguf_ssm_a_weights(
+                        &format!("{p}ssm_a.weight"),
+                        &gguf.read_tensor_f32(&format!("{p}ssm_a.weight"))?,
+                        g_heads,
+                    )?,
+                    dt_bias: gguf.read_tensor_f32(&format!("{p}ssm_dt.bias"))?,
+                    o_norm: read_norm(&format!("{p}ssm_norm.weight"))?,
+                    o_proj: CpuLinear::from_gguf(
+                        gguf,
+                        &format!("{p}attn_output.weight"),
+                        h,
+                        gate_dim_gdp,
+                    )?,
+                }),
+                MistralLarge5LayerType::FullAttention => {
+                    let indexer = if gguf
+                        .shards
+                        .tensor(&format!("{p}indexer.attn_q_b.weight"))
+                        .is_some()
+                    {
+                        Some(CpuDsaIndexer {
+                            wq_b: CpuLinear::from_gguf(
+                                gguf,
+                                &format!("{p}indexer.attn_q_b.weight"),
+                                tc.index_n_heads * tc.index_head_dim,
+                                h,
+                            )?,
+                            wk: CpuLinear::from_gguf(
+                                gguf,
+                                &format!("{p}indexer.attn_k.weight"),
+                                tc.index_head_dim,
+                                h,
+                            )?,
+                            weights_proj: CpuLinear::from_gguf(
+                                gguf,
+                                &format!("{p}indexer.proj.weight"),
+                                tc.index_n_heads,
+                                h,
+                            )?,
+                            q_input_norm_w: gguf
+                                .read_tensor_f32(&format!("{p}indexer.q_norm.weight"))?,
+                            q_input_norm_b: gguf
+                                .read_tensor_f32(&format!("{p}indexer.q_norm.bias"))?,
+                            k_norm_w: gguf.read_tensor_f32(&format!("{p}indexer.k_norm.weight"))?,
+                            k_norm_b: gguf.read_tensor_f32(&format!("{p}indexer.k_norm.bias"))?,
+                        })
+                    } else {
+                        None
+                    };
+                    CpuAttn::Full(CpuFullAttn {
+                        qkv: CpuFullAttnQkv::Split {
+                            wq: CpuLinear::from_gguf(
+                                gguf,
+                                &format!("{p}attn_q.weight"),
+                                full_q_dim,
+                                h,
+                            )?,
+                            wk: CpuLinear::from_gguf(
+                                gguf,
+                                &format!("{p}attn_k.weight"),
+                                full_kv_dim,
+                                h,
+                            )?,
+                            wv: CpuLinear::from_gguf(
+                                gguf,
+                                &format!("{p}attn_v.weight"),
+                                full_kv_dim,
+                                h,
+                            )?,
+                        },
+                        o_proj: CpuLinear::from_gguf(
+                            gguf,
+                            &format!("{p}attn_output.weight"),
+                            h,
+                            full_q_dim,
+                        )?,
+                        indexer,
+                    })
+                }
+            };
+
+            let (ffn_wr, post_norm, ffn) = match tc.ffn_layer_types[l] {
+                FfnLayerType::None => (None, None, CpuFfn::None),
+                FfnLayerType::Dense => (
+                    Some(CpuWideRes {
+                        read: invert_gguf_hc_read_weights(
+                            &format!("{p}hc_ffn_read.weight"),
+                            &gguf.read_tensor_f32(&format!("{p}hc_ffn_read.weight"))?,
+                            s,
+                        )?,
+                        write: invert_gguf_hc_write_weights(
+                            &format!("{p}hc_ffn_write.weight"),
+                            &gguf.read_tensor_f32(&format!("{p}hc_ffn_write.weight"))?,
+                            s,
+                        )?,
+                        retention: invert_gguf_hc_mix_weights(
+                            &format!("{p}hc_ffn_mix.weight"),
+                            &gguf.read_tensor_f32(&format!("{p}hc_ffn_mix.weight"))?,
+                            s,
+                        )?,
+                    }),
+                    Some(read_norm(&format!("{p}ffn_norm.weight"))?),
+                    CpuFfn::Dense {
+                        w1: CpuLinear::from_gguf(
+                            gguf,
+                            &format!("{p}ffn_up.weight"),
+                            tc.intermediate_size,
+                            h,
+                        )?,
+                        w2: CpuLinear::from_gguf(
+                            gguf,
+                            &format!("{p}ffn_down.weight"),
+                            h,
+                            tc.intermediate_size,
+                        )?,
+                    },
+                ),
+                FfnLayerType::Moe => {
+                    let bank =
+                        gguf.expert_disk_index.trunk_layers[l]
+                            .as_ref()
+                            .ok_or_else(|| {
+                                MistralLarge5ModelError::InvalidInput(format!(
+                                    "missing GGUF expert bank for layer {l}"
+                                ))
+                            })?;
+                    let mut experts_w1 = Vec::with_capacity(tc.n_routed_experts);
+                    let mut experts_w2 = Vec::with_capacity(tc.n_routed_experts);
+                    for eid in 0..tc.n_routed_experts {
+                        experts_w1.push(gguf.read_expert_dequant_f32(bank, true, eid)?);
+                        experts_w2.push(gguf.read_expert_dequant_f32(bank, false, eid)?);
+                    }
+                    let shared_inter = tc.moe_intermediate_size * tc.n_shared_experts;
+                    (
+                        Some(CpuWideRes {
+                            read: invert_gguf_hc_read_weights(
+                                &format!("{p}hc_ffn_read.weight"),
+                                &gguf.read_tensor_f32(&format!("{p}hc_ffn_read.weight"))?,
+                                s,
+                            )?,
+                            write: invert_gguf_hc_write_weights(
+                                &format!("{p}hc_ffn_write.weight"),
+                                &gguf.read_tensor_f32(&format!("{p}hc_ffn_write.weight"))?,
+                                s,
+                            )?,
+                            retention: invert_gguf_hc_mix_weights(
+                                &format!("{p}hc_ffn_mix.weight"),
+                                &gguf.read_tensor_f32(&format!("{p}hc_ffn_mix.weight"))?,
+                                s,
+                            )?,
+                        }),
+                        Some(read_norm(&format!("{p}ffn_norm.weight"))?),
+                        CpuFfn::Moe(Box::new(CpuMoe {
+                            shortcut_read: invert_gguf_hc_read_weights(
+                                &format!("{p}hc_moe_read.weight"),
+                                &gguf.read_tensor_f32(&format!("{p}hc_moe_read.weight"))?,
+                                s,
+                            )?,
+                            shortcut_norm: read_norm(&format!("{p}ffn_pre_exp_norm.weight"))?,
+                            gate: CpuLinear::from_gguf(
+                                gguf,
+                                &format!("{p}ffn_gate_inp.weight"),
+                                tc.n_routed_experts,
+                                h,
+                            )?,
+                            router_biases: gguf.read_tensor_f32(&format!("{p}exp_probs_b.bias"))?,
+                            down_proj: CpuLinear::from_gguf(
+                                gguf,
+                                &format!("{p}ffn_latent_down.weight"),
+                                tc.moe_latent_size,
+                                h,
+                            )?,
+                            routed_norm: read_norm(&format!("{p}ffn_routed_norm.weight"))?,
+                            up_proj: CpuLinear::from_gguf(
+                                gguf,
+                                &format!("{p}ffn_latent_up.weight"),
+                                h,
+                                tc.moe_latent_size,
+                            )?,
+                            shared_w1: CpuLinear::from_gguf(
+                                gguf,
+                                &format!("{p}ffn_up_shexp.weight"),
+                                shared_inter,
+                                h,
+                            )?,
+                            shared_w2: CpuLinear::from_gguf(
+                                gguf,
+                                &format!("{p}ffn_down_shexp.weight"),
+                                h,
+                                shared_inter,
+                            )?,
+                            experts_w1,
+                            experts_w2,
+                        })),
+                    )
+                }
+            };
+            layers.push(CpuLayer {
+                attn_wr,
+                input_norm,
+                attn,
+                ffn_wr,
+                post_norm,
+                ffn,
+            });
+        }
+
+        Ok(Self {
+            config,
+            embed_tokens,
+            layers,
+            readout_logit,
+            final_norm,
+            lm_head,
+        })
+    }
+
     pub fn new_cache(&self) -> MistralLarge5CpuCache {
         let tc = &self.config.text_config;
         let lin_n = tc.linear_layer_count();
@@ -14835,11 +17295,63 @@ impl MistralLarge5CpuModel {
 
                 let attn_out = match &layer.attn {
                     CpuAttn::Linear(gdp) => {
-                        let packed = gdp.wqkv_gate.project_vec(&attn_in);
-                        let params = gdp.w_decay_beta.project_vec(&attn_in);
                         let channels = tc.gdp_conv_channels();
-                        let mut qkv = packed[..channels].to_vec();
-                        let gate = &packed[channels..];
+                        let heads = tc.linear_num_key_heads;
+                        let dk = tc.linear_key_head_dim;
+                        let dv = tc.linear_value_head_dim;
+                        let steps = tc.linear_num_householder;
+                        let (mut qkv, gate, decays, betas) = match &gdp.proj {
+                            CpuGdpProj::Fused {
+                                wqkv_gate,
+                                w_decay_beta,
+                            } => {
+                                let packed = wqkv_gate.project_vec(&attn_in);
+                                let params = w_decay_beta.project_vec(&attn_in);
+                                (
+                                    packed[..channels].to_vec(),
+                                    packed[channels..].to_vec(),
+                                    params[..heads].to_vec(),
+                                    params[heads..].to_vec(),
+                                )
+                            }
+                            CpuGdpProj::Split {
+                                wq,
+                                wk,
+                                wv,
+                                wgate,
+                                w_alpha,
+                                w_beta,
+                            } => {
+                                let q_v = wq.project_vec(&attn_in);
+                                let k_raw = wk.project_vec(&attn_in);
+                                let v_raw = wv.project_vec(&attn_in);
+                                let gate_v = wgate.project_vec(&attn_in);
+                                let alpha_v = w_alpha.project_vec(&attn_in);
+                                let beta_raw = w_beta.project_vec(&attn_in);
+
+                                let mut qkv_buf = Vec::with_capacity(channels);
+                                qkv_buf.extend_from_slice(&q_v);
+                                for h_i in 0..heads {
+                                    for st_i in 0..steps {
+                                        let src = (st_i * heads + h_i) * dk;
+                                        qkv_buf.extend_from_slice(&k_raw[src..src + dk]);
+                                    }
+                                }
+                                for h_i in 0..heads {
+                                    for st_i in 0..steps {
+                                        let src = (st_i * heads + h_i) * dv;
+                                        qkv_buf.extend_from_slice(&v_raw[src..src + dv]);
+                                    }
+                                }
+                                let mut beta_reordered = Vec::with_capacity(heads * steps);
+                                for h_i in 0..heads {
+                                    for st_i in 0..steps {
+                                        beta_reordered.push(beta_raw[st_i * heads + h_i]);
+                                    }
+                                }
+                                (qkv_buf, gate_v, alpha_v, beta_reordered)
+                            }
+                        };
                         let ksize = tc.linear_conv_kernel_dim;
                         let past = ksize - 1;
                         let hist = &mut cache.gdp_histories[lin_idx];
@@ -14856,15 +17368,9 @@ impl MistralLarge5CpuModel {
                             }
                             *x = (y / (1.0 + (-y).exp())) as f32;
                         }
-                        let heads = tc.linear_num_key_heads;
-                        let dk = tc.linear_key_head_dim;
-                        let dv = tc.linear_value_head_dim;
-                        let steps = tc.linear_num_householder;
                         let q_slice = &qkv[0..heads * dk];
                         let k_slice = &qkv[heads * dk..heads * dk + heads * steps * dk];
                         let v_slice = &qkv[heads * dk + heads * steps * dk..];
-                        let decays = &params[..heads];
-                        let betas = &params[heads..];
                         let state = &mut cache.gdp_states[lin_idx];
                         let mut out = vec![0.0f32; heads * dv];
                         for h in 0..heads {
@@ -14923,7 +17429,15 @@ impl MistralLarge5CpuModel {
                         gdp.o_proj.project_vec(&out)
                     }
                     CpuAttn::Full(full) => {
-                        let qkv = full.qkv_proj.project_vec(&attn_in);
+                        let qkv = match &full.qkv {
+                            CpuFullAttnQkv::Fused(proj) => proj.project_vec(&attn_in),
+                            CpuFullAttnQkv::Split { wq, wk, wv } => {
+                                let mut combined = wq.project_vec(&attn_in);
+                                combined.extend_from_slice(&wk.project_vec(&attn_in));
+                                combined.extend_from_slice(&wv.project_vec(&attn_in));
+                                combined
+                            }
+                        };
                         let hd = tc.head_dim;
                         let q_dim = tc.full_attn_q_dim();
                         cache.mqa_keys[full_idx].extend_from_slice(&qkv[q_dim..q_dim + hd]);

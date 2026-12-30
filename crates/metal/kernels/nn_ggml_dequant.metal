@@ -24,6 +24,7 @@
 //     w[is*32 + l] = float(d)*sc * (nibble(qs[p*32 + l]) + ((qh[l] & (1 << is)) ? 16 : 0)) - float(dmin)*m
 
 #include <metal_stdlib>
+#include "nn_ggml_dequant_tables.h"
 
 using namespace metal;
 
@@ -654,3 +655,105 @@ kernel void ggml_q2_0_dequant_f16_tiled(
         out4[i * 128u + lane] = src4[i * 128u + lane];
     }
 }
+
+// ===========================================================================
+// 9-16. Low-Bit 256-Elem Super-Block Dequantization (`IQ3_XXS`, `IQ2_S`,
+//       `IQ2_XS`, `IQ2_XXS`, `IQ1_M`, `IQ1_S`, `Q2_K`, `Q3_K`)
+// Grid: `(n_panel / 64, k / 64, 1)`, threadgroup: `128` threads (`4` simdgroups).
+// Static TG SRAM: `64 * 64 * 2 B = 8,192 B` (`8.00 KiB`).
+// ===========================================================================
+
+template <uint FMT>
+kernel void ggml_sb256_lowbit_dequant_f16_tiled_impl(
+    device const uchar* weights [[buffer(0)]],
+    device half* out_tiled [[buffer(1)]],
+    constant GgmlDequantParams& params [[buffer(2)]],
+    uint3 grid [[threadgroup_position_in_grid]],
+    uint3 tid [[thread_position_in_threadgroup]]
+) {
+    const uint n_panel = params.n_panel;
+    const uint k = params.k;
+    const uint col_tile = grid.x;
+    const uint pair_idx = grid.y;
+    const uint lane = tid.x;
+
+    if (col_tile * 64u >= n_panel || pair_idx * 64u >= k) {
+        return;
+    }
+
+    const ulong base_off = ggml_deq_byte_offset(params.byte_offset_lo, params.byte_offset_hi);
+    const ulong num_sb_k = ulong(k >> 8u);
+    const ulong blk_bytes = ggml_sb256_lowbit_block_bytes<FMT>();
+    const ulong row_bytes = num_sb_k * blk_bytes;
+
+    const uint sb = pair_idx >> 2u;
+    const uint p = pair_idx & 3u;
+
+    alignas(16) threadgroup half tile[64u * 64u];
+
+    const uint c = lane & 63u;
+    const uint sub = lane >> 6u;
+    const uint ib32 = p * 2u + sub;
+    const ulong global_row = ulong(params.start_row) + ulong(col_tile) * 64ul + ulong(c);
+    device const uchar* blk_ptr =
+        weights + base_off + global_row * row_bytes + ulong(sb) * blk_bytes;
+
+    const GgmlSb256LowbitHeader hdr = ggml_sb256_lowbit_load_sb_header<FMT>(blk_ptr);
+    threadgroup half* dst = tile + ulong(sub * 32u) * 64ul + ulong(c);
+    #pragma unroll
+    for (uint g16 = 0u; g16 < 2u; ++g16) {
+        const uint sub16 = ib32 * 2u + g16;
+        float4 w4[4];
+        ggml_sb256_lowbit_decode_sub16_hdr<FMT>(blk_ptr, hdr, sub16, w4);
+        #pragma unroll
+        for (uint u = 0u; u < 4u; ++u) {
+            const uint base_k = g16 * 16u + u * 4u;
+            dst[(base_k + 0u) * 64u] = half(w4[u].x);
+            dst[(base_k + 1u) * 64u] = half(w4[u].y);
+            dst[(base_k + 2u) * 64u] = half(w4[u].z);
+            dst[(base_k + 3u) * 64u] = half(w4[u].w);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device uint4* out4 = reinterpret_cast<device uint4*>(
+        out_tiled + (ulong(col_tile) * ulong(k) + ulong(pair_idx) * 64ul) * 64ul
+    );
+    const threadgroup uint4* src4 = reinterpret_cast<const threadgroup uint4*>(tile);
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        out4[i * 128u + lane] = src4[i * 128u + lane];
+    }
+}
+
+template [[host_name("ggml_iq3_xxs_dequant_f16_tiled")]]
+kernel void ggml_sb256_lowbit_dequant_f16_tiled_impl<GGML_SB256_LOWBIT_IQ3_XXS>(
+    device const uchar*, device half*, constant GgmlDequantParams&, uint3, uint3);
+
+template [[host_name("ggml_iq2_s_dequant_f16_tiled")]]
+kernel void ggml_sb256_lowbit_dequant_f16_tiled_impl<GGML_SB256_LOWBIT_IQ2_S>(
+    device const uchar*, device half*, constant GgmlDequantParams&, uint3, uint3);
+
+template [[host_name("ggml_iq2_xs_dequant_f16_tiled")]]
+kernel void ggml_sb256_lowbit_dequant_f16_tiled_impl<GGML_SB256_LOWBIT_IQ2_XS>(
+    device const uchar*, device half*, constant GgmlDequantParams&, uint3, uint3);
+
+template [[host_name("ggml_iq2_xxs_dequant_f16_tiled")]]
+kernel void ggml_sb256_lowbit_dequant_f16_tiled_impl<GGML_SB256_LOWBIT_IQ2_XXS>(
+    device const uchar*, device half*, constant GgmlDequantParams&, uint3, uint3);
+
+template [[host_name("ggml_iq1_m_dequant_f16_tiled")]]
+kernel void ggml_sb256_lowbit_dequant_f16_tiled_impl<GGML_SB256_LOWBIT_IQ1_M>(
+    device const uchar*, device half*, constant GgmlDequantParams&, uint3, uint3);
+
+template [[host_name("ggml_iq1_s_dequant_f16_tiled")]]
+kernel void ggml_sb256_lowbit_dequant_f16_tiled_impl<GGML_SB256_LOWBIT_IQ1_S>(
+    device const uchar*, device half*, constant GgmlDequantParams&, uint3, uint3);
+
+template [[host_name("ggml_q2_k_dequant_f16_tiled")]]
+kernel void ggml_sb256_lowbit_dequant_f16_tiled_impl<GGML_SB256_LOWBIT_Q2_K>(
+    device const uchar*, device half*, constant GgmlDequantParams&, uint3, uint3);
+
+template [[host_name("ggml_q3_k_dequant_f16_tiled")]]
+kernel void ggml_sb256_lowbit_dequant_f16_tiled_impl<GGML_SB256_LOWBIT_Q3_K>(
+    device const uchar*, device half*, constant GgmlDequantParams&, uint3, uint3);

@@ -270,6 +270,38 @@ impl MoeSlotPrecision {
         Ok(prec)
     }
 
+    /// Compute 2-matrix [`MoeSlotPrecision::RawSplit`] (`gate_stride == 0`) from per-expert
+    /// raw `up` and `down` byte lengths, rounding each slot stride up to 16 bytes.
+    pub fn from_raw_single_bytes(up_bytes: usize, down_bytes: usize) -> Result<Self, GpuError> {
+        if up_bytes == 0 || down_bytes == 0 {
+            return Err(GpuError::Encode(
+                "RawSplit 2-matrix MoE slot geometry requires non-zero up and down byte lengths"
+                    .into(),
+            ));
+        }
+        let align16 = |n: usize| -> Result<usize, GpuError> {
+            n.checked_add(15)
+                .map(|v| v & !15usize)
+                .ok_or_else(|| GpuError::Encode("RawSplit MoE slot stride overflow".into()))
+        };
+        let prec = Self::RawSplit {
+            gate_stride: 0,
+            up_stride: align16(up_bytes)?,
+            down_stride: align16(down_bytes)?,
+        };
+        prec.validate()?;
+        Ok(prec)
+    }
+
+    /// Number of raw weight matrices (`Some(2)` for `gate_stride == 0`, `Some(3)` for split raw).
+    pub const fn raw_matrix_count(&self) -> Option<usize> {
+        match *self {
+            Self::RawSplit { gate_stride: 0, .. } => Some(2),
+            Self::RawSplit { .. } => Some(3),
+            _ => None,
+        }
+    }
+
     /// Total resident GPU bytes occupied by one routed expert (`w13 + w2`).
     pub fn bytes_per_expert(&self) -> Result<usize, GpuError> {
         self.validate()?;
@@ -407,8 +439,7 @@ impl MoeSlotPrecision {
                 up_stride,
                 down_stride,
             } => {
-                if gate_stride == 0
-                    || up_stride == 0
+                if up_stride == 0
                     || down_stride == 0
                     || !gate_stride.is_multiple_of(SLOT_STRIDE_ALIGN_BYTES)
                     || !up_stride.is_multiple_of(SLOT_STRIDE_ALIGN_BYTES)
@@ -554,6 +585,10 @@ enum MoePoolStorage {
     },
     RawSplit {
         gate: Buffer,
+        up: Buffer,
+        down: Buffer,
+    },
+    SingleRaw {
         up: Buffer,
         down: Buffer,
     },
@@ -944,23 +979,46 @@ impl MoeLayerSlotPool {
             }
             (
                 MoeSlotPrecision::RawSplit {
+                    gate_stride: 0,
+                    up_stride,
+                    down_stride,
+                },
+                MoeW13Layout::Single,
+            ) => MoePoolStorage::SingleRaw {
+                up: alloc(slot_count.checked_mul(up_stride).ok_or_else(overflow)?)?,
+                down: alloc(slot_count.checked_mul(down_stride).ok_or_else(overflow)?)?,
+            },
+            (
+                MoeSlotPrecision::RawSplit {
                     gate_stride,
                     up_stride,
                     down_stride,
                 },
                 MoeW13Layout::Split,
-            ) => MoePoolStorage::RawSplit {
-                gate: alloc(slot_count.checked_mul(gate_stride).ok_or_else(overflow)?)?,
-                up: alloc(slot_count.checked_mul(up_stride).ok_or_else(overflow)?)?,
-                down: alloc(slot_count.checked_mul(down_stride).ok_or_else(overflow)?)?,
-            },
+            ) => {
+                if gate_stride == 0 {
+                    return Err(GpuError::Encode(
+                        "2-matrix RawSplit (gate_stride == 0) MoE slot pool requires MoeW13Layout::Single".into(),
+                    ));
+                }
+                MoePoolStorage::RawSplit {
+                    gate: alloc(slot_count.checked_mul(gate_stride).ok_or_else(overflow)?)?,
+                    up: alloc(slot_count.checked_mul(up_stride).ok_or_else(overflow)?)?,
+                    down: alloc(slot_count.checked_mul(down_stride).ok_or_else(overflow)?)?,
+                }
+            }
             (
-                MoeSlotPrecision::RawSplit { .. },
+                MoeSlotPrecision::RawSplit { gate_stride, .. },
                 MoeW13Layout::Interleaved | MoeW13Layout::Single,
             ) => {
-                return Err(GpuError::Encode(
-                    "RawSplit MoE slot pool requires MoeW13Layout::Split".into(),
-                ));
+                let expected = if gate_stride == 0 {
+                    "MoeW13Layout::Single"
+                } else {
+                    "MoeW13Layout::Split"
+                };
+                return Err(GpuError::Encode(format!(
+                    "RawSplit MoE slot pool requires {expected}"
+                )));
             }
         };
         Ok(Self {
@@ -1114,15 +1172,29 @@ impl MoeLayerSlotPool {
                 device.include_residency_buffer(up);
                 device.include_residency_buffer(down);
             }
+            MoePoolStorage::SingleRaw { up, down } => {
+                device.include_residency_buffer(up);
+                device.include_residency_buffer(down);
+            }
         }
     }
 
-    /// Borrow stacked `[slot_count, ...]` `(gate, up, down)` buffers for a [`MoeSlotPrecision::RawSplit`] pool.
+    /// Borrow stacked `[slot_count, ...]` `(gate, up, down)` buffers for a [`MoeSlotPrecision::RawSplit`] 3-matrix pool.
     pub fn raw_split_buffers(&self) -> Result<(&Buffer, &Buffer, &Buffer), GpuError> {
         match &self.storage {
             MoePoolStorage::RawSplit { gate, up, down } => Ok((gate, up, down)),
             _ => Err(GpuError::Encode(
-                "raw_split_buffers requires MoeSlotPrecision::RawSplit".into(),
+                "raw_split_buffers requires 3-matrix MoeSlotPrecision::RawSplit with MoeW13Layout::Split".into(),
+            )),
+        }
+    }
+
+    /// Borrow stacked `[slot_count, ...]` `(up, down)` buffers for a 2-matrix [`MoeSlotPrecision::RawSplit`] (`gate_stride == 0`) pool.
+    pub fn raw_single_buffers(&self) -> Result<(&Buffer, &Buffer), GpuError> {
+        match &self.storage {
+            MoePoolStorage::SingleRaw { up, down } => Ok((up, down)),
+            _ => Err(GpuError::Encode(
+                "raw_single_buffers requires 2-matrix MoeSlotPrecision::RawSplit (gate_stride == 0) with MoeW13Layout::Single".into(),
             )),
         }
     }
@@ -1164,8 +1236,9 @@ impl MoeLayerSlotPool {
             | MoePoolStorage::SingleMxfp4 { .. }
             | MoePoolStorage::SingleBf16 { .. }
             | MoePoolStorage::SingleF32 { .. }
-            | MoePoolStorage::RawSplit { .. } => {
-                panic!("w13_view requires MoeW13Layout::Interleaved; use w13_split_view, w1_view, or raw_split_buffers")
+            | MoePoolStorage::RawSplit { .. }
+            | MoePoolStorage::SingleRaw { .. } => {
+                panic!("w13_view requires MoeW13Layout::Interleaved; use w13_split_view, w1_view, raw_split_buffers, or raw_single_buffers")
             }
         }
     }
@@ -1252,7 +1325,8 @@ impl MoeLayerSlotPool {
             | MoePoolStorage::SingleMxfp4 { .. }
             | MoePoolStorage::SingleBf16 { .. }
             | MoePoolStorage::SingleF32 { .. }
-            | MoePoolStorage::RawSplit { .. } => Err(GpuError::Encode(
+            | MoePoolStorage::RawSplit { .. }
+            | MoePoolStorage::SingleRaw { .. } => Err(GpuError::Encode(
                 "w13_split_view requires MoeW13Layout::Split".into(),
             )),
         }
@@ -1321,8 +1395,8 @@ impl MoeLayerSlotPool {
             | MoePoolStorage::SingleF32 { w2_weight, .. } => {
                 MoeExpertWeights::F32 { weight: w2_weight }
             }
-            MoePoolStorage::RawSplit { .. } => {
-                panic!("w2_view is not supported for RawSplit; use raw_split_buffers")
+            MoePoolStorage::RawSplit { .. } | MoePoolStorage::SingleRaw { .. } => {
+                panic!("w2_view is not supported for RawSplit/SingleRaw; use raw_split_buffers or raw_single_buffers")
             }
         }
     }
@@ -1372,6 +1446,12 @@ impl MoeLayerSlotPool {
     /// Byte offsets for `slot` inside `gate` of a [`MoeW13Layout::Split`] pool.
     pub fn w13_gate_slot_offsets(&self, slot: usize) -> Result<MoeSlotOffsets, GpuError> {
         if let MoeSlotPrecision::RawSplit { gate_stride, .. } = self.precision {
+            if self.w13_layout != MoeW13Layout::Split || gate_stride == 0 {
+                return Err(GpuError::Encode(
+                    "w13_gate_slot_offsets requires MoeW13Layout::Split with non-zero gate_stride"
+                        .into(),
+                ));
+            }
             if slot >= self.slot_count {
                 return Err(GpuError::Encode(format!(
                     "w13 gate slot {slot} out of bounds for slot_count {}",
@@ -1389,6 +1469,11 @@ impl MoeLayerSlotPool {
     /// Byte offsets for `slot` inside `up` of a [`MoeW13Layout::Split`] pool.
     pub fn w13_up_slot_offsets(&self, slot: usize) -> Result<MoeSlotOffsets, GpuError> {
         if let MoeSlotPrecision::RawSplit { up_stride, .. } = self.precision {
+            if self.w13_layout != MoeW13Layout::Split {
+                return Err(GpuError::Encode(
+                    "w13_up_slot_offsets requires MoeW13Layout::Split".into(),
+                ));
+            }
             if slot >= self.slot_count {
                 return Err(GpuError::Encode(format!(
                     "w13 up slot {slot} out of bounds for slot_count {}",
@@ -1409,6 +1494,23 @@ impl MoeLayerSlotPool {
             return Err(GpuError::Encode(
                 "w1_slot_offsets requires MoeW13Layout::Single".into(),
             ));
+        }
+        if let MoeSlotPrecision::RawSplit {
+            gate_stride: 0,
+            up_stride,
+            ..
+        } = self.precision
+        {
+            if slot >= self.slot_count {
+                return Err(GpuError::Encode(format!(
+                    "w1 slot {slot} out of bounds for slot_count {}",
+                    self.slot_count
+                )));
+            }
+            return Ok(MoeSlotOffsets::Dense {
+                weight_offset: slot * up_stride,
+                weight_bytes: up_stride,
+            });
         }
         self.w13_slot_offsets(slot)
     }
@@ -1594,7 +1696,8 @@ impl MoeLayerSlotPool {
                 | MoePoolStorage::SingleMxfp4 { .. }
                 | MoePoolStorage::SingleBf16 { .. }
                 | MoePoolStorage::SingleF32 { .. }
-                | MoePoolStorage::RawSplit { .. },
+                | MoePoolStorage::RawSplit { .. }
+                | MoePoolStorage::SingleRaw { .. },
                 _,
             ) => Err(GpuError::Encode(
                 "w13_slot_target requires MoeW13Layout::Interleaved; use w13_gate_slot_target/w13_up_slot_target or w1_slot_target".into(),
@@ -1658,7 +1761,8 @@ impl MoeLayerSlotPool {
             }),
             (
                 MoePoolStorage::SingleBf16 { w1_weight, .. }
-                | MoePoolStorage::SingleF32 { w1_weight, .. },
+                | MoePoolStorage::SingleF32 { w1_weight, .. }
+                | MoePoolStorage::SingleRaw { up: w1_weight, .. },
                 MoeSlotOffsets::Dense {
                     weight_offset,
                     weight_bytes,
@@ -1867,6 +1971,9 @@ impl MoeLayerSlotPool {
                 | MoePoolStorage::SingleF32 { w2_weight, .. }
                 | MoePoolStorage::RawSplit {
                     down: w2_weight, ..
+                }
+                | MoePoolStorage::SingleRaw {
+                    down: w2_weight, ..
                 },
                 MoeSlotOffsets::Dense {
                     weight_offset,
@@ -1952,6 +2059,9 @@ impl MoeLayerSlotPool {
             | MoePoolStorage::SplitF32 { w2_weight, .. }
             | MoePoolStorage::SingleF32 { w2_weight, .. }
             | MoePoolStorage::RawSplit {
+                down: w2_weight, ..
+            }
+            | MoePoolStorage::SingleRaw {
                 down: w2_weight, ..
             } => Some(w2_weight),
             MoePoolStorage::Affine { .. }
@@ -2281,6 +2391,21 @@ impl MoeLayerSlotPool {
                 }
                 w1_weight.write_range(weight_offset, packed_or_weight)
             }
+            (
+                MoePoolStorage::SingleRaw { up, .. },
+                MoeSlotOffsets::Dense {
+                    weight_offset,
+                    weight_bytes,
+                },
+                None,
+            ) => {
+                if packed_or_weight.len() > weight_bytes {
+                    return Err(GpuError::Encode(
+                        "w1 SingleRaw slot byte length exceeds stride".into(),
+                    ));
+                }
+                up.write_range(weight_offset, packed_or_weight)
+            }
             _ => Err(GpuError::Encode(
                 "write_w1_slot_bytes format mismatch".into(),
             )),
@@ -2390,7 +2515,7 @@ impl MoeLayerSlotPool {
                 w2_weight.write_range(weight_offset, packed_or_weight)
             }
             (
-                MoePoolStorage::RawSplit { down, .. },
+                MoePoolStorage::RawSplit { down, .. } | MoePoolStorage::SingleRaw { down, .. },
                 MoeSlotOffsets::Dense {
                     weight_offset,
                     weight_bytes,
@@ -2774,6 +2899,8 @@ impl MoeSplitStagingBuffer {
                 | MoePoolStorage::SingleMxfp4 { .. }
                 | MoePoolStorage::SingleBf16 { .. }
                 | MoePoolStorage::SingleF32 { .. }
+                | MoePoolStorage::RawSplit { .. }
+                | MoePoolStorage::SingleRaw { .. }
                 | MoePoolStorage::Mxfp4 { .. },
                 _,
             ) => Err(GpuError::Encode(

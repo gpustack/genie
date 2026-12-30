@@ -32,10 +32,11 @@ use dflash2::model::{
 };
 use dflash2::selector::{DraftTree, LookupAcceptance, LookupAgreement, LookupObservation};
 use dflash2::{
-    merge_qwen_draft_vocab_leading, qwen_draft_vocab_leading_for_window, CalibrationLabel,
-    CalibrationTracker, DraftAheadLaneInput, DraftAheadState, DraftAheadTailConfig, Drafter,
-    DrafterContext, DrafterContextSnapshot, DrafterGpuStateCapture, DrafterScratch, MetalVocabHead,
-    MetalVocabularyRef, TargetVocabulary, STANDALONE_DRAFTER_KERNELS,
+    merge_qwen_draft_vocab_leading, qwen_draft_vocab_leading_for_window, required_dflash2_kernels,
+    CalibrationLabel, CalibrationTracker, DraftAheadLaneInput, DraftAheadState,
+    DraftAheadTailConfig, Drafter, DrafterContext, DrafterContextSnapshot, DrafterGpuStateCapture,
+    DrafterScratch, MetalVocabHead, MetalVocabularyRef, TargetVocabulary,
+    STANDALONE_DRAFTER_KERNELS,
 };
 use metal::dflash::{
     encode_capture_gather_at, encode_capture_stage_bf16_ring, encode_draft_context_kv_ring_bf16,
@@ -54,14 +55,14 @@ use qwen4::config::{
 };
 use qwen4::model::{
     compute_chunk_prefix_ids, GdnInt8RestoreSlice, GdnInt8SnapshotEntry, GdnSnapshotEntry,
-    QsaIndexerFormat, QsaKvChunk, Qwen4ChunkedSnapshot, Qwen4GpuCaptureHostMeta,
-    Qwen4GpuStateCapture, Qwen4GpuTreeBuffers, Qwen4InLoopCheckpoint, Qwen4Model, Qwen4ModelError,
-    Qwen4RuntimeOptions, Qwen4Session, Qwen4SessionSnapshot, Qwen4Spec1SyncLane,
-    Qwen4SpecLaneInput, VisionInjection, QWEN4_KV_CHUNK_TOKENS,
+    QsaIndexerFormat, QsaKvChunk, Qwen4ChunkedSnapshot, Qwen4GgmlVocabWeight,
+    Qwen4GpuCaptureHostMeta, Qwen4GpuStateCapture, Qwen4GpuTreeBuffers, Qwen4InLoopCheckpoint,
+    Qwen4Model, Qwen4ModelError, Qwen4RuntimeOptions, Qwen4Session, Qwen4SessionSnapshot,
+    Qwen4Spec1SyncLane, Qwen4SpecLaneInput, VisionInjection, QWEN4_KV_CHUNK_TOKENS,
 };
-use qwen4::ple::DEFAULT_GGUF_PLE_CACHE_BYTES;
+use qwen4::ple::{GgufPleFormat, DEFAULT_GGUF_PLE_CACHE_BYTES};
 use qwen4::vision::VisionGrid;
-use qwen4::weights::{Qwen4GgufFormatSummary, Qwen4GgufWeights, Qwen4Weights};
+use qwen4::weights::{Qwen4GgufFormatSummary, Qwen4GgufVocabDtype, Qwen4GgufWeights, Qwen4Weights};
 use qwen4::{
     discover_compatible_mmproj, inspect_mmproj_gguf, MmprojDiscovery, MmprojHeaderMetadata,
     MmprojPrecision,
@@ -112,7 +113,7 @@ use crate::scheduler_policy::{
 use crate::speculative::{
     resolve_spec_tree_walk, spec_max_lanes_with_default, DEFAULT_SPEC_MAX_LANES,
 };
-use crate::startup_log::{format_gguf_ple_summary, VisionSummary};
+use crate::startup_log::{format_gguf_ple_summary_with_format, VisionSummary};
 use crate::stream::{FinishReason, Outcome};
 use crate::thinking::{ThinkingBoundary, ThinkingBudgetState, ThinkingStepOutcome};
 
@@ -676,14 +677,32 @@ fn hash_token_page(namespace_hash: u64, tokens: &[u32]) -> u64 {
 }
 
 /// GGUF-specific Cold Tier namespace identity separating `qwen4exp` GGUF
-/// checkpoints (primary shard, quantization histogram, PLE presence, and
+/// checkpoints (primary shard, quantization histogram, PLE format/source, and
 /// `mmproj` active vs `--no-vision`) from SafeTensors and across modes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Qwen4GgufNamespaceContext {
     primary_shard_name: String,
     quant_summary: String,
-    has_ple: bool,
+    ple_tag: String,
     mmproj_tag: String,
+}
+
+fn format_gguf_ple_namespace_tag(ple_format: Option<GgufPleFormat>, is_auxiliary: bool) -> String {
+    match ple_format {
+        None => "none".to_string(),
+        Some(fmt) => {
+            let fmt_str = match fmt {
+                GgufPleFormat::Bf16 => "bf16",
+                GgufPleFormat::Q8_0 => "q8_0",
+                GgufPleFormat::Iq4Nl => "iq4_nl",
+            };
+            if is_auxiliary {
+                format!("{fmt_str}-aux")
+            } else {
+                fmt_str.to_string()
+            }
+        }
+    }
 }
 
 fn format_gguf_quant_summary(summary: &Qwen4GgufFormatSummary) -> String {
@@ -1019,10 +1038,7 @@ fn qwen4_layout_tag(
         None => base,
         Some(g) => format!(
             "{base}/fmt=gguf/shard={}/ple={}/q={}/{}",
-            g.primary_shard_name,
-            u8::from(g.has_ple),
-            g.quant_summary,
-            g.mmproj_tag,
+            g.primary_shard_name, g.ple_tag, g.quant_summary, g.mmproj_tag,
         ),
     }
 }
@@ -5495,6 +5511,55 @@ fn render_qwen4_prompt(
 // ---------------------------------------------------------------------------
 
 fn borrow_qwen4_vocabulary(model: &Qwen4Model) -> TargetVocabulary<'_> {
+    if model.is_gguf() {
+        if let Some(desc) = model.ggml_vocabulary_descriptor() {
+            let embed = match desc.embed {
+                Qwen4GgmlVocabWeight::Ggml {
+                    format,
+                    weight,
+                    weight_offset_bytes,
+                    ..
+                } => metal::nn::EmbedWeight::Ggml {
+                    format,
+                    table: weight,
+                    table_offset_bytes: weight_offset_bytes,
+                },
+                Qwen4GgmlVocabWeight::Bf16 { weight, .. } => {
+                    metal::nn::EmbedWeight::Bf16 { table: weight }
+                }
+                Qwen4GgmlVocabWeight::F32 { weight, .. } => {
+                    metal::nn::EmbedWeight::F32 { table: weight }
+                }
+            };
+            let head = match desc.head {
+                Qwen4GgmlVocabWeight::Ggml {
+                    format,
+                    weight,
+                    weight_offset_bytes,
+                    ..
+                } => MetalVocabHead::Ggml {
+                    format,
+                    weight,
+                    weight_offset_bytes,
+                },
+                Qwen4GgmlVocabWeight::Bf16 { weight, .. } => {
+                    MetalVocabHead::Linear(metal::nn::LinearWeight::Bf16 { weight })
+                }
+                Qwen4GgmlVocabWeight::F32 { weight, .. } => {
+                    MetalVocabHead::Linear(metal::nn::LinearWeight::F32 { weight })
+                }
+            };
+            return TargetVocabulary::from_metal(MetalVocabularyRef {
+                device: desc.device,
+                vocab_size: desc.vocab_size,
+                head_vocab_size: desc.head_vocab_size,
+                hidden_size: desc.hidden_size,
+                embed,
+                head,
+                linear_scratch: desc.linear_scratch,
+            });
+        }
+    }
     let parts = model.vocabulary_parts();
     let head = match parts.head {
         qwen4::Qwen4VocabHead::Linear(w) => MetalVocabHead::Linear(w),
@@ -5744,26 +5809,9 @@ impl Qwen4Speculator {
             Drafter::open(&spec_cfg.drafter).map_err(|e| EngineError::Model(e.to_string()))?;
         let dcfg = drafter.config().clone();
         let tcfg = &qwen4_cfg.text;
-        if dcfg.hidden_size != tcfg.hidden_size {
-            return Err(EngineError::Model(format!(
-                "DFlash2 hidden_size {} != Qwen4 hidden_size {}",
-                dcfg.hidden_size, tcfg.hidden_size
-            )));
-        }
-        if dcfg.vocab_size != tcfg.vocab_size {
-            return Err(EngineError::Model(format!(
-                "DFlash2 vocab_size {} != Qwen4 vocab_size {}",
-                dcfg.vocab_size, tcfg.vocab_size
-            )));
-        }
-        for &id in &dcfg.target_layer_ids {
-            if id >= tcfg.num_hidden_layers {
-                return Err(EngineError::Model(format!(
-                    "DFlash2 target_layer_id {id} >= Qwen4 num_hidden_layers {}",
-                    tcfg.num_hidden_layers
-                )));
-            }
-        }
+        drafter
+            .validate_against_target(tcfg.num_hidden_layers, tcfg.hidden_size, tcfg.vocab_size)
+            .map_err(|e| EngineError::Model(e.to_string()))?;
 
         let planned_drafter = drafter
             .planned_resident_bytes()
@@ -9487,17 +9535,6 @@ pub(crate) fn load_qwen4_resident(
     let is_gguf = !qwen4::config::is_qwen4_directory(directory)
         && is_qwen4_gguf_path(directory, &config.extra_gguf_shards);
 
-    if is_gguf && !options.disable_speculative {
-        if let Some(spec_cfg) = config.speculative.as_ref() {
-            if !spec_cfg.fail_open {
-                return Err(EngineError::InvalidConfig(
-                    "speculative decoding (DFlash2) is not supported on qwen4exp GGUF checkpoints in v1"
-                        .to_string(),
-                ));
-            }
-        }
-    }
-
     let (
         mut qwen4_cfg,
         tokenizer,
@@ -9549,10 +9586,16 @@ pub(crate) fn load_qwen4_resident(
             ),
             ResolvedQwen4Mmproj::Disabled(_) => "mmproj=off".to_string(),
         };
+        let ple_tag = format_gguf_ple_namespace_tag(
+            weights.ple_format(),
+            weights
+                .ple_tensor()
+                .is_some_and(|t| !weights.backbone_shard_paths().iter().any(|p| p == &t.path)),
+        );
         let gguf_ns_ctx = Qwen4GgufNamespaceContext {
             primary_shard_name,
             quant_summary: format_gguf_quant_summary(&format_summary),
-            has_ple: weights.ple_tensor().is_some(),
+            ple_tag,
             mmproj_tag,
         };
         let model_key = format!("{GGUF_ARCHITECTURE}/{}", cfg.text.num_hidden_layers);
@@ -9653,7 +9696,7 @@ pub(crate) fn load_qwen4_resident(
         effective_prefix_cfg.as_ref().and_then(|pcfg| {
             let base_root = pcfg.cold_dir.as_deref()?;
             let mut drafter_tags: Vec<String> = Vec::new();
-            if !is_gguf && !options.disable_speculative {
+            if !options.disable_speculative {
                 if let Some(spec_cfg) = config.speculative.as_ref() {
                     if let Ok(drafter) = Drafter::open(&spec_cfg.drafter) {
                         let dcfg = drafter.config();
@@ -9710,106 +9753,174 @@ pub(crate) fn load_qwen4_resident(
         None
     };
 
-    let (mut model, compiled_dflash_kernels, pre_open_ple_budget) =
-        if let Some(weights) = gguf_weights {
-            let single_ckpt_bytes = qwen4_full_context_checkpoint_bytes(
-                &qwen4_cfg,
-                config.context,
-                config.kv_format,
-                options.cached_state_format,
-                None,
-            );
-            let probe_working_set = metal::nn::Device::open(&[])
-                .map(|d| d.recommended_max_working_set_bytes())
-                .unwrap_or(0);
-            let mmproj_file_bytes = match resolved_mmproj.as_ref() {
-                Some(ResolvedQwen4Mmproj::Selected { path, .. }) => {
-                    fs::metadata(path).map_or(0, |m| m.len())
-                }
-                _ => 0,
-            };
-            let non_expert_bytes = match options.expert_residency {
-                ExpertResidencyPolicy::CappedBytes(_) => weights
-                    .build_expert_disk_index()
-                    .map(|layers| weights.non_expert_weight_bytes_from_index(&layers) as u64)
-                    .unwrap_or(0),
-                _ => 0,
-            };
-            let initial_weight_estimate = estimate_pre_open_qwen4_gguf_gpu_bytes(
-                options.expert_residency,
-                weights.gpu_weight_bytes(),
-                non_expert_bytes,
-                mmproj_file_bytes,
-                probe_working_set,
-            );
-            let pre_open_budgets = compute_qwen4_gguf_uma_budgets(
-                probe_working_set,
-                initial_weight_estimate,
-                single_ckpt_bytes,
-                config.max_concurrency,
-                weights.ple_disk_bytes(),
-                effective_prefix_cfg.as_ref(),
-            );
-            let runtime_options = Qwen4RuntimeOptions::default()
-                .with_kv_format(config.kv_format)
-                .with_activation_format(config.activation_format)
-                .with_disable_async_schedule(options.disable_async_schedule)
-                .with_expert_residency(options.expert_residency)
-                .with_auto_expert_pool_cap_bytes(options.auto_expert_pool_cap_bytes)
-                .with_load_vision(!config.disable_vision)
-                .with_ple_host_cache_bytes(pre_open_budgets.ple_host_cache_bytes);
-            // Skip DFlash2 / speculative drafter kernel compilation cleanly on GGUF v1.
-            let extra_kernels: Vec<&'static str> = sampling::KERNELS.to_vec();
-            let mmproj_path_arg = match resolved_mmproj.as_ref() {
-                Some(ResolvedQwen4Mmproj::Selected { path, .. }) => Some(path.as_path()),
-                _ => None,
-            };
-            let model = Qwen4Model::from_gguf_weights_with_kernels_and_hotset(
-                &weights,
-                mmproj_path_arg,
-                runtime_options,
-                &extra_kernels,
-                startup_hotset.as_ref(),
-            )
-            .map_err(|err| match err {
-                Qwen4ModelError::Gpu(g) => EngineError::Device(g.to_string()),
-                other => EngineError::Model(other.to_string()),
-            })?;
-            drop(weights);
-            qwen4_cfg = model.config().clone();
-            (model, false, pre_open_budgets.ple_host_cache_bytes)
-        } else {
-            let weights = safetensors_weights.expect("SafeTensors weights opened above");
-            let runtime_options = Qwen4RuntimeOptions::default()
-                .with_kv_format(config.kv_format)
-                .with_activation_format(config.activation_format)
-                .with_disable_async_schedule(options.disable_async_schedule)
-                .with_expert_residency(options.expert_residency)
-                .with_auto_expert_pool_cap_bytes(options.auto_expert_pool_cap_bytes);
-            let mut extra_kernels = Vec::with_capacity(
-                STANDALONE_DRAFTER_KERNELS.len()
-                    + metal::nn::DRAFT_SELECT_TREE_KERNELS.len()
-                    + sampling::KERNELS.len()
-                    + 2,
-            );
-            extra_kernels.extend_from_slice(STANDALONE_DRAFTER_KERNELS);
-            extra_kernels.push(metal::dflash::DRAFT_ATTENTION_BF16_TENSOR_GQA4_SPLIT_HD128_KERNEL);
-            extra_kernels.push(metal::dflash::DRAFT_ATTENTION_SPLIT_REDUCE_HD128_KERNEL);
-            extra_kernels.extend_from_slice(metal::nn::DRAFT_SELECT_TREE_KERNELS);
-            extra_kernels.extend_from_slice(sampling::KERNELS);
-            let model = Qwen4Model::from_weights_with_kernels_and_hotset(
-                &weights,
-                runtime_options,
-                &extra_kernels,
-                startup_hotset.as_ref(),
-            )
-            .map_err(|err| match err {
-                Qwen4ModelError::Gpu(g) => EngineError::Device(g.to_string()),
-                other => EngineError::Model(other.to_string()),
-            })?;
-            drop(weights);
-            (model, true, 0usize)
+    let mut precheck_drafter_skipped = false;
+    let (mut model, compiled_dflash_kernels, pre_open_ple_budget) = if let Some(weights) =
+        gguf_weights
+    {
+        let single_ckpt_bytes = qwen4_full_context_checkpoint_bytes(
+            &qwen4_cfg,
+            config.context,
+            config.kv_format,
+            options.cached_state_format,
+            None,
+        );
+        let probe_device = metal::nn::Device::open(&[]).ok();
+        let probe_working_set = probe_device
+            .as_ref()
+            .map_or(0, metal::nn::Device::recommended_max_working_set_bytes);
+        let probe_tier = probe_device
+            .as_ref()
+            .map_or(metal::nn::HardwareTier::TensorOps, |d| {
+                metal::nn::HardwareTier::from_device(d)
+            });
+        drop(probe_device);
+        let mmproj_file_bytes = match resolved_mmproj.as_ref() {
+            Some(ResolvedQwen4Mmproj::Selected { path, .. }) => {
+                fs::metadata(path).map_or(0, |m| m.len())
+            }
+            _ => 0,
         };
+        let non_expert_bytes = match options.expert_residency {
+            ExpertResidencyPolicy::CappedBytes(_) => weights
+                .build_expert_disk_index()
+                .map(|layers| weights.non_expert_weight_bytes_from_index(&layers) as u64)
+                .unwrap_or(0),
+            _ => 0,
+        };
+        let initial_weight_estimate = estimate_pre_open_qwen4_gguf_gpu_bytes(
+            options.expert_residency,
+            weights.gpu_weight_bytes(),
+            non_expert_bytes,
+            mmproj_file_bytes,
+            probe_working_set,
+        );
+        let pre_open_budgets = compute_qwen4_gguf_uma_budgets(
+            probe_working_set,
+            initial_weight_estimate,
+            single_ckpt_bytes,
+            config.max_concurrency,
+            weights.ple_disk_bytes(),
+            effective_prefix_cfg.as_ref(),
+        );
+        let runtime_options = Qwen4RuntimeOptions::default()
+            .with_kv_format(config.kv_format)
+            .with_activation_format(config.activation_format)
+            .with_disable_async_schedule(options.disable_async_schedule)
+            .with_expert_residency(options.expert_residency)
+            .with_auto_expert_pool_cap_bytes(options.auto_expert_pool_cap_bytes)
+            .with_load_vision(!config.disable_vision)
+            .with_ple_host_cache_bytes(pre_open_budgets.ple_host_cache_bytes);
+
+        let mut extra_kernels: Vec<&'static str> = sampling::KERNELS.to_vec();
+        let mut want_dflash_kernels = false;
+        if !options.disable_speculative {
+            if let Some(spec_cfg) = config.speculative.as_ref() {
+                let precheck = Drafter::open(&spec_cfg.drafter)
+                    .and_then(|d| {
+                        d.validate_against_target(
+                            qwen4_cfg.text.num_hidden_layers,
+                            qwen4_cfg.text.hidden_size,
+                            qwen4_cfg.text.vocab_size,
+                        )
+                        .map(|()| d)
+                    })
+                    .map_err(|e| EngineError::Model(e.to_string()));
+                match precheck {
+                    Ok(_) => {
+                        let vocab_desc = weights
+                            .vocabulary_descriptor()
+                            .map_err(|err| EngineError::Model(err.to_string()))?;
+                        let embed_fmt = match vocab_desc.embed.dtype {
+                            Qwen4GgufVocabDtype::Ggml(fmt) => Some(fmt),
+                            Qwen4GgufVocabDtype::Bf16 | Qwen4GgufVocabDtype::F32 => None,
+                        };
+                        let head_fmt = match vocab_desc.head.dtype {
+                            Qwen4GgufVocabDtype::Ggml(fmt) => Some(fmt),
+                            Qwen4GgufVocabDtype::Bf16 | Qwen4GgufVocabDtype::F32 => None,
+                        };
+                        for &k in required_dflash2_kernels(embed_fmt, head_fmt, probe_tier)
+                                .iter()
+                                .chain(metal::nn::DRAFT_SELECT_TREE_KERNELS.iter())
+                                .chain(
+                                    [
+                                        metal::dflash::DRAFT_ATTENTION_BF16_TENSOR_GQA4_SPLIT_HD128_KERNEL,
+                                        metal::dflash::DRAFT_ATTENTION_SPLIT_REDUCE_HD128_KERNEL,
+                                    ]
+                                    .iter(),
+                                )
+                            {
+                                if !extra_kernels.contains(&k) {
+                                    extra_kernels.push(k);
+                                }
+                            }
+                        want_dflash_kernels = true;
+                    }
+                    Err(err) if spec_cfg.fail_open => {
+                        metal::log_warn!(
+                            metal::log::LogDomain::Speculative,
+                            model = GGUF_ARCHITECTURE,
+                            "drafter skipped: {err}"
+                        );
+                        precheck_drafter_skipped = true;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        let mmproj_path_arg = match resolved_mmproj.as_ref() {
+            Some(ResolvedQwen4Mmproj::Selected { path, .. }) => Some(path.as_path()),
+            _ => None,
+        };
+        let model = Qwen4Model::from_gguf_weights_with_kernels_and_hotset(
+            &weights,
+            mmproj_path_arg,
+            runtime_options,
+            &extra_kernels,
+            startup_hotset.as_ref(),
+        )
+        .map_err(|err| match err {
+            Qwen4ModelError::Gpu(g) => EngineError::Device(g.to_string()),
+            other => EngineError::Model(other.to_string()),
+        })?;
+        drop(weights);
+        qwen4_cfg = model.config().clone();
+        (
+            model,
+            want_dflash_kernels,
+            pre_open_budgets.ple_host_cache_bytes,
+        )
+    } else {
+        let weights = safetensors_weights.expect("SafeTensors weights opened above");
+        let runtime_options = Qwen4RuntimeOptions::default()
+            .with_kv_format(config.kv_format)
+            .with_activation_format(config.activation_format)
+            .with_disable_async_schedule(options.disable_async_schedule)
+            .with_expert_residency(options.expert_residency)
+            .with_auto_expert_pool_cap_bytes(options.auto_expert_pool_cap_bytes);
+        let mut extra_kernels = Vec::with_capacity(
+            STANDALONE_DRAFTER_KERNELS.len()
+                + metal::nn::DRAFT_SELECT_TREE_KERNELS.len()
+                + sampling::KERNELS.len()
+                + 2,
+        );
+        extra_kernels.extend_from_slice(STANDALONE_DRAFTER_KERNELS);
+        extra_kernels.push(metal::dflash::DRAFT_ATTENTION_BF16_TENSOR_GQA4_SPLIT_HD128_KERNEL);
+        extra_kernels.push(metal::dflash::DRAFT_ATTENTION_SPLIT_REDUCE_HD128_KERNEL);
+        extra_kernels.extend_from_slice(metal::nn::DRAFT_SELECT_TREE_KERNELS);
+        extra_kernels.extend_from_slice(sampling::KERNELS);
+        let model = Qwen4Model::from_weights_with_kernels_and_hotset(
+            &weights,
+            runtime_options,
+            &extra_kernels,
+            startup_hotset.as_ref(),
+        )
+        .map_err(|err| match err {
+            Qwen4ModelError::Gpu(g) => EngineError::Device(g.to_string()),
+            other => EngineError::Model(other.to_string()),
+        })?;
+        drop(weights);
+        (model, true, 0usize)
+    };
     #[cfg(not(all(test, feature = "device-tests")))]
     let _ = compiled_dflash_kernels;
 
@@ -9819,20 +9930,15 @@ pub(crate) fn load_qwen4_resident(
     let initial_gpu_sampler = sampling::Sampler::new(model.device(), vocab_size)
         .map_err(|err| EngineError::Device(err.to_string()))?;
 
-    let mut drafter_skipped = false;
-    let speculator = if options.disable_speculative {
-        None
-    } else if is_gguf {
-        if config.speculative.is_some() {
-            metal::log_warn!(
-                metal::log::LogDomain::Speculative,
-                model = GGUF_ARCHITECTURE,
-                "drafter skipped: speculative decoding (DFlash2) is not supported on qwen4exp GGUF checkpoints in v1"
-            );
-            drafter_skipped = true;
-        }
+    let mut drafter_skipped = precheck_drafter_skipped;
+    let speculator = if options.disable_speculative || precheck_drafter_skipped {
         None
     } else if let Some(spec_cfg) = &config.speculative {
+        let model_label = if is_gguf {
+            GGUF_ARCHITECTURE
+        } else {
+            qwen4::MODEL_TYPE
+        };
         match Qwen4Speculator::open(
             &mut model,
             &qwen4_cfg,
@@ -9843,7 +9949,7 @@ pub(crate) fn load_qwen4_resident(
             Ok(spec) => {
                 metal::log_debug!(
                     metal::log::LogDomain::Speculative,
-                    model = qwen4::MODEL_TYPE,
+                    model = model_label,
                     "drafter loaded (drafter={}, block_size={}, capture={:?}, causal={})",
                     spec.drafter_label,
                     spec.drafter.config().block_size,
@@ -9855,7 +9961,7 @@ pub(crate) fn load_qwen4_resident(
             Err(err) if spec_cfg.fail_open => {
                 metal::log_warn!(
                     metal::log::LogDomain::Speculative,
-                    model = qwen4::MODEL_TYPE,
+                    model = model_label,
                     "drafter skipped: {err}"
                 );
                 model.set_external_capture_enabled(false);
@@ -10055,10 +10161,16 @@ pub(crate) fn load_qwen4_resident(
         .gpu_weight_bytes
         .saturating_sub(mmproj_gpu_bytes);
     let ple_summary = if is_gguf {
-        format_gguf_ple_summary(
+        let ple_label = match model.ple_format() {
+            Some(qwen4::ple::GgufPleFormat::Bf16) => "bf16",
+            Some(qwen4::ple::GgufPleFormat::Q8_0) => "q8_0",
+            Some(qwen4::ple::GgufPleFormat::Iq4Nl) | None => "iq4_nl",
+        };
+        format_gguf_ple_summary_with_format(
             backbone_shard_gpu_bytes,
             resident_stats.ple_disk_bytes,
             ple_host_budget_bytes,
+            ple_label,
         )
     } else if resident_stats.ple_disk_bytes > 0 {
         let mib = resident_stats.ple_disk_bytes as f64 / (1024.0 * 1024.0);
@@ -22731,8 +22843,16 @@ mod tests {
         let ctx_vision = Qwen4GgufNamespaceContext {
             primary_shard_name: "qwen4exp-00001-of-00002.gguf".to_string(),
             quant_summary: "moe=iq1_m,iq4_nl;lin=q4_k,q6_k;emb=q6_k".to_string(),
-            has_ple: true,
+            ple_tag: "iq4_nl".to_string(),
             mmproj_tag: "mmproj=bf16/mmproj-deadbeef00112233/vd=64x2x256".to_string(),
+        };
+        let ctx_bf16_ple = Qwen4GgufNamespaceContext {
+            ple_tag: "bf16".to_string(),
+            ..ctx_vision.clone()
+        };
+        let ctx_q8_ple = Qwen4GgufNamespaceContext {
+            ple_tag: "q8_0-aux".to_string(),
+            ..ctx_vision.clone()
         };
         let ctx_no_vision = Qwen4GgufNamespaceContext {
             mmproj_tag: "mmproj=off".to_string(),
@@ -22751,6 +22871,24 @@ mod tests {
             "none",
             32,
             Some(&ctx_vision),
+        );
+        let tag_bf16_ple = qwen4_layout_tag(
+            &cfg,
+            metal::kv_pool::KvFormat::Bf16,
+            QsaIndexerFormat::Bf16,
+            CachedStateFormat::Int8,
+            "none",
+            32,
+            Some(&ctx_bf16_ple),
+        );
+        let tag_q8_ple = qwen4_layout_tag(
+            &cfg,
+            metal::kv_pool::KvFormat::Bf16,
+            QsaIndexerFormat::Bf16,
+            CachedStateFormat::Int8,
+            "none",
+            32,
+            Some(&ctx_q8_ple),
         );
         let tag_no_vision = qwen4_layout_tag(
             &cfg,
@@ -22772,6 +22910,8 @@ mod tests {
         );
 
         assert_ne!(tag_vision, st_tag);
+        assert_ne!(tag_vision, tag_bf16_ple);
+        assert_ne!(tag_bf16_ple, tag_q8_ple);
         assert_ne!(tag_vision, tag_no_vision);
         assert_ne!(tag_vision, tag_other_mmproj);
         assert_eq!(

@@ -110,9 +110,10 @@ pub const KERNEL_SUITES: &[&str] = &[
     "bd_gdn_coreset_verify",
     "conformer_asr",
     "sandwich_norm_swa_attn",
-    // Covers all 8 GgmlWeightFormat dense/dequant/embed variants (Metal 3.1 + Metal 4).
+    // Covers all 16 GgmlWeightFormat dense/dequant/embed variants (Metal 3.1 + Metal 4).
     "ggml_dense_linear",
-    // Covers all 11 GgmlMoeFormat variants, K=640 mixed-precision & RawSplit waves.
+    // Covers all 12 GgmlMoeFormat variants (including Q1_0, 2-matrix ClampedSquaredRelu),
+    // K=640 mixed-precision & RawSplit waves.
     "ggml_moe_iq_and_router",
     "hybrid_kv_twolevel_dsa_mhc_engram",
     "mxfp4_linear_moe",

@@ -15,6 +15,10 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use blocks::gguf::{
+    inspect_mmproj_gguf, GgufError, GgufFile, GgufMetadataArray, GgufMetadataValue, GgufShardSet,
+    MmprojHeaderMetadata,
+};
 use blocks::NormWeightCentering;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -28,6 +32,10 @@ pub const TEXT_MODEL_TYPE: &str = "muse_glimmer_text";
 pub const VISION_MODEL_TYPE: &str = "muse_glimmer_vision";
 /// Canonical Hugging Face architecture class name.
 pub const ARCHITECTURE: &str = "MuseGlimmerForConditionalGeneration";
+/// GGUF `general.architecture` identifier for Muse-Glimmer 1.5 text backbones.
+pub const GGUF_ARCHITECTURE: &str = "muse-glimmer";
+/// GGUF `clip.vision.projector_type` identifier for Muse-Glimmer 1.5 `mmproj` files.
+pub const GGUF_VISION_PROJECTOR_TYPE: &str = "muse-glimmer-1.5";
 
 /// Default BOS token id (`<|begin_of_text|>`).
 pub const DEFAULT_BOS_TOKEN_ID: u32 = 200_000;
@@ -79,6 +87,9 @@ pub enum MuseGlimmerConfigError {
         path: PathBuf,
         source: serde_json::Error,
     },
+    Gguf(GgufError),
+    UnsupportedGgufArchitecture(String),
+    MissingGgufMetadata(&'static str),
     Invalid(String),
 }
 
@@ -91,6 +102,14 @@ impl fmt::Display for MuseGlimmerConfigError {
             Self::Json { path, source } => {
                 write!(f, "failed parsing JSON '{}': {source}", path.display())
             }
+            Self::Gguf(err) => write!(f, "failed parsing muse_glimmer GGUF metadata: {err}"),
+            Self::UnsupportedGgufArchitecture(arch) => write!(
+                f,
+                "unsupported GGUF general.architecture '{arch}'; expected '{GGUF_ARCHITECTURE}'"
+            ),
+            Self::MissingGgufMetadata(key) => {
+                write!(f, "missing required GGUF metadata key '{key}'")
+            }
             Self::Invalid(msg) => write!(f, "invalid muse_glimmer config: {msg}"),
         }
     }
@@ -101,8 +120,17 @@ impl std::error::Error for MuseGlimmerConfigError {
         match self {
             Self::Io { source, .. } => Some(source),
             Self::Json { source, .. } => Some(source),
-            Self::Invalid(_) => None,
+            Self::Gguf(err) => Some(err),
+            Self::UnsupportedGgufArchitecture(_)
+            | Self::MissingGgufMetadata(_)
+            | Self::Invalid(_) => None,
         }
+    }
+}
+
+impl From<GgufError> for MuseGlimmerConfigError {
+    fn from(err: GgufError) -> Self {
+        Self::Gguf(err)
     }
 }
 
@@ -731,6 +759,175 @@ impl MuseGlimmerVisionConfig {
         }
         Ok(())
     }
+
+    /// Construct and validate a [`MuseGlimmerVisionConfig`] (along with
+    /// `(out_hidden_size, projector_hidden_size)`) from a `muse-glimmer-1.5`
+    /// `mmproj` GGUF v3 file header.
+    pub fn from_mmproj_gguf(
+        mmproj: &GgufFile,
+        expected_text_hidden: usize,
+    ) -> Result<(Self, usize, usize), MuseGlimmerConfigError> {
+        let path = mmproj.path.as_deref().ok_or_else(|| {
+            MuseGlimmerConfigError::Invalid(
+                "mmproj GgufFile has no backing path for header inspection".into(),
+            )
+        })?;
+        let meta = inspect_mmproj_gguf(path)?;
+        Self::from_mmproj_gguf_with_metadata(mmproj, &meta, expected_text_hidden)
+    }
+
+    /// Construct from an already-inspected [`MmprojHeaderMetadata`] + [`GgufFile`].
+    pub fn from_mmproj_gguf_with_metadata(
+        mmproj: &GgufFile,
+        meta: &MmprojHeaderMetadata,
+        expected_text_hidden: usize,
+    ) -> Result<(Self, usize, usize), MuseGlimmerConfigError> {
+        if meta.general_architecture != "clip" {
+            return Err(MuseGlimmerConfigError::Invalid(format!(
+                "mmproj general.architecture is '{}'; expected 'clip'",
+                meta.general_architecture
+            )));
+        }
+        if meta.projector_type != GGUF_VISION_PROJECTOR_TYPE {
+            return Err(MuseGlimmerConfigError::Invalid(format!(
+                "mmproj projector_type is '{}'; expected '{GGUF_VISION_PROJECTOR_TYPE}'",
+                meta.projector_type
+            )));
+        }
+        if meta.projection_dim != expected_text_hidden {
+            return Err(MuseGlimmerConfigError::Invalid(format!(
+                "mmproj clip.vision.projection_dim ({}) != text hidden_size ({expected_text_hidden})",
+                meta.projection_dim
+            )));
+        }
+
+        for (axis, (&mean, &std)) in meta
+            .image_mean
+            .iter()
+            .zip(meta.image_std.iter())
+            .enumerate()
+        {
+            if (mean - 0.5).abs() > 1e-3 || (std - 0.5).abs() > 1e-3 {
+                return Err(MuseGlimmerConfigError::Invalid(format!(
+                    "mmproj image normalization channel {axis} expected mean/std ~0.5, got mean={mean}, std={std}"
+                )));
+            }
+        }
+
+        let patch_t0 = mmproj.tensor("v.patch_embd.weight").ok_or_else(|| {
+            MuseGlimmerConfigError::Invalid("mmproj missing v.patch_embd.weight".into())
+        })?;
+        let patch_t1 = mmproj.tensor("v.patch_embd.weight.1").ok_or_else(|| {
+            MuseGlimmerConfigError::Invalid("mmproj missing v.patch_embd.weight.1".into())
+        })?;
+        let expected_patch_dims = [
+            meta.patch_size as u64,
+            meta.patch_size as u64,
+            3u64,
+            meta.embedding_length as u64,
+        ];
+        if patch_t0.dims.as_slice() != expected_patch_dims
+            || patch_t1.dims.as_slice() != expected_patch_dims
+        {
+            return Err(MuseGlimmerConfigError::Invalid(format!(
+                "mmproj patch_embd dims {:?} / {:?} != expected {expected_patch_dims:?}",
+                patch_t0.dims, patch_t1.dims
+            )));
+        }
+
+        let pos_tensor = mmproj.tensor("v.position_embd.weight").ok_or_else(|| {
+            MuseGlimmerConfigError::Invalid("mmproj missing v.position_embd.weight".into())
+        })?;
+        if pos_tensor.dims.len() != 2 || pos_tensor.dims[0] != meta.embedding_length as u64 {
+            return Err(MuseGlimmerConfigError::Invalid(format!(
+                "mmproj v.position_embd.weight dims {:?} incompatible with hidden_size {}",
+                pos_tensor.dims, meta.embedding_length
+            )));
+        }
+        let pos_rows = usize::try_from(pos_tensor.dims[1]).map_err(|_| {
+            MuseGlimmerConfigError::Invalid("mmproj position_embd row count overflow".into())
+        })?;
+        let pos_side = pos_rows.isqrt();
+        if pos_side == 0 || pos_side * pos_side != pos_rows {
+            return Err(MuseGlimmerConfigError::Invalid(format!(
+                "mmproj v.position_embd.weight row count {pos_rows} is not a positive perfect square"
+            )));
+        }
+
+        let merge_size = meta
+            .spatial_merge_size
+            .unwrap_or(meta.projector_scale_factor);
+        let merged_dim = meta
+            .embedding_length
+            .checked_mul(merge_size)
+            .and_then(|v| v.checked_mul(merge_size))
+            .ok_or_else(|| MuseGlimmerConfigError::Invalid("mmproj merged_dim overflow".into()))?;
+
+        let mm0 = mmproj
+            .tensor("mm.0.weight")
+            .ok_or_else(|| MuseGlimmerConfigError::Invalid("mmproj missing mm.0.weight".into()))?;
+        let mm1 = mmproj
+            .tensor("mm.1.weight")
+            .ok_or_else(|| MuseGlimmerConfigError::Invalid("mmproj missing mm.1.weight".into()))?;
+        let mm2 = mmproj
+            .tensor("mm.2.weight")
+            .ok_or_else(|| MuseGlimmerConfigError::Invalid("mmproj missing mm.2.weight".into()))?;
+        if mm0.dims.len() != 2 || mm0.dims[0] != merged_dim as u64 {
+            return Err(MuseGlimmerConfigError::Invalid(format!(
+                "mmproj mm.0.weight dims {:?} expected ne0 == merged_hidden_size ({merged_dim})",
+                mm0.dims
+            )));
+        }
+        let projector_hidden_size = usize::try_from(mm0.dims[1]).map_err(|_| {
+            MuseGlimmerConfigError::Invalid(
+                "mmproj mm.0.weight projector_hidden_size overflow".into(),
+            )
+        })?;
+        if mm1.dims.as_slice() != [projector_hidden_size as u64, projector_hidden_size as u64] {
+            return Err(MuseGlimmerConfigError::Invalid(format!(
+                "mmproj mm.1.weight dims {:?} != [{projector_hidden_size}, {projector_hidden_size}]",
+                mm1.dims
+            )));
+        }
+        if mm2.dims.as_slice() != [projector_hidden_size as u64, expected_text_hidden as u64] {
+            return Err(MuseGlimmerConfigError::Invalid(format!(
+                "mmproj mm.2.weight dims {:?} != [{projector_hidden_size}, {expected_text_hidden}]",
+                mm2.dims
+            )));
+        }
+
+        let layer_types = (0..meta.block_count)
+            .map(|i| {
+                if (i + 1).is_multiple_of(4) || i + 1 == meta.block_count {
+                    MuseGlimmerVisionLayerType::FullAttention
+                } else {
+                    MuseGlimmerVisionLayerType::WindowAttention
+                }
+            })
+            .collect();
+
+        let vision_cfg = Self {
+            model_type: VISION_MODEL_TYPE.to_string(),
+            hidden_size: meta.embedding_length,
+            intermediate_size: meta.feed_forward_length,
+            num_hidden_layers: meta.block_count,
+            num_attention_heads: meta.head_count,
+            patch_size: meta.patch_size,
+            patch_temporal: 2,
+            merge_size,
+            pos_emb_height: pos_side,
+            pos_emb_width: pos_side,
+            max_position_embeddings: pos_rows,
+            layer_norm_eps: meta.layer_norm_epsilon,
+            hidden_act: "gelu".to_string(),
+            use_ij_pos_encoding: true,
+            video_compression_ratio: 4,
+            rope_theta: DEFAULT_VISION_ROPE_THETA,
+            layer_types,
+        };
+        vision_cfg.validate()?;
+        Ok((vision_cfg, merged_dim, projector_hidden_size))
+    }
 }
 
 /// Top-level validated `muse_glimmer` configuration.
@@ -766,6 +963,292 @@ impl MuseGlimmerConfig {
     /// Parse and validate `config.json` from a JSON string.
     pub fn parse_json(json: &str) -> Result<Self, MuseGlimmerConfigError> {
         Self::from_json_str(json, None, Path::new("<memory>"))
+    }
+
+    /// Load and validate a `muse-glimmer` configuration directly from a `.gguf`
+    /// file or directory (automatically resolving split backbone shards if present).
+    pub fn from_gguf_file(path: &Path) -> Result<Self, MuseGlimmerConfigError> {
+        let discovered = blocks::gguf::discover_gguf_shards(path)?;
+        let shards = GgufShardSet::open_explicit(&discovered.backbone_shards, &[])?;
+        Self::from_gguf_shard_set(&shards)
+    }
+
+    /// Parse and validate a `muse-glimmer` configuration from an already-indexed
+    /// [`GgufShardSet`].
+    pub fn from_gguf_shard_set(shards: &GgufShardSet) -> Result<Self, MuseGlimmerConfigError> {
+        let arch = shards
+            .metadata("general.architecture")
+            .and_then(GgufMetadataValue::as_str)
+            .ok_or(MuseGlimmerConfigError::MissingGgufMetadata(
+                "general.architecture",
+            ))?;
+        if arch != GGUF_ARCHITECTURE {
+            return Err(MuseGlimmerConfigError::UnsupportedGgufArchitecture(
+                arch.to_string(),
+            ));
+        }
+
+        let req_usize = |key: &'static str| -> Result<usize, MuseGlimmerConfigError> {
+            shards
+                .metadata(key)
+                .ok_or(MuseGlimmerConfigError::MissingGgufMetadata(key))?
+                .as_usize()
+                .ok_or_else(|| {
+                    MuseGlimmerConfigError::Invalid(format!(
+                        "GGUF metadata '{key}' must be a non-negative integer"
+                    ))
+                })
+        };
+        let opt_usize = |key: &str| -> Option<usize> {
+            shards.metadata(key).and_then(GgufMetadataValue::as_usize)
+        };
+        let opt_f32 = |key: &str| -> Option<f32> {
+            shards.metadata(key).and_then(|v| match v {
+                GgufMetadataValue::F32(x) => Some(*x),
+                GgufMetadataValue::F64(x) => Some(*x as f32),
+                _ => None,
+            })
+        };
+
+        let num_hidden_layers = req_usize("muse-glimmer.block_count")?;
+        let hidden_size = req_usize("muse-glimmer.embedding_length")?;
+        let intermediate_size = req_usize("muse-glimmer.feed_forward_length")?;
+        let num_attention_heads = req_usize("muse-glimmer.attention.head_count")?;
+        let num_key_value_heads = req_usize("muse-glimmer.attention.head_count_kv")?;
+        let sliding_window = req_usize("muse-glimmer.attention.sliding_window")?;
+        let max_position_embeddings = opt_usize("muse-glimmer.context_length").unwrap_or(1_048_576);
+
+        let key_length = opt_usize("muse-glimmer.attention.key_length");
+        let value_length = opt_usize("muse-glimmer.attention.value_length");
+        let head_dim = match (key_length, value_length) {
+            (Some(k), Some(v)) if k != v => {
+                return Err(MuseGlimmerConfigError::Invalid(format!(
+                    "muse-glimmer.attention.key_length ({k}) != value_length ({v})"
+                )));
+            }
+            (Some(k), _) => k,
+            (None, Some(v)) => v,
+            (None, None) => {
+                if num_attention_heads == 0 || !hidden_size.is_multiple_of(num_attention_heads) {
+                    return Err(MuseGlimmerConfigError::Invalid(
+                        "cannot derive head_dim from hidden_size / head_count".into(),
+                    ));
+                }
+                hidden_size / num_attention_heads
+            }
+        };
+
+        let rope_theta = opt_f32("muse-glimmer.rope.freq_base_swa")
+            .or_else(|| opt_f32("muse-glimmer.rope.freq_base"))
+            .unwrap_or(DEFAULT_TEXT_ROPE_THETA);
+        let rms_norm_eps = opt_f32("muse-glimmer.attention.layer_norm_rms_epsilon")
+            .unwrap_or(DEFAULT_RMS_NORM_EPS);
+        let output_multiplier = opt_f32("muse-glimmer.logit_scale").ok_or(
+            MuseGlimmerConfigError::MissingGgufMetadata("muse-glimmer.logit_scale"),
+        )?;
+        let final_logit_softcapping = opt_f32("muse-glimmer.final_logit_softcapping")
+            .unwrap_or(DEFAULT_FINAL_LOGIT_SOFTCAPPING);
+
+        let layer_types: Vec<MuseGlimmerLayerType> = match shards
+            .metadata("muse-glimmer.attention.sliding_window_pattern")
+        {
+            Some(GgufMetadataValue::Array(GgufMetadataArray::Bool(flags))) => {
+                if flags.len() != num_hidden_layers {
+                    return Err(MuseGlimmerConfigError::Invalid(format!(
+                            "muse-glimmer.attention.sliding_window_pattern length ({}) != block_count ({num_hidden_layers})",
+                            flags.len()
+                        )));
+                }
+                flags
+                    .iter()
+                    .map(|&is_swa| {
+                        if is_swa {
+                            MuseGlimmerLayerType::SlidingAttention
+                        } else {
+                            MuseGlimmerLayerType::FullAttention
+                        }
+                    })
+                    .collect()
+            }
+            Some(other) => {
+                let pattern_n = other.as_usize().ok_or_else(|| {
+                        MuseGlimmerConfigError::Invalid(
+                            "muse-glimmer.attention.sliding_window_pattern must be bool array or positive integer"
+                                .into(),
+                        )
+                    })?;
+                if pattern_n == 0 {
+                    return Err(MuseGlimmerConfigError::Invalid(
+                        "muse-glimmer.attention.sliding_window_pattern scalar must be > 0".into(),
+                    ));
+                }
+                (0..num_hidden_layers)
+                    .map(|l| {
+                        if (l % pattern_n) != (pattern_n - 1) {
+                            MuseGlimmerLayerType::SlidingAttention
+                        } else {
+                            MuseGlimmerLayerType::FullAttention
+                        }
+                    })
+                    .collect()
+            }
+            None => (0..num_hidden_layers)
+                .map(|l| {
+                    if (l % 4) != 3 {
+                        MuseGlimmerLayerType::SlidingAttention
+                    } else {
+                        MuseGlimmerLayerType::FullAttention
+                    }
+                })
+                .collect(),
+        };
+
+        let layer_rope_theta: Vec<f32> = layer_types
+            .iter()
+            .map(|&kind| match kind {
+                MuseGlimmerLayerType::SlidingAttention => rope_theta,
+                MuseGlimmerLayerType::FullAttention => 0.0,
+            })
+            .collect();
+
+        let embed_tensor = shards.tensor("token_embd.weight").ok_or_else(|| {
+            MuseGlimmerConfigError::Invalid(
+                "GGUF missing required tensor 'token_embd.weight'".into(),
+            )
+        })?;
+        let output_tensor = shards.tensor("output.weight").ok_or_else(|| {
+            MuseGlimmerConfigError::Invalid(
+                "GGUF missing required untied tensor 'output.weight'".into(),
+            )
+        })?;
+
+        let tokens_arr = shards
+            .metadata("tokenizer.ggml.tokens")
+            .and_then(GgufMetadataValue::as_string_array);
+        let vocab_size = opt_usize("muse-glimmer.vocab_size")
+            .or_else(|| tokens_arr.map(|t| t.len()))
+            .or_else(|| {
+                embed_tensor
+                    .info
+                    .dims
+                    .get(1)
+                    .and_then(|&d| usize::try_from(d).ok())
+            })
+            .ok_or(MuseGlimmerConfigError::MissingGgufMetadata(
+                "tokenizer.ggml.tokens",
+            ))?;
+
+        let expected_vocab_dims = [hidden_size as u64, vocab_size as u64];
+        if embed_tensor.info.dims.as_slice() != expected_vocab_dims {
+            return Err(MuseGlimmerConfigError::Invalid(format!(
+                "token_embd.weight dims {:?} != [{hidden_size}, {vocab_size}]",
+                embed_tensor.info.dims
+            )));
+        }
+        if output_tensor.info.dims.as_slice() != expected_vocab_dims {
+            return Err(MuseGlimmerConfigError::Invalid(format!(
+                "output.weight dims {:?} != [{hidden_size}, {vocab_size}]",
+                output_tensor.info.dims
+            )));
+        }
+
+        let opt_u32 = |key: &str| -> Option<u32> {
+            shards
+                .metadata(key)
+                .and_then(GgufMetadataValue::as_u64_lossless)
+                .and_then(|v| u32::try_from(v).ok())
+        };
+        let bos_token_id = opt_u32("tokenizer.ggml.bos_token_id").unwrap_or(DEFAULT_BOS_TOKEN_ID);
+        let pad_token_id =
+            opt_u32("tokenizer.ggml.padding_token_id").unwrap_or(DEFAULT_PAD_TOKEN_ID);
+
+        // Merge `eos_token_id` + `eot_token_id` while strictly excluding `<|eom|>` (`200007`).
+        let mut eos_token_ids = Vec::new();
+        for key in ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"] {
+            if let Some(id) = opt_u32(key) {
+                if id != EOM_TOKEN_ID && !eos_token_ids.contains(&id) {
+                    eos_token_ids.push(id);
+                }
+            }
+        }
+        if eos_token_ids.is_empty() {
+            eos_token_ids.extend_from_slice(&DEFAULT_EOS_TOKEN_IDS);
+        }
+        eos_token_ids.sort_unstable();
+        eos_token_ids.dedup();
+
+        let lookup_tok_id = |needle: &str| -> Option<u32> {
+            tokens_arr.and_then(|arr| {
+                arr.iter()
+                    .position(|tok| tok == needle)
+                    .and_then(|idx| u32::try_from(idx).ok())
+            })
+        };
+        let image_token_id = lookup_tok_id("<|patch|>").unwrap_or(DEFAULT_IMAGE_TOKEN_ID);
+        let video_token_id = lookup_tok_id("<|video|>").unwrap_or(DEFAULT_VIDEO_TOKEN_ID);
+
+        let generation_config = MuseGlimmerGenerationConfig {
+            bos_token_id: Some(bos_token_id),
+            eos_token_id: Some(EosTokenIds::Multiple(eos_token_ids.clone())),
+            pad_token_id: Some(pad_token_id),
+            ..MuseGlimmerGenerationConfig::default()
+        };
+
+        let text_config = MuseGlimmerTextConfig {
+            model_type: TEXT_MODEL_TYPE.to_string(),
+            hidden_size,
+            intermediate_size,
+            num_hidden_layers,
+            num_attention_heads,
+            num_key_value_heads,
+            head_dim,
+            vocab_size,
+            max_position_embeddings,
+            sliding_window,
+            layer_types,
+            layer_rope_theta,
+            rope_theta,
+            rms_norm_eps,
+            post_norm_eps: DEFAULT_POST_NORM_EPS,
+            qk_scale_factor: DEFAULT_QK_SCALE_FACTOR,
+            output_multiplier,
+            final_logit_softcapping,
+            hidden_activation: "silu".to_string(),
+            attention_bias: false,
+            tie_word_embeddings: false,
+            bos_token_id,
+            eos_token_ids,
+            pad_token_id,
+        };
+
+        let cfg = Self {
+            model_type: MODEL_TYPE.to_string(),
+            architectures: vec![ARCHITECTURE.to_string()],
+            text_config,
+            vision_config: None,
+            generation_config,
+            image_token_id,
+            video_token_id,
+            out_hidden_size: 6144,
+            projector_hidden_size: 4096,
+            projector_hidden_act: "gelu".to_string(),
+            quantization: None,
+            // All GGUF `muse-glimmer` sandwich norms have `+1.0` pre-folded in file (`load_shift == 0.0`).
+            norm_weight_centering_hint: Some("one_centered".to_string()),
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Attach validated `muse-glimmer-1.5` `mmproj` metadata to this GGUF config.
+    pub fn apply_mmproj_file(&mut self, mmproj: &GgufFile) -> Result<(), MuseGlimmerConfigError> {
+        let (vision_cfg, out_hidden_size, projector_hidden_size) =
+            MuseGlimmerVisionConfig::from_mmproj_gguf(mmproj, self.text_config.hidden_size)?;
+        self.vision_config = Some(vision_cfg);
+        self.out_hidden_size = out_hidden_size;
+        self.projector_hidden_size = projector_hidden_size;
+        self.projector_hidden_act = "gelu".to_string();
+        self.validate()
     }
 
     fn from_json_str(
@@ -1005,6 +1488,24 @@ pub fn is_muse_glimmer_directory(dir: &Path) -> bool {
     val.get("architectures")
         .and_then(JsonValue::as_array)
         .is_some_and(|arr| arr.iter().any(|item| item.as_str() == Some(ARCHITECTURE)))
+}
+
+/// Return `true` when `path` is a `.gguf` file with `general.architecture == "muse-glimmer"`.
+pub fn is_muse_glimmer_gguf_path(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let is_gguf_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+    if !is_gguf_ext {
+        return false;
+    }
+    let Ok(file) = GgufFile::open(path) else {
+        return false;
+    };
+    file.metadata_str("general.architecture") == Some(GGUF_ARCHITECTURE)
 }
 
 // ---------------------------------------------------------------------------

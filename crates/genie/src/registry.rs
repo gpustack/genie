@@ -4460,6 +4460,7 @@ mod tests {
             total_download_bytes: 31 * GIB,
             asr_per_chunk_workspace_bytes: 0,
             asr_per_stream_decoder_bytes: 0,
+            is_zero_copy_gguf: false,
         };
         let clef2_profile = ModelProfile {
             source_label: "mock:clef2".to_string(),

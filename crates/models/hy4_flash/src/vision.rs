@@ -36,8 +36,13 @@
 //!   [`blocks::engram::mask_engram_valid`].
 
 use std::fmt;
+use std::path::Path;
 
 use blocks::engram::{mask_engram_valid, EngramError};
+use blocks::gguf::{inspect_mmproj_gguf, GgmlType, GgufFile, GgufTensorInfo};
+use metal::nn::ggml_linear::{
+    encode_ggml_linear, GgmlLinearScratch, GgmlLinearShape, GgmlWeight, GgmlWeightFormat,
+};
 use metal::nn::loop_ops::{encode_bf16_matmul_f32, encode_f32_matmul_row};
 use metal::nn::mla::{build_interleaved_mrope_selector, DEFAULT_TRAILING_MROPE_SECTION_64};
 use metal::nn::{
@@ -56,8 +61,9 @@ use crate::chat::{
 };
 use crate::config::{Hy4Config, Hy4VisionConfig, QUANT_GROUP};
 use crate::weights::{
-    Dtype, Hy4Weights, Linear2d, Linear2dWithBias, MappedHy4VisionWeights, QuantBits, TensorMeta,
-    WeightsError,
+    dequantize_ggml_q8_0_to_f32, ggml_type_to_weight_format, map_gguf_shard_zero_copy,
+    read_gguf_tensor_f32_from_path, read_gguf_tensor_raw_from_path, Dtype, Hy4Weights, Linear2d,
+    Linear2dWithBias, MappedHy4VisionWeights, QuantBits, TensorMeta, WeightsError,
 };
 use crate::Hy4Tokenizer;
 
@@ -968,6 +974,78 @@ pub struct Hy4VisionReference {
     pub image_newline: Vec<f32>,
 }
 
+/// Alias for [`Hy4VisionReference`] matching the CPU vision tower naming convention.
+pub type Hy4CpuVisionTower = Hy4VisionReference;
+
+fn gguf_req_mmproj_tensor<'a>(
+    file: &'a GgufFile,
+    name: &str,
+) -> Result<&'a GgufTensorInfo, VisionError> {
+    file.tensor(name)
+        .ok_or_else(|| VisionError::InvalidWeights(format!("mmproj missing tensor '{name}'")))
+}
+
+fn read_mmproj_linear_2d_f32(
+    path: &Path,
+    info: &GgufTensorInfo,
+    expected_out: usize,
+    expected_in: usize,
+) -> Result<Vec<f32>, VisionError> {
+    let expected_dims = [expected_in as u64, expected_out as u64];
+    if info.dims.as_slice() != expected_dims {
+        return Err(VisionError::InvalidWeights(format!(
+            "mmproj tensor '{}' dims {:?} != expected {expected_dims:?}",
+            info.name, info.dims
+        )));
+    }
+    match info.ggml_type {
+        GgmlType::F32 | GgmlType::Bf16 | GgmlType::F16 => {
+            Ok(read_gguf_tensor_f32_from_path(path, info)?)
+        }
+        GgmlType::Q8_0 => {
+            let raw = read_gguf_tensor_raw_from_path(path, info)?;
+            Ok(dequantize_ggml_q8_0_to_f32(
+                &raw,
+                expected_out * expected_in,
+                &info.name,
+            )?)
+        }
+        other => Err(VisionError::InvalidWeights(format!(
+            "mmproj tensor '{}' has unsupported dtype {other}",
+            info.name
+        ))),
+    }
+}
+
+fn reorder_perceive_proj0_oihw_to_ohwi(
+    config: &Hy4VisionConfig,
+    raw: &[f32],
+) -> Result<Vec<f32>, VisionError> {
+    let h = config.hidden_size;
+    let merge = config.spatial_merge_size;
+    let merged_h = config.merged_hidden_size();
+    let expected = merged_h * merge * merge * h;
+    if raw.len() != expected {
+        return Err(VisionError::InvalidWeights(format!(
+            "mm.0.weight has {} elements, expected {expected}",
+            raw.len()
+        )));
+    }
+    let mut out = vec![0.0f32; expected];
+    for o in 0..merged_h {
+        for ch in 0..h {
+            for dy in 0..merge {
+                for dx in 0..merge {
+                    let src = (((o * h + ch) * merge + dy) * merge) + dx;
+                    let dst = (((o * merge + dy) * merge + dx) * h) + ch;
+                    out[dst] = raw[src];
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn read_optional_f32(
     weights: &Hy4Weights,
     meta: &Option<TensorMeta>,
@@ -1037,6 +1115,169 @@ impl Hy4VisionReference {
         let perceive_proj2_weight = weights.read_f32(&mapped.perceive.proj_2_weight)?;
         let perceive_proj2_bias = read_optional_f32(weights, &mapped.perceive.proj_2_bias)?;
         let image_newline = weights.read_f32(&mapped.perceive.image_newline)?;
+
+        Ok(Self {
+            config,
+            patch_weight,
+            patch_bias,
+            pos_table,
+            pos_rows,
+            layers,
+            perceive_norm,
+            perceive_proj0_weight,
+            perceive_proj0_bias,
+            perceive_proj2_weight,
+            perceive_proj2_bias,
+            image_newline,
+        })
+    }
+
+    /// Load and dequantize a `mmproj-Hy4.1-flash-{BF16,Q8_0}.gguf` checkpoint into host FP32
+    /// buffers for exact FP64-accumulated CPU reference evaluation.
+    ///
+    /// Handles pre-stripped `[hidden, 16384]` `v.position_embd.weight` (no CLS row 0 skip)
+    /// and unaligned `GgmlType::F16` `v.blk.*.ffn_down.weight` in `Q8_0` `mmproj` files.
+    pub fn from_mmproj_gguf(
+        path: impl AsRef<Path>,
+        expected_out_hidden: usize,
+    ) -> Result<Self, VisionError> {
+        let path = path.as_ref();
+        let meta = inspect_mmproj_gguf(path)
+            .map_err(|err| VisionError::InvalidWeights(format!("mmproj header invalid: {err}")))?;
+        let file = GgufFile::open(path)
+            .map_err(|err| VisionError::InvalidWeights(format!("mmproj open failed: {err}")))?;
+        let config = Hy4VisionConfig::from_mmproj_gguf(&file, &meta, expected_out_hidden)
+            .map_err(|err| VisionError::InvalidWeights(err.to_string()))?;
+
+        let h = config.hidden_size;
+        let inter = config.intermediate_size;
+        let p = config.patch_size;
+        let c = config.num_channels;
+        let merge = config.spatial_merge_size;
+        let merged_h = config.merged_hidden_size();
+        let out_h = config.out_hidden_size;
+
+        let patch_info = gguf_req_mmproj_tensor(&file, "v.patch_embd.weight")?;
+        if patch_info.dims.as_slice() != [p as u64, p as u64, c as u64, h as u64] {
+            return Err(VisionError::InvalidWeights(format!(
+                "v.patch_embd.weight dims {:?} != [{p}, {p}, {c}, {h}]",
+                patch_info.dims
+            )));
+        }
+        let patch_weight = read_gguf_tensor_f32_from_path(path, patch_info)?;
+        let patch_bias = match file.tensor("v.patch_embd.bias") {
+            Some(b) => Some(read_gguf_tensor_f32_from_path(path, b)?),
+            None => None,
+        };
+
+        let pos_info = gguf_req_mmproj_tensor(&file, "v.position_embd.weight")?;
+        if pos_info.dims.len() != 2 || pos_info.dims[0] != h as u64 {
+            return Err(VisionError::InvalidWeights(format!(
+                "v.position_embd.weight dims {:?} disagrees with hidden_size {h}",
+                pos_info.dims
+            )));
+        }
+        let pos_rows = pos_info.dims[1] as usize;
+        resolve_position_grid_layout(pos_rows)?;
+        let pos_table = read_gguf_tensor_f32_from_path(path, pos_info)?;
+
+        let mut layers = Vec::with_capacity(config.num_hidden_layers);
+        for l in 0..config.num_hidden_layers {
+            let read_vec = |suffix: &str, expected: usize| -> Result<Vec<f32>, VisionError> {
+                let name = format!("v.blk.{l}.{suffix}");
+                let t = gguf_req_mmproj_tensor(&file, &name)?;
+                if t.dims.as_slice() != [expected as u64] {
+                    return Err(VisionError::InvalidWeights(format!(
+                        "{name} dims {:?} != [{expected}]",
+                        t.dims
+                    )));
+                }
+                Ok(read_gguf_tensor_f32_from_path(path, t)?)
+            };
+            let read_opt_vec =
+                |suffix: &str, expected: usize| -> Result<Option<Vec<f32>>, VisionError> {
+                    let name = format!("v.blk.{l}.{suffix}");
+                    match file.tensor(&name) {
+                        Some(t) => {
+                            if t.dims.as_slice() != [expected as u64] {
+                                return Err(VisionError::InvalidWeights(format!(
+                                    "{name} dims {:?} != [{expected}]",
+                                    t.dims
+                                )));
+                            }
+                            Ok(Some(read_gguf_tensor_f32_from_path(path, t)?))
+                        }
+                        None => Ok(None),
+                    }
+                };
+            let read_mat =
+                |suffix: &str, out_f: usize, in_f: usize| -> Result<Vec<f32>, VisionError> {
+                    let name = format!("v.blk.{l}.{suffix}");
+                    let t = gguf_req_mmproj_tensor(&file, &name)?;
+                    read_mmproj_linear_2d_f32(path, t, out_f, in_f)
+                };
+
+            layers.push(Hy4VisionLayerCpuWeights {
+                input_ln_weight: read_vec("ln1.weight", h)?,
+                input_ln_bias: read_vec("ln1.bias", h)?,
+                post_attn_ln_weight: read_vec("ln2.weight", h)?,
+                post_attn_ln_bias: read_vec("ln2.bias", h)?,
+                q_weight: read_mat("attn_q.weight", h, h)?,
+                q_bias: read_opt_vec("attn_q.bias", h)?,
+                k_weight: read_mat("attn_k.weight", h, h)?,
+                k_bias: read_opt_vec("attn_k.bias", h)?,
+                v_weight: read_mat("attn_v.weight", h, h)?,
+                v_bias: read_opt_vec("attn_v.bias", h)?,
+                o_weight: read_mat("attn_out.weight", h, h)?,
+                o_bias: read_opt_vec("attn_out.bias", h)?,
+                fc1_weight: read_mat("ffn_up.weight", inter, h)?,
+                fc1_bias: read_opt_vec("ffn_up.bias", inter)?,
+                fc2_weight: read_mat("ffn_down.weight", h, inter)?,
+                fc2_bias: read_opt_vec("ffn_down.bias", h)?,
+            });
+        }
+
+        let perceive_norm = match file.tensor("mm.pre_norm.weight") {
+            Some(t) => Some(read_gguf_tensor_f32_from_path(path, t)?),
+            None => None,
+        };
+        let mm0_info = gguf_req_mmproj_tensor(&file, "mm.0.weight")?;
+        if mm0_info.dims.as_slice() != [merge as u64, merge as u64, h as u64, merged_h as u64] {
+            return Err(VisionError::InvalidWeights(format!(
+                "mm.0.weight dims {:?} != [{merge}, {merge}, {h}, {merged_h}]",
+                mm0_info.dims
+            )));
+        }
+        let mm0_raw = read_gguf_tensor_f32_from_path(path, mm0_info)?;
+        let perceive_proj0_weight = reorder_perceive_proj0_oihw_to_ohwi(&config, &mm0_raw)?;
+        let perceive_proj0_bias = match file.tensor("mm.0.bias") {
+            Some(b) => Some(read_gguf_tensor_f32_from_path(path, b)?),
+            None => None,
+        };
+
+        let mm2_info = gguf_req_mmproj_tensor(&file, "mm.2.weight")?;
+        let mm2_valid_4d = mm2_info.dims.as_slice() == [1, 1, merged_h as u64, out_h as u64];
+        let mm2_valid_2d = mm2_info.dims.as_slice() == [merged_h as u64, out_h as u64];
+        if !mm2_valid_4d && !mm2_valid_2d {
+            return Err(VisionError::InvalidWeights(format!(
+                "mm.2.weight dims {:?} != [1, 1, {merged_h}, {out_h}] or [{merged_h}, {out_h}]",
+                mm2_info.dims
+            )));
+        }
+        let perceive_proj2_weight = read_gguf_tensor_f32_from_path(path, mm2_info)?;
+        let perceive_proj2_bias = match file.tensor("mm.2.bias") {
+            Some(b) => Some(read_gguf_tensor_f32_from_path(path, b)?),
+            None => None,
+        };
+
+        let newline_info = gguf_req_mmproj_tensor(&file, "v.image_newline")?;
+        let image_newline = read_gguf_tensor_f32_from_path(path, newline_info)?;
+        if image_newline.len() != out_h {
+            return Err(VisionError::InvalidWeights(format!(
+                "v.image_newline length {} != out_hidden_size {out_h}",
+                image_newline.len()
+            )));
+        }
 
         Ok(Self {
             config,
@@ -1226,6 +1467,14 @@ enum GpuVisionLinear {
         out_features: usize,
         in_features: usize,
     },
+    Ggml {
+        shard_buffer: Buffer,
+        byte_offset: u64,
+        byte_len: usize,
+        format: GgmlWeightFormat,
+        out_features: usize,
+        in_features: usize,
+    },
     Bf16 {
         weight: Buffer,
         out_features: usize,
@@ -1247,7 +1496,105 @@ impl GpuVisionLinear {
                 biases,
                 ..
             } => packed.len() + scales.len() + biases.len(),
+            Self::Ggml { byte_len, .. } => *byte_len,
             Self::Bf16 { weight, .. } | Self::F32 { weight, .. } => weight.len(),
+        }
+    }
+
+    fn upload_mmproj_gguf(
+        device: &Device,
+        path: &Path,
+        shard_buf: Option<&Buffer>,
+        info: &GgufTensorInfo,
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<(Self, bool), VisionError> {
+        let expected_dims = [in_features as u64, out_features as u64];
+        if info.dims.as_slice() != expected_dims {
+            return Err(VisionError::InvalidWeights(format!(
+                "mmproj tensor '{}' dims {:?} != {expected_dims:?}",
+                info.name, info.dims
+            )));
+        }
+        let byte_len = usize::try_from(info.byte_len).map_err(|_| {
+            VisionError::InvalidWeights(format!("mmproj tensor '{}' byte_len overflow", info.name))
+        })?;
+        match info.ggml_type {
+            GgmlType::Bf16 => {
+                let weight =
+                    if let (Some(sb), Ok(off)) = (shard_buf, usize::try_from(info.data_offset)) {
+                        if off.is_multiple_of(16) {
+                            if let Ok(view) = sb.byte_slice(off, byte_len) {
+                                view
+                            } else {
+                                let raw = read_gguf_tensor_raw_from_path(path, info)?;
+                                device.buffer_from_bytes(&raw)?
+                            }
+                        } else {
+                            let raw = read_gguf_tensor_raw_from_path(path, info)?;
+                            device.buffer_from_bytes(&raw)?
+                        }
+                    } else {
+                        let raw = read_gguf_tensor_raw_from_path(path, info)?;
+                        device.buffer_from_bytes(&raw)?
+                    };
+                Ok((
+                    Self::Bf16 {
+                        weight,
+                        out_features,
+                        in_features,
+                    },
+                    false,
+                ))
+            }
+            GgmlType::F16 | GgmlType::F32 => {
+                // Read F16/F32 via `F_NOCACHE` `pread` and promote F16 -> F32 losslessly
+                // (preserving all 10 IEEE F16 mantissa bits for unaligned `4304`-wide
+                // `ffn_down` in `Q8_0` mmproj without faulting `MAP_PRIVATE` pages).
+                let vals = read_gguf_tensor_f32_from_path(path, info)?;
+                Ok((
+                    Self::F32 {
+                        weight: device.buffer_from_bytes(&f32_slice_to_le_bytes(&vals))?,
+                        out_features,
+                        in_features,
+                    },
+                    false,
+                ))
+            }
+            ty => {
+                let format = ggml_type_to_weight_format(ty).ok_or_else(|| {
+                    VisionError::InvalidWeights(format!(
+                        "unsupported mmproj GGML dtype {ty} on '{}'",
+                        info.name
+                    ))
+                })?;
+                if let Some(sb) = shard_buf {
+                    Ok((
+                        Self::Ggml {
+                            shard_buffer: sb.clone(),
+                            byte_offset: info.data_offset,
+                            byte_len,
+                            format,
+                            out_features,
+                            in_features,
+                        },
+                        true,
+                    ))
+                } else {
+                    let raw = read_gguf_tensor_raw_from_path(path, info)?;
+                    Ok((
+                        Self::Ggml {
+                            shard_buffer: device.buffer_from_bytes(&raw)?,
+                            byte_offset: 0,
+                            byte_len,
+                            format,
+                            out_features,
+                            in_features,
+                        },
+                        true,
+                    ))
+                }
+            }
         }
     }
 
@@ -1343,6 +1690,7 @@ impl GpuVisionLinear {
         rows: usize,
         input: &Buffer,
         out: &Buffer,
+        x_half: Option<&Buffer>,
     ) -> Result<(), VisionError> {
         match self {
             Self::Q8G64 {
@@ -1358,6 +1706,27 @@ impl GpuVisionLinear {
                     *out_features,
                     *in_features,
                     [input, packed, scales, biases, out],
+                )?;
+            }
+            Self::Ggml {
+                shard_buffer,
+                byte_offset,
+                format,
+                out_features,
+                in_features,
+                ..
+            } => {
+                let shape = GgmlLinearShape::new(*format, rows, *out_features, *in_features)?;
+                encode_ggml_linear(
+                    encoder,
+                    shape,
+                    input,
+                    GgmlWeight::new(*format, shard_buffer, *byte_offset),
+                    out,
+                    GgmlLinearScratch {
+                        x_half,
+                        w_tiled: None,
+                    },
                 )?;
             }
             Self::Bf16 {
@@ -1395,6 +1764,13 @@ impl GpuVisionLinear {
     }
 }
 
+struct MmprojUploadCtx<'a> {
+    device: &'a Device,
+    path: &'a Path,
+    shard_buf: Option<&'a Buffer>,
+    file: &'a GgufFile,
+}
+
 struct GpuVisionLinearWithBias {
     weight: GpuVisionLinear,
     bias: Option<Buffer>,
@@ -1427,14 +1803,57 @@ impl GpuVisionLinearWithBias {
         })
     }
 
+    fn upload_mmproj_gguf(
+        ctx: &MmprojUploadCtx<'_>,
+        weight_name: &str,
+        bias_name: &str,
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<(Self, bool), VisionError> {
+        let w_info = gguf_req_mmproj_tensor(ctx.file, weight_name)?;
+        let (weight, is_ggml) = GpuVisionLinear::upload_mmproj_gguf(
+            ctx.device,
+            ctx.path,
+            ctx.shard_buf,
+            w_info,
+            out_features,
+            in_features,
+        )?;
+        let bias = match ctx.file.tensor(bias_name) {
+            Some(b_info) => {
+                if b_info.dims.as_slice() != [out_features as u64] {
+                    return Err(VisionError::InvalidWeights(format!(
+                        "{bias_name} dims {:?} != [{out_features}]",
+                        b_info.dims
+                    )));
+                }
+                let vals = read_gguf_tensor_f32_from_path(ctx.path, b_info)?;
+                Some(
+                    ctx.device
+                        .buffer_from_bytes(&f32_slice_to_le_bytes(&vals))?,
+                )
+            }
+            None => None,
+        };
+        Ok((
+            Self {
+                weight,
+                bias,
+                out_features,
+            },
+            is_ggml,
+        ))
+    }
+
     fn encode(
         &self,
         encoder: &Encoder<'_>,
         rows: usize,
         input: &Buffer,
         out: &Buffer,
+        x_half: Option<&Buffer>,
     ) -> Result<(), VisionError> {
-        self.weight.encode(encoder, rows, input, out)?;
+        self.weight.encode(encoder, rows, input, out, x_half)?;
         if let Some(bias) = &self.bias {
             let shape = VisionBiasShape::new(rows, self.out_features)?;
             encode_vision_bias(encoder, shape, out, bias, out)?;
@@ -1482,6 +1901,7 @@ pub struct Hy4VisionEncoder {
     perceive_proj0: GpuVisionLinearWithBias,
     perceive_proj2: GpuVisionLinearWithBias,
     image_newline_f32: Vec<f32>,
+    has_ggml_weights: bool,
 }
 
 impl Hy4VisionEncoder {
@@ -1610,6 +2030,216 @@ impl Hy4VisionEncoder {
             perceive_proj0,
             perceive_proj2,
             image_newline_f32,
+            has_ggml_weights: false,
+        })
+    }
+
+    /// Open and bind a `mmproj-Hy4.1-flash-{BF16,Q8_0}.gguf` vision projector on `device`
+    /// using zero-copy `MAP_PRIVATE` buffers for `BF16` / `Q8_0` matrices and lossless
+    /// `F_NOCACHE` `F16 -> F32` upload for unaligned `4304`-wide `ffn_down` matrices.
+    pub fn open_mmproj_gguf(
+        device: &Device,
+        path: impl AsRef<Path>,
+        expected_out_hidden: usize,
+    ) -> Result<Self, VisionError> {
+        let path = path.as_ref();
+        let meta = inspect_mmproj_gguf(path)
+            .map_err(|err| VisionError::InvalidWeights(format!("mmproj header invalid: {err}")))?;
+        let file = GgufFile::open(path)
+            .map_err(|err| VisionError::InvalidWeights(format!("mmproj open failed: {err}")))?;
+        let config = Hy4VisionConfig::from_mmproj_gguf(&file, &meta, expected_out_hidden)
+            .map_err(|err| VisionError::InvalidWeights(err.to_string()))?;
+
+        let h = config.hidden_size;
+        let inter = config.intermediate_size;
+        let p = config.patch_size;
+        let c = config.num_channels;
+        let merge = config.spatial_merge_size;
+        let merged_h = config.merged_hidden_size();
+        let out_h = config.out_hidden_size;
+        let patch_dim = c * p * p;
+
+        let shard_buf = map_gguf_shard_zero_copy(device, path);
+        let upload_f32_tensor = |name: &str, expected: &[u64]| -> Result<Buffer, VisionError> {
+            let t = gguf_req_mmproj_tensor(&file, name)?;
+            if t.dims.as_slice() != expected {
+                return Err(VisionError::InvalidWeights(format!(
+                    "{name} dims {:?} != {expected:?}",
+                    t.dims
+                )));
+            }
+            let vals = read_gguf_tensor_f32_from_path(path, t)?;
+            Ok(device.buffer_from_bytes(&f32_slice_to_le_bytes(&vals))?)
+        };
+
+        let patch_info = gguf_req_mmproj_tensor(&file, "v.patch_embd.weight")?;
+        if patch_info.dims.as_slice() != [p as u64, p as u64, c as u64, h as u64] {
+            return Err(VisionError::InvalidWeights(format!(
+                "v.patch_embd.weight dims {:?} != [{p}, {p}, {c}, {h}]",
+                patch_info.dims
+            )));
+        }
+        let patch_vals = read_gguf_tensor_f32_from_path(path, patch_info)?;
+        let patch_bias = match file.tensor("v.patch_embd.bias") {
+            Some(_) => Some(upload_f32_tensor("v.patch_embd.bias", &[h as u64])?),
+            None => None,
+        };
+        let patch_proj = GpuVisionLinearWithBias {
+            weight: GpuVisionLinear::F32 {
+                weight: device.buffer_from_bytes(&f32_slice_to_le_bytes(&patch_vals))?,
+                out_features: h,
+                in_features: patch_dim,
+            },
+            bias: patch_bias,
+            out_features: h,
+        };
+
+        let pos_info = gguf_req_mmproj_tensor(&file, "v.position_embd.weight")?;
+        if pos_info.dims.len() != 2 || pos_info.dims[0] != h as u64 {
+            return Err(VisionError::InvalidWeights(format!(
+                "v.position_embd.weight dims {:?} disagrees with hidden_size {h}",
+                pos_info.dims
+            )));
+        }
+        let pos_rows = pos_info.dims[1] as usize;
+        resolve_position_grid_layout(pos_rows)?;
+        let pos_table_f32 = read_gguf_tensor_f32_from_path(path, pos_info)?;
+
+        let upload_ctx = MmprojUploadCtx {
+            device,
+            path,
+            shard_buf: shard_buf.as_ref(),
+            file: &file,
+        };
+        let mut layers = Vec::with_capacity(config.num_hidden_layers);
+        let mut has_ggml_weights = false;
+        for l in 0..config.num_hidden_layers {
+            let (q_proj, g_q) = GpuVisionLinearWithBias::upload_mmproj_gguf(
+                &upload_ctx,
+                &format!("v.blk.{l}.attn_q.weight"),
+                &format!("v.blk.{l}.attn_q.bias"),
+                h,
+                h,
+            )?;
+            let (k_proj, g_k) = GpuVisionLinearWithBias::upload_mmproj_gguf(
+                &upload_ctx,
+                &format!("v.blk.{l}.attn_k.weight"),
+                &format!("v.blk.{l}.attn_k.bias"),
+                h,
+                h,
+            )?;
+            let (v_proj, g_v) = GpuVisionLinearWithBias::upload_mmproj_gguf(
+                &upload_ctx,
+                &format!("v.blk.{l}.attn_v.weight"),
+                &format!("v.blk.{l}.attn_v.bias"),
+                h,
+                h,
+            )?;
+            let (o_proj, g_o) = GpuVisionLinearWithBias::upload_mmproj_gguf(
+                &upload_ctx,
+                &format!("v.blk.{l}.attn_out.weight"),
+                &format!("v.blk.{l}.attn_out.bias"),
+                h,
+                h,
+            )?;
+            let (fc1, g_1) = GpuVisionLinearWithBias::upload_mmproj_gguf(
+                &upload_ctx,
+                &format!("v.blk.{l}.ffn_up.weight"),
+                &format!("v.blk.{l}.ffn_up.bias"),
+                inter,
+                h,
+            )?;
+            let (fc2, g_2) = GpuVisionLinearWithBias::upload_mmproj_gguf(
+                &upload_ctx,
+                &format!("v.blk.{l}.ffn_down.weight"),
+                &format!("v.blk.{l}.ffn_down.bias"),
+                h,
+                inter,
+            )?;
+            has_ggml_weights |= g_q || g_k || g_v || g_o || g_1 || g_2;
+            layers.push(GpuVisionLayer {
+                input_ln_w: upload_f32_tensor(&format!("v.blk.{l}.ln1.weight"), &[h as u64])?,
+                input_ln_b: upload_f32_tensor(&format!("v.blk.{l}.ln1.bias"), &[h as u64])?,
+                post_attn_ln_w: upload_f32_tensor(&format!("v.blk.{l}.ln2.weight"), &[h as u64])?,
+                post_attn_ln_b: upload_f32_tensor(&format!("v.blk.{l}.ln2.bias"), &[h as u64])?,
+                q_proj,
+                k_proj,
+                v_proj,
+                o_proj,
+                fc1,
+                fc2,
+            });
+        }
+
+        let perceive_norm = match file.tensor("mm.pre_norm.weight") {
+            Some(_) => Some(upload_f32_tensor("mm.pre_norm.weight", &[h as u64])?),
+            None => None,
+        };
+        let mm0_info = gguf_req_mmproj_tensor(&file, "mm.0.weight")?;
+        if mm0_info.dims.as_slice() != [merge as u64, merge as u64, h as u64, merged_h as u64] {
+            return Err(VisionError::InvalidWeights(format!(
+                "mm.0.weight dims {:?} != [{merge}, {merge}, {h}, {merged_h}]",
+                mm0_info.dims
+            )));
+        }
+        let mm0_raw = read_gguf_tensor_f32_from_path(path, mm0_info)?;
+        let mm0_canon = reorder_perceive_proj0_oihw_to_ohwi(&config, &mm0_raw)?;
+        let perceive_proj0 = GpuVisionLinearWithBias {
+            weight: GpuVisionLinear::F32 {
+                weight: device.buffer_from_bytes(&f32_slice_to_le_bytes(&mm0_canon))?,
+                out_features: merged_h,
+                in_features: merged_h,
+            },
+            bias: match file.tensor("mm.0.bias") {
+                Some(_) => Some(upload_f32_tensor("mm.0.bias", &[merged_h as u64])?),
+                None => None,
+            },
+            out_features: merged_h,
+        };
+
+        let mm2_info = gguf_req_mmproj_tensor(&file, "mm.2.weight")?;
+        let mm2_valid_4d = mm2_info.dims.as_slice() == [1, 1, merged_h as u64, out_h as u64];
+        let mm2_valid_2d = mm2_info.dims.as_slice() == [merged_h as u64, out_h as u64];
+        if !mm2_valid_4d && !mm2_valid_2d {
+            return Err(VisionError::InvalidWeights(format!(
+                "mm.2.weight dims {:?} != [1, 1, {merged_h}, {out_h}] or [{merged_h}, {out_h}]",
+                mm2_info.dims
+            )));
+        }
+        let mm2_raw = read_gguf_tensor_f32_from_path(path, mm2_info)?;
+        let perceive_proj2 = GpuVisionLinearWithBias {
+            weight: GpuVisionLinear::F32 {
+                weight: device.buffer_from_bytes(&f32_slice_to_le_bytes(&mm2_raw))?,
+                out_features: out_h,
+                in_features: merged_h,
+            },
+            bias: match file.tensor("mm.2.bias") {
+                Some(_) => Some(upload_f32_tensor("mm.2.bias", &[out_h as u64])?),
+                None => None,
+            },
+            out_features: out_h,
+        };
+
+        let newline_info = gguf_req_mmproj_tensor(&file, "v.image_newline")?;
+        let image_newline_f32 = read_gguf_tensor_f32_from_path(path, newline_info)?;
+        if image_newline_f32.len() != out_h {
+            return Err(VisionError::InvalidWeights(format!(
+                "v.image_newline length {} disagrees with out_hidden_size {out_h}",
+                image_newline_f32.len()
+            )));
+        }
+
+        Ok(Self {
+            config,
+            patch_proj,
+            pos_table_f32,
+            pos_rows,
+            layers,
+            perceive_norm,
+            perceive_proj0,
+            perceive_proj2,
+            image_newline_f32,
+            has_ggml_weights,
         })
     }
 
@@ -1670,6 +2300,13 @@ impl Hy4VisionEncoder {
         let attn_buf = device.buffer(n * d * 4)?;
         let tmp_buf = device.buffer(n * d * 4)?;
         let ff_buf = device.buffer(n * inter * 4)?;
+        let x_half_buf = if self.has_ggml_weights {
+            let max_in = d.max(inter);
+            let bytes = (n * max_in * 2).next_multiple_of(16).max(16);
+            Some(device.buffer_untracked(bytes)?)
+        } else {
+            None
+        };
 
         let norm_shape = VisionNormShape::new(n, d)?;
         let attn_shape = VisionAttentionShape::new(n, heads, head_dim, 1)?;
@@ -1680,7 +2317,8 @@ impl Hy4VisionEncoder {
             let _guard = device.active_work_guard();
             let enc = device.encode()?;
             let res: Result<(), VisionError> = (|| {
-                self.patch_proj.encode(&enc, n, &patches_buf, &x_buf)?;
+                self.patch_proj
+                    .encode(&enc, n, &patches_buf, &x_buf, x_half_buf.as_ref())?;
                 encode_add(&enc, &x_buf, &pos_buf, &x_buf, n * d)?;
 
                 for layer in &self.layers {
@@ -1693,9 +2331,15 @@ impl Hy4VisionEncoder {
                         &h_buf,
                         eps,
                     )?;
-                    layer.q_proj.encode(&enc, n, &h_buf, &q_buf)?;
-                    layer.k_proj.encode(&enc, n, &h_buf, &k_buf)?;
-                    layer.v_proj.encode(&enc, n, &h_buf, &v_buf)?;
+                    layer
+                        .q_proj
+                        .encode(&enc, n, &h_buf, &q_buf, x_half_buf.as_ref())?;
+                    layer
+                        .k_proj
+                        .encode(&enc, n, &h_buf, &k_buf, x_half_buf.as_ref())?;
+                    layer
+                        .v_proj
+                        .encode(&enc, n, &h_buf, &v_buf, x_half_buf.as_ref())?;
                     encode_vision_segment_attention(
                         &enc,
                         attn_shape,
@@ -1705,7 +2349,9 @@ impl Hy4VisionEncoder {
                         &cu_seqlens,
                         &attn_buf,
                     )?;
-                    layer.o_proj.encode(&enc, n, &attn_buf, &tmp_buf)?;
+                    layer
+                        .o_proj
+                        .encode(&enc, n, &attn_buf, &tmp_buf, x_half_buf.as_ref())?;
                     encode_add(&enc, &x_buf, &tmp_buf, &x_buf, n * d)?;
 
                     encode_vision_layer_norm(
@@ -1717,9 +2363,13 @@ impl Hy4VisionEncoder {
                         &h_buf,
                         eps,
                     )?;
-                    layer.fc1.encode(&enc, n, &h_buf, &ff_buf)?;
+                    layer
+                        .fc1
+                        .encode(&enc, n, &h_buf, &ff_buf, x_half_buf.as_ref())?;
                     encode_vision_gelu(&enc, VISION_GELU_TANH_KERNEL, n * inter, &ff_buf, &ff_buf)?;
-                    layer.fc2.encode(&enc, n, &ff_buf, &tmp_buf)?;
+                    layer
+                        .fc2
+                        .encode(&enc, n, &ff_buf, &tmp_buf, x_half_buf.as_ref())?;
                     encode_add(&enc, &x_buf, &tmp_buf, &x_buf, n * d)?;
                 }
 
@@ -1753,7 +2403,7 @@ impl Hy4VisionEncoder {
             let enc = device.encode()?;
             let res: Result<(), VisionError> = (|| {
                 self.perceive_proj0
-                    .encode(&enc, cells, &merged_buf, &mid_buf)?;
+                    .encode(&enc, cells, &merged_buf, &mid_buf, None)?;
                 encode_vision_gelu(
                     &enc,
                     VISION_GELU_EXACT_KERNEL,
@@ -1762,7 +2412,7 @@ impl Hy4VisionEncoder {
                     &mid_buf,
                 )?;
                 self.perceive_proj2
-                    .encode(&enc, cells, &mid_buf, &cells_out_buf)?;
+                    .encode(&enc, cells, &mid_buf, &cells_out_buf, None)?;
                 Ok(())
             })();
             let fin = enc.finish();

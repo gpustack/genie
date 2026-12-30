@@ -702,6 +702,7 @@ version = "0.0.0"
 dependencies = [
  "ane",
  "audio",
+ "blocks",
  "cache",
  "clover",
  "cohere_asr_v2",
@@ -950,6 +951,7 @@ dependencies = [
 name = "genie-verify"
 version = "0.0.0"
 dependencies = [
+ "blocks",
  "metal",
  "serde",
  "serde_json",
@@ -1747,6 +1749,7 @@ name = "mistral_large5"
 version = "0.0.0"
 dependencies = [
  "blocks",
+ "memmap2",
  "metal",
  "minijinja",
  "minijinja-contrib",
@@ -1817,6 +1820,7 @@ version = "0.0.0"
 dependencies = [
  "blocks",
  "fancy-regex",
+ "memmap2",
  "metal",
  "minijinja",
  "minijinja-contrib",
