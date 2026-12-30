@@ -277,16 +277,15 @@ impl HostProfile {
     pub fn should_reserve_streaming_ubc(
         &self,
         model: &ModelProfile,
-        expert_residency: ExpertResidencyPolicy,
+        constraints: &PlannerConstraints,
         evictable_bytes: EvictableBytes,
-        external_drafter_bytes: u64,
     ) -> bool {
         if !model.architecture.supports_expert_streaming()
-            || expert_residency == ExpertResidencyPolicy::ForceResident
+            || constraints.expert_residency == ExpertResidencyPolicy::ForceResident
         {
             return false;
         }
-        if model.is_zero_copy_gguf && expert_residency == ExpertResidencyPolicy::Auto {
+        if model.is_zero_copy_gguf && constraints.expert_residency == ExpertResidencyPolicy::Auto {
             let non_stream_live = self.live_genie_ceiling_bytes_with_held(evictable_bytes, false);
             let non_stream_safe = match non_stream_live {
                 Some(live) => self
@@ -294,16 +293,30 @@ impl HostProfile {
                     .min(live.saturating_sub(SCRATCH_RESERVE_BYTES)),
                 None => self.safe_budget_bytes(),
             };
-            let min_ctx = MINIMAL_SESSION_CONTEXT.min(model.default_target_context());
-            let min_kv = if model.architecture.supports_int8_kv() {
-                KvFormat::Int8
+            let min_ctx = constraints
+                .context
+                .unwrap_or_else(|| MINIMAL_SESSION_CONTEXT.min(model.default_target_context()))
+                .max(1);
+            let probe_conc = constraints.concurrency.unwrap_or(1).max(1) as u64;
+            let min_kv =
+                constraints
+                    .kv_format
+                    .unwrap_or(if model.architecture.supports_int8_kv() {
+                        KvFormat::Int8
+                    } else {
+                        KvFormat::Bf16
+                    });
+            let min_session = model
+                .session_state_bytes_per_lane(min_ctx, min_kv)
+                .saturating_mul(probe_conc);
+            let drafter_bytes = if constraints.speculative_disabled {
+                0
+            } else if constraints.external_drafter_bytes > 0 {
+                constraints.external_drafter_bytes
             } else {
-                KvFormat::Bf16
+                model.bundled_speculator_bytes
             };
-            let min_session = model.session_state_bytes_per_lane(min_ctx, min_kv);
-            let full_weights = model
-                .resident_weight_bytes
-                .saturating_add(external_drafter_bytes);
+            let full_weights = model.resident_weight_bytes.saturating_add(drafter_bytes);
             if full_weights.saturating_add(min_session) <= non_stream_safe {
                 return false;
             }
@@ -778,7 +791,14 @@ pub(crate) fn discover_local_hy4_dfly_gguf(
 ) -> Option<(PathBuf, blocks::gguf::DflyHeaderMetadata)> {
     match hy4_flash::discover_dfly2_gguf(model_path, extra_gguf_shards, cfg) {
         hy4_flash::Dfly2GgufDiscovery::Found { path, meta, .. } => return Some((path, meta)),
-        hy4_flash::Dfly2GgufDiscovery::Invalid { .. } => return None,
+        hy4_flash::Dfly2GgufDiscovery::Invalid { path, reason } => {
+            metal::log_warn!(
+                metal::log::LogDomain::Engine,
+                "ignoring incompatible local DFly2.1 GGUF '{}' during planning: {reason}",
+                path.display()
+            );
+            return None;
+        }
         hy4_flash::Dfly2GgufDiscovery::Absent => {}
     }
     // Check parent directory for subdir-repo layouts (`snapshots/<sha>/<variant>/model.gguf`
@@ -791,7 +811,15 @@ pub(crate) fn discover_local_hy4_dfly_gguf(
     let parent = base_dir.parent()?;
     match hy4_flash::discover_dfly2_gguf(parent, &[], cfg) {
         hy4_flash::Dfly2GgufDiscovery::Found { path, meta, .. } => Some((path, meta)),
-        _ => None,
+        hy4_flash::Dfly2GgufDiscovery::Invalid { path, reason } => {
+            metal::log_warn!(
+                metal::log::LogDomain::Engine,
+                "ignoring incompatible parent-dir DFly2.1 GGUF '{}' during planning: {reason}",
+                path.display()
+            );
+            None
+        }
+        hy4_flash::Dfly2GgufDiscovery::Absent => None,
     }
 }
 
@@ -816,10 +844,22 @@ fn remote_hy4_dfly_speculator(
     let Some(ref drafter_file) = meta.drafter_file else {
         return (None, 0);
     };
-    let Ok(dfly_cfg) = hy4_flash::Dfly2Config::from_gguf(drafter_file) else {
-        return (None, 0);
+    let label_ref = meta.drafter_path.as_deref().unwrap_or("dfly.gguf");
+    let dfly_cfg = match hy4_flash::Dfly2Config::from_gguf(drafter_file) {
+        Ok(c) => c,
+        Err(err) => {
+            metal::log_warn!(
+                metal::log::LogDomain::Engine,
+                "ignoring incompatible remote DFly2.1 GGUF '{label_ref}' header during planning: {err}"
+            );
+            return (None, 0);
+        }
     };
-    if dfly_cfg.validate_against_target(cfg).is_err() {
+    if let Err(err) = dfly_cfg.validate_against_target(cfg) {
+        metal::log_warn!(
+            metal::log::LogDomain::Engine,
+            "ignoring incompatible remote DFly2.1 GGUF '{label_ref}' target match during planning: {err}"
+        );
         return (None, 0);
     }
     let bytes = meta
@@ -837,11 +877,28 @@ fn remote_hy4_dfly_speculator(
 fn remote_dspark_speculator(
     meta: &hub::RemoteGgufMetadata,
     expected_hidden_size: usize,
+    expected_num_layers: usize,
 ) -> (Option<(u64, String)>, u64) {
     let Some(ref drafter_file) = meta.drafter_file else {
         return (None, 0);
     };
+    let label_ref = meta.drafter_path.as_deref().unwrap_or("dspark.gguf");
     if drafter_file.metadata_str("general.architecture") != Some("dflash") {
+        metal::log_warn!(
+            metal::log::LogDomain::Engine,
+            "ignoring remote DSpark GGUF '{label_ref}' with non-dflash architecture during planning"
+        );
+        return (None, 0);
+    }
+    let single_pass = drafter_file
+        .metadata("dflash.hyper_connection.single_pass")
+        .and_then(blocks::gguf::GgufMetadataValue::as_bool)
+        .unwrap_or(false);
+    if !single_pass {
+        metal::log_warn!(
+            metal::log::LogDomain::Engine,
+            "ignoring remote DSpark GGUF '{label_ref}' missing single_pass=true during planning"
+        );
         return (None, 0);
     }
     let Some(dim) = drafter_file
@@ -849,9 +906,51 @@ fn remote_dspark_speculator(
         .and_then(blocks::gguf::GgufMetadataValue::as_u64_lossless)
         .and_then(|v| usize::try_from(v).ok())
     else {
+        metal::log_warn!(
+            metal::log::LogDomain::Engine,
+            "ignoring remote DSpark GGUF '{label_ref}' missing dflash.embedding_length during planning"
+        );
         return (None, 0);
     };
     if dim != expected_hidden_size {
+        metal::log_warn!(
+            metal::log::LogDomain::Engine,
+            "ignoring remote DSpark GGUF '{label_ref}' hidden_size mismatch ({dim} != {expected_hidden_size})"
+        );
+        return (None, 0);
+    }
+    let target_layers_ok = drafter_file
+        .metadata("dflash.target_layers")
+        .and_then(blocks::gguf::GgufMetadataValue::as_array)
+        .is_some_and(|arr| {
+            use blocks::gguf::GgufMetadataArray;
+            match arr {
+                GgufMetadataArray::U32(v) => {
+                    !v.is_empty() && v.iter().all(|&l| (l as usize) < expected_num_layers)
+                }
+                GgufMetadataArray::I32(v) => {
+                    !v.is_empty()
+                        && v.iter()
+                            .all(|&l| l >= 0 && (l as usize) < expected_num_layers)
+                }
+                GgufMetadataArray::U64(v) => {
+                    !v.is_empty()
+                        && v.iter()
+                            .all(|&l| usize::try_from(l).is_ok_and(|x| x < expected_num_layers))
+                }
+                GgufMetadataArray::I64(v) => {
+                    !v.is_empty()
+                        && v.iter()
+                            .all(|&l| usize::try_from(l).is_ok_and(|x| x < expected_num_layers))
+                }
+                _ => false,
+            }
+        });
+    if !target_layers_ok {
+        metal::log_warn!(
+            metal::log::LogDomain::Engine,
+            "ignoring remote DSpark GGUF '{label_ref}' with invalid or out-of-range dflash.target_layers (expected < {expected_num_layers})"
+        );
         return (None, 0);
     }
     let bytes = meta
@@ -2865,7 +2964,7 @@ impl ModelProfile {
                 let (bundled_speculator, drafter_download_bytes) = if aux.skip_bundled_drafter {
                     (None, 0u64)
                 } else {
-                    remote_dspark_speculator(meta, cfg.hidden_size)
+                    remote_dspark_speculator(meta, cfg.hidden_size, cfg.num_layers)
                 };
                 let total_download = backbone_download_bytes
                     .saturating_add(ple_download_bytes)

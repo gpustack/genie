@@ -887,18 +887,28 @@ fn validate_local_drafter_path(drafter: &Path) -> Result<(), String> {
         return Ok(());
     }
     if is_gguf_file_path(drafter) {
-        if let Ok(file) = blocks::gguf::GgufFile::open(drafter) {
-            if file.metadata_str("general.architecture")
+        let is_dfly_hint = drafter
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(blocks::gguf::is_dfly_filename_hint);
+        let file = blocks::gguf::GgufFile::open(drafter).map_err(|err| {
+            let kind = if is_dfly_hint { "DFly2.1 " } else { "" };
+            format!(
+                "invalid GGUF {kind}speculative drafter '{}': {err}",
+                drafter.display()
+            )
+        })?;
+        if is_dfly_hint
+            || file.metadata_str("general.architecture")
                 == Some(hy4_flash::HY4_DFLY_GGUF_ARCHITECTURE)
-            {
-                blocks::gguf::inspect_dfly_gguf(drafter).map_err(|err| {
-                    format!(
-                        "invalid GGUF DFly2.1 speculative drafter '{}': {err}",
-                        drafter.display()
-                    )
-                })?;
-                return Ok(());
-            }
+        {
+            blocks::gguf::inspect_dfly_gguf(drafter).map_err(|err| {
+                format!(
+                    "invalid GGUF DFly2.1 speculative drafter '{}': {err}",
+                    drafter.display()
+                )
+            })?;
+            return Ok(());
         }
         blocks::gguf::inspect_dspark_gguf(drafter).map_err(|err| {
             format!(
@@ -958,6 +968,27 @@ pub(crate) fn is_hy4_flash_gguf_model(path: &Path) -> bool {
 ///
 /// Cross-format SafeTensors `DFlash2` drafters are permitted on `qwen4exp`,
 /// `nemochonk`, and `muse-glimmer` GGUF targets.
+fn reject_speculative_hf_for_gguf_architecture(
+    architecture: planner::ModelArchitecture,
+    spec: &hub::HfRepoSpec,
+) -> Result<(), String> {
+    if spec.variant().is_some() {
+        return Err(speculative_hf_gguf_error(spec));
+    }
+    match architecture {
+        planner::ModelArchitecture::DeepSeekV4Flash => Err(format!(
+            "--speculative-hf '{spec}' is only supported for safetensors drafters; for DeepSeek-V4.1-Flash GGUF models, download the DSpark .gguf file locally and pass --speculative <path/to/dspark-*.gguf>"
+        )),
+        planner::ModelArchitecture::Hy4Flash => Err(format!(
+            "--speculative-hf '{spec}' is only supported for safetensors DFlash2 drafters; for Hy4.1-Flash GGUF models, use the bundled dfly-*.gguf sidecar or pass --speculative <path/to/dfly-*.gguf>"
+        )),
+        planner::ModelArchitecture::Qwen4Moe
+        | planner::ModelArchitecture::MistralLarge5
+        | planner::ModelArchitecture::MuseGlimmer => Ok(()),
+        _ => Err(speculative_hf_gguf_error(spec)),
+    }
+}
+
 fn reject_speculative_hf_for_gguf_model(
     model_path: &Path,
     drafter_hf: Option<&hub::HfRepoSpec>,
@@ -965,26 +996,37 @@ fn reject_speculative_hf_for_gguf_model(
     let Some(spec) = drafter_hf else {
         return Ok(());
     };
-    if spec.variant().is_some() {
-        return Err(speculative_hf_gguf_error(spec));
-    }
     if is_deepseek_v4_flash_model(model_path) {
-        return Err(format!(
-            "--speculative-hf '{spec}' is only supported for safetensors drafters; for DeepSeek-V4.1-Flash GGUF models, download the DSpark .gguf file locally and pass --speculative <path/to/dspark-*.gguf>"
-        ));
+        return reject_speculative_hf_for_gguf_architecture(
+            planner::ModelArchitecture::DeepSeekV4Flash,
+            spec,
+        );
     }
     if is_hy4_flash_gguf_model(model_path) {
-        return Err(format!(
-            "--speculative-hf '{spec}' is only supported for safetensors DFlash2 drafters; for Hy4.1-Flash GGUF models, use the bundled dfly-*.gguf sidecar or pass --speculative <path/to/dfly-*.gguf>"
-        ));
+        return reject_speculative_hf_for_gguf_architecture(
+            planner::ModelArchitecture::Hy4Flash,
+            spec,
+        );
     }
-    if is_qwen4_gguf_model(model_path)
-        || mistral_large5::is_mistral_large5_gguf_path(model_path)
-        || muse_glimmer::is_muse_glimmer_gguf_path(model_path)
-    {
-        return Ok(());
+    if is_qwen4_gguf_model(model_path) {
+        return reject_speculative_hf_for_gguf_architecture(
+            planner::ModelArchitecture::Qwen4Moe,
+            spec,
+        );
     }
-    if is_gguf_file_path(model_path) {
+    if mistral_large5::is_mistral_large5_gguf_path(model_path) {
+        return reject_speculative_hf_for_gguf_architecture(
+            planner::ModelArchitecture::MistralLarge5,
+            spec,
+        );
+    }
+    if muse_glimmer::is_muse_glimmer_gguf_path(model_path) {
+        return reject_speculative_hf_for_gguf_architecture(
+            planner::ModelArchitecture::MuseGlimmer,
+            spec,
+        );
+    }
+    if spec.variant().is_some() || is_gguf_file_path(model_path) {
         return Err(speculative_hf_gguf_error(spec));
     }
     Ok(())
@@ -2569,12 +2611,8 @@ fn resolve_generate_plan(
         &profile,
         cold_dir.as_deref(),
     );
-    let is_streaming_shards = host.should_reserve_streaming_ubc(
-        &profile,
-        expert_residency,
-        planner::EvictableBytes::ZERO,
-        constraints.external_drafter_bytes,
-    );
+    let is_streaming_shards =
+        host.should_reserve_streaming_ubc(&profile, &constraints, planner::EvictableBytes::ZERO);
     constraints.live_genie_ceiling_bytes =
         host.live_genie_ceiling_bytes_for_streaming(is_streaming_shards);
     let plan = planner::plan_runtime(&host, &profile, &constraints);
@@ -5557,14 +5595,7 @@ fn plan_command(arguments: &[String]) -> Result<(), String> {
         }
     } else if resolved_is_gguf {
         if let Some(ModelSource::HfRepo(spec)) = &options.drafter {
-            if !matches!(
-                profile.architecture,
-                planner::ModelArchitecture::Qwen4Moe
-                    | planner::ModelArchitecture::MistralLarge5
-                    | planner::ModelArchitecture::MuseGlimmer
-            ) {
-                return Err(speculative_hf_gguf_error(spec));
-            }
+            reject_speculative_hf_for_gguf_architecture(profile.architecture, spec)?;
         }
     }
     let external_drafter_bytes = match &options.drafter {
@@ -5602,16 +5633,11 @@ fn plan_command(arguments: &[String]) -> Result<(), String> {
         lookup_window_tokens,
         expert_residency,
         mode: planner::PlannerMode::Serve,
-        live_genie_ceiling_bytes: host.live_genie_ceiling_bytes_for_streaming(
-            host.should_reserve_streaming_ubc(
-                &profile,
-                expert_residency,
-                planner::EvictableBytes::ZERO,
-                external_drafter_bytes,
-            ),
-        ),
         ..planner::PlannerConstraints::default()
     };
+    constraints.live_genie_ceiling_bytes = host.live_genie_ceiling_bytes_for_streaming(
+        host.should_reserve_streaming_ubc(&profile, &constraints, planner::EvictableBytes::ZERO),
+    );
     if options.prefix_cache_enabled {
         let local_hotset_target = match &options.model {
             ModelSource::LocalDir(dir) => Some((dir.clone(), options.extra_gguf_shards.clone())),
@@ -8292,16 +8318,12 @@ fn plan_runtime_for_serve_dir(
         mode: planner::PlannerMode::Serve,
         hotset_profile: None,
         hotset_knee_bandwidths: None,
-        live_genie_ceiling_bytes: host.live_genie_ceiling_bytes_with_held(
-            inputs.evictable_bytes,
-            host.should_reserve_streaming_ubc(
-                inputs.profile,
-                inputs.expert_residency,
-                inputs.evictable_bytes,
-                inputs.external_drafter_bytes,
-            ),
-        ),
+        live_genie_ceiling_bytes: None,
     };
+    constraints.live_genie_ceiling_bytes = host.live_genie_ceiling_bytes_with_held(
+        inputs.evictable_bytes,
+        host.should_reserve_streaming_ubc(inputs.profile, &constraints, inputs.evictable_bytes),
+    );
     constraints.apply_local_expert_hotset(
         &host,
         inputs.dir,
