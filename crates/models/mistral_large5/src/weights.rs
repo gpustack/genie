@@ -4449,7 +4449,13 @@ fn compute_gguf_weight_identity(
     hasher.update((shards.backbone_shards().len() as u64).to_le_bytes());
 
     for (idx, shard) in shards.backbone_shards().iter().enumerate() {
-        let p = &shard_paths[idx];
+        let p = shard_paths.get(idx).ok_or_else(|| {
+            MistralLarge5WeightsError::InvalidSafetensors(format!(
+                "GGUF shard path list length {} is shorter than backbone shard count {}",
+                shard_paths.len(),
+                shards.backbone_shards().len()
+            ))
+        })?;
         let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
         hasher.update((fname.len() as u64).to_le_bytes());
         hasher.update(fname.as_bytes());

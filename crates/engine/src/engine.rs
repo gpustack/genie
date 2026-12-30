@@ -537,8 +537,7 @@ pub(crate) fn reject_standalone_drafter_gguf_path(path: &Path) -> Result<(), Eng
     if parsed
         .as_ref()
         .is_some_and(mistral_large5::is_nemochonk_mtp_only_gguf)
-        || lower_name.starts_with("mtp-")
-        || lower_name.contains("-mtp-")
+        || (parsed.is_none() && (lower_name.starts_with("mtp-") || lower_name.contains("-mtp-")))
     {
         return Err(EngineError::Model(format!(
             "'{}' is a standalone MTP speculative drafter GGUF (not a runnable backbone model); pass the backbone GGUF checkpoint as --model",

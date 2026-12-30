@@ -2,9 +2,8 @@
 //!
 //! This small module isolates the crate's only `unsafe` blocks:
 //! - opening a private copy-on-write (`MAP_PRIVATE`) file mapping via
-//!   [`memmap2::MmapOptions::map_copy`],
-//! - querying the OS virtual memory page size via POSIX `getpagesize`, and
-//! - configuring macOS `F_NOCACHE` / `F_RDAHEAD` hints when reading shards.
+//!   [`memmap2::MmapOptions::map_copy`], and
+//! - querying the OS virtual memory page size via POSIX `getpagesize`.
 //!
 //! `MappedShard` exposes read-only slices ONLY (`0` dirty COW pages).
 //! Every other module in `muse_glimmer` enforces `#![forbid(unsafe_code)]`.
@@ -17,12 +16,6 @@ use std::sync::{Arc, Mutex};
 
 use memmap2::{MmapMut, MmapOptions};
 use metal::nn::{Buffer, Device, GpuError};
-
-#[cfg(target_os = "macos")]
-const F_RDAHEAD: std::ffi::c_int = 45;
-
-#[cfg(target_os = "macos")]
-const F_NOCACHE: std::ffi::c_int = 48;
 
 /// Errors returned while mapping a GGUF shard or wrapping it as a zero-copy Metal buffer.
 #[derive(Debug)]
@@ -121,21 +114,6 @@ impl MappedShard {
             path: path.to_path_buf(),
             reason: err.to_string(),
         })?;
-        #[cfg(target_os = "macos")]
-        {
-            use std::ffi::c_int;
-            use std::os::fd::AsRawFd;
-
-            extern "C" {
-                fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
-            }
-            let fd = file.as_raw_fd();
-            // Best-effort Darwin page-cache hints; ignore failures on non-regular descriptors.
-            // SAFETY: `fd` is a valid open file descriptor owned by `file`.
-            let _ = unsafe { fcntl(fd, F_NOCACHE, 1 as c_int) };
-            // SAFETY: Same contract as above for sequential read-ahead during mapping fault-in.
-            let _ = unsafe { fcntl(fd, F_RDAHEAD, 1 as c_int) };
-        }
         // SAFETY: `MmapOptions::map_copy` requires the underlying file to keep
         // its length and contents while mapped (same trust assumption as all
         // `mmap`-based loaders in Genie). `map_copy` creates a private

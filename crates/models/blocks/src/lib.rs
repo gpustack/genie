@@ -29,6 +29,7 @@
 pub mod attn_res;
 pub mod engram;
 pub mod gguf;
+pub mod gguf_dequant;
 pub mod gguf_tokenizer;
 pub mod ihc;
 pub mod looped;

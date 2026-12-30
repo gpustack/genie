@@ -1746,7 +1746,7 @@ impl MuseGlimmerGgufWeights {
             lm_head: Some(lm_head_desc),
             tied_word_embeddings: false,
         };
-        let weight_identity = compute_gguf_weight_identity(&shards, None);
+        let weight_identity = compute_gguf_weight_identity(&shards, None)?;
 
         Ok(Self {
             shards,
@@ -1766,7 +1766,7 @@ impl MuseGlimmerGgufWeights {
         if let Some(mm) = mmproj {
             self.config.apply_mmproj_file(mm)?;
         }
-        self.weight_identity = compute_gguf_weight_identity(&self.shards, mmproj);
+        self.weight_identity = compute_gguf_weight_identity(&self.shards, mmproj)?;
         Ok(())
     }
 
@@ -1807,14 +1807,51 @@ impl MuseGlimmerGgufWeights {
     }
 }
 
-fn compute_gguf_weight_identity(shards: &GgufShardSet, mmproj: Option<&GgufFile>) -> String {
+const GGUF_IDENTITY_SAMPLE_BYTES: usize = 4096;
+
+fn read_gguf_head_tail_samples(
+    path: &Path,
+    file_len: u64,
+) -> Result<(Vec<u8>, Vec<u8>), MuseGlimmerWeightError> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path).map_err(|source| MuseGlimmerWeightError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let sample_len = usize::try_from(file_len.min(GGUF_IDENTITY_SAMPLE_BYTES as u64)).unwrap_or(0);
+    let mut head = vec![0u8; sample_len];
+    file.read_exact(&mut head)
+        .map_err(|source| MuseGlimmerWeightError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let tail_start = file_len.saturating_sub(sample_len as u64);
+    file.seek(SeekFrom::Start(tail_start))
+        .map_err(|source| MuseGlimmerWeightError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mut tail = vec![0u8; sample_len];
+    file.read_exact(&mut tail)
+        .map_err(|source| MuseGlimmerWeightError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    Ok((head, tail))
+}
+
+fn compute_gguf_weight_identity(
+    shards: &GgufShardSet,
+    mmproj: Option<&GgufFile>,
+) -> Result<String, MuseGlimmerWeightError> {
     let mut hasher = Sha256::new();
     hasher.update(GGUF_WEIGHT_IDENTITY_DOMAIN.as_bytes());
     hasher.update([0u8]);
 
     let backbone = shards.backbone_shards();
     hasher.update((backbone.len() as u64).to_le_bytes());
-    let mut shard_entries: Vec<(String, u64)> = backbone
+    let mut shard_entries: Vec<(String, u64, Option<&Path>)> = backbone
         .iter()
         .map(|s| {
             let name = s
@@ -1824,14 +1861,19 @@ fn compute_gguf_weight_identity(shards: &GgufShardSet, mmproj: Option<&GgufFile>
                 .and_then(|n| n.to_str())
                 .unwrap_or("<shard>")
                 .to_string();
-            (name, s.file_len)
+            (name, s.file_len, s.path.as_deref())
         })
         .collect();
-    shard_entries.sort();
-    for (name, len) in shard_entries {
+    shard_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (name, len, path) in shard_entries {
         hasher.update((name.len() as u64).to_le_bytes());
         hasher.update(name.as_bytes());
         hasher.update(len.to_le_bytes());
+        if let Some(p) = path {
+            let (head, tail) = read_gguf_head_tail_samples(p, len)?;
+            hasher.update(&head);
+            hasher.update(&tail);
+        }
     }
 
     let mut tensor_names: Vec<&str> = shards.tensor_names().iter().map(String::as_str).collect();
@@ -1863,6 +1905,11 @@ fn compute_gguf_weight_identity(shards: &GgufShardSet, mmproj: Option<&GgufFile>
         hasher.update((mm_name.len() as u64).to_le_bytes());
         hasher.update(mm_name.as_bytes());
         hasher.update(mm.file_len.to_le_bytes());
+        if let Some(p) = mm.path.as_deref() {
+            let (head, tail) = read_gguf_head_tail_samples(p, mm.file_len)?;
+            hasher.update(&head);
+            hasher.update(&tail);
+        }
         let proj_type = mm
             .metadata_str("clip.vision.projector_type")
             .or_else(|| mm.metadata_str("clip.projector_type"))
@@ -1894,7 +1941,7 @@ fn compute_gguf_weight_identity(shards: &GgufShardSet, mmproj: Option<&GgufFile>
         use std::fmt::Write as _;
         let _ = write!(&mut hex, "{b:02x}");
     }
-    hex
+    Ok(hex)
 }
 
 /// Decode a 1D `F32`/`BF16`/`F16` tensor directly from a read-only `MappedShard` slice (`0` COW writes).

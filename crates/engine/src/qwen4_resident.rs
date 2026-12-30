@@ -5512,54 +5512,53 @@ fn render_qwen4_prompt(
 
 fn borrow_qwen4_vocabulary(model: &Qwen4Model) -> TargetVocabulary<'_> {
     if model.is_gguf() {
-        let desc = model
-            .ggml_vocabulary_descriptor()
-            .expect("GGUF qwen4 model exposes GGML vocabulary descriptor");
-        let embed = match desc.embed {
-            Qwen4GgmlVocabWeight::Ggml {
-                format,
-                weight,
-                weight_offset_bytes,
-                ..
-            } => metal::nn::EmbedWeight::Ggml {
-                format,
-                table: weight,
-                table_offset_bytes: weight_offset_bytes,
-            },
-            Qwen4GgmlVocabWeight::Bf16 { weight, .. } => {
-                metal::nn::EmbedWeight::Bf16 { table: weight }
-            }
-            Qwen4GgmlVocabWeight::F32 { weight, .. } => {
-                metal::nn::EmbedWeight::F32 { table: weight }
-            }
-        };
-        let head = match desc.head {
-            Qwen4GgmlVocabWeight::Ggml {
-                format,
-                weight,
-                weight_offset_bytes,
-                ..
-            } => MetalVocabHead::Ggml {
-                format,
-                weight,
-                weight_offset_bytes,
-            },
-            Qwen4GgmlVocabWeight::Bf16 { weight, .. } => {
-                MetalVocabHead::Linear(metal::nn::LinearWeight::Bf16 { weight })
-            }
-            Qwen4GgmlVocabWeight::F32 { weight, .. } => {
-                MetalVocabHead::Linear(metal::nn::LinearWeight::F32 { weight })
-            }
-        };
-        return TargetVocabulary::from_metal(MetalVocabularyRef {
-            device: desc.device,
-            vocab_size: desc.vocab_size,
-            head_vocab_size: desc.head_vocab_size,
-            hidden_size: desc.hidden_size,
-            embed,
-            head,
-            linear_scratch: desc.linear_scratch,
-        });
+        if let Some(desc) = model.ggml_vocabulary_descriptor() {
+            let embed = match desc.embed {
+                Qwen4GgmlVocabWeight::Ggml {
+                    format,
+                    weight,
+                    weight_offset_bytes,
+                    ..
+                } => metal::nn::EmbedWeight::Ggml {
+                    format,
+                    table: weight,
+                    table_offset_bytes: weight_offset_bytes,
+                },
+                Qwen4GgmlVocabWeight::Bf16 { weight, .. } => {
+                    metal::nn::EmbedWeight::Bf16 { table: weight }
+                }
+                Qwen4GgmlVocabWeight::F32 { weight, .. } => {
+                    metal::nn::EmbedWeight::F32 { table: weight }
+                }
+            };
+            let head = match desc.head {
+                Qwen4GgmlVocabWeight::Ggml {
+                    format,
+                    weight,
+                    weight_offset_bytes,
+                    ..
+                } => MetalVocabHead::Ggml {
+                    format,
+                    weight,
+                    weight_offset_bytes,
+                },
+                Qwen4GgmlVocabWeight::Bf16 { weight, .. } => {
+                    MetalVocabHead::Linear(metal::nn::LinearWeight::Bf16 { weight })
+                }
+                Qwen4GgmlVocabWeight::F32 { weight, .. } => {
+                    MetalVocabHead::Linear(metal::nn::LinearWeight::F32 { weight })
+                }
+            };
+            return TargetVocabulary::from_metal(MetalVocabularyRef {
+                device: desc.device,
+                vocab_size: desc.vocab_size,
+                head_vocab_size: desc.head_vocab_size,
+                hidden_size: desc.hidden_size,
+                embed,
+                head,
+                linear_scratch: desc.linear_scratch,
+            });
+        }
     }
     let parts = model.vocabulary_parts();
     let head = match parts.head {
