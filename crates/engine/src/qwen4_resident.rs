@@ -113,7 +113,7 @@ use crate::scheduler_policy::{
 use crate::speculative::{
     resolve_spec_tree_walk, spec_max_lanes_with_default, DEFAULT_SPEC_MAX_LANES,
 };
-use crate::startup_log::{format_gguf_ple_summary, VisionSummary};
+use crate::startup_log::{format_gguf_ple_summary_with_format, VisionSummary};
 use crate::stream::{FinishReason, Outcome};
 use crate::thinking::{ThinkingBoundary, ThinkingBudgetState, ThinkingStepOutcome};
 
@@ -10161,10 +10161,16 @@ pub(crate) fn load_qwen4_resident(
         .gpu_weight_bytes
         .saturating_sub(mmproj_gpu_bytes);
     let ple_summary = if is_gguf {
-        format_gguf_ple_summary(
+        let ple_label = match model.ple_format() {
+            Some(qwen4::ple::GgufPleFormat::Bf16) => "bf16",
+            Some(qwen4::ple::GgufPleFormat::Q8_0) => "q8_0",
+            Some(qwen4::ple::GgufPleFormat::Iq4Nl) | None => "iq4_nl",
+        };
+        format_gguf_ple_summary_with_format(
             backbone_shard_gpu_bytes,
             resident_stats.ple_disk_bytes,
             ple_host_budget_bytes,
+            ple_label,
         )
     } else if resident_stats.ple_disk_bytes > 0 {
         let mib = resident_stats.ple_disk_bytes as f64 / (1024.0 * 1024.0);

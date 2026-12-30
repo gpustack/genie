@@ -501,15 +501,17 @@ pub fn format_gguf_engram_summary(
 
 /// Format a single-line GGUF PLE summary distinctly separating backbone
 /// Shard 1 GPU UMA bytes from external NVMe PLE Shard 2 bytes and host
-/// `IQ4_NL` Clock-LRU cache budget.
-pub fn format_gguf_ple_summary(
+/// Clock-LRU cache budget, preserving the actual PLE tensor dtype label
+/// (`"iq4_nl"`, `"q8_0"`, or `"bf16"`).
+pub fn format_gguf_ple_summary_with_format(
     backbone_uma_bytes: u64,
     ple_nvme_bytes: u64,
     ple_cache_bytes: usize,
+    format_label: &str,
 ) -> String {
     if ple_nvme_bytes > 0 {
         format!(
-            "nvme-iq4_nl (backbone_uma={}, ple_nvme={}, lru_cache={})",
+            "nvme-{format_label} (backbone_uma={}, ple_nvme={}, lru_cache={})",
             format_bytes(backbone_uma_bytes),
             format_bytes(ple_nvme_bytes),
             format_bytes(ple_cache_bytes as u64),
@@ -517,6 +519,20 @@ pub fn format_gguf_ple_summary(
     } else {
         format!("off (backbone_uma={})", format_bytes(backbone_uma_bytes))
     }
+}
+
+/// Format a single-line GGUF `IQ4_NL` PLE summary.
+pub fn format_gguf_ple_summary(
+    backbone_uma_bytes: u64,
+    ple_nvme_bytes: u64,
+    ple_cache_bytes: usize,
+) -> String {
+    format_gguf_ple_summary_with_format(
+        backbone_uma_bytes,
+        ple_nvme_bytes,
+        ple_cache_bytes,
+        "iq4_nl",
+    )
 }
 
 /// Inspect a checkpoint directory or GGUF path to derive a concise weight
@@ -1211,5 +1227,11 @@ mod tests {
 
         let ple_off = format_gguf_ple_summary(30 * GIB, 0, 0);
         assert_eq!(ple_off, "off (backbone_uma=30.0 GiB)");
+        let ple_bf16 =
+            format_gguf_ple_summary_with_format(14 * GIB, 38 * GIB, 256 * MIB as usize, "bf16");
+        assert_eq!(
+            ple_bf16,
+            "nvme-bf16 (backbone_uma=14.0 GiB, ple_nvme=38.0 GiB, lru_cache=256.0 MiB)"
+        );
     }
 }
