@@ -1548,7 +1548,7 @@ kernel void ggml_sb256_new8_f16_matmul_tensor_impl(
     threadgroup half4* w_dst = reinterpret_cast<threadgroup half4*>(w_tile + b_row * GGML_LINT_BK + wk);
 
     const uint num_sb = in_features >> 8u;
-    const ulong blk_bytes = ggml_new8_block_bytes<FMT>();
+    const ulong blk_bytes = ggml_sb256_lowbit_block_bytes<FMT>();
     const ulong base_off = ggml_lint_byte_offset(params.byte_offset_lo, params.byte_offset_hi);
     const ulong row_bytes = ulong(num_sb) * blk_bytes;
     const ulong global_col = ulong(params.start_row) + ulong(n_base + b_row);
@@ -1563,9 +1563,9 @@ kernel void ggml_sb256_new8_f16_matmul_tensor_impl(
 
     for (uint sb = 0u; sb < num_sb; ++sb) {
         device const uchar* blk_ptr = w_col_base + ulong(sb) * blk_bytes;
-        GgmlNew8SbHeader hdr{};
+        GgmlSb256LowbitHeader hdr{};
         if (valid_col) {
-            hdr = ggml_new8_load_sb_header<FMT>(blk_ptr);
+            hdr = ggml_sb256_lowbit_load_sb_header<FMT>(blk_ptr);
         }
         const ulong sb_k_base = ulong(sb) * 256ul;
 
@@ -1574,7 +1574,7 @@ kernel void ggml_sb256_new8_f16_matmul_tensor_impl(
             if (valid_col) {
                 const uint sub16 = ib * 2u + half16;
                 float4 w4[4];
-                ggml_new8_decode_sub16_hdr<FMT>(blk_ptr, hdr, sub16, w4);
+                ggml_sb256_lowbit_decode_sub16_hdr<FMT>(blk_ptr, hdr, sub16, w4);
                 w_dst[0] = half4(w4[0]);
                 w_dst[1] = half4(w4[1]);
                 w_dst[2] = half4(w4[2]);
@@ -1607,7 +1607,7 @@ kernel void ggml_sb256_new8_f16_matmul_tensor_impl(
     }
 }
 
-#define GGML_NEW8_TENSOR_INST(STEM, TAG) \
+#define GGML_SB256_LOWBIT_TENSOR_INST(STEM, TAG) \
     template [[host_name("ggml_" #STEM "_f16_matmul_tensor_m16")]] \
     kernel void ggml_sb256_new8_f16_matmul_tensor_impl<16u, TAG>( \
         device const half*, device const uchar*, device float*, \
@@ -1621,13 +1621,13 @@ kernel void ggml_sb256_new8_f16_matmul_tensor_impl(
         device const half*, device const uchar*, device float*, \
         constant GgmlLinearParams&, uint2, uint);
 
-GGML_NEW8_TENSOR_INST(iq3_xxs, GGML_NEW8_IQ3_XXS)
-GGML_NEW8_TENSOR_INST(iq2_s,   GGML_NEW8_IQ2_S)
-GGML_NEW8_TENSOR_INST(iq2_xs,  GGML_NEW8_IQ2_XS)
-GGML_NEW8_TENSOR_INST(iq2_xxs, GGML_NEW8_IQ2_XXS)
-GGML_NEW8_TENSOR_INST(iq1_m,   GGML_NEW8_IQ1_M)
-GGML_NEW8_TENSOR_INST(iq1_s,   GGML_NEW8_IQ1_S)
-GGML_NEW8_TENSOR_INST(q2_k,    GGML_NEW8_Q2_K)
-GGML_NEW8_TENSOR_INST(q3_k,    GGML_NEW8_Q3_K)
+GGML_SB256_LOWBIT_TENSOR_INST(iq3_xxs, GGML_SB256_LOWBIT_IQ3_XXS)
+GGML_SB256_LOWBIT_TENSOR_INST(iq2_s,   GGML_SB256_LOWBIT_IQ2_S)
+GGML_SB256_LOWBIT_TENSOR_INST(iq2_xs,  GGML_SB256_LOWBIT_IQ2_XS)
+GGML_SB256_LOWBIT_TENSOR_INST(iq2_xxs, GGML_SB256_LOWBIT_IQ2_XXS)
+GGML_SB256_LOWBIT_TENSOR_INST(iq1_m,   GGML_SB256_LOWBIT_IQ1_M)
+GGML_SB256_LOWBIT_TENSOR_INST(iq1_s,   GGML_SB256_LOWBIT_IQ1_S)
+GGML_SB256_LOWBIT_TENSOR_INST(q2_k,    GGML_SB256_LOWBIT_Q2_K)
+GGML_SB256_LOWBIT_TENSOR_INST(q3_k,    GGML_SB256_LOWBIT_Q3_K)
 
-#undef GGML_NEW8_TENSOR_INST
+#undef GGML_SB256_LOWBIT_TENSOR_INST

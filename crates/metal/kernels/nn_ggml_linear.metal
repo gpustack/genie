@@ -933,7 +933,7 @@ GGML_LIN_INLINE ulong ggml_sb_block_bytes() {
         return GGML_IQ3_S_BLOCK_BYTES;
     } else {
         constexpr uint new_fmt = FMT - GGML_SB_IQ3_XXS;
-        return ggml_new8_block_bytes<new_fmt>();
+        return ggml_sb256_lowbit_block_bytes<new_fmt>();
     }
 }
 
@@ -1150,7 +1150,7 @@ GGML_LIN_INLINE void ggml_skinny_sb_stage_w(
     } else {
         constexpr uint new_fmt = FMT - GGML_SB_IQ3_XXS;
         float4 w4[4];
-        ggml_new8_decode_sub16<new_fmt>(sb_ptr, lane16, w4);
+        ggml_sb256_lowbit_decode_sub16<new_fmt>(sb_ptr, lane16, w4);
         threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(w_row + lane16 * 16u);
         dst[0] = half4(w4[0]);
         dst[1] = half4(w4[1]);
@@ -2785,7 +2785,7 @@ GGML_LIN_INLINE ulong ggml_ext_row_bytes(uint in_features) {
         return ulong(in_features >> 6u) * GGML_Q2_0_BLOCK_BYTES;
     } else {
         constexpr uint new_fmt = FMT - GGML_EXT_IQ3_XXS;
-        return ulong(in_features >> 8u) * ggml_new8_block_bytes<new_fmt>();
+        return ulong(in_features >> 8u) * ggml_sb256_lowbit_block_bytes<new_fmt>();
     }
 }
 
@@ -2810,10 +2810,10 @@ GGML_LIN_INLINE void ggml_ext_stage_sub32(
         ggml_lin_stage_q2_0_sub32(w_col_base + ulong(sub32 >> 1u) * GGML_Q2_0_BLOCK_BYTES, sub32 & 1u, wk, w_dst);
     } else {
         constexpr uint new_fmt = FMT - GGML_EXT_IQ3_XXS;
-        device const uchar* blk = w_col_base + ulong(sub32 >> 3u) * ggml_new8_block_bytes<new_fmt>();
+        device const uchar* blk = w_col_base + ulong(sub32 >> 3u) * ggml_sb256_lowbit_block_bytes<new_fmt>();
         const uint sub16 = (sub32 & 7u) * 2u + (wk >> 4u);
         float4 w4[4];
-        ggml_new8_decode_sub16<new_fmt>(blk, sub16, w4);
+        ggml_sb256_lowbit_decode_sub16<new_fmt>(blk, sub16, w4);
         w_dst[0] = half4(w4[0]);
         w_dst[1] = half4(w4[1]);
         w_dst[2] = half4(w4[2]);
@@ -4847,7 +4847,7 @@ kernel void ggml_gate_up_swiglu_sb256_mixed_f16_skinny_r8(
 // 9a. FP32 GEMV (`M = 1`, supports arbitrary `rows` via `grid.y`; `0 B` TG SRAM)
 //     Grid: `(ceil(out_features / 8), rows, 1)`, threadgroup: `128` threads.
 template <uint FMT>
-kernel void ggml_new8_f32_gemv_r1_impl(
+kernel void ggml_sb256_lowbit_f32_gemv_r1_impl(
     device const float* x [[buffer(0)]],
     device const uchar* weights [[buffer(1)]],
     device float* out [[buffer(2)]],
@@ -4864,7 +4864,7 @@ kernel void ggml_new8_f32_gemv_r1_impl(
 
     const uint k = params.in_features;
     const uint num_sb = k >> 8u;
-    const ulong blk_bytes = ggml_new8_block_bytes<FMT>();
+    const ulong blk_bytes = ggml_sb256_lowbit_block_bytes<FMT>();
     const ulong base_off = ggml_lin_byte_offset(params.byte_offset_lo, params.byte_offset_hi);
     const ulong row_bytes = ulong(num_sb) * blk_bytes;
     const ulong global_col0 = ulong(params.start_row) + ulong(col0);
@@ -4891,7 +4891,7 @@ kernel void ggml_new8_f32_gemv_r1_impl(
             }
             device const uchar* blk = w_base + ulong(r) * row_bytes + sb_off;
             float4 w4[4];
-            ggml_new8_decode_sub16<FMT>(blk, it, w4);
+            ggml_sb256_lowbit_decode_sub16<FMT>(blk, it, w4);
             const float dot_acc = (dot(w4[0], x0) + dot(w4[1], x1))
                 + (dot(w4[2], x2) + dot(w4[3], x3));
             sumf[r] += dot_acc;
@@ -4912,48 +4912,48 @@ kernel void ggml_new8_f32_gemv_r1_impl(
 }
 
 template [[host_name("ggml_iq3_xxs_f32_gemv_r1")]]
-kernel void ggml_new8_f32_gemv_r1_impl<GGML_NEW8_IQ3_XXS>(
+kernel void ggml_sb256_lowbit_f32_gemv_r1_impl<GGML_SB256_LOWBIT_IQ3_XXS>(
     device const float*, device const uchar*, device float*,
     constant GgmlLinearParams&, uint3, uint, uint);
 
 template [[host_name("ggml_iq2_s_f32_gemv_r1")]]
-kernel void ggml_new8_f32_gemv_r1_impl<GGML_NEW8_IQ2_S>(
+kernel void ggml_sb256_lowbit_f32_gemv_r1_impl<GGML_SB256_LOWBIT_IQ2_S>(
     device const float*, device const uchar*, device float*,
     constant GgmlLinearParams&, uint3, uint, uint);
 
 template [[host_name("ggml_iq2_xs_f32_gemv_r1")]]
-kernel void ggml_new8_f32_gemv_r1_impl<GGML_NEW8_IQ2_XS>(
+kernel void ggml_sb256_lowbit_f32_gemv_r1_impl<GGML_SB256_LOWBIT_IQ2_XS>(
     device const float*, device const uchar*, device float*,
     constant GgmlLinearParams&, uint3, uint, uint);
 
 template [[host_name("ggml_iq2_xxs_f32_gemv_r1")]]
-kernel void ggml_new8_f32_gemv_r1_impl<GGML_NEW8_IQ2_XXS>(
+kernel void ggml_sb256_lowbit_f32_gemv_r1_impl<GGML_SB256_LOWBIT_IQ2_XXS>(
     device const float*, device const uchar*, device float*,
     constant GgmlLinearParams&, uint3, uint, uint);
 
 template [[host_name("ggml_iq1_m_f32_gemv_r1")]]
-kernel void ggml_new8_f32_gemv_r1_impl<GGML_NEW8_IQ1_M>(
+kernel void ggml_sb256_lowbit_f32_gemv_r1_impl<GGML_SB256_LOWBIT_IQ1_M>(
     device const float*, device const uchar*, device float*,
     constant GgmlLinearParams&, uint3, uint, uint);
 
 template [[host_name("ggml_iq1_s_f32_gemv_r1")]]
-kernel void ggml_new8_f32_gemv_r1_impl<GGML_NEW8_IQ1_S>(
+kernel void ggml_sb256_lowbit_f32_gemv_r1_impl<GGML_SB256_LOWBIT_IQ1_S>(
     device const float*, device const uchar*, device float*,
     constant GgmlLinearParams&, uint3, uint, uint);
 
 template [[host_name("ggml_q2_k_f32_gemv_r1")]]
-kernel void ggml_new8_f32_gemv_r1_impl<GGML_NEW8_Q2_K>(
+kernel void ggml_sb256_lowbit_f32_gemv_r1_impl<GGML_SB256_LOWBIT_Q2_K>(
     device const float*, device const uchar*, device float*,
     constant GgmlLinearParams&, uint3, uint, uint);
 
 template [[host_name("ggml_q3_k_f32_gemv_r1")]]
-kernel void ggml_new8_f32_gemv_r1_impl<GGML_NEW8_Q3_K>(
+kernel void ggml_sb256_lowbit_f32_gemv_r1_impl<GGML_SB256_LOWBIT_Q3_K>(
     device const float*, device const uchar*, device float*,
     constant GgmlLinearParams&, uint3, uint, uint);
 
 // 9b. Small-Batch Coalesced `skinny_r8` (`BM=8, BN=8, BK=256, STRIDE=264`, `8,448 B` SRAM)
 template <uint SB_FMT>
-kernel void ggml_new8_f16_skinny_r8_impl(
+kernel void ggml_sb256_lowbit_f16_skinny_r8_impl(
     device const half* x_half [[buffer(0)]],
     device const uchar* weights [[buffer(1)]],
     device float* out [[buffer(2)]],
@@ -4970,42 +4970,42 @@ kernel void ggml_new8_f16_skinny_r8_impl(
 }
 
 template [[host_name("ggml_iq3_xxs_f16_skinny_r8")]]
-kernel void ggml_new8_f16_skinny_r8_impl<GGML_SB_IQ3_XXS>(
+kernel void ggml_sb256_lowbit_f16_skinny_r8_impl<GGML_SB_IQ3_XXS>(
     device const half*, device const uchar*, device float*,
     constant GgmlLinearParams&, uint3, uint3, uint);
 
 template [[host_name("ggml_iq2_s_f16_skinny_r8")]]
-kernel void ggml_new8_f16_skinny_r8_impl<GGML_SB_IQ2_S>(
+kernel void ggml_sb256_lowbit_f16_skinny_r8_impl<GGML_SB_IQ2_S>(
     device const half*, device const uchar*, device float*,
     constant GgmlLinearParams&, uint3, uint3, uint);
 
 template [[host_name("ggml_iq2_xs_f16_skinny_r8")]]
-kernel void ggml_new8_f16_skinny_r8_impl<GGML_SB_IQ2_XS>(
+kernel void ggml_sb256_lowbit_f16_skinny_r8_impl<GGML_SB_IQ2_XS>(
     device const half*, device const uchar*, device float*,
     constant GgmlLinearParams&, uint3, uint3, uint);
 
 template [[host_name("ggml_iq2_xxs_f16_skinny_r8")]]
-kernel void ggml_new8_f16_skinny_r8_impl<GGML_SB_IQ2_XXS>(
+kernel void ggml_sb256_lowbit_f16_skinny_r8_impl<GGML_SB_IQ2_XXS>(
     device const half*, device const uchar*, device float*,
     constant GgmlLinearParams&, uint3, uint3, uint);
 
 template [[host_name("ggml_iq1_m_f16_skinny_r8")]]
-kernel void ggml_new8_f16_skinny_r8_impl<GGML_SB_IQ1_M>(
+kernel void ggml_sb256_lowbit_f16_skinny_r8_impl<GGML_SB_IQ1_M>(
     device const half*, device const uchar*, device float*,
     constant GgmlLinearParams&, uint3, uint3, uint);
 
 template [[host_name("ggml_iq1_s_f16_skinny_r8")]]
-kernel void ggml_new8_f16_skinny_r8_impl<GGML_SB_IQ1_S>(
+kernel void ggml_sb256_lowbit_f16_skinny_r8_impl<GGML_SB_IQ1_S>(
     device const half*, device const uchar*, device float*,
     constant GgmlLinearParams&, uint3, uint3, uint);
 
 template [[host_name("ggml_q2_k_f16_skinny_r8")]]
-kernel void ggml_new8_f16_skinny_r8_impl<GGML_SB_Q2_K>(
+kernel void ggml_sb256_lowbit_f16_skinny_r8_impl<GGML_SB_Q2_K>(
     device const half*, device const uchar*, device float*,
     constant GgmlLinearParams&, uint3, uint3, uint);
 
 template [[host_name("ggml_q3_k_f16_skinny_r8")]]
-kernel void ggml_new8_f16_skinny_r8_impl<GGML_SB_Q3_K>(
+kernel void ggml_sb256_lowbit_f16_skinny_r8_impl<GGML_SB_Q3_K>(
     device const half*, device const uchar*, device float*,
     constant GgmlLinearParams&, uint3, uint3, uint);
 
@@ -5053,7 +5053,7 @@ kernel void ggml_ext_f16_matmul_m64_impl<GGML_EXT_Q3_K>(
 // 9d. Embedding Gather (`0 B` TG SRAM)
 //     Grid: `(hidden_size / 256, token_count, 1)`, threadgroup: `256` threads.
 template <uint FMT>
-kernel void ggml_new8_embed_gather_f32_impl(
+kernel void ggml_sb256_lowbit_embed_gather_f32_impl(
     device const uchar* weights [[buffer(0)]],
     device const uint* token_ids [[buffer(1)]],
     device float* out [[buffer(2)]],
@@ -5064,7 +5064,7 @@ kernel void ggml_new8_embed_gather_f32_impl(
     const uint t = grid.y;
     const uint sb = grid.x;
     const uint elem_in_sb = tid.x;
-    const uint elem = sb * GGML_NEW8_BLOCK_ELEMS + elem_in_sb;
+    const uint elem = sb * GGML_SB256_LOWBIT_BLOCK_ELEMS + elem_in_sb;
     if (t >= params.token_count || elem >= params.hidden_size) {
         return;
     }
@@ -5076,51 +5076,51 @@ kernel void ggml_new8_embed_gather_f32_impl(
         return;
     }
 
-    const ulong blk_bytes = ggml_new8_block_bytes<FMT>();
+    const ulong blk_bytes = ggml_sb256_lowbit_block_bytes<FMT>();
     const ulong base_off = ggml_lin_byte_offset(params.byte_offset_lo, params.byte_offset_hi);
     const ulong num_sb = ulong(params.hidden_size >> 8u);
     const ulong row_bytes = num_sb * blk_bytes;
     device const uchar* blk_ptr =
         weights + base_off + ulong(tok) * row_bytes + ulong(sb) * blk_bytes;
-    out[out_idx] = ggml_new8_decode_elem<FMT>(blk_ptr, elem_in_sb);
+    out[out_idx] = ggml_sb256_lowbit_decode_elem<FMT>(blk_ptr, elem_in_sb);
 }
 
 template [[host_name("ggml_iq3_xxs_embed_gather_f32")]]
-kernel void ggml_new8_embed_gather_f32_impl<GGML_NEW8_IQ3_XXS>(
+kernel void ggml_sb256_lowbit_embed_gather_f32_impl<GGML_SB256_LOWBIT_IQ3_XXS>(
     device const uchar*, device const uint*, device float*,
     constant GgmlEmbedParams&, uint3, uint3);
 
 template [[host_name("ggml_iq2_s_embed_gather_f32")]]
-kernel void ggml_new8_embed_gather_f32_impl<GGML_NEW8_IQ2_S>(
+kernel void ggml_sb256_lowbit_embed_gather_f32_impl<GGML_SB256_LOWBIT_IQ2_S>(
     device const uchar*, device const uint*, device float*,
     constant GgmlEmbedParams&, uint3, uint3);
 
 template [[host_name("ggml_iq2_xs_embed_gather_f32")]]
-kernel void ggml_new8_embed_gather_f32_impl<GGML_NEW8_IQ2_XS>(
+kernel void ggml_sb256_lowbit_embed_gather_f32_impl<GGML_SB256_LOWBIT_IQ2_XS>(
     device const uchar*, device const uint*, device float*,
     constant GgmlEmbedParams&, uint3, uint3);
 
 template [[host_name("ggml_iq2_xxs_embed_gather_f32")]]
-kernel void ggml_new8_embed_gather_f32_impl<GGML_NEW8_IQ2_XXS>(
+kernel void ggml_sb256_lowbit_embed_gather_f32_impl<GGML_SB256_LOWBIT_IQ2_XXS>(
     device const uchar*, device const uint*, device float*,
     constant GgmlEmbedParams&, uint3, uint3);
 
 template [[host_name("ggml_iq1_m_embed_gather_f32")]]
-kernel void ggml_new8_embed_gather_f32_impl<GGML_NEW8_IQ1_M>(
+kernel void ggml_sb256_lowbit_embed_gather_f32_impl<GGML_SB256_LOWBIT_IQ1_M>(
     device const uchar*, device const uint*, device float*,
     constant GgmlEmbedParams&, uint3, uint3);
 
 template [[host_name("ggml_iq1_s_embed_gather_f32")]]
-kernel void ggml_new8_embed_gather_f32_impl<GGML_NEW8_IQ1_S>(
+kernel void ggml_sb256_lowbit_embed_gather_f32_impl<GGML_SB256_LOWBIT_IQ1_S>(
     device const uchar*, device const uint*, device float*,
     constant GgmlEmbedParams&, uint3, uint3);
 
 template [[host_name("ggml_q2_k_embed_gather_f32")]]
-kernel void ggml_new8_embed_gather_f32_impl<GGML_NEW8_Q2_K>(
+kernel void ggml_sb256_lowbit_embed_gather_f32_impl<GGML_SB256_LOWBIT_Q2_K>(
     device const uchar*, device const uint*, device float*,
     constant GgmlEmbedParams&, uint3, uint3);
 
 template [[host_name("ggml_q3_k_embed_gather_f32")]]
-kernel void ggml_new8_embed_gather_f32_impl<GGML_NEW8_Q3_K>(
+kernel void ggml_sb256_lowbit_embed_gather_f32_impl<GGML_SB256_LOWBIT_Q3_K>(
     device const uchar*, device const uint*, device float*,
     constant GgmlEmbedParams&, uint3, uint3);

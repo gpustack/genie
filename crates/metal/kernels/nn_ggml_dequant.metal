@@ -664,7 +664,7 @@ kernel void ggml_q2_0_dequant_f16_tiled(
 // ===========================================================================
 
 template <uint FMT>
-kernel void ggml_new8_dequant_f16_tiled_impl(
+kernel void ggml_sb256_lowbit_dequant_f16_tiled_impl(
     device const uchar* weights [[buffer(0)]],
     device half* out_tiled [[buffer(1)]],
     constant GgmlDequantParams& params [[buffer(2)]],
@@ -683,7 +683,7 @@ kernel void ggml_new8_dequant_f16_tiled_impl(
 
     const ulong base_off = ggml_deq_byte_offset(params.byte_offset_lo, params.byte_offset_hi);
     const ulong num_sb_k = ulong(k >> 8u);
-    const ulong blk_bytes = ggml_new8_block_bytes<FMT>();
+    const ulong blk_bytes = ggml_sb256_lowbit_block_bytes<FMT>();
     const ulong row_bytes = num_sb_k * blk_bytes;
 
     const uint sb = pair_idx >> 2u;
@@ -698,13 +698,13 @@ kernel void ggml_new8_dequant_f16_tiled_impl(
     device const uchar* blk_ptr =
         weights + base_off + global_row * row_bytes + ulong(sb) * blk_bytes;
 
-    const GgmlNew8SbHeader hdr = ggml_new8_load_sb_header<FMT>(blk_ptr);
+    const GgmlSb256LowbitHeader hdr = ggml_sb256_lowbit_load_sb_header<FMT>(blk_ptr);
     threadgroup half* dst = tile + ulong(sub * 32u) * 64ul + ulong(c);
     #pragma unroll
     for (uint g16 = 0u; g16 < 2u; ++g16) {
         const uint sub16 = ib32 * 2u + g16;
         float4 w4[4];
-        ggml_new8_decode_sub16_hdr<FMT>(blk_ptr, hdr, sub16, w4);
+        ggml_sb256_lowbit_decode_sub16_hdr<FMT>(blk_ptr, hdr, sub16, w4);
         #pragma unroll
         for (uint u = 0u; u < 4u; ++u) {
             const uint base_k = g16 * 16u + u * 4u;
@@ -727,33 +727,33 @@ kernel void ggml_new8_dequant_f16_tiled_impl(
 }
 
 template [[host_name("ggml_iq3_xxs_dequant_f16_tiled")]]
-kernel void ggml_new8_dequant_f16_tiled_impl<GGML_NEW8_IQ3_XXS>(
+kernel void ggml_sb256_lowbit_dequant_f16_tiled_impl<GGML_SB256_LOWBIT_IQ3_XXS>(
     device const uchar*, device half*, constant GgmlDequantParams&, uint3, uint3);
 
 template [[host_name("ggml_iq2_s_dequant_f16_tiled")]]
-kernel void ggml_new8_dequant_f16_tiled_impl<GGML_NEW8_IQ2_S>(
+kernel void ggml_sb256_lowbit_dequant_f16_tiled_impl<GGML_SB256_LOWBIT_IQ2_S>(
     device const uchar*, device half*, constant GgmlDequantParams&, uint3, uint3);
 
 template [[host_name("ggml_iq2_xs_dequant_f16_tiled")]]
-kernel void ggml_new8_dequant_f16_tiled_impl<GGML_NEW8_IQ2_XS>(
+kernel void ggml_sb256_lowbit_dequant_f16_tiled_impl<GGML_SB256_LOWBIT_IQ2_XS>(
     device const uchar*, device half*, constant GgmlDequantParams&, uint3, uint3);
 
 template [[host_name("ggml_iq2_xxs_dequant_f16_tiled")]]
-kernel void ggml_new8_dequant_f16_tiled_impl<GGML_NEW8_IQ2_XXS>(
+kernel void ggml_sb256_lowbit_dequant_f16_tiled_impl<GGML_SB256_LOWBIT_IQ2_XXS>(
     device const uchar*, device half*, constant GgmlDequantParams&, uint3, uint3);
 
 template [[host_name("ggml_iq1_m_dequant_f16_tiled")]]
-kernel void ggml_new8_dequant_f16_tiled_impl<GGML_NEW8_IQ1_M>(
+kernel void ggml_sb256_lowbit_dequant_f16_tiled_impl<GGML_SB256_LOWBIT_IQ1_M>(
     device const uchar*, device half*, constant GgmlDequantParams&, uint3, uint3);
 
 template [[host_name("ggml_iq1_s_dequant_f16_tiled")]]
-kernel void ggml_new8_dequant_f16_tiled_impl<GGML_NEW8_IQ1_S>(
+kernel void ggml_sb256_lowbit_dequant_f16_tiled_impl<GGML_SB256_LOWBIT_IQ1_S>(
     device const uchar*, device half*, constant GgmlDequantParams&, uint3, uint3);
 
 template [[host_name("ggml_q2_k_dequant_f16_tiled")]]
-kernel void ggml_new8_dequant_f16_tiled_impl<GGML_NEW8_Q2_K>(
+kernel void ggml_sb256_lowbit_dequant_f16_tiled_impl<GGML_SB256_LOWBIT_Q2_K>(
     device const uchar*, device half*, constant GgmlDequantParams&, uint3, uint3);
 
 template [[host_name("ggml_q3_k_dequant_f16_tiled")]]
-kernel void ggml_new8_dequant_f16_tiled_impl<GGML_NEW8_Q3_K>(
+kernel void ggml_sb256_lowbit_dequant_f16_tiled_impl<GGML_SB256_LOWBIT_Q3_K>(
     device const uchar*, device half*, constant GgmlDequantParams&, uint3, uint3);

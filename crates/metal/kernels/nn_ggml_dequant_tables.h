@@ -18,17 +18,17 @@ using namespace metal;
 
 // Format tags for the 8 low-bit dense super-block formats (`QK_K = 256`, `min_alignment = 2`).
 enum : uint {
-    GGML_NEW8_IQ3_XXS = 0u,
-    GGML_NEW8_IQ2_S   = 1u,
-    GGML_NEW8_IQ2_XS  = 2u,
-    GGML_NEW8_IQ2_XXS = 3u,
-    GGML_NEW8_IQ1_M   = 4u,
-    GGML_NEW8_IQ1_S   = 5u,
-    GGML_NEW8_Q2_K    = 6u,
-    GGML_NEW8_Q3_K    = 7u,
+    GGML_SB256_LOWBIT_IQ3_XXS = 0u,
+    GGML_SB256_LOWBIT_IQ2_S   = 1u,
+    GGML_SB256_LOWBIT_IQ2_XS  = 2u,
+    GGML_SB256_LOWBIT_IQ2_XXS = 3u,
+    GGML_SB256_LOWBIT_IQ1_M   = 4u,
+    GGML_SB256_LOWBIT_IQ1_S   = 5u,
+    GGML_SB256_LOWBIT_Q2_K    = 6u,
+    GGML_SB256_LOWBIT_Q3_K    = 7u,
 };
 
-static constant uint GGML_NEW8_BLOCK_ELEMS = 256u;
+static constant uint GGML_SB256_LOWBIT_BLOCK_ELEMS = 256u;
 static constant ulong GGML_IQ3_XXS_BLOCK_BYTES = 98ul;
 static constant ulong GGML_IQ2_S_BLOCK_BYTES   = 82ul;
 static constant ulong GGML_IQ2_XS_BLOCK_BYTES  = 74ul;
@@ -39,20 +39,20 @@ static constant ulong GGML_Q2_K_BLOCK_BYTES    = 84ul;
 static constant ulong GGML_Q3_K_BLOCK_BYTES    = 110ul;
 
 template <uint FMT>
-GGML_TAB_INLINE ulong ggml_new8_block_bytes() {
-    if constexpr (FMT == GGML_NEW8_IQ3_XXS) {
+GGML_TAB_INLINE ulong ggml_sb256_lowbit_block_bytes() {
+    if constexpr (FMT == GGML_SB256_LOWBIT_IQ3_XXS) {
         return GGML_IQ3_XXS_BLOCK_BYTES;
-    } else if constexpr (FMT == GGML_NEW8_IQ2_S) {
+    } else if constexpr (FMT == GGML_SB256_LOWBIT_IQ2_S) {
         return GGML_IQ2_S_BLOCK_BYTES;
-    } else if constexpr (FMT == GGML_NEW8_IQ2_XS) {
+    } else if constexpr (FMT == GGML_SB256_LOWBIT_IQ2_XS) {
         return GGML_IQ2_XS_BLOCK_BYTES;
-    } else if constexpr (FMT == GGML_NEW8_IQ2_XXS) {
+    } else if constexpr (FMT == GGML_SB256_LOWBIT_IQ2_XXS) {
         return GGML_IQ2_XXS_BLOCK_BYTES;
-    } else if constexpr (FMT == GGML_NEW8_IQ1_M) {
+    } else if constexpr (FMT == GGML_SB256_LOWBIT_IQ1_M) {
         return GGML_IQ1_M_BLOCK_BYTES;
-    } else if constexpr (FMT == GGML_NEW8_IQ1_S) {
+    } else if constexpr (FMT == GGML_SB256_LOWBIT_IQ1_S) {
         return GGML_IQ1_S_BLOCK_BYTES;
-    } else if constexpr (FMT == GGML_NEW8_Q2_K) {
+    } else if constexpr (FMT == GGML_SB256_LOWBIT_Q2_K) {
         return GGML_Q2_K_BLOCK_BYTES;
     } else {
         return GGML_Q3_K_BLOCK_BYTES;
@@ -512,7 +512,7 @@ GGML_TAB_INLINE float ggml_tab_iq1m_d(packed_ushort2 sc01, packed_ushort2 sc23) 
 }
 
 // Hoisted per-super-block header (`0 B` unused fields optimized out per `FMT`).
-struct GgmlNew8SbHeader {
+struct GgmlSb256LowbitHeader {
     float d;
     float dmin;
     uint w0;
@@ -522,8 +522,8 @@ struct GgmlNew8SbHeader {
 };
 
 template <uint FMT>
-GGML_TAB_INLINE GgmlNew8SbHeader ggml_new8_load_sb_header(device const uchar* blk) {
-    GgmlNew8SbHeader hdr;
+GGML_TAB_INLINE GgmlSb256LowbitHeader ggml_sb256_lowbit_load_sb_header(device const uchar* blk) {
+    GgmlSb256LowbitHeader hdr;
     hdr.d = 0.0f;
     hdr.dmin = 0.0f;
     hdr.w0 = 0u;
@@ -531,23 +531,23 @@ GGML_TAB_INLINE GgmlNew8SbHeader ggml_new8_load_sb_header(device const uchar* bl
     hdr.w2 = 0u;
     hdr.w3 = 0u;
 
-    if constexpr (FMT == GGML_NEW8_IQ3_XXS || FMT == GGML_NEW8_IQ2_XXS || FMT == GGML_NEW8_IQ1_S) {
+    if constexpr (FMT == GGML_SB256_LOWBIT_IQ3_XXS || FMT == GGML_SB256_LOWBIT_IQ2_XXS || FMT == GGML_SB256_LOWBIT_IQ1_S) {
         hdr.d = ggml_load_f16_le(blk);
-    } else if constexpr (FMT == GGML_NEW8_IQ2_S) {
+    } else if constexpr (FMT == GGML_SB256_LOWBIT_IQ2_S) {
         hdr.d = ggml_load_f16_le(blk);
         hdr.w0 = ggml_load_u32_le_aligned2(blk + 74ul);
         hdr.w1 = ggml_load_u32_le_aligned2(blk + 78ul);
-    } else if constexpr (FMT == GGML_NEW8_IQ2_XS) {
+    } else if constexpr (FMT == GGML_SB256_LOWBIT_IQ2_XS) {
         hdr.d = ggml_load_f16_le(blk);
         hdr.w0 = ggml_load_u32_le_aligned2(blk + 66ul);
         hdr.w1 = ggml_load_u32_le_aligned2(blk + 70ul);
-    } else if constexpr (FMT == GGML_NEW8_IQ1_M) {
+    } else if constexpr (FMT == GGML_SB256_LOWBIT_IQ1_M) {
         const packed_ushort2 sc01 = *reinterpret_cast<device const packed_ushort2*>(blk + 48ul);
         const packed_ushort2 sc23 = *reinterpret_cast<device const packed_ushort2*>(blk + 52ul);
         hdr.d = ggml_tab_iq1m_d(sc01, sc23);
         hdr.w0 = uint(sc01[0]) | (uint(sc01[1]) << 16u);
         hdr.w1 = uint(sc23[0]) | (uint(sc23[1]) << 16u);
-    } else if constexpr (FMT == GGML_NEW8_Q2_K) {
+    } else if constexpr (FMT == GGML_SB256_LOWBIT_Q2_K) {
         hdr.d = ggml_load_f16_le(blk + 80ul);
         hdr.dmin = ggml_load_f16_le(blk + 82ul);
         hdr.w0 = ggml_load_u32_le_aligned2(blk + 0ul);
@@ -555,7 +555,7 @@ GGML_TAB_INLINE GgmlNew8SbHeader ggml_new8_load_sb_header(device const uchar* bl
         hdr.w2 = ggml_load_u32_le_aligned2(blk + 8ul);
         hdr.w3 = ggml_load_u32_le_aligned2(blk + 12ul);
     } else {
-        // GGML_NEW8_Q3_K
+        // GGML_SB256_LOWBIT_Q3_K
         hdr.d = ggml_load_f16_le(blk + 108ul);
         const uint s0 = ggml_load_u32_le_aligned2(blk + 96ul);
         const uint s1 = ggml_load_u32_le_aligned2(blk + 100ul);
@@ -612,16 +612,16 @@ GGML_TAB_INLINE void ggml_tab_decode_iq1_octet(
 
 // Decode one 16-element aligned slice (`sub16 ∈ 0..15`, elements `sub16*16 .. +15`) into 4 `float4` vectors.
 template <uint FMT>
-GGML_TAB_INLINE void ggml_new8_decode_sub16_hdr(
+GGML_TAB_INLINE void ggml_sb256_lowbit_decode_sub16_hdr(
     device const uchar* blk,
-    GgmlNew8SbHeader hdr,
+    GgmlSb256LowbitHeader hdr,
     uint sub16,
     thread float4* dst4
 ) {
     const uint ib32 = sub16 >> 1u;
     const uint g16 = sub16 & 1u;
 
-    if constexpr (FMT == GGML_NEW8_IQ3_XXS) {
+    if constexpr (FMT == GGML_SB256_LOWBIT_IQ3_XXS) {
         const uint aux32 = ggml_load_u32_le_aligned2(blk + 66ul + ulong(ib32) * 4ul);
         const float db = hdr.d * (0.5f + float(aux32 >> 28u)) * 0.5f;
         #pragma unroll
@@ -644,7 +644,7 @@ GGML_TAB_INLINE void ggml_new8_decode_sub16_hdr(
                 float((g2 >> 24u) & 0xFFu) * (((signs & 0x80u) != 0u) ? -1.0f : 1.0f)
             ) * db;
         }
-    } else if constexpr (FMT == GGML_NEW8_IQ2_S) {
+    } else if constexpr (FMT == GGML_SB256_LOWBIT_IQ2_S) {
         const uint sc_byte = (((ib32 < 4u) ? hdr.w0 : hdr.w1) >> ((ib32 & 3u) * 8u)) & 0xFFu;
         const uint sc4 = (sc_byte >> (4u * g16)) & 0x0Fu;
         const float dl = hdr.d * (0.5f + float(sc4)) * 0.25f;
@@ -658,7 +658,7 @@ GGML_TAB_INLINE void ggml_new8_decode_sub16_hdr(
             const uint signs = uint(blk[34u + ulong(k_oct)]);
             ggml_tab_decode_iq2_octet(packed, signs, dl, dst4 + 2u * oct);
         }
-    } else if constexpr (FMT == GGML_NEW8_IQ2_XS) {
+    } else if constexpr (FMT == GGML_SB256_LOWBIT_IQ2_XS) {
         const uint sc_byte = (((ib32 < 4u) ? hdr.w0 : hdr.w1) >> ((ib32 & 3u) * 8u)) & 0xFFu;
         const uint sc4 = (sc_byte >> (4u * g16)) & 0x0Fu;
         const float dl = hdr.d * (0.5f + float(sc4)) * 0.25f;
@@ -670,7 +670,7 @@ GGML_TAB_INLINE void ggml_new8_decode_sub16_hdr(
             const uint signs = ggml_tab_decode_iq2xs_signs(q >> 9u);
             ggml_tab_decode_iq2_octet(packed, signs, dl, dst4 + 2u * oct);
         }
-    } else if constexpr (FMT == GGML_NEW8_IQ2_XXS) {
+    } else if constexpr (FMT == GGML_SB256_LOWBIT_IQ2_XXS) {
         device const uchar* sub_ptr = blk + 2ul + ulong(ib32) * 8ul;
         const uint aux32_s = ggml_load_u32_le_aligned2(sub_ptr + 4ul);
         const float dl = hdr.d * (0.5f + float(aux32_s >> 28u)) * 0.25f;
@@ -681,7 +681,7 @@ GGML_TAB_INLINE void ggml_new8_decode_sub16_hdr(
             const uint signs = ggml_tab_decode_iq2xs_signs((aux32_s >> (7u * g)) & 127u);
             ggml_tab_decode_iq2_octet(packed, signs, dl, dst4 + 2u * oct);
         }
-    } else if constexpr (FMT == GGML_NEW8_IQ1_M) {
+    } else if constexpr (FMT == GGML_SB256_LOWBIT_IQ1_M) {
         const uint sc_word = (sub16 < 8u)
             ? ((sub16 < 4u) ? (hdr.w0 & 0xFFFFu) : (hdr.w0 >> 16u))
             : ((sub16 < 12u) ? (hdr.w1 & 0xFFFFu) : (hdr.w1 >> 16u));
@@ -698,7 +698,7 @@ GGML_TAB_INLINE void ggml_new8_decode_sub16_hdr(
             const ushort packed = GGML_IQ1S_GRID_2BIT[idx];
             ggml_tab_decode_iq1_octet(packed, dl, delta, dst4 + 2u * oct);
         }
-    } else if constexpr (FMT == GGML_NEW8_IQ1_S) {
+    } else if constexpr (FMT == GGML_SB256_LOWBIT_IQ1_S) {
         const uint qh = ggml_load_u16_le(blk + 34ul + ulong(ib32) * 2ul);
         const float dl = hdr.d * float(2u * ((qh >> 12u) & 7u) + 1u);
         const float delta = ((qh & 0x8000u) != 0u) ? -0.125f : 0.125f;
@@ -710,7 +710,7 @@ GGML_TAB_INLINE void ggml_new8_decode_sub16_hdr(
             const ushort packed = GGML_IQ1S_GRID_2BIT[idx];
             ggml_tab_decode_iq1_octet(packed, dl, delta, dst4 + 2u * oct);
         }
-    } else if constexpr (FMT == GGML_NEW8_Q2_K) {
+    } else if constexpr (FMT == GGML_SB256_LOWBIT_Q2_K) {
         const uint qword = (sub16 < 8u)
             ? ((sub16 < 4u) ? hdr.w0 : hdr.w1)
             : ((sub16 < 12u) ? hdr.w2 : hdr.w3);
@@ -731,7 +731,7 @@ GGML_TAB_INLINE void ggml_new8_decode_sub16_hdr(
             dst4[u] = fma(vdl, qf, vneg_ml);
         }
     } else {
-        // GGML_NEW8_Q3_K
+        // GGML_SB256_LOWBIT_Q3_K
         const uint qword = (sub16 < 8u)
             ? ((sub16 < 4u) ? hdr.w0 : hdr.w1)
             : ((sub16 < 12u) ? hdr.w2 : hdr.w3);
@@ -756,18 +756,18 @@ GGML_TAB_INLINE void ggml_new8_decode_sub16_hdr(
 }
 
 template <uint FMT>
-GGML_TAB_INLINE void ggml_new8_decode_sub16(
+GGML_TAB_INLINE void ggml_sb256_lowbit_decode_sub16(
     device const uchar* blk,
     uint sub16,
     thread float4* dst4
 ) {
-    const GgmlNew8SbHeader hdr = ggml_new8_load_sb_header<FMT>(blk);
-    ggml_new8_decode_sub16_hdr<FMT>(blk, hdr, sub16, dst4);
+    const GgmlSb256LowbitHeader hdr = ggml_sb256_lowbit_load_sb_header<FMT>(blk);
+    ggml_sb256_lowbit_decode_sub16_hdr<FMT>(blk, hdr, sub16, dst4);
 }
 
 // Decode a single weight element (`elem_in_sb ∈ 0..255`) for `embed_gather_f32`.
 template <uint FMT>
-GGML_TAB_INLINE float ggml_new8_decode_elem(device const uchar* blk, uint elem_in_sb) {
+GGML_TAB_INLINE float ggml_sb256_lowbit_decode_elem(device const uchar* blk, uint elem_in_sb) {
     const uint sub16 = elem_in_sb >> 4u;
     const uint l = elem_in_sb & 15u;
     const uint ib32 = elem_in_sb >> 5u;
@@ -775,7 +775,7 @@ GGML_TAB_INLINE float ggml_new8_decode_elem(device const uchar* blk, uint elem_i
     const uint k_oct = elem_in_sb >> 3u;
     const uint w = elem_in_sb & 7u;
 
-    if constexpr (FMT == GGML_NEW8_IQ3_XXS) {
+    if constexpr (FMT == GGML_SB256_LOWBIT_IQ3_XXS) {
         const float d = ggml_load_f16_le(blk);
         const uint aux32 = ggml_load_u32_le_aligned2(blk + 66ul + ulong(ib32) * 4ul);
         const float db = d * (0.5f + float(aux32 >> 28u)) * 0.5f;
@@ -784,7 +784,7 @@ GGML_TAB_INLINE float ggml_new8_decode_elem(device const uchar* blk, uint elem_i
         const float mag = float((g32 >> (8u * (elem_in_sb & 3u))) & 0xFFu);
         const float sgn = (((signs >> w) & 1u) != 0u) ? -1.0f : 1.0f;
         return db * mag * sgn;
-    } else if constexpr (FMT == GGML_NEW8_IQ2_S) {
+    } else if constexpr (FMT == GGML_SB256_LOWBIT_IQ2_S) {
         const float d = ggml_load_f16_le(blk);
         const uint sc_byte = uint(blk[74u + ulong(ib32)]);
         const uint sc4 = (sc_byte >> (4u * (g >> 1u))) & 0x0Fu;
@@ -796,7 +796,7 @@ GGML_TAB_INLINE float ggml_new8_decode_elem(device const uchar* blk, uint elem_i
         const float mag = float(ggml_tab_decode_iq2_mag(packed >> (2u * w)));
         const float sgn = (((signs >> w) & 1u) != 0u) ? -1.0f : 1.0f;
         return dl * mag * sgn;
-    } else if constexpr (FMT == GGML_NEW8_IQ2_XS) {
+    } else if constexpr (FMT == GGML_SB256_LOWBIT_IQ2_XS) {
         const float d = ggml_load_f16_le(blk);
         const uint sc_byte = uint(blk[66u + ulong(ib32)]);
         const uint sc4 = (sc_byte >> (4u * (g >> 1u))) & 0x0Fu;
@@ -807,7 +807,7 @@ GGML_TAB_INLINE float ggml_new8_decode_elem(device const uchar* blk, uint elem_i
         const float mag = float(ggml_tab_decode_iq2_mag(packed >> (2u * w)));
         const float sgn = (((signs >> w) & 1u) != 0u) ? -1.0f : 1.0f;
         return dl * mag * sgn;
-    } else if constexpr (FMT == GGML_NEW8_IQ2_XXS) {
+    } else if constexpr (FMT == GGML_SB256_LOWBIT_IQ2_XXS) {
         const float d = ggml_load_f16_le(blk);
         device const uchar* sub_ptr = blk + 2ul + ulong(ib32) * 8ul;
         const uint aux32_s = ggml_load_u32_le_aligned2(sub_ptr + 4ul);
@@ -817,7 +817,7 @@ GGML_TAB_INLINE float ggml_new8_decode_elem(device const uchar* blk, uint elem_i
         const float mag = float(ggml_tab_decode_iq2_mag(packed >> (2u * w)));
         const float sgn = (((signs >> w) & 1u) != 0u) ? -1.0f : 1.0f;
         return dl * mag * sgn;
-    } else if constexpr (FMT == GGML_NEW8_IQ1_M) {
+    } else if constexpr (FMT == GGML_SB256_LOWBIT_IQ1_M) {
         const packed_ushort2 sc01 = *reinterpret_cast<device const packed_ushort2*>(blk + 48ul);
         const packed_ushort2 sc23 = *reinterpret_cast<device const packed_ushort2*>(blk + 52ul);
         const float d = ggml_tab_iq1m_d(sc01, sc23);
@@ -834,7 +834,7 @@ GGML_TAB_INLINE float ggml_new8_decode_elem(device const uchar* blk, uint elem_i
         const ushort packed = GGML_IQ1S_GRID_2BIT[idx];
         const float trit = float(int((packed >> (2u * w)) & 3u) - 1);
         return dl * (trit + delta);
-    } else if constexpr (FMT == GGML_NEW8_IQ1_S) {
+    } else if constexpr (FMT == GGML_SB256_LOWBIT_IQ1_S) {
         const float d = ggml_load_f16_le(blk);
         const uint qh = ggml_load_u16_le(blk + 34ul + ulong(ib32) * 2ul);
         const float dl = d * float(2u * ((qh >> 12u) & 7u) + 1u);
@@ -843,7 +843,7 @@ GGML_TAB_INLINE float ggml_new8_decode_elem(device const uchar* blk, uint elem_i
         const ushort packed = GGML_IQ1S_GRID_2BIT[idx];
         const float trit = float(int((packed >> (2u * w)) & 3u) - 1);
         return dl * (trit + delta);
-    } else if constexpr (FMT == GGML_NEW8_Q2_K) {
+    } else if constexpr (FMT == GGML_SB256_LOWBIT_Q2_K) {
         const float d = ggml_load_f16_le(blk + 80ul);
         const float dmin = ggml_load_f16_le(blk + 82ul);
         const uint sc = uint(blk[ulong(sub16)]);
@@ -853,7 +853,7 @@ GGML_TAB_INLINE float ggml_new8_decode_elem(device const uchar* blk, uint elem_i
         const uint q2 = (uint(q_b) >> (2u * ((sub16 >> 1u) & 3u))) & 3u;
         return fma(dl, float(q2), -ml);
     } else {
-        // GGML_NEW8_Q3_K
+        // GGML_SB256_LOWBIT_Q3_K
         const float d = ggml_load_f16_le(blk + 108ul);
         const uint lo_b = uint(blk[96ul + ulong(sub16 & 7u)]);
         const uint lo4 = ((sub16 & 8u) == 0u) ? (lo_b & 0x0Fu) : (lo_b >> 4u);
