@@ -1,6 +1,6 @@
 # Spec: High-Value GSQ-RCO GGUF Alignment, Hybrid Speculation, and UMA Models Guide
 
-Status: Built
+Status: Shipped
 Type: Feature
 
 ## Summary
