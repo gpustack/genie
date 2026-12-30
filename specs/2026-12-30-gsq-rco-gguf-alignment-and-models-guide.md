@@ -277,7 +277,7 @@ Tasks are ordered as vertical tracer bullets with disjoint `Owns:` globs so inde
       Acceptance: `GgmlWeightFormat` (`ALL` expanded to 16) and `EmbedWeight::Ggml` support `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`, `IQ1_S`, `Q2_K`, and `Q3_K` across Metal 3.1 (`_r1`, `skinny_r8`, `_m64`, `dequant_f16_tiled`) and Apple10 Metal 4 `matmul2d` (`M >= 9`, `4 KiB` `w_tile`, `0x7E00` NaN-tail safe) with `IQ1_M` reconstructed scale, `Q3_K` `d@108`, and `Q2_K` `d@80`/`dmin@82` verified; every kernel is registered in `metallib.rs` and `attribution.rs` (`!= Other`); geometry consistency test verifies `GgmlType`, `GgmlWeightFormat`, and `GgmlMoeFormat` agree; `make build metallib`, `MTL_DEBUG_LAYER=1 make verify`, and `make verify negative-control` pass with zero warnings and zero regressions.
       Verify: `make build metallib && MTL_DEBUG_LAYER=1 make verify && make verify negative-control`
 
-- [ ] **T6 · `Hy4.1-Flash` GGUF Backbone, NVMe `BF16` Engram, `mmproj`, & `DFly2.1` GGUF**
+- [x] **T6 · `Hy4.1-Flash` GGUF Backbone, NVMe `BF16` Engram, `mmproj`, & `DFly2.1` GGUF**
       Blocked by: T1, T2, T4
       Owns: `crates/models/hy4_flash/src/**`, `crates/models/hy4_flash/tests/gguf_parity.rs`
       Gate: review

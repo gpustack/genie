@@ -7,6 +7,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
+use blocks::engram::EngramModuleSpec;
+use blocks::gguf::{
+    DflyHeaderMetadata, GgufFile, GgufMetadataArray, GgufMetadataValue, GgufShardSet,
+    MmprojHeaderMetadata,
+};
 use serde::{Deserialize, Deserializer};
 
 /// Supported Hugging Face `architectures` declarations for `Hy4-flash`.
@@ -14,6 +19,15 @@ pub const ARCHITECTURES: &[&str] = &["HYV4FlashForConditionalGeneration", "HYV4F
 
 /// Expected `model_type` for `Hy4-flash` checkpoints.
 pub const MODEL_TYPE: &str = "hy_v4_flash";
+
+/// Expected GGUF `general.architecture` for `Hy4.1-Flash` checkpoints.
+pub const HY4_GGUF_ARCHITECTURE: &str = "hy_v4_flash";
+
+/// Expected GGUF `general.architecture` for `DFly2.1` drafter checkpoints.
+pub const HY4_DFLY_GGUF_ARCHITECTURE: &str = "hy_v4_next_dfly";
+
+/// Expected GGUF `clip.projector_type` for `Hy4.1-Flash` `mmproj` checkpoints.
+pub const HY4_MMPROJ_PROJECTOR_TYPE: &str = "hy_v4_flash";
 
 /// Expected `model_type` for bundled `DFly2` drafter checkpoints.
 pub const DFLY2_MODEL_TYPE: &str = "hy_v4_flash_dfly";
@@ -38,6 +52,15 @@ pub const DEFAULT_DFLY2_MASK_TOKEN_ID: u32 = 120_009;
 
 /// Maximum supported `DFly2` drafter hidden layers.
 pub const MAX_DFLY_LAYERS: usize = 16;
+
+/// Maximum supported `DFly2` / `DFly2.1` draft block size.
+pub const MAX_DFLY2_BLOCK_SIZE: usize = 16;
+
+/// Canonical per-head Engram row width in `Hy4.1-Flash` (`96` BF16 elements = `192` bytes).
+pub const ENGRAM_ROW_DIM: usize = 96;
+
+/// Default N-gram order ceiling for `Hy4.1-Flash` Engram (`3` = bigram + trigram).
+pub const DEFAULT_ENGRAM_NGRAM_SIZE: usize = 3;
 
 /// Errors returned when reading or validating `Hy4-flash` configuration files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1001,7 +1024,31 @@ struct RawHy4Config {
     tie_word_embeddings: Option<bool>,
 }
 
-/// Top-level `Hy4-flash` checkpoint configuration (`config.json`).
+/// GGUF-native shared Engram table metadata parsed from `hy_v4_flash.ple.*` and
+/// `hy_v4_flash.engram.*` KV entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hy4GgufEngramConfig {
+    /// 0-based transformer layer indices carrying an Engram module (e.g. `[1, 11, 21, 31]`).
+    pub layers_0based: Vec<usize>,
+    /// Maximum N-gram size (`3` = bigram + trigram).
+    pub ngram_size: usize,
+    /// Hash heads per N-gram order (canonical `8` => `16` heads/module).
+    pub heads_per_ngram: usize,
+    /// Per-head BF16 vector width (canonical `96` => `192` bytes/row).
+    pub row_dim: usize,
+    /// Raw vocabulary ID used for start-of-sequence/dead-token padding.
+    pub pad_token_id: i32,
+    /// Compressed vocabulary lookup table (`len == vocab_size`, `< 0` marks dead tokens).
+    pub token_map: Vec<i32>,
+    /// Per-module rolling-XOR hash specifications targeting one shared Engram table.
+    pub modules: Vec<EngramModuleSpec>,
+    /// Minimum row count required in `per_layer_token_embd.weight` (`max(offset + prime)`).
+    pub required_rows: u64,
+    /// Optional safe single-component filename hint (`hy_v4_flash.ple.file`).
+    pub default_engram_filename: Option<String>,
+}
+
+/// Top-level `Hy4-flash` checkpoint configuration (`config.json` or GGUF v3 header).
 #[derive(Debug, Clone)]
 pub struct Hy4Config {
     pub architectures: Vec<String>,
@@ -1028,6 +1075,7 @@ pub struct Hy4Config {
     pub spatial_merge_size: Option<usize>,
     pub eos_token_id: Option<DeclaredStops>,
     pub tie_word_embeddings: bool,
+    pub gguf_engram: Option<Hy4GgufEngramConfig>,
 }
 
 impl Hy4Config {
@@ -1151,6 +1199,7 @@ impl Hy4Config {
             spatial_merge_size: raw.spatial_merge_size,
             eos_token_id,
             tie_word_embeddings,
+            gguf_engram: None,
         })
     }
 
@@ -1367,10 +1416,39 @@ struct RawDfly2Config {
     text_config: Option<Dfly2NestedText>,
 }
 
-/// Bundled `DFly2` (`hy_v4_flash_dfly`) speculative drafter configuration (`dfly/config.json`).
+/// Input fusion schedule for `DFly2` / `DFly2.1` drafters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dfly2FusionMode {
+    /// `schema_version = 1` (`"slot0"`): mutates slot `0` only; proposals from `1..W`.
+    Slot0,
+    /// `schema_version = 2` (`"fuse012"`): shared `eh_proj` gated into slots `0, 1, 2`;
+    /// `sample_from_anchor = true` (`W = n_draft`, proposals from `0..W`).
+    Fuse012,
+}
+
+/// Post-backbone correction head family for `DFly2` / `DFly2.1` drafters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dfly2CorrectionKind {
+    None,
+    /// `schema_version = 1`: `2H -> H -> H` residual added before `target.lm_head`.
+    HiddenSpace,
+    /// `schema_version = 2`: `2H -> H -> rank -> vocab_size` added in logit space.
+    LogitSpace {
+        rank: usize,
+    },
+}
+
+/// Bundled `DFly2` (`hy_v4_flash_dfly`, `schema_version = 1`) and GGUF `DFly2.1`
+/// (`hy_v4_next_dfly`, `schema_version = 2`) speculative drafter configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Dfly2Config {
     pub model_type: String,
+    pub schema_version: u32,
+    pub fusion_mode: Dfly2FusionMode,
+    pub correction_kind: Dfly2CorrectionKind,
+    pub has_confidence_head: bool,
+    pub target_uses_final_norm_tap: bool,
+    pub sample_from_anchor: bool,
     pub block_size: usize,
     pub num_hidden_layers: usize,
     pub num_target_layers: usize,
@@ -1436,8 +1514,19 @@ impl Dfly2Config {
         let vocab_size = raw
             .vocab_size
             .or_else(|| raw.text_config.as_ref().and_then(|t| t.vocab_size));
+        let correction_kind = if raw.enable_hidden_correction {
+            Dfly2CorrectionKind::HiddenSpace
+        } else {
+            Dfly2CorrectionKind::None
+        };
         let cfg = Self {
             model_type: raw.model_type,
+            schema_version: 1,
+            fusion_mode: Dfly2FusionMode::Slot0,
+            correction_kind,
+            has_confidence_head: false,
+            target_uses_final_norm_tap: true,
+            sample_from_anchor: false,
             block_size: raw.block_size,
             num_hidden_layers: raw.num_hidden_layers,
             num_target_layers: raw.num_target_layers,
@@ -1509,8 +1598,20 @@ impl Dfly2Config {
         let mrope_interleaved = rope_params.is_none_or(|r| r.mrope_interleaved);
         let mrope_section = rope_params.map_or([12, 10, 10], |r| r.mrope_section);
 
+        let enable_hidden_correction = tc.dfly_enable_hidden_correction.unwrap_or(true);
+        let correction_kind = if enable_hidden_correction {
+            Dfly2CorrectionKind::HiddenSpace
+        } else {
+            Dfly2CorrectionKind::None
+        };
         let cfg = Self {
             model_type: DFLY2_MODEL_TYPE.to_string(),
+            schema_version: 1,
+            fusion_mode: Dfly2FusionMode::Slot0,
+            correction_kind,
+            has_confidence_head: false,
+            target_uses_final_norm_tap: true,
+            sample_from_anchor: false,
             block_size,
             num_hidden_layers,
             num_target_layers: tc.num_hidden_layers,
@@ -1540,7 +1641,7 @@ impl Dfly2Config {
                 .dfly_mtp_fusion
                 .clone()
                 .unwrap_or_else(|| "slot0".to_string()),
-            enable_hidden_correction: tc.dfly_enable_hidden_correction.unwrap_or(true),
+            enable_hidden_correction,
             context_local_window: tc.dfly_context_local_window,
             final_hidden_layer_id: None,
             quant_group_size: None,
@@ -1552,16 +1653,99 @@ impl Dfly2Config {
 
     /// Validate structural invariants of [`Dfly2Config`].
     pub fn validate(&self) -> Result<(), Hy4ConfigError> {
-        if self.model_type != DFLY2_MODEL_TYPE {
-            return Err(Hy4ConfigError::Invalid {
-                field: "dfly.model_type".to_string(),
-                reason: format!("expected '{DFLY2_MODEL_TYPE}', got '{}'", self.model_type),
-            });
+        match self.schema_version {
+            1 => {
+                if self.model_type != DFLY2_MODEL_TYPE {
+                    return Err(Hy4ConfigError::Invalid {
+                        field: "dfly.model_type".to_string(),
+                        reason: format!("expected '{DFLY2_MODEL_TYPE}', got '{}'", self.model_type),
+                    });
+                }
+                if self.fusion_mode != Dfly2FusionMode::Slot0 || self.mtp_fusion != "slot0" {
+                    return Err(Hy4ConfigError::Invalid {
+                        field: "dfly.mtp_fusion".to_string(),
+                        reason: format!(
+                            "schema_version 1 requires mtp_fusion 'slot0', got '{}'",
+                            self.mtp_fusion
+                        ),
+                    });
+                }
+                if self.sample_from_anchor {
+                    return Err(Hy4ConfigError::Invalid {
+                        field: "dfly.sample_from_anchor".to_string(),
+                        reason: "schema_version 1 does not support sample_from_anchor".to_string(),
+                    });
+                }
+                if matches!(self.correction_kind, Dfly2CorrectionKind::LogitSpace { .. }) {
+                    return Err(Hy4ConfigError::Invalid {
+                        field: "dfly.correction_kind".to_string(),
+                        reason: "schema_version 1 does not support logit-space correction"
+                            .to_string(),
+                    });
+                }
+            }
+            2 => {
+                if self.model_type != HY4_DFLY_GGUF_ARCHITECTURE {
+                    return Err(Hy4ConfigError::Invalid {
+                        field: "dfly.model_type".to_string(),
+                        reason: format!(
+                            "schema_version 2 requires architecture '{HY4_DFLY_GGUF_ARCHITECTURE}', got '{}'",
+                            self.model_type
+                        ),
+                    });
+                }
+                if self.fusion_mode != Dfly2FusionMode::Fuse012 || self.mtp_fusion != "fuse012" {
+                    return Err(Hy4ConfigError::Invalid {
+                        field: "dfly.mtp_fusion".to_string(),
+                        reason: format!(
+                            "schema_version 2 requires mtp_fusion 'fuse012', got '{}'",
+                            self.mtp_fusion
+                        ),
+                    });
+                }
+                if !self.sample_from_anchor {
+                    return Err(Hy4ConfigError::Invalid {
+                        field: "dfly.sample_from_anchor".to_string(),
+                        reason: "schema_version 2 requires sample_from_anchor = true".to_string(),
+                    });
+                }
+                if !matches!(
+                    self.correction_kind,
+                    Dfly2CorrectionKind::LogitSpace { rank } if rank > 0
+                ) {
+                    return Err(Hy4ConfigError::Invalid {
+                        field: "dfly.logit_correction_rank".to_string(),
+                        reason: "schema_version 2 requires logit_correction_rank > 0".to_string(),
+                    });
+                }
+                if !self.has_confidence_head {
+                    return Err(Hy4ConfigError::Invalid {
+                        field: "dfly.has_confidence_head".to_string(),
+                        reason: "schema_version 2 requires has_confidence_head = true".to_string(),
+                    });
+                }
+                if !self.target_uses_final_norm_tap {
+                    return Err(Hy4ConfigError::Invalid {
+                        field: "dfly.target_layer_ids".to_string(),
+                        reason: "schema_version 2 requires target final-norm tap ([-1])"
+                            .to_string(),
+                    });
+                }
+            }
+            other => {
+                return Err(Hy4ConfigError::Invalid {
+                    field: "dfly.schema_version".to_string(),
+                    reason: format!("unsupported schema_version {other} (expected 1 or 2)"),
+                });
+            }
         }
-        if self.block_size < 2 {
+        if self.block_size < 2 || self.block_size > MAX_DFLY2_BLOCK_SIZE {
             return Err(Hy4ConfigError::Invalid {
                 field: "dfly.block_size".to_string(),
-                reason: format!("must be >= 2, got {}", self.block_size),
+                reason: format!(
+                    "must be in 2..={MAX_DFLY2_BLOCK_SIZE}, got {}",
+                    self.block_size
+                ),
             });
         }
         for (field, val) in [
@@ -1593,15 +1777,6 @@ impl Dfly2Config {
                 ),
             });
         }
-        if self.mtp_fusion != "slot0" {
-            return Err(Hy4ConfigError::Invalid {
-                field: "dfly.mtp_fusion".to_string(),
-                reason: format!(
-                    "unsupported mtp_fusion '{}', expected 'slot0'",
-                    self.mtp_fusion
-                ),
-            });
-        }
         if !self.rms_norm_eps.is_finite() || self.rms_norm_eps <= 0.0 {
             return Err(Hy4ConfigError::Invalid {
                 field: "dfly.rms_norm_eps".to_string(),
@@ -1614,11 +1789,13 @@ impl Dfly2Config {
                 reason: "must be finite and > 0".to_string(),
             });
         }
-        if self.mrope_section.iter().sum::<usize>() * 2 != self.qk_rope_head_dim {
+        if self.mrope_section.contains(&0)
+            || self.mrope_section.iter().sum::<usize>() * 2 != self.qk_rope_head_dim
+        {
             return Err(Hy4ConfigError::Invalid {
                 field: "dfly.mrope_section".to_string(),
                 reason: format!(
-                    "2 * sum(mrope_section) disagrees with qk_rope_head_dim {}",
+                    "all sections must be > 0 and 2 * sum(mrope_section) must equal qk_rope_head_dim {}",
                     self.qk_rope_head_dim
                 ),
             });
@@ -1643,7 +1820,28 @@ impl Dfly2Config {
                 ),
             });
         }
-        if self.target_layer_ids.is_empty() {
+        if self.schema_version == 2 {
+            for win in self.target_kv_layers.windows(2) {
+                if win[0] >= win[1] {
+                    return Err(Hy4ConfigError::Invalid {
+                        field: "dfly.target_kv_layers".to_string(),
+                        reason: format!(
+                            "must be strictly increasing, got {:?}",
+                            self.target_kv_layers
+                        ),
+                    });
+                }
+            }
+            if self.target_index_layer != self.target_kv_layers {
+                return Err(Hy4ConfigError::Invalid {
+                    field: "dfly.target_index_layer".to_string(),
+                    reason: format!(
+                        "schema_version 2 requires target_index_layers {:?} == target_kv_layers {:?}",
+                        self.target_index_layer, self.target_kv_layers
+                    ),
+                });
+            }
+        } else if self.target_layer_ids.is_empty() {
             return Err(Hy4ConfigError::Invalid {
                 field: "dfly.target_layer_ids".to_string(),
                 reason: "must not be empty".to_string(),
@@ -1695,7 +1893,7 @@ impl Dfly2Config {
                 ),
             });
         }
-        if self.num_target_layers != target.text.num_hidden_layers {
+        if self.schema_version == 1 && self.num_target_layers != target.text.num_hidden_layers {
             return Err(Hy4ConfigError::Invalid {
                 field: "dfly.num_target_layers".to_string(),
                 reason: format!(
@@ -1739,11 +1937,89 @@ impl Dfly2Config {
                 ),
             });
         }
+        if self.schema_version == 2 {
+            let target_dsa_rope = target
+                .text
+                .rope_parameters
+                .get("deepseek_sparse_attention")
+                .or_else(|| target.text.rope_parameters.get("full_attention"))
+                .or_else(|| target.text.rope_parameters.values().next());
+            if let Some(rope) = target_dsa_rope {
+                if self.mrope_section != rope.mrope_section {
+                    return Err(Hy4ConfigError::Invalid {
+                        field: "dfly.mrope_section".to_string(),
+                        reason: format!(
+                            "{:?} disagrees with target mrope_section {:?}",
+                            self.mrope_section, rope.mrope_section
+                        ),
+                    });
+                }
+                if (self.rope_theta - rope.rope_theta).abs() > 1.0 {
+                    return Err(Hy4ConfigError::Invalid {
+                        field: "dfly.rope_theta".to_string(),
+                        reason: format!(
+                            "{} disagrees with target DSA rope_theta {}",
+                            self.rope_theta, rope.rope_theta
+                        ),
+                    });
+                }
+            }
+            if self.target_index_topk != target.text.indexer_topk() {
+                return Err(Hy4ConfigError::Invalid {
+                    field: "dfly.target_index_topk".to_string(),
+                    reason: format!(
+                        "{} disagrees with target index_topk {}",
+                        self.target_index_topk,
+                        target.text.indexer_topk()
+                    ),
+                });
+            }
+        }
         for &layer in &self.target_kv_layers {
-            if target.text.is_swa_layer(layer) {
+            if layer >= target.text.num_hidden_layers {
                 return Err(Hy4ConfigError::Invalid {
                     field: "dfly.target_kv_layers".to_string(),
-                    reason: format!("target layer {layer} is SWA; expected non-SWA MLA layer"),
+                    reason: format!(
+                        "target layer {layer} >= target num_hidden_layers {}",
+                        target.text.num_hidden_layers
+                    ),
+                });
+            }
+            if target.text.is_swa_layer(layer)
+                || target.text.layer_attention_kind(layer) != Some(Hy4LayerAttentionKind::Dsa)
+            {
+                return Err(Hy4ConfigError::Invalid {
+                    field: "dfly.target_kv_layers".to_string(),
+                    reason: format!("target layer {layer} is not a DSA layer"),
+                });
+            }
+            if target.text.layer_num_heads(layer) != self.num_attention_heads {
+                return Err(Hy4ConfigError::Invalid {
+                    field: "dfly.target_kv_layers".to_string(),
+                    reason: format!(
+                        "target layer {layer} head count {} disagrees with dfly {}",
+                        target.text.layer_num_heads(layer),
+                        self.num_attention_heads
+                    ),
+                });
+            }
+        }
+        for &layer in &self.target_index_layer {
+            if layer >= target.text.num_hidden_layers {
+                return Err(Hy4ConfigError::Invalid {
+                    field: "dfly.target_index_layer".to_string(),
+                    reason: format!(
+                        "target layer {layer} >= target num_hidden_layers {}",
+                        target.text.num_hidden_layers
+                    ),
+                });
+            }
+            if target.text.is_swa_layer(layer)
+                || target.text.layer_attention_kind(layer) != Some(Hy4LayerAttentionKind::Dsa)
+            {
+                return Err(Hy4ConfigError::Invalid {
+                    field: "dfly.target_index_layer".to_string(),
+                    reason: format!("target layer {layer} is not a DSA layer"),
                 });
             }
         }
@@ -1916,6 +2192,1591 @@ impl EngramStoreManifest {
                 })?;
         }
         Ok(total)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GGUF v3 Metadata Parsers (`hy_v4_flash`, `mmproj`, `hy_v4_next_dfly`)
+// ---------------------------------------------------------------------------
+
+fn is_safe_single_filename(raw: &str) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    let mut comps = Path::new(raw).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
+fn gguf_req_str<'a>(file: &'a GgufFile, key: &str) -> Result<&'a str, Hy4ConfigError> {
+    let val = file
+        .metadata(key)
+        .ok_or_else(|| Hy4ConfigError::MissingField {
+            field: key.to_string(),
+        })?;
+    val.as_str().ok_or_else(|| Hy4ConfigError::Invalid {
+        field: key.to_string(),
+        reason: format!("expected String, got {:?}", val.value_type()),
+    })
+}
+
+fn gguf_opt_str<'a>(file: &'a GgufFile, key: &str) -> Result<Option<&'a str>, Hy4ConfigError> {
+    let Some(val) = file.metadata(key) else {
+        return Ok(None);
+    };
+    val.as_str()
+        .map(Some)
+        .ok_or_else(|| Hy4ConfigError::Invalid {
+            field: key.to_string(),
+            reason: format!("expected String, got {:?}", val.value_type()),
+        })
+}
+
+fn gguf_val_to_u64(val: &GgufMetadataValue, key: &str) -> Result<u64, Hy4ConfigError> {
+    let raw = match val {
+        GgufMetadataValue::U8(v) => Some(u64::from(*v)),
+        GgufMetadataValue::U16(v) => Some(u64::from(*v)),
+        GgufMetadataValue::U32(v) => Some(u64::from(*v)),
+        GgufMetadataValue::U64(v) => Some(*v),
+        GgufMetadataValue::I8(v) => u64::try_from(*v).ok(),
+        GgufMetadataValue::I16(v) => u64::try_from(*v).ok(),
+        GgufMetadataValue::I32(v) => u64::try_from(*v).ok(),
+        GgufMetadataValue::I64(v) => u64::try_from(*v).ok(),
+        _ => None,
+    };
+    raw.ok_or_else(|| Hy4ConfigError::Invalid {
+        field: key.to_string(),
+        reason: format!("expected non-negative integer, got {:?}", val.value_type()),
+    })
+}
+
+fn gguf_val_to_f64(val: &GgufMetadataValue, key: &str) -> Result<f64, Hy4ConfigError> {
+    let raw = match val {
+        GgufMetadataValue::F32(v) => Some(f64::from(*v)),
+        GgufMetadataValue::F64(v) => Some(*v),
+        _ => None,
+    };
+    raw.ok_or_else(|| Hy4ConfigError::Invalid {
+        field: key.to_string(),
+        reason: format!("expected float, got {:?}", val.value_type()),
+    })
+}
+
+fn gguf_req_usize(file: &GgufFile, key: &str) -> Result<usize, Hy4ConfigError> {
+    let val = file
+        .metadata(key)
+        .ok_or_else(|| Hy4ConfigError::MissingField {
+            field: key.to_string(),
+        })?;
+    let raw = gguf_val_to_u64(val, key)?;
+    usize::try_from(raw).map_err(|_| Hy4ConfigError::Invalid {
+        field: key.to_string(),
+        reason: format!("value {raw} exceeds usize"),
+    })
+}
+
+fn gguf_opt_usize(file: &GgufFile, key: &str) -> Result<Option<usize>, Hy4ConfigError> {
+    let Some(val) = file.metadata(key) else {
+        return Ok(None);
+    };
+    let raw = gguf_val_to_u64(val, key)?;
+    usize::try_from(raw)
+        .map(Some)
+        .map_err(|_| Hy4ConfigError::Invalid {
+            field: key.to_string(),
+            reason: format!("value {raw} exceeds usize"),
+        })
+}
+
+fn gguf_req_u32(file: &GgufFile, key: &str) -> Result<u32, Hy4ConfigError> {
+    let val = file
+        .metadata(key)
+        .ok_or_else(|| Hy4ConfigError::MissingField {
+            field: key.to_string(),
+        })?;
+    let raw = gguf_val_to_u64(val, key)?;
+    u32::try_from(raw).map_err(|_| Hy4ConfigError::Invalid {
+        field: key.to_string(),
+        reason: format!("value {raw} exceeds u32"),
+    })
+}
+
+fn gguf_opt_u32(file: &GgufFile, key: &str) -> Result<Option<u32>, Hy4ConfigError> {
+    let Some(val) = file.metadata(key) else {
+        return Ok(None);
+    };
+    let raw = gguf_val_to_u64(val, key)?;
+    u32::try_from(raw)
+        .map(Some)
+        .map_err(|_| Hy4ConfigError::Invalid {
+            field: key.to_string(),
+            reason: format!("value {raw} exceeds u32"),
+        })
+}
+
+fn gguf_req_f32(file: &GgufFile, key: &str) -> Result<f32, Hy4ConfigError> {
+    let val = file
+        .metadata(key)
+        .ok_or_else(|| Hy4ConfigError::MissingField {
+            field: key.to_string(),
+        })?;
+    let f = gguf_val_to_f64(val, key)?;
+    if !f.is_finite() {
+        return Err(Hy4ConfigError::Invalid {
+            field: key.to_string(),
+            reason: "must be finite".to_string(),
+        });
+    }
+    Ok(f as f32)
+}
+
+fn gguf_opt_f32(file: &GgufFile, key: &str) -> Result<Option<f32>, Hy4ConfigError> {
+    let Some(val) = file.metadata(key) else {
+        return Ok(None);
+    };
+    let f = gguf_val_to_f64(val, key)?;
+    if !f.is_finite() {
+        return Err(Hy4ConfigError::Invalid {
+            field: key.to_string(),
+            reason: "must be finite".to_string(),
+        });
+    }
+    Ok(Some(f as f32))
+}
+
+fn gguf_req_bool(file: &GgufFile, key: &str) -> Result<bool, Hy4ConfigError> {
+    let val = file
+        .metadata(key)
+        .ok_or_else(|| Hy4ConfigError::MissingField {
+            field: key.to_string(),
+        })?;
+    val.as_bool().ok_or_else(|| Hy4ConfigError::Invalid {
+        field: key.to_string(),
+        reason: format!("expected Bool, got {:?}", val.value_type()),
+    })
+}
+
+fn gguf_opt_bool(file: &GgufFile, key: &str) -> Result<Option<bool>, Hy4ConfigError> {
+    let Some(val) = file.metadata(key) else {
+        return Ok(None);
+    };
+    val.as_bool()
+        .map(Some)
+        .ok_or_else(|| Hy4ConfigError::Invalid {
+            field: key.to_string(),
+            reason: format!("expected Bool, got {:?}", val.value_type()),
+        })
+}
+
+fn gguf_parse_usize_array(
+    val: &GgufMetadataValue,
+    key: &str,
+) -> Result<Vec<usize>, Hy4ConfigError> {
+    let arr = val.as_array().ok_or_else(|| Hy4ConfigError::Invalid {
+        field: key.to_string(),
+        reason: format!("expected integer array, got {:?}", val.value_type()),
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    match arr {
+        GgufMetadataArray::U8(vs) => out.extend(vs.iter().map(|&v| usize::from(v))),
+        GgufMetadataArray::U16(vs) => out.extend(vs.iter().map(|&v| usize::from(v))),
+        GgufMetadataArray::U32(vs) => out.extend(vs.iter().map(|&v| v as usize)),
+        GgufMetadataArray::U64(vs) => {
+            for &v in vs {
+                out.push(usize::try_from(v).map_err(|_| Hy4ConfigError::Invalid {
+                    field: key.to_string(),
+                    reason: format!("element {v} exceeds usize"),
+                })?);
+            }
+        }
+        GgufMetadataArray::I32(vs) => {
+            for &v in vs {
+                out.push(usize::try_from(v).map_err(|_| Hy4ConfigError::Invalid {
+                    field: key.to_string(),
+                    reason: format!("negative element {v}"),
+                })?);
+            }
+        }
+        GgufMetadataArray::I64(vs) => {
+            for &v in vs {
+                out.push(usize::try_from(v).map_err(|_| Hy4ConfigError::Invalid {
+                    field: key.to_string(),
+                    reason: format!("negative or oversized element {v}"),
+                })?);
+            }
+        }
+        other => {
+            return Err(Hy4ConfigError::Invalid {
+                field: key.to_string(),
+                reason: format!("expected integer array, got {:?}", other.element_type()),
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn gguf_req_usize_array(file: &GgufFile, key: &str) -> Result<Vec<usize>, Hy4ConfigError> {
+    let val = file
+        .metadata(key)
+        .ok_or_else(|| Hy4ConfigError::MissingField {
+            field: key.to_string(),
+        })?;
+    gguf_parse_usize_array(val, key)
+}
+
+fn gguf_req_u64_array(file: &GgufFile, key: &str) -> Result<Vec<u64>, Hy4ConfigError> {
+    let val = file
+        .metadata(key)
+        .ok_or_else(|| Hy4ConfigError::MissingField {
+            field: key.to_string(),
+        })?;
+    let arr = val.as_array().ok_or_else(|| Hy4ConfigError::Invalid {
+        field: key.to_string(),
+        reason: format!("expected integer array, got {:?}", val.value_type()),
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    match arr {
+        GgufMetadataArray::U32(vs) => out.extend(vs.iter().map(|&v| u64::from(v))),
+        GgufMetadataArray::U64(vs) => out.extend_from_slice(vs),
+        GgufMetadataArray::I32(vs) => {
+            for &v in vs {
+                out.push(u64::try_from(v).map_err(|_| Hy4ConfigError::Invalid {
+                    field: key.to_string(),
+                    reason: format!("negative element {v}"),
+                })?);
+            }
+        }
+        GgufMetadataArray::I64(vs) => {
+            for &v in vs {
+                out.push(u64::try_from(v).map_err(|_| Hy4ConfigError::Invalid {
+                    field: key.to_string(),
+                    reason: format!("negative element {v}"),
+                })?);
+            }
+        }
+        other => {
+            return Err(Hy4ConfigError::Invalid {
+                field: key.to_string(),
+                reason: format!("expected integer array, got {:?}", other.element_type()),
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn gguf_req_i32_array(file: &GgufFile, key: &str) -> Result<Vec<i32>, Hy4ConfigError> {
+    let val = file
+        .metadata(key)
+        .ok_or_else(|| Hy4ConfigError::MissingField {
+            field: key.to_string(),
+        })?;
+    let arr = val.as_array().ok_or_else(|| Hy4ConfigError::Invalid {
+        field: key.to_string(),
+        reason: format!("expected i32 array, got {:?}", val.value_type()),
+    })?;
+    match arr {
+        GgufMetadataArray::I32(vs) => Ok(vs.clone()),
+        GgufMetadataArray::I64(vs) => {
+            let mut out = Vec::with_capacity(vs.len());
+            for &v in vs {
+                out.push(i32::try_from(v).map_err(|_| Hy4ConfigError::Invalid {
+                    field: key.to_string(),
+                    reason: format!("element {v} out of i32 range"),
+                })?);
+            }
+            Ok(out)
+        }
+        GgufMetadataArray::U32(vs) => {
+            let mut out = Vec::with_capacity(vs.len());
+            for &v in vs {
+                out.push(i32::try_from(v).map_err(|_| Hy4ConfigError::Invalid {
+                    field: key.to_string(),
+                    reason: format!("element {v} out of i32 range"),
+                })?);
+            }
+            Ok(out)
+        }
+        other => Err(Hy4ConfigError::Invalid {
+            field: key.to_string(),
+            reason: format!("expected integer array, got {:?}", other.element_type()),
+        }),
+    }
+}
+
+fn gguf_req_bool_vec(
+    file: &GgufFile,
+    key: &str,
+    expected_len: usize,
+) -> Result<Vec<bool>, Hy4ConfigError> {
+    let val = file
+        .metadata(key)
+        .ok_or_else(|| Hy4ConfigError::MissingField {
+            field: key.to_string(),
+        })?;
+    let arr = val.as_array().ok_or_else(|| Hy4ConfigError::Invalid {
+        field: key.to_string(),
+        reason: format!("expected bool/int array, got {:?}", val.value_type()),
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    match arr {
+        GgufMetadataArray::Bool(vs) => out.extend_from_slice(vs),
+        GgufMetadataArray::U8(vs) => {
+            for &v in vs {
+                match v {
+                    0 => out.push(false),
+                    1 => out.push(true),
+                    _ => {
+                        return Err(Hy4ConfigError::Invalid {
+                            field: key.to_string(),
+                            reason: format!("expected 0 or 1, got {v}"),
+                        });
+                    }
+                }
+            }
+        }
+        GgufMetadataArray::U32(vs) => {
+            for &v in vs {
+                match v {
+                    0 => out.push(false),
+                    1 => out.push(true),
+                    _ => {
+                        return Err(Hy4ConfigError::Invalid {
+                            field: key.to_string(),
+                            reason: format!("expected 0 or 1, got {v}"),
+                        });
+                    }
+                }
+            }
+        }
+        GgufMetadataArray::I32(vs) => {
+            for &v in vs {
+                match v {
+                    0 => out.push(false),
+                    1 => out.push(true),
+                    _ => {
+                        return Err(Hy4ConfigError::Invalid {
+                            field: key.to_string(),
+                            reason: format!("expected 0 or 1, got {v}"),
+                        });
+                    }
+                }
+            }
+        }
+        other => {
+            return Err(Hy4ConfigError::Invalid {
+                field: key.to_string(),
+                reason: format!("expected bool/int array, got {:?}", other.element_type()),
+            });
+        }
+    }
+    if out.len() != expected_len {
+        return Err(Hy4ConfigError::Invalid {
+            field: key.to_string(),
+            reason: format!("expected length {expected_len}, got {}", out.len()),
+        });
+    }
+    Ok(out)
+}
+
+fn gguf_req_scalar_or_per_layer_usize(
+    file: &GgufFile,
+    key: &str,
+    num_layers: usize,
+) -> Result<Vec<usize>, Hy4ConfigError> {
+    let val = file
+        .metadata(key)
+        .ok_or_else(|| Hy4ConfigError::MissingField {
+            field: key.to_string(),
+        })?;
+    if val.as_array().is_some() {
+        let arr = gguf_parse_usize_array(val, key)?;
+        if arr.len() < num_layers {
+            return Err(Hy4ConfigError::Invalid {
+                field: key.to_string(),
+                reason: format!("expected at least {num_layers} entries, got {}", arr.len()),
+            });
+        }
+        Ok(arr[..num_layers].to_vec())
+    } else {
+        let v =
+            usize::try_from(gguf_val_to_u64(val, key)?).map_err(|_| Hy4ConfigError::Invalid {
+                field: key.to_string(),
+                reason: "value exceeds usize".to_string(),
+            })?;
+        Ok(vec![v; num_layers])
+    }
+}
+
+fn gguf_opt_swiglu_clamp(
+    file: &GgufFile,
+    key: &str,
+    leading_dense: usize,
+    num_layers: usize,
+) -> Result<Option<f32>, Hy4ConfigError> {
+    let Some(val) = file.metadata(key) else {
+        return Ok(None);
+    };
+    if let Some(arr) = val.as_array() {
+        let floats: Vec<f32> = match arr {
+            GgufMetadataArray::F32(vs) => vs.clone(),
+            GgufMetadataArray::F64(vs) => vs.iter().map(|&v| v as f32).collect(),
+            other => {
+                return Err(Hy4ConfigError::Invalid {
+                    field: key.to_string(),
+                    reason: format!("expected float array, got {:?}", other.element_type()),
+                });
+            }
+        };
+        let mut active: Option<f32> = None;
+        for (l, &v) in floats.iter().enumerate().take(num_layers) {
+            if !v.is_finite() || v < 0.0 {
+                return Err(Hy4ConfigError::Invalid {
+                    field: key.to_string(),
+                    reason: format!("layer {l} clamp {v} must be finite and >= 0"),
+                });
+            }
+            if l >= leading_dense && v > 0.0 {
+                if let Some(prev) = active {
+                    if (prev - v).abs() > 1e-6 {
+                        return Err(Hy4ConfigError::Invalid {
+                            field: key.to_string(),
+                            reason: format!(
+                                "non-uniform MoE swiglu_clamp_exp across layers ({prev} vs {v})"
+                            ),
+                        });
+                    }
+                } else {
+                    active = Some(v);
+                }
+            }
+        }
+        Ok(active)
+    } else {
+        let f = gguf_val_to_f64(val, key)? as f32;
+        if !f.is_finite() || f < 0.0 {
+            return Err(Hy4ConfigError::Invalid {
+                field: key.to_string(),
+                reason: format!("clamp {f} must be finite and >= 0"),
+            });
+        }
+        Ok((f > 0.0).then_some(f))
+    }
+}
+
+fn gguf_parse_mrope_sections(
+    file: &GgufFile,
+    key: &str,
+    rope_dim: usize,
+    allow_trailing_zero: bool,
+) -> Result<[usize; 3], Hy4ConfigError> {
+    let raw = gguf_req_i32_array(file, key)?;
+    let trimmed: &[i32] = if allow_trailing_zero && raw.len() == 4 && raw[3] == 0 {
+        &raw[..3]
+    } else {
+        &raw
+    };
+    if trimmed.len() != 3 {
+        return Err(Hy4ConfigError::Invalid {
+            field: key.to_string(),
+            reason: format!("expected 3 MRoPE sections, got {raw:?}"),
+        });
+    }
+    let mut out = [0usize; 3];
+    for (i, &s) in trimmed.iter().enumerate() {
+        if s <= 0 {
+            return Err(Hy4ConfigError::Invalid {
+                field: key.to_string(),
+                reason: format!("section[{i}] must be > 0, got {s}"),
+            });
+        }
+        out[i] = s as usize;
+    }
+    if 2 * out.iter().sum::<usize>() != rope_dim {
+        return Err(Hy4ConfigError::Invalid {
+            field: key.to_string(),
+            reason: format!(
+                "2 * sum({out:?}) = {} disagrees with rope.dimension_count {rope_dim}",
+                2 * out.iter().sum::<usize>()
+            ),
+        });
+    }
+    Ok(out)
+}
+
+fn find_tokenizer_token_id(file: &GgufFile, piece: &str) -> Option<u32> {
+    let arr = file.metadata("tokenizer.ggml.tokens")?.as_array()?;
+    let GgufMetadataArray::String(tokens) = arr else {
+        return None;
+    };
+    tokens
+        .iter()
+        .position(|t| t == piece)
+        .and_then(|idx| u32::try_from(idx).ok())
+}
+
+impl Hy4VisionConfig {
+    /// Construct and validate a [`Hy4VisionConfig`] from GGUF `mmproj` header metadata
+    /// (`clip.projector_type == "hy_v4_flash"`).
+    pub fn from_mmproj_metadata(
+        meta: &MmprojHeaderMetadata,
+        expected_out_hidden: usize,
+    ) -> Result<Self, Hy4ConfigError> {
+        if meta.projector_type != HY4_MMPROJ_PROJECTOR_TYPE {
+            return Err(Hy4ConfigError::Invalid {
+                field: "clip.projector_type".to_string(),
+                reason: format!(
+                    "expected '{HY4_MMPROJ_PROJECTOR_TYPE}', got '{}'",
+                    meta.projector_type
+                ),
+            });
+        }
+        if !meta.has_vision_encoder {
+            return Err(Hy4ConfigError::Invalid {
+                field: "clip.has_vision_encoder".to_string(),
+                reason: "Hy4.1-Flash mmproj requires has_vision_encoder == true".to_string(),
+            });
+        }
+        if meta.use_silu {
+            return Err(Hy4ConfigError::Invalid {
+                field: "clip.use_silu".to_string(),
+                reason: "Hy4.1-Flash mmproj expects GELU (use_silu == false)".to_string(),
+            });
+        }
+        let spatial_merge_size = meta
+            .spatial_merge_size
+            .unwrap_or(meta.projector_scale_factor);
+        if spatial_merge_size != 2 || meta.projector_scale_factor != spatial_merge_size {
+            return Err(Hy4ConfigError::Invalid {
+                field: "clip.vision.spatial_merge_size".to_string(),
+                reason: format!(
+                    "expected spatial_merge_size == 2 (scale_factor {}), got {spatial_merge_size}",
+                    meta.projector_scale_factor
+                ),
+            });
+        }
+        if meta.projection_dim != expected_out_hidden {
+            return Err(Hy4ConfigError::Invalid {
+                field: "clip.vision.projection_dim".to_string(),
+                reason: format!(
+                    "{} disagrees with expected text hidden_size {expected_out_hidden}",
+                    meta.projection_dim
+                ),
+            });
+        }
+        let min_pixels = meta
+            .image_min_pixels
+            .map_or_else(|| meta.effective_image_min_pixels(), |v| v as usize);
+        let min_image_size = (min_pixels as f64).sqrt().round().max(1.0) as usize;
+        let max_image_size = meta.image_size.max(min_image_size);
+
+        let cfg = Self {
+            model_type: MODEL_TYPE.to_string(),
+            hidden_size: meta.embedding_length,
+            intermediate_size: meta.feed_forward_length,
+            num_hidden_layers: meta.block_count,
+            num_attention_heads: meta.head_count,
+            num_key_value_heads: Some(meta.head_count),
+            num_channels: 3,
+            patch_size: meta.patch_size,
+            spatial_merge_size,
+            out_hidden_size: meta.projection_dim,
+            interpolate_mode: "bilinear".to_string(),
+            rope_2d_theta: 10_000.0,
+            rope_2d_percent: 1.0,
+            perceive_pre_norm: true,
+            perceive_post_norm: false,
+            add_patchemb_bias: true,
+            min_image_size,
+            max_image_size,
+            max_vit_seq_len: None,
+            img_max_token_num: None,
+            rms_norm_eps: meta.layer_norm_epsilon,
+            hidden_act: "gelu".to_string(),
+            projector_type: Some(meta.projector_type.clone()),
+        };
+        cfg.validate(expected_out_hidden)?;
+        Ok(cfg)
+    }
+
+    /// Construct and validate a [`Hy4VisionConfig`] from both the raw [`GgufFile`]
+    /// (also enforcing `clip.use_gelu != false`) and parsed [`MmprojHeaderMetadata`].
+    pub fn from_mmproj_gguf(
+        file: &GgufFile,
+        meta: &MmprojHeaderMetadata,
+        expected_out_hidden: usize,
+    ) -> Result<Self, Hy4ConfigError> {
+        if gguf_opt_bool(file, "clip.use_gelu")? == Some(false) {
+            return Err(Hy4ConfigError::Invalid {
+                field: "clip.use_gelu".to_string(),
+                reason: "Hy4.1-Flash mmproj requires clip.use_gelu == true".to_string(),
+            });
+        }
+        Self::from_mmproj_metadata(meta, expected_out_hidden)
+    }
+}
+
+impl Hy4Config {
+    /// Parse and validate a `hy_v4_flash` [`Hy4Config`] from a [`GgufShardSet`].
+    pub fn from_gguf(shards: &GgufShardSet) -> Result<Self, Hy4ConfigError> {
+        Self::from_gguf_file(shards.primary())
+    }
+
+    /// Parse and validate a `hy_v4_flash` [`Hy4Config`] from a single [`GgufFile`] header.
+    pub fn from_gguf_file(file: &GgufFile) -> Result<Self, Hy4ConfigError> {
+        let arch = gguf_req_str(file, "general.architecture")?;
+        if arch != HY4_GGUF_ARCHITECTURE {
+            return Err(Hy4ConfigError::Invalid {
+                field: "general.architecture".to_string(),
+                reason: format!("expected '{HY4_GGUF_ARCHITECTURE}', got '{arch}'"),
+            });
+        }
+        if let Some(kind) = gguf_opt_str(file, "general.type")? {
+            if kind == "mmproj" || kind == "ple" {
+                return Err(Hy4ConfigError::Invalid {
+                    field: "general.type".to_string(),
+                    reason: format!("expected backbone model, got auxiliary GGUF type '{kind}'"),
+                });
+            }
+        }
+
+        let max_position_embeddings = gguf_req_usize(file, "hy_v4_flash.context_length")?;
+        let hidden_size = gguf_req_usize(file, "hy_v4_flash.embedding_length")?;
+        let num_hidden_layers = gguf_req_usize(file, "hy_v4_flash.block_count")?;
+        if num_hidden_layers == 0 {
+            return Err(Hy4ConfigError::Invalid {
+                field: "hy_v4_flash.block_count".to_string(),
+                reason: "must be non-zero".to_string(),
+            });
+        }
+        let leading_dense =
+            gguf_opt_usize(file, "hy_v4_flash.leading_dense_block_count")?.unwrap_or(0);
+        if leading_dense > num_hidden_layers {
+            return Err(Hy4ConfigError::Invalid {
+                field: "hy_v4_flash.leading_dense_block_count".to_string(),
+                reason: format!("{leading_dense} exceeds block_count {num_hidden_layers}"),
+            });
+        }
+
+        let intermediate_size = gguf_req_usize(file, "hy_v4_flash.feed_forward_length")?;
+        let moe_intermediate_arr = gguf_req_scalar_or_per_layer_usize(
+            file,
+            "hy_v4_flash.expert_feed_forward_length",
+            num_hidden_layers,
+        )?;
+        let moe_intermediate_size = moe_intermediate_arr
+            .iter()
+            .skip(leading_dense)
+            .copied()
+            .find(|&v| v > 0)
+            .or_else(|| moe_intermediate_arr.first().copied())
+            .unwrap_or(0);
+        let n_shared_experts =
+            gguf_opt_usize(file, "hy_v4_flash.expert_shared_count")?.unwrap_or(0);
+        if let Some(shared_ffn) =
+            gguf_opt_usize(file, "hy_v4_flash.expert_shared_feed_forward_length")?
+        {
+            if n_shared_experts > 0 && shared_ffn != moe_intermediate_size * n_shared_experts {
+                return Err(Hy4ConfigError::Invalid {
+                    field: "hy_v4_flash.expert_shared_feed_forward_length".to_string(),
+                    reason: format!(
+                        "{shared_ffn} disagrees with expert_feed_forward_length ({moe_intermediate_size}) * expert_shared_count ({n_shared_experts})"
+                    ),
+                });
+            }
+        }
+        let routed_expert_hidden_size =
+            gguf_opt_usize(file, "hy_v4_flash.expert_latent_length")?.filter(|&v| v > 0);
+        let n_routed_experts = gguf_req_usize(file, "hy_v4_flash.expert_count")?;
+        let num_experts_per_tok = gguf_req_usize(file, "hy_v4_flash.expert_used_count")?;
+        let gating_func = gguf_opt_u32(file, "hy_v4_flash.expert_gating_func")?.unwrap_or(2);
+        if gating_func != 2 {
+            return Err(Hy4ConfigError::Invalid {
+                field: "hy_v4_flash.expert_gating_func".to_string(),
+                reason: format!("expected 2 (sigmoid), got {gating_func}"),
+            });
+        }
+        let norm_topk_prob =
+            gguf_opt_bool(file, "hy_v4_flash.expert_weights_norm")?.unwrap_or(true);
+        let routed_scaling_factor =
+            gguf_opt_f32(file, "hy_v4_flash.expert_weights_scale")?.unwrap_or(1.0);
+        let swiglu_limit = gguf_opt_swiglu_clamp(
+            file,
+            "hy_v4_flash.swiglu_clamp_exp",
+            leading_dense,
+            num_hidden_layers,
+        )?;
+
+        let swa_bools = gguf_req_bool_vec(
+            file,
+            "hy_v4_flash.attention.sliding_window_pattern",
+            num_hidden_layers,
+        )?;
+        let swa_pattern: Vec<u8> = swa_bools.iter().map(|&b| u8::from(b)).collect();
+        let has_dsa_layers = swa_bools.iter().any(|&b| !b);
+
+        if file
+            .metadata("hy_v4_flash.attention.indexer.types")
+            .is_some()
+        {
+            let idx_types = gguf_req_bool_vec(
+                file,
+                "hy_v4_flash.attention.indexer.types",
+                num_hidden_layers,
+            )?;
+            for (l, (&is_swa, &has_idx)) in swa_bools.iter().zip(idx_types.iter()).enumerate() {
+                if is_swa && has_idx {
+                    return Err(Hy4ConfigError::Invalid {
+                        field: "hy_v4_flash.attention.indexer.types".to_string(),
+                        reason: format!("layer {l} is SWA and cannot own a DSA indexer"),
+                    });
+                }
+            }
+        }
+
+        let head_counts = gguf_req_scalar_or_per_layer_usize(
+            file,
+            "hy_v4_flash.attention.head_count",
+            num_hidden_layers,
+        )?;
+        let head_counts_kv = gguf_req_scalar_or_per_layer_usize(
+            file,
+            "hy_v4_flash.attention.head_count_kv",
+            num_hidden_layers,
+        )?;
+        if let Some((l, &kv_h)) = head_counts_kv.iter().enumerate().find(|(_, &h)| h != 1) {
+            return Err(Hy4ConfigError::Invalid {
+                field: "hy_v4_flash.attention.head_count_kv".to_string(),
+                reason: format!("layer {l} expected MLA head_count_kv == 1, got {kv_h}"),
+            });
+        }
+
+        let mut dsa_heads: Option<usize> = None;
+        let mut swa_heads: Option<usize> = None;
+        for (l, (&hc, &is_swa)) in head_counts.iter().zip(swa_bools.iter()).enumerate() {
+            if hc == 0 {
+                return Err(Hy4ConfigError::Invalid {
+                    field: "hy_v4_flash.attention.head_count".to_string(),
+                    reason: format!("layer {l} head_count must be > 0"),
+                });
+            }
+            if is_swa {
+                if let Some(prev) = swa_heads {
+                    if prev != hc {
+                        return Err(Hy4ConfigError::Invalid {
+                            field: "hy_v4_flash.attention.head_count".to_string(),
+                            reason: format!(
+                                "SWA layer {l} head_count {hc} disagrees with earlier SWA head_count {prev}"
+                            ),
+                        });
+                    }
+                } else {
+                    swa_heads = Some(hc);
+                }
+            } else if let Some(prev) = dsa_heads {
+                if prev != hc {
+                    return Err(Hy4ConfigError::Invalid {
+                        field: "hy_v4_flash.attention.head_count".to_string(),
+                        reason: format!(
+                            "DSA layer {l} head_count {hc} disagrees with earlier DSA head_count {prev}"
+                        ),
+                    });
+                }
+            } else {
+                dsa_heads = Some(hc);
+            }
+        }
+        let num_attention_heads = dsa_heads.or(swa_heads).unwrap_or(0);
+
+        let qk_rope_head_dim = gguf_req_usize(file, "hy_v4_flash.rope.dimension_count")?;
+        let key_length_mla = gguf_req_usize(file, "hy_v4_flash.attention.key_length_mla")?;
+        if key_length_mla <= qk_rope_head_dim {
+            return Err(Hy4ConfigError::Invalid {
+                field: "hy_v4_flash.attention.key_length_mla".to_string(),
+                reason: format!(
+                    "{key_length_mla} must be > rope.dimension_count ({qk_rope_head_dim})"
+                ),
+            });
+        }
+        let qk_nope_head_dim = key_length_mla - qk_rope_head_dim;
+        let v_head_dim = gguf_req_usize(file, "hy_v4_flash.attention.value_length_mla")?;
+        let q_lora_rank = gguf_req_usize(file, "hy_v4_flash.attention.q_lora_rank")?;
+        let kv_lora_rank = gguf_req_usize(file, "hy_v4_flash.attention.kv_lora_rank")?;
+        let rms_norm_eps = gguf_req_f32(file, "hy_v4_flash.attention.layer_norm_rms_epsilon")?;
+        let sliding_window = gguf_req_usize(file, "hy_v4_flash.attention.sliding_window")?;
+
+        let index_head_dim = gguf_opt_usize(file, "hy_v4_flash.attention.indexer.head_size")?;
+        let index_n_heads = gguf_opt_usize(file, "hy_v4_flash.attention.indexer.n_head")?;
+        let index_topk = gguf_opt_usize(file, "hy_v4_flash.attention.indexer.top_k")?;
+        let index_kpool = gguf_opt_usize(file, "hy_v4_flash.attention.indexer.kpool")?;
+        if has_dsa_layers {
+            let hd = index_head_dim.ok_or_else(|| Hy4ConfigError::MissingField {
+                field: "hy_v4_flash.attention.indexer.head_size".to_string(),
+            })?;
+            let nh = index_n_heads.ok_or_else(|| Hy4ConfigError::MissingField {
+                field: "hy_v4_flash.attention.indexer.n_head".to_string(),
+            })?;
+            let topk = index_topk.ok_or_else(|| Hy4ConfigError::MissingField {
+                field: "hy_v4_flash.attention.indexer.top_k".to_string(),
+            })?;
+            let kpool = index_kpool.ok_or_else(|| Hy4ConfigError::MissingField {
+                field: "hy_v4_flash.attention.indexer.kpool".to_string(),
+            })?;
+            if hd <= qk_rope_head_dim || nh == 0 || kpool < 2 || !topk.is_multiple_of(kpool) {
+                return Err(Hy4ConfigError::Invalid {
+                    field: "hy_v4_flash.attention.indexer".to_string(),
+                    reason: format!(
+                        "invalid DSA indexer geometry (head_size={hd}, n_head={nh}, top_k={topk}, kpool={kpool}, rope_dim={qk_rope_head_dim})"
+                    ),
+                });
+            }
+            if let Some(select_tail) =
+                gguf_opt_bool(file, "hy_v4_flash.attention.indexer.kpool_select_tail")?
+            {
+                if !select_tail {
+                    return Err(Hy4ConfigError::Invalid {
+                        field: "hy_v4_flash.attention.indexer.kpool_select_tail".to_string(),
+                        reason: "Hy4.1-Flash DSA indexer requires kpool_select_tail == true"
+                            .to_string(),
+                    });
+                }
+            }
+        }
+
+        let mrope_section = if file
+            .metadata("hy_v4_flash.rope.dimension_sections")
+            .is_some()
+        {
+            gguf_parse_mrope_sections(
+                file,
+                "hy_v4_flash.rope.dimension_sections",
+                qk_rope_head_dim,
+                true,
+            )?
+        } else {
+            let half = qk_rope_head_dim / 2;
+            let s0 = half / 3 + (half % 3);
+            let s1 = half / 3;
+            let s2 = half / 3;
+            [s0, s1, s2]
+        };
+        let freq_base = gguf_req_f32(file, "hy_v4_flash.rope.freq_base")?;
+        let freq_base_swa =
+            gguf_opt_f32(file, "hy_v4_flash.rope.freq_base_swa")?.unwrap_or(freq_base);
+
+        let mut rope_parameters = BTreeMap::new();
+        rope_parameters.insert(
+            "deepseek_sparse_attention".to_string(),
+            Hy4RopeParams {
+                rope_type: "default".to_string(),
+                rope_theta: f64::from(freq_base),
+                mrope_interleaved: true,
+                mrope_section,
+            },
+        );
+        rope_parameters.insert(
+            "sliding_attention".to_string(),
+            Hy4RopeParams {
+                rope_type: "default".to_string(),
+                rope_theta: f64::from(freq_base_swa),
+                mrope_interleaved: true,
+                mrope_section,
+            },
+        );
+
+        let hc_mult = gguf_req_usize(file, "hy_v4_flash.hyper_connection.n_streams")?;
+        let hc_eps = gguf_opt_f32(file, "hy_v4_flash.hyper_connection.eps")?.unwrap_or(1e-20);
+        let hc_magnitude =
+            gguf_opt_f32(file, "hy_v4_flash.hyper_connection.magnitude")?.unwrap_or(2.0);
+
+        let token_count_opt = file
+            .metadata("tokenizer.ggml.tokens")
+            .and_then(GgufMetadataValue::as_array)
+            .map(GgufMetadataArray::len);
+        let vocab_size = match (
+            gguf_opt_usize(file, "hy_v4_flash.vocab_size")?,
+            token_count_opt,
+        ) {
+            (Some(v), Some(t)) if v != t => {
+                return Err(Hy4ConfigError::Invalid {
+                    field: "hy_v4_flash.vocab_size".to_string(),
+                    reason: format!("{v} disagrees with tokenizer.ggml.tokens length {t}"),
+                });
+            }
+            (Some(v), _) | (None, Some(v)) => v,
+            (None, None) => {
+                return Err(Hy4ConfigError::MissingField {
+                    field: "hy_v4_flash.vocab_size".to_string(),
+                });
+            }
+        };
+
+        // Optional shared-table GGUF Engram metadata (`hy_v4_flash.ple.*` + `hy_v4_flash.engram.*`).
+        let gguf_engram = if let Some(raw_layers) = file.metadata("hy_v4_flash.ple.layers") {
+            let layers_0based = gguf_parse_usize_array(raw_layers, "hy_v4_flash.ple.layers")?;
+            if layers_0based.is_empty() {
+                None
+            } else {
+                for (i, &l) in layers_0based.iter().enumerate() {
+                    if l >= num_hidden_layers {
+                        return Err(Hy4ConfigError::Invalid {
+                            field: "hy_v4_flash.ple.layers".to_string(),
+                            reason: format!(
+                                "0-based Engram layer {l} >= block_count {num_hidden_layers}"
+                            ),
+                        });
+                    }
+                    if i > 0 && layers_0based[i - 1] >= l {
+                        return Err(Hy4ConfigError::Invalid {
+                            field: "hy_v4_flash.ple.layers".to_string(),
+                            reason: format!(
+                                "Engram layers must be strictly ascending, got {layers_0based:?}"
+                            ),
+                        });
+                    }
+                }
+                let ngram_size = gguf_req_usize(file, "hy_v4_flash.ple.ngram_size")?;
+                if ngram_size != DEFAULT_ENGRAM_NGRAM_SIZE {
+                    return Err(Hy4ConfigError::Invalid {
+                        field: "hy_v4_flash.ple.ngram_size".to_string(),
+                        reason: format!(
+                            "expected ngram_size == {DEFAULT_ENGRAM_NGRAM_SIZE}, got {ngram_size}"
+                        ),
+                    });
+                }
+                let heads_per_ngram = gguf_req_usize(file, "hy_v4_flash.ple.heads_per_ngram")?;
+                if heads_per_ngram == 0 {
+                    return Err(Hy4ConfigError::Invalid {
+                        field: "hy_v4_flash.ple.heads_per_ngram".to_string(),
+                        reason: "must be non-zero".to_string(),
+                    });
+                }
+                let row_dim = gguf_req_usize(file, "hy_v4_flash.embedding_length_per_layer_input")?;
+                if row_dim != ENGRAM_ROW_DIM {
+                    return Err(Hy4ConfigError::Invalid {
+                        field: "hy_v4_flash.embedding_length_per_layer_input".to_string(),
+                        reason: format!("expected row_dim == {ENGRAM_ROW_DIM}, got {row_dim}"),
+                    });
+                }
+                let n_e = layers_0based.len();
+                let heads_per_module = heads_per_ngram * 2;
+                let multipliers = gguf_req_u64_array(file, "hy_v4_flash.ple.layer_multipliers")?;
+                if multipliers.len() != n_e * ngram_size {
+                    return Err(Hy4ConfigError::Invalid {
+                        field: "hy_v4_flash.ple.layer_multipliers".to_string(),
+                        reason: format!(
+                            "expected {} entries ({n_e} * {ngram_size}), got {}",
+                            n_e * ngram_size,
+                            multipliers.len()
+                        ),
+                    });
+                }
+                if let Some((idx, &m)) = multipliers.iter().enumerate().find(|(_, &m)| (m & 1) == 0)
+                {
+                    return Err(Hy4ConfigError::Invalid {
+                        field: "hy_v4_flash.ple.layer_multipliers".to_string(),
+                        reason: format!("multiplier[{idx}] = {m} must be odd"),
+                    });
+                }
+                let head_vocab_sizes =
+                    gguf_req_u64_array(file, "hy_v4_flash.ple.head_vocab_sizes")?;
+                if head_vocab_sizes.len() != n_e * heads_per_module {
+                    return Err(Hy4ConfigError::Invalid {
+                        field: "hy_v4_flash.ple.head_vocab_sizes".to_string(),
+                        reason: format!(
+                            "expected {} entries, got {}",
+                            n_e * heads_per_module,
+                            head_vocab_sizes.len()
+                        ),
+                    });
+                }
+                let head_offsets = gguf_req_u64_array(file, "hy_v4_flash.ple.head_offsets")?;
+                if head_offsets.len() != n_e * heads_per_module {
+                    return Err(Hy4ConfigError::Invalid {
+                        field: "hy_v4_flash.ple.head_offsets".to_string(),
+                        reason: format!(
+                            "expected {} entries, got {}",
+                            n_e * heads_per_module,
+                            head_offsets.len()
+                        ),
+                    });
+                }
+
+                let pad_raw = gguf_req_u32(file, "hy_v4_flash.engram.pad_token_id")?;
+                let pad_token_id = i32::try_from(pad_raw).map_err(|_| Hy4ConfigError::Invalid {
+                    field: "hy_v4_flash.engram.pad_token_id".to_string(),
+                    reason: format!("pad_token_id {pad_raw} exceeds i32"),
+                })?;
+                let token_map = gguf_req_i32_array(file, "hy_v4_flash.engram.token_map")?;
+                if token_map.len() != vocab_size {
+                    return Err(Hy4ConfigError::Invalid {
+                        field: "hy_v4_flash.engram.token_map".to_string(),
+                        reason: format!(
+                            "length {} disagrees with vocab_size {vocab_size}",
+                            token_map.len()
+                        ),
+                    });
+                }
+                let pad_entry = token_map.get(pad_raw as usize).copied().ok_or_else(|| {
+                    Hy4ConfigError::Invalid {
+                        field: "hy_v4_flash.engram.pad_token_id".to_string(),
+                        reason: format!("pad_token_id {pad_raw} >= vocab_size {vocab_size}"),
+                    }
+                })?;
+                if pad_entry < 0 {
+                    return Err(Hy4ConfigError::Invalid {
+                        field: "hy_v4_flash.engram.token_map".to_string(),
+                        reason: format!(
+                            "token_map[pad_token_id={pad_raw}] = {pad_entry} must be >= 0"
+                        ),
+                    });
+                }
+
+                let mut modules = Vec::with_capacity(n_e);
+                let mut required_rows = 0u64;
+                for e in 0..n_e {
+                    let m_base = e * ngram_size;
+                    let h_base = e * heads_per_module;
+                    let primes = head_vocab_sizes[h_base..h_base + heads_per_module].to_vec();
+                    let offsets = head_offsets[h_base..h_base + heads_per_module].to_vec();
+                    for (c, (&p, &off)) in primes.iter().zip(offsets.iter()).enumerate() {
+                        if p == 0 {
+                            return Err(Hy4ConfigError::Invalid {
+                                field: "hy_v4_flash.ple.head_vocab_sizes".to_string(),
+                                reason: format!("module {e} head {c} prime must be > 0"),
+                            });
+                        }
+                        let end = off.checked_add(p).ok_or_else(|| Hy4ConfigError::Invalid {
+                            field: "hy_v4_flash.ple.head_offsets".to_string(),
+                            reason: format!("module {e} head {c} offset + prime overflows u64"),
+                        })?;
+                        required_rows = required_rows.max(end);
+                    }
+                    let spec = EngramModuleSpec {
+                        multipliers: [
+                            multipliers[m_base],
+                            multipliers[m_base + 1],
+                            multipliers[m_base + 2],
+                        ],
+                        head_primes: primes,
+                        head_offsets: offsets,
+                    };
+                    spec.validate(heads_per_module)
+                        .map_err(|err| Hy4ConfigError::Invalid {
+                            field: "hy_v4_flash.ple".to_string(),
+                            reason: err.to_string(),
+                        })?;
+                    modules.push(spec);
+                }
+
+                let default_engram_filename = if let Some(raw_file) =
+                    gguf_opt_str(file, "hy_v4_flash.ple.file")?
+                {
+                    if raw_file.is_empty() {
+                        None
+                    } else if is_safe_single_filename(raw_file) {
+                        Some(raw_file.to_string())
+                    } else {
+                        return Err(Hy4ConfigError::Invalid {
+                                field: "hy_v4_flash.ple.file".to_string(),
+                                reason: format!(
+                                    "unsafe ple.file '{raw_file}' (must be a single filename component)"
+                                ),
+                            });
+                    }
+                } else {
+                    None
+                };
+
+                Some(Hy4GgufEngramConfig {
+                    layers_0based,
+                    ngram_size,
+                    heads_per_ngram,
+                    row_dim,
+                    pad_token_id,
+                    token_map,
+                    modules,
+                    required_rows,
+                    default_engram_filename,
+                })
+            }
+        } else {
+            None
+        };
+
+        let layer_types: Vec<String> = swa_bools
+            .iter()
+            .map(|&is_swa| {
+                if is_swa {
+                    "sliding_attention".to_string()
+                } else {
+                    "deepseek_sparse_attention".to_string()
+                }
+            })
+            .collect();
+        let mlp_layer_types: Vec<String> = (0..num_hidden_layers)
+            .map(|l| {
+                if l < leading_dense {
+                    "dense".to_string()
+                } else {
+                    "sparse".to_string()
+                }
+            })
+            .collect();
+
+        let bos_token_id = gguf_opt_u32(file, "tokenizer.ggml.bos_token_id")?;
+        let pad_token_id = gguf_opt_u32(file, "tokenizer.ggml.padding_token_id")?;
+        let mut eos_ids = BTreeSet::new();
+        if let Some(eos_val) = file.metadata("tokenizer.ggml.eos_token_id") {
+            if let Ok(u) = gguf_val_to_u64(eos_val, "tokenizer.ggml.eos_token_id") {
+                if let Ok(v) = u32::try_from(u) {
+                    eos_ids.insert(v);
+                }
+            } else if eos_val.as_array().is_some() {
+                for id in gguf_parse_usize_array(eos_val, "tokenizer.ggml.eos_token_id")? {
+                    if let Ok(u) = u32::try_from(id) {
+                        eos_ids.insert(u);
+                    }
+                }
+            }
+        }
+        if let Some(user_stop) = find_tokenizer_token_id(file, "<｜hy_User｜>") {
+            eos_ids.insert(user_stop);
+        }
+        let eos_token_id = if eos_ids.is_empty() {
+            None
+        } else if eos_ids.len() == 1 {
+            Some(DeclaredStops::One(*eos_ids.iter().next().expect("len 1")))
+        } else {
+            Some(DeclaredStops::Many(eos_ids.into_iter().collect()))
+        };
+
+        let image_start_token_id = find_tokenizer_token_id(file, "<｜hy_image▁start:opensource｜>")
+            .or_else(|| find_tokenizer_token_id(file, "<｜hy_place▁holder▁no▁100｜>"))
+            .or_else(|| {
+                (vocab_size > 120_121).then_some(crate::vision::DEFAULT_IMAGE_START_TOKEN_ID)
+            });
+        let image_token_id = find_tokenizer_token_id(file, "<｜hy_image▁pad:opensource｜>")
+            .or_else(|| find_tokenizer_token_id(file, "<｜hy_place▁holder▁no▁102｜>"))
+            .or_else(|| (vocab_size > 120_121).then_some(crate::vision::DEFAULT_IMAGE_TOKEN_ID));
+        let image_end_token_id = find_tokenizer_token_id(file, "<｜hy_image▁end:opensource｜>")
+            .or_else(|| find_tokenizer_token_id(file, "<｜hy_place▁holder▁no▁101｜>"))
+            .or_else(|| {
+                (vocab_size > 120_121).then_some(crate::vision::DEFAULT_IMAGE_END_TOKEN_ID)
+            });
+        let image_newline_token_id =
+            find_tokenizer_token_id(file, "<｜hy_image▁newline:opensource｜>").or_else(|| {
+                (vocab_size > 120_121).then_some(crate::vision::DEFAULT_IMAGE_NEWLINE_TOKEN_ID)
+            });
+
+        let text = Hy4TextConfig {
+            model_type: MODEL_TYPE.to_string(),
+            architectures: vec!["HYV4FlashForConditionalGeneration".to_string()],
+            hidden_size,
+            intermediate_size,
+            moe_intermediate_size,
+            routed_expert_hidden_size,
+            num_hidden_layers,
+            num_attention_heads,
+            num_key_value_heads: num_attention_heads,
+            swa_num_attention_heads: swa_heads,
+            head_dim: v_head_dim,
+            qk_nope_head_dim,
+            qk_rope_head_dim,
+            qk_head_dim: Some(key_length_mla),
+            v_head_dim,
+            q_lora_rank,
+            kv_lora_rank,
+            sliding_window,
+            max_position_embeddings,
+            vocab_size,
+            rms_norm_eps,
+            swa_pattern,
+            layer_types,
+            mlp_layer_types,
+            first_k_dense_replace: Some(leading_dense),
+            rope_parameters,
+            use_mla: true,
+            use_dsa: has_dsa_layers,
+            gated_mla: true,
+            learnable_sink: true,
+            sandwich_norm: true,
+            qk_norm: true,
+            use_compressed_indexer: has_dsa_layers,
+            index_n_heads,
+            compressed_indexer_num_attention_heads: index_n_heads,
+            index_head_dim,
+            compressed_indexer_head_dim: index_head_dim,
+            index_topk,
+            compressed_indexer_candidate_topk: index_topk,
+            compressed_indexer_compress_ratio: index_kpool,
+            compressed_indexer_group_topk: index_topk
+                .zip(index_kpool)
+                .map(|(tk, kp)| tk / kp.max(1)),
+            enable_ihc: hc_mult > 1,
+            hc_mult,
+            hc_eps,
+            hc_magnitude,
+            engram_layer_ids: gguf_engram
+                .as_ref()
+                .map_or_else(Vec::new, |e| e.layers_0based.clone()),
+            engram_max_ngram_size: gguf_engram.as_ref().map(|e| e.ngram_size),
+            engram_n_embed_per_ngram: gguf_engram.as_ref().map(|e| e.heads_per_ngram * e.row_dim),
+            engram_n_head_per_ngram: gguf_engram.as_ref().map(|e| e.heads_per_ngram),
+            engram_pad_id: gguf_engram.as_ref().map(|e| e.pad_token_id as u32),
+            engram_seed: None,
+            engram_embed_random_seed: None,
+            engram_vocab_size: Vec::new(),
+            engram_layer_head_vocab_sizes: BTreeMap::new(),
+            engram_storage: None,
+            n_routed_experts,
+            num_experts_per_tok,
+            n_shared_experts,
+            swiglu_limit,
+            routed_scaling_factor,
+            norm_topk_prob,
+            moe_router_use_sigmoid: true,
+            moe_router_enable_expert_bias: true,
+            n_group: None,
+            topk_group: None,
+            bos_token_id,
+            eos_token_id: eos_token_id.clone(),
+            pad_token_id,
+            tie_word_embeddings: false,
+            speculative_config: None,
+            dfly_block_size: None,
+            dfly_num_hidden_layers: None,
+            dfly_target_kv_layers: None,
+            dfly_target_index_layer: None,
+            dfly_target_index_topk: None,
+            dfly_mask_token_id: None,
+            dfly_mtp_fusion: None,
+            dfly_enable_hidden_correction: None,
+            dfly_context_local_window: None,
+        };
+        text.validate()?;
+
+        Ok(Self {
+            architectures: vec!["HYV4FlashForConditionalGeneration".to_string()],
+            model_type: MODEL_TYPE.to_string(),
+            text,
+            vision: None,
+            quantization: None,
+            speculative_config: None,
+            dfly_num_hidden_layers: None,
+            dfly_target_kv_layers: None,
+            dfly_target_index_layer: None,
+            dfly_target_index_topk: None,
+            dfly_mask_token_id: None,
+            dfly_mtp_fusion: None,
+            dfly_enable_hidden_correction: None,
+            dfly_context_local_window: None,
+            image_start_token_id,
+            image_token_id,
+            image_end_token_id,
+            image_newline_token_id,
+            video_start_token_id: None,
+            video_token_id: None,
+            video_end_token_id: None,
+            spatial_merge_size: Some(2),
+            eos_token_id,
+            tie_word_embeddings: false,
+            gguf_engram,
+        })
+    }
+}
+
+impl Dfly2Config {
+    /// Parse and validate a `DFly2.1` (`hy_v4_next_dfly`, `schema_version = 2`) GGUF v3
+    /// header, enforcing all 12 fail-closed contract rules from T2.
+    pub fn from_gguf(file: &GgufFile) -> Result<Self, Hy4ConfigError> {
+        // Rule 1: architecture & general.type
+        let arch = gguf_req_str(file, "general.architecture")?;
+        if arch != HY4_DFLY_GGUF_ARCHITECTURE {
+            return Err(Hy4ConfigError::Invalid {
+                field: "general.architecture".to_string(),
+                reason: format!("expected '{HY4_DFLY_GGUF_ARCHITECTURE}', got '{arch}'"),
+            });
+        }
+        if gguf_opt_str(file, "general.type")? == Some("mmproj") {
+            return Err(Hy4ConfigError::Invalid {
+                field: "general.type".to_string(),
+                reason: "DFly2.1 GGUF cannot have general.type == 'mmproj'".to_string(),
+            });
+        }
+
+        // Rules 2 & 3: schema_version == 2 and mtp_fusion == "fuse012" (reject cross-wiring)
+        let schema_version = gguf_req_u32(file, "hy_v4_next_dfly.schema_version")?;
+        if schema_version != 2 {
+            return Err(Hy4ConfigError::Invalid {
+                field: "hy_v4_next_dfly.schema_version".to_string(),
+                reason: format!("unsupported DFly2.1 schema_version {schema_version} (expected 2)"),
+            });
+        }
+        let mtp_fusion = gguf_req_str(file, "hy_v4_next_dfly.mtp_fusion")?.to_string();
+        if mtp_fusion != "fuse012" {
+            return Err(Hy4ConfigError::Invalid {
+                field: "hy_v4_next_dfly.mtp_fusion".to_string(),
+                reason: format!(
+                    "schema_version 2 requires mtp_fusion == 'fuse012', got '{mtp_fusion}'"
+                ),
+            });
+        }
+
+        // Rules 4, 5, 6: rope_layout, has_confidence_head, causal, head_count_kv
+        let rope_layout = gguf_req_str(file, "hy_v4_next_dfly.rope_layout")?;
+        if rope_layout != "norm_adjacent" {
+            return Err(Hy4ConfigError::Invalid {
+                field: "hy_v4_next_dfly.rope_layout".to_string(),
+                reason: format!("expected 'norm_adjacent', got '{rope_layout}'"),
+            });
+        }
+        let has_confidence_head = gguf_req_bool(file, "hy_v4_next_dfly.has_confidence_head")?;
+        if !has_confidence_head {
+            return Err(Hy4ConfigError::Invalid {
+                field: "hy_v4_next_dfly.has_confidence_head".to_string(),
+                reason: "DFly2.1 schema_version 2 requires has_confidence_head == true".to_string(),
+            });
+        }
+        let causal = gguf_req_bool(file, "hy_v4_next_dfly.attention.causal")?;
+        if !causal {
+            return Err(Hy4ConfigError::Invalid {
+                field: "hy_v4_next_dfly.attention.causal".to_string(),
+                reason: "DFly2.1 requires attention.causal == true".to_string(),
+            });
+        }
+        let head_count_kv = gguf_req_usize(file, "hy_v4_next_dfly.attention.head_count_kv")?;
+        if head_count_kv != 1 {
+            return Err(Hy4ConfigError::Invalid {
+                field: "hy_v4_next_dfly.attention.head_count_kv".to_string(),
+                reason: format!("expected MLA head_count_kv == 1, got {head_count_kv}"),
+            });
+        }
+
+        // Rule 7: block_size, block_count, logit_correction_rank
+        let block_size = gguf_req_usize(file, "hy_v4_next_dfly.block_size")?;
+        if !(2..=MAX_DFLY2_BLOCK_SIZE).contains(&block_size) {
+            return Err(Hy4ConfigError::Invalid {
+                field: "hy_v4_next_dfly.block_size".to_string(),
+                reason: format!("must be in 2..={MAX_DFLY2_BLOCK_SIZE}, got {block_size}"),
+            });
+        }
+        let num_hidden_layers = gguf_req_usize(file, "hy_v4_next_dfly.block_count")?;
+        let logit_correction_rank = gguf_req_usize(file, "hy_v4_next_dfly.logit_correction_rank")?;
+        if logit_correction_rank == 0 {
+            return Err(Hy4ConfigError::Invalid {
+                field: "hy_v4_next_dfly.logit_correction_rank".to_string(),
+                reason: "must be > 0 for schema_version 2".to_string(),
+            });
+        }
+
+        let context_length = gguf_req_usize(file, "hy_v4_next_dfly.context_length")?;
+        if context_length < block_size {
+            return Err(Hy4ConfigError::Invalid {
+                field: "hy_v4_next_dfly.context_length".to_string(),
+                reason: format!("{context_length} < block_size {block_size}"),
+            });
+        }
+        let hidden_size = gguf_req_usize(file, "hy_v4_next_dfly.embedding_length")?;
+        let intermediate_size = gguf_req_usize(file, "hy_v4_next_dfly.feed_forward_length")?;
+        let num_attention_heads = gguf_req_usize(file, "hy_v4_next_dfly.attention.head_count")?;
+        let q_lora_rank = gguf_req_usize(file, "hy_v4_next_dfly.attention.q_lora_rank")?;
+        let kv_lora_rank = gguf_req_usize(file, "hy_v4_next_dfly.attention.kv_lora_rank")?;
+        let qk_rope_head_dim = gguf_req_usize(file, "hy_v4_next_dfly.rope.dimension_count")?;
+        let key_length_mla = gguf_req_usize(file, "hy_v4_next_dfly.attention.key_length_mla")?;
+        let v_head_dim = gguf_req_usize(file, "hy_v4_next_dfly.attention.value_length_mla")?;
+
+        // Rule 8: key_length, value_length, key_length_mla, even rope dim
+        if qk_rope_head_dim == 0 || !qk_rope_head_dim.is_multiple_of(2) {
+            return Err(Hy4ConfigError::Invalid {
+                field: "hy_v4_next_dfly.rope.dimension_count".to_string(),
+                reason: format!("must be even and > 0, got {qk_rope_head_dim}"),
+            });
+        }
+        if key_length_mla <= qk_rope_head_dim {
+            return Err(Hy4ConfigError::Invalid {
+                field: "hy_v4_next_dfly.attention.key_length_mla".to_string(),
+                reason: format!(
+                    "{key_length_mla} must be > rope.dimension_count {qk_rope_head_dim}"
+                ),
+            });
+        }
+        let qk_nope_head_dim = key_length_mla - qk_rope_head_dim;
+        if let Some(kl) = gguf_opt_usize(file, "hy_v4_next_dfly.attention.key_length")? {
+            if kl != kv_lora_rank + qk_rope_head_dim {
+                return Err(Hy4ConfigError::Invalid {
+                    field: "hy_v4_next_dfly.attention.key_length".to_string(),
+                    reason: format!(
+                        "{kl} != kv_lora_rank ({kv_lora_rank}) + rope.dimension_count ({qk_rope_head_dim})"
+                    ),
+                });
+            }
+        }
+        if let Some(vl) = gguf_opt_usize(file, "hy_v4_next_dfly.attention.value_length")? {
+            if vl != kv_lora_rank {
+                return Err(Hy4ConfigError::Invalid {
+                    field: "hy_v4_next_dfly.attention.value_length".to_string(),
+                    reason: format!("{vl} != kv_lora_rank ({kv_lora_rank})"),
+                });
+            }
+        }
+
+        let rms_norm_eps = gguf_req_f32(file, "hy_v4_next_dfly.attention.layer_norm_rms_epsilon")?;
+        let rope_theta = f64::from(gguf_req_f32(file, "hy_v4_next_dfly.rope.freq_base")?);
+
+        // Rule 9: MRoPE sections
+        let mrope_section = if file
+            .metadata("hy_v4_next_dfly.source_mrope_sections")
+            .is_some()
+        {
+            gguf_parse_mrope_sections(
+                file,
+                "hy_v4_next_dfly.source_mrope_sections",
+                qk_rope_head_dim,
+                false,
+            )?
+        } else {
+            gguf_parse_mrope_sections(
+                file,
+                "hy_v4_next_dfly.rope.dimension_sections",
+                qk_rope_head_dim,
+                true,
+            )?
+        };
+
+        // Rule 10: target_kv_layers, target_index_layers, target_index_top_k, optional target_layer_ids
+        let target_kv_layers = gguf_req_usize_array(file, "hy_v4_next_dfly.target_kv_layers")?;
+        let target_index_layer = gguf_req_usize_array(file, "hy_v4_next_dfly.target_index_layers")?;
+        let target_index_topk = gguf_req_usize(file, "hy_v4_next_dfly.target_index_top_k")?;
+
+        if file.metadata("hy_v4_next_dfly.target_layer_ids").is_some() {
+            let tap_ids = gguf_req_i32_array(file, "hy_v4_next_dfly.target_layer_ids")?;
+            if tap_ids != [-1] {
+                return Err(Hy4ConfigError::Invalid {
+                    field: "hy_v4_next_dfly.target_layer_ids".to_string(),
+                    reason: format!("expected [-1] (final-norm tap), got {tap_ids:?}"),
+                });
+            }
+        }
+
+        // Rule 11: mask_token_id & vocab_size
+        let mask_token_id = match gguf_opt_u32(file, "tokenizer.ggml.mask_token_id")? {
+            Some(id) => id,
+            None => gguf_req_u32(file, "hy_v4_next_dfly.mask_token_id")?,
+        };
+        let vocab_from_kv = gguf_opt_usize(file, "hy_v4_next_dfly.vocab_size")?;
+        let vocab_from_toks = file
+            .metadata("tokenizer.ggml.tokens")
+            .and_then(GgufMetadataValue::as_array)
+            .map(GgufMetadataArray::len);
+        let vocab_from_out = file
+            .tensor("dfly_correction_out.weight")
+            .and_then(|t| (t.dims.len() == 2).then_some(t.dims[1] as usize));
+        let vocab_size = vocab_from_kv
+            .or(vocab_from_toks)
+            .or(vocab_from_out)
+            .ok_or_else(|| Hy4ConfigError::MissingField {
+                field: "tokenizer.ggml.tokens / hy_v4_next_dfly.vocab_size".to_string(),
+            })?;
+        for (src, opt_v) in [
+            ("hy_v4_next_dfly.vocab_size", vocab_from_kv),
+            ("tokenizer.ggml.tokens", vocab_from_toks),
+            ("dfly_correction_out.weight", vocab_from_out),
+        ] {
+            if let Some(v) = opt_v {
+                if v != vocab_size {
+                    return Err(Hy4ConfigError::Invalid {
+                        field: src.to_string(),
+                        reason: format!("vocab_size {v} disagrees with {vocab_size}"),
+                    });
+                }
+            }
+        }
+        if (mask_token_id as usize) >= vocab_size {
+            return Err(Hy4ConfigError::Invalid {
+                field: "tokenizer.ggml.mask_token_id".to_string(),
+                reason: format!("{mask_token_id} >= vocab_size {vocab_size}"),
+            });
+        }
+
+        let index_compress_ratio =
+            gguf_opt_usize(file, "hy_v4_next_dfly.indexer.kpool")?.unwrap_or(4);
+        let index_head_dim =
+            gguf_opt_usize(file, "hy_v4_next_dfly.indexer.head_size")?.unwrap_or(128);
+        let index_num_heads = gguf_opt_usize(file, "hy_v4_next_dfly.indexer.n_head")?.unwrap_or(16);
+
+        let num_target_layers = target_kv_layers.iter().copied().max().map_or(1, |m| m + 1);
+
+        let cfg = Self {
+            model_type: HY4_DFLY_GGUF_ARCHITECTURE.to_string(),
+            schema_version: 2,
+            fusion_mode: Dfly2FusionMode::Fuse012,
+            correction_kind: Dfly2CorrectionKind::LogitSpace {
+                rank: logit_correction_rank,
+            },
+            has_confidence_head: true,
+            target_uses_final_norm_tap: true,
+            sample_from_anchor: true,
+            block_size,
+            num_hidden_layers,
+            num_target_layers,
+            hidden_size,
+            intermediate_size,
+            num_attention_heads,
+            q_lora_rank,
+            kv_lora_rank,
+            qk_nope_head_dim,
+            qk_rope_head_dim,
+            v_head_dim,
+            vocab_size: Some(vocab_size),
+            rms_norm_eps,
+            rope_theta,
+            mrope_interleaved: true,
+            mrope_section,
+            target_layer_ids: target_kv_layers.clone(),
+            target_kv_layers,
+            target_index_layer,
+            target_index_topk,
+            index_compress_ratio,
+            index_group_topk: target_index_topk / index_compress_ratio.max(1),
+            index_head_dim,
+            index_num_heads,
+            mask_token_id,
+            mtp_fusion,
+            enable_hidden_correction: false,
+            context_local_window: None,
+            final_hidden_layer_id: None,
+            quant_group_size: None,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Parse and cross-check a [`Dfly2Config`] against pre-inspected [`DflyHeaderMetadata`].
+    pub fn from_dfly_metadata(
+        meta: &DflyHeaderMetadata,
+        file: &GgufFile,
+    ) -> Result<Self, Hy4ConfigError> {
+        let cfg = Self::from_gguf(file)?;
+        if meta.schema_version != cfg.schema_version
+            || meta.embedding_length != cfg.hidden_size
+            || meta.block_count != cfg.num_hidden_layers
+            || meta.block_size != cfg.block_size
+            || meta.mtp_fusion != cfg.mtp_fusion
+            || meta.has_confidence_head != cfg.has_confidence_head
+        {
+            return Err(Hy4ConfigError::Invalid {
+                field: "dfly.metadata".to_string(),
+                reason: "DflyHeaderMetadata disagrees with parsed GgufFile header".to_string(),
+            });
+        }
+        Ok(cfg)
+    }
+
+    /// Rank of `schema_version = 2` logit-space correction (`128`), or `None` for v1.
+    pub const fn logit_correction_rank(&self) -> Option<usize> {
+        match self.correction_kind {
+            Dfly2CorrectionKind::LogitSpace { rank } => Some(rank),
+            _ => None,
+        }
     }
 }
 
