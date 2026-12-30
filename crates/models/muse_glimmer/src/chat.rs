@@ -1348,13 +1348,21 @@ fn decode_gguf_tokens_lossy(
     include_special: bool,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(tokens.len() * 4);
+    let mut first_bad: Option<(u32, String)> = None;
+    let mut skipped = 0usize;
     for &id in tokens {
         if let Err(err) = gguf.append_token_bytes(id, include_special, &mut out) {
-            metal::log_warn!(
-                metal::log::LogDomain::Engine,
-                "muse_glimmer: GGUF tokenizer skipped undecodable token id {id}: {err}"
-            );
+            if first_bad.is_none() {
+                first_bad = Some((id, err.to_string()));
+            }
+            skipped += 1;
         }
+    }
+    if let Some((id, err)) = first_bad {
+        metal::log_warn!(
+            metal::log::LogDomain::Engine,
+            "muse_glimmer: GGUF tokenizer skipped {skipped} undecodable token(s), first id {id}: {err}"
+        );
     }
     out
 }
