@@ -4416,10 +4416,10 @@ fn map_cfg_err(err: MistralLarge5ConfigError) -> MistralLarge5WeightsError {
     MistralLarge5WeightsError::InvalidSafetensors(err.to_string())
 }
 
-fn read_head_tail_samples(
+fn read_head_mid_tail_samples(
     path: &Path,
     file_len: u64,
-) -> Result<(Vec<u8>, Vec<u8>), MistralLarge5WeightsError> {
+) -> Result<[Vec<u8>; 3], MistralLarge5WeightsError> {
     let mut file = File::open(path).map_err(|source| MistralLarge5WeightsError::Io {
         path: path.to_path_buf(),
         source,
@@ -4427,6 +4427,18 @@ fn read_head_tail_samples(
     let sample_len = usize::try_from(file_len.min(GGUF_IDENTITY_SAMPLE_BYTES as u64)).unwrap_or(0);
     let mut head = vec![0u8; sample_len];
     file.read_exact(&mut head)
+        .map_err(|source| MistralLarge5WeightsError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mid_start = (file_len / 2).min(file_len.saturating_sub(sample_len as u64));
+    file.seek(SeekFrom::Start(mid_start))
+        .map_err(|source| MistralLarge5WeightsError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mut mid = vec![0u8; sample_len];
+    file.read_exact(&mut mid)
         .map_err(|source| MistralLarge5WeightsError::Io {
             path: path.to_path_buf(),
             source,
@@ -4443,7 +4455,7 @@ fn read_head_tail_samples(
             path: path.to_path_buf(),
             source,
         })?;
-    Ok((head, tail))
+    Ok([head, mid, tail])
 }
 
 fn compute_gguf_weight_identity(
@@ -4470,8 +4482,9 @@ fn compute_gguf_weight_identity(
         hasher.update(shard.file_len.to_le_bytes());
         hasher.update(shard.data_offset.to_le_bytes());
         hasher.update(shard.alignment.to_le_bytes());
-        let (head, tail) = read_head_tail_samples(p, shard.file_len)?;
+        let [head, mid, tail] = read_head_mid_tail_samples(p, shard.file_len)?;
         hasher.update(&head);
+        hasher.update(&mid);
         hasher.update(&tail);
     }
 
@@ -4502,8 +4515,9 @@ fn compute_gguf_weight_identity(
             hasher.update(meta.file_size_bytes.to_le_bytes());
             hasher.update((meta.tensor_count as u64).to_le_bytes());
             hasher.update(meta.precision.name().as_bytes());
-            let (head, tail) = read_head_tail_samples(mp, meta.file_size_bytes)?;
+            let [head, mid, tail] = read_head_mid_tail_samples(mp, meta.file_size_bytes)?;
             hasher.update(&head);
+            hasher.update(&mid);
             hasher.update(&tail);
         }
         _ => {

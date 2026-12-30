@@ -731,6 +731,18 @@ impl MistralLarge5VisionEncoder {
                         ))
                     })?;
                     let (weight, byte_offset) = if let Some(sb) = &shard_buf {
+                        let off = usize::try_from(info.data_offset).map_err(|_| {
+                            MistralLarge5VisionError::InvalidWeights(format!(
+                                "mmproj tensor '{name}' offset {} overflows usize",
+                                info.data_offset
+                            ))
+                        })?;
+                        if off.checked_add(byte_len).is_none_or(|end| end > sb.len()) {
+                            return Err(MistralLarge5VisionError::InvalidWeights(format!(
+                                "mmproj tensor '{name}' span [{off}..+{byte_len}) exceeds mapped shard length {}",
+                                sb.len()
+                            )));
+                        }
                         (sb.clone(), info.data_offset)
                     } else {
                         let raw = read_raw(name)?;

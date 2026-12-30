@@ -1317,7 +1317,7 @@ impl MuseGlimmerTokenizer {
     pub fn decode_bytes(&self, tokens: &[u32]) -> Vec<u8> {
         match &self.backend {
             TokenizerBackend::Hf(hf) => hf.decode_bytes(tokens, false),
-            TokenizerBackend::Gguf(gguf) => gguf.decode_bytes(tokens, true).unwrap_or_default(),
+            TokenizerBackend::Gguf(gguf) => decode_gguf_tokens_lossy(gguf, tokens, true),
         }
     }
 
@@ -1330,12 +1330,33 @@ impl MuseGlimmerTokenizer {
     pub fn decode_skip_special(&self, tokens: &[u32], skip_special_tokens: bool) -> String {
         let bytes = match &self.backend {
             TokenizerBackend::Hf(hf) => hf.decode_bytes(tokens, skip_special_tokens),
-            TokenizerBackend::Gguf(gguf) => gguf
-                .decode_bytes(tokens, !skip_special_tokens)
-                .unwrap_or_default(),
+            TokenizerBackend::Gguf(gguf) => {
+                // `GgufTokenizer::append_token_bytes` takes `include_special` (inverse of `skip_special_tokens`).
+                let include_special = !skip_special_tokens;
+                decode_gguf_tokens_lossy(gguf, tokens, include_special)
+            }
         };
         String::from_utf8_lossy(&bytes).into_owned()
     }
+}
+
+/// Decode GGUF tokens one-by-one so an unknown token id skips only that token
+/// (matching `HfTokenizer::decode_bytes`) instead of wiping the whole sequence.
+fn decode_gguf_tokens_lossy(
+    gguf: &GgufTokenizer,
+    tokens: &[u32],
+    include_special: bool,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(tokens.len() * 4);
+    for &id in tokens {
+        if let Err(err) = gguf.append_token_bytes(id, include_special, &mut out) {
+            metal::log_warn!(
+                metal::log::LogDomain::Engine,
+                "muse_glimmer: GGUF tokenizer skipped undecodable token id {id}: {err}"
+            );
+        }
+    }
+    out
 }
 
 impl HfTokenizer {

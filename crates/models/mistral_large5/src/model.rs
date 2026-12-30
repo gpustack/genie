@@ -2929,6 +2929,22 @@ impl MistralLarge5Model {
                         ))
                     })?;
                     let (buf, byte_offset) = if let Some(shard_buf) = sb {
+                        let off = usize::try_from(st.info.data_offset).map_err(|_| {
+                            MistralLarge5WeightsError::InvalidSafetensors(format!(
+                                "{name}: GGUF data offset {} overflows usize",
+                                st.info.data_offset
+                            ))
+                        })?;
+                        if off
+                            .checked_add(byte_len)
+                            .is_none_or(|end| end > shard_buf.len())
+                        {
+                            return Err(MistralLarge5WeightsError::InvalidSafetensors(format!(
+                                "{name}: GGUF span [{off}..+{byte_len}) exceeds mapped shard length {}",
+                                shard_buf.len()
+                            ))
+                            .into());
+                        }
                         (shard_buf.clone(), st.info.data_offset)
                     } else {
                         let raw =
