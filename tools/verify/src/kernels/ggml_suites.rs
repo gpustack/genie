@@ -1829,7 +1829,7 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
             ));
         }
     }
-    if GGML_DEQUANT_KERNELS.len() != 16 || GGML_LINEAR_KERNELS.len() != 83 {
+    if GGML_DEQUANT_KERNELS.len() != 16 || GGML_LINEAR_KERNELS.len() != 101 {
         return Err(format!(
             "unexpected GGML Metal 3.1 kernel counts: dequant={}, linear={}",
             GGML_DEQUANT_KERNELS.len(),
@@ -3028,6 +3028,134 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
             GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
             0.0,
         ),
+        (
+            GgmlWeightFormat::Iq3Xxs,
+            1,
+            17,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0,
+        ),
+        (
+            GgmlWeightFormat::Iq3Xxs,
+            4,
+            17,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_CLAMPED,
+            3.0,
+        ),
+        (
+            GgmlWeightFormat::Iq2S,
+            1,
+            9,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_PRE_CLAMPED,
+            3.0,
+        ),
+        (
+            GgmlWeightFormat::Iq2S,
+            4,
+            17,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0,
+        ),
+        (
+            GgmlWeightFormat::Iq2Xs,
+            1,
+            17,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0,
+        ),
+        (
+            GgmlWeightFormat::Iq2Xs,
+            4,
+            9,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0,
+        ),
+        (
+            GgmlWeightFormat::Iq2Xxs,
+            1,
+            17,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0,
+        ),
+        (
+            GgmlWeightFormat::Iq2Xxs,
+            4,
+            9,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0,
+        ),
+        (
+            GgmlWeightFormat::Iq1M,
+            1,
+            17,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0,
+        ),
+        (
+            GgmlWeightFormat::Iq1M,
+            4,
+            9,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0,
+        ),
+        (
+            GgmlWeightFormat::Iq1S,
+            1,
+            17,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0,
+        ),
+        (
+            GgmlWeightFormat::Iq1S,
+            4,
+            9,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0,
+        ),
+        (
+            GgmlWeightFormat::Q2K,
+            1,
+            17,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0,
+        ),
+        (
+            GgmlWeightFormat::Q2K,
+            4,
+            9,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_CLAMPED,
+            3.0,
+        ),
+        (
+            GgmlWeightFormat::Q3K,
+            1,
+            17,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_PRE_CLAMPED,
+            3.0,
+        ),
+        (
+            GgmlWeightFormat::Q3K,
+            4,
+            9,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0,
+        ),
     ]
     .iter()
     .enumerate()
@@ -3176,6 +3304,69 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
             256,
             GGML_GATE_UP_SWIGLU_ACT_CLAMPED,
             3.0,
+        ),
+        (
+            GgmlWeightFormat::Iq2S,
+            GgmlWeightFormat::Q2K,
+            1,
+            643,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0,
+        ),
+        (
+            GgmlWeightFormat::Iq2S,
+            GgmlWeightFormat::Q2K,
+            4,
+            643,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0,
+        ),
+        (
+            GgmlWeightFormat::Iq3Xxs,
+            GgmlWeightFormat::Iq3S,
+            1,
+            640,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_CLAMPED,
+            3.0,
+        ),
+        (
+            GgmlWeightFormat::Iq3Xxs,
+            GgmlWeightFormat::Iq3S,
+            4,
+            640,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_PRE_CLAMPED,
+            3.0,
+        ),
+        (
+            GgmlWeightFormat::Iq1M,
+            GgmlWeightFormat::Q3K,
+            1,
+            643,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0,
+        ),
+        (
+            GgmlWeightFormat::Iq1S,
+            GgmlWeightFormat::Iq2Xs,
+            4,
+            640,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0,
+        ),
+        (
+            GgmlWeightFormat::Iq2Xxs,
+            GgmlWeightFormat::Q4K,
+            4,
+            643,
+            256,
+            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+            0.0,
         ),
     ]
     .iter()
@@ -3417,28 +3608,23 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
     {
         return Err("missing x_half for rows=5 unexpectedly succeeded".to_owned());
     }
-    for &new8_fmt in &[
-        GgmlWeightFormat::Iq3Xxs,
-        GgmlWeightFormat::Iq2S,
-        GgmlWeightFormat::Iq2Xs,
-        GgmlWeightFormat::Iq2Xxs,
-        GgmlWeightFormat::Iq1M,
-        GgmlWeightFormat::Iq1S,
-        GgmlWeightFormat::Q2K,
-        GgmlWeightFormat::Q3K,
+    for &(sb_fmt, small_fmt) in &[
+        (GgmlWeightFormat::Iq2S, GgmlWeightFormat::Q2_0),
+        (GgmlWeightFormat::Iq3Xxs, GgmlWeightFormat::Q8_0),
+        (GgmlWeightFormat::Q2K, GgmlWeightFormat::Iq4Nl),
     ] {
-        if supports_ggml_gate_up_swiglu_pair(new8_fmt, new8_fmt) {
+        if supports_ggml_gate_up_swiglu_pair(sb_fmt, small_fmt) {
             return Err(format!(
-                "supports_ggml_gate_up_swiglu_pair unexpectedly true for {new8_fmt:?}"
+                "supports_ggml_gate_up_swiglu_pair unexpectedly true for mixed super/small pair ({sb_fmt:?}, {small_fmt:?})"
             ));
         }
         if encode_ggml_gate_up_swiglu(
             &enc,
-            GgmlLinearShape::new(new8_fmt, 1, 64, 256)
+            GgmlLinearShape::new(sb_fmt, 1, 64, 256)
                 .map_err(|e| gpu_err("swiglu reject shape", e))?,
             &dummy_x,
-            GgmlWeight::new(new8_fmt, &dummy_w, 0),
-            GgmlWeight::new(new8_fmt, &dummy_w, 0),
+            GgmlWeight::new(sb_fmt, &dummy_w, 0),
+            GgmlWeight::new(small_fmt, &dummy_w, 0),
             &dummy_out,
             None,
             GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
@@ -3447,7 +3633,7 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
         .is_ok()
         {
             return Err(format!(
-                "encode_ggml_gate_up_swiglu unexpectedly accepted {new8_fmt:?}"
+                "encode_ggml_gate_up_swiglu unexpectedly accepted mixed super/small pair ({sb_fmt:?}, {small_fmt:?})"
             ));
         }
     }

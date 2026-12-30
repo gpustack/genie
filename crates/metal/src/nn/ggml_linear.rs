@@ -356,6 +356,81 @@ pub const GGML_GATE_UP_SWIGLU_SB256_MIXED_F32_GEMV_R1_KERNEL: &str =
 pub const GGML_GATE_UP_SWIGLU_SB256_MIXED_F16_SKINNY_R8_KERNEL: &str =
     "ggml_gate_up_swiglu_sb256_mixed_f16_skinny_r8";
 
+/// `IQ3_XXS` fused dense `gate + up + SwiGLU` FP32 GEMV (`_r1`).
+pub const GGML_GATE_UP_SWIGLU_IQ3_XXS_F32_GEMV_R1_KERNEL: &str =
+    "ggml_gate_up_swiglu_iq3_xxs_f32_gemv_r1";
+
+/// `IQ2_S` fused dense `gate + up + SwiGLU` FP32 GEMV (`_r1`).
+pub const GGML_GATE_UP_SWIGLU_IQ2_S_F32_GEMV_R1_KERNEL: &str =
+    "ggml_gate_up_swiglu_iq2_s_f32_gemv_r1";
+
+/// `IQ2_XS` fused dense `gate + up + SwiGLU` FP32 GEMV (`_r1`).
+pub const GGML_GATE_UP_SWIGLU_IQ2_XS_F32_GEMV_R1_KERNEL: &str =
+    "ggml_gate_up_swiglu_iq2_xs_f32_gemv_r1";
+
+/// `IQ2_XXS` fused dense `gate + up + SwiGLU` FP32 GEMV (`_r1`).
+pub const GGML_GATE_UP_SWIGLU_IQ2_XXS_F32_GEMV_R1_KERNEL: &str =
+    "ggml_gate_up_swiglu_iq2_xxs_f32_gemv_r1";
+
+/// `IQ1_M` fused dense `gate + up + SwiGLU` FP32 GEMV (`_r1`).
+pub const GGML_GATE_UP_SWIGLU_IQ1_M_F32_GEMV_R1_KERNEL: &str =
+    "ggml_gate_up_swiglu_iq1_m_f32_gemv_r1";
+
+/// `IQ1_S` fused dense `gate + up + SwiGLU` FP32 GEMV (`_r1`).
+pub const GGML_GATE_UP_SWIGLU_IQ1_S_F32_GEMV_R1_KERNEL: &str =
+    "ggml_gate_up_swiglu_iq1_s_f32_gemv_r1";
+
+/// `Q2_K` fused dense `gate + up + SwiGLU` FP32 GEMV (`_r1`).
+pub const GGML_GATE_UP_SWIGLU_Q2_K_F32_GEMV_R1_KERNEL: &str =
+    "ggml_gate_up_swiglu_q2_k_f32_gemv_r1";
+
+/// `Q3_K` fused dense `gate + up + SwiGLU` FP32 GEMV (`_r1`).
+pub const GGML_GATE_UP_SWIGLU_Q3_K_F32_GEMV_R1_KERNEL: &str =
+    "ggml_gate_up_swiglu_q3_k_f32_gemv_r1";
+
+/// `IQ3_XXS` fused dense `gate + up + SwiGLU` coalesced skinny HMMA (`2 <= M <= 8`).
+pub const GGML_GATE_UP_SWIGLU_IQ3_XXS_F16_SKINNY_R8_KERNEL: &str =
+    "ggml_gate_up_swiglu_iq3_xxs_f16_skinny_r8";
+
+/// `IQ2_S` fused dense `gate + up + SwiGLU` coalesced skinny HMMA (`2 <= M <= 8`).
+pub const GGML_GATE_UP_SWIGLU_IQ2_S_F16_SKINNY_R8_KERNEL: &str =
+    "ggml_gate_up_swiglu_iq2_s_f16_skinny_r8";
+
+/// `IQ2_XS` fused dense `gate + up + SwiGLU` coalesced skinny HMMA (`2 <= M <= 8`).
+pub const GGML_GATE_UP_SWIGLU_IQ2_XS_F16_SKINNY_R8_KERNEL: &str =
+    "ggml_gate_up_swiglu_iq2_xs_f16_skinny_r8";
+
+/// `IQ2_XXS` fused dense `gate + up + SwiGLU` coalesced skinny HMMA (`2 <= M <= 8`).
+pub const GGML_GATE_UP_SWIGLU_IQ2_XXS_F16_SKINNY_R8_KERNEL: &str =
+    "ggml_gate_up_swiglu_iq2_xxs_f16_skinny_r8";
+
+/// `IQ1_M` fused dense `gate + up + SwiGLU` coalesced skinny HMMA (`2 <= M <= 8`).
+pub const GGML_GATE_UP_SWIGLU_IQ1_M_F16_SKINNY_R8_KERNEL: &str =
+    "ggml_gate_up_swiglu_iq1_m_f16_skinny_r8";
+
+/// `IQ1_S` fused dense `gate + up + SwiGLU` coalesced skinny HMMA (`2 <= M <= 8`).
+pub const GGML_GATE_UP_SWIGLU_IQ1_S_F16_SKINNY_R8_KERNEL: &str =
+    "ggml_gate_up_swiglu_iq1_s_f16_skinny_r8";
+
+/// `Q2_K` fused dense `gate + up + SwiGLU` coalesced skinny HMMA (`2 <= M <= 8`).
+pub const GGML_GATE_UP_SWIGLU_Q2_K_F16_SKINNY_R8_KERNEL: &str =
+    "ggml_gate_up_swiglu_q2_k_f16_skinny_r8";
+
+/// `Q3_K` fused dense `gate + up + SwiGLU` coalesced skinny HMMA (`2 <= M <= 8`).
+pub const GGML_GATE_UP_SWIGLU_Q3_K_F16_SKINNY_R8_KERNEL: &str =
+    "ggml_gate_up_swiglu_q3_k_f16_skinny_r8";
+
+/// General 13-format 256-elem super-block mixed fused dense `gate + up + SwiGLU`
+/// FP32 GEMV (`_r1`) when either side is in `{IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS,
+/// IQ2_XXS, IQ1_M, IQ1_S, Q2_K, Q3_K}`.
+pub const GGML_GATE_UP_SWIGLU_SB256_LOWBIT_MIXED_F32_GEMV_R1_KERNEL: &str =
+    "ggml_gate_up_swiglu_sb256_lowbit_mixed_f32_gemv_r1";
+
+/// General 13-format 256-elem super-block mixed fused dense `gate + up + SwiGLU`
+/// coalesced skinny HMMA (`2 <= M <= 8`, `8,512 B` static TG SRAM).
+pub const GGML_GATE_UP_SWIGLU_SB256_LOWBIT_MIXED_F16_SKINNY_R8_KERNEL: &str =
+    "ggml_gate_up_swiglu_sb256_lowbit_mixed_f16_skinny_r8";
+
 /// `act_kind` tag for standard `SwiGlu`: `silu(g) * u`.
 pub const GGML_GATE_UP_SWIGLU_ACT_SWIGLU: u32 = 0;
 /// `act_kind` tag for `ClampedSwiGlu`: `min(silu(g), L) * clamp(u, -L, L)`.
@@ -2208,7 +2283,7 @@ pub fn encode_ggml_linear(
 }
 
 /// Format tag matching `enum GgmlSbFmt` in `nn_ggml_linear.metal` for the 4
-/// mixed-format 256-elem super-block formats (`Q5_K`, `Q6_K`, `Q4_K`, `IQ4_XS`).
+/// fast-path mixed-format 256-elem super-block formats (`Q5_K`, `Q6_K`, `Q4_K`, `IQ4_XS`).
 const fn sb256_mixed_fmt_id(format: GgmlWeightFormat) -> Option<u32> {
     match format {
         GgmlWeightFormat::Q5K => Some(0),
@@ -2219,51 +2294,69 @@ const fn sb256_mixed_fmt_id(format: GgmlWeightFormat) -> Option<u32> {
     }
 }
 
+/// Format tag matching `enum GgmlSbFmt` (`0..=12`) in `nn_ggml_linear.metal` for
+/// all 13 256-elem super-block GGML weight formats.
+const fn sb256_all_fmt_id(format: GgmlWeightFormat) -> Option<u32> {
+    match format {
+        GgmlWeightFormat::Q5K => Some(0),
+        GgmlWeightFormat::Q6K => Some(1),
+        GgmlWeightFormat::Q4K => Some(2),
+        GgmlWeightFormat::Iq4Xs => Some(3),
+        GgmlWeightFormat::Iq3S => Some(4),
+        GgmlWeightFormat::Iq3Xxs => Some(5),
+        GgmlWeightFormat::Iq2S => Some(6),
+        GgmlWeightFormat::Iq2Xs => Some(7),
+        GgmlWeightFormat::Iq2Xxs => Some(8),
+        GgmlWeightFormat::Iq1M => Some(9),
+        GgmlWeightFormat::Iq1S => Some(10),
+        GgmlWeightFormat::Q2K => Some(11),
+        GgmlWeightFormat::Q3K => Some(12),
+        _ => None,
+    }
+}
+
 /// Returns `true` when `(gate, up)` can be fused by [`encode_ggml_gate_up_swiglu`]
-/// (either matching formats, or any mixed pair within `{Q5_K, Q6_K, Q4_K, IQ4_XS}`).
+/// (matching small-block formats `Q8_0`/`IQ4_NL`/`Q2_0`, or any pair of 256-elem
+/// super-block formats across `Q5_K`..`Q3_K` and `IQ1_S`..`IQ4_XS`).
 pub const fn supports_ggml_gate_up_swiglu_pair(
     gate: GgmlWeightFormat,
     up: GgmlWeightFormat,
 ) -> bool {
+    if sb256_all_fmt_id(gate).is_some() && sb256_all_fmt_id(up).is_some() {
+        return true;
+    }
     matches!(
         (gate, up),
         (GgmlWeightFormat::Q8_0, GgmlWeightFormat::Q8_0)
-            | (GgmlWeightFormat::Q5K, GgmlWeightFormat::Q5K)
-            | (GgmlWeightFormat::Q6K, GgmlWeightFormat::Q6K)
-            | (GgmlWeightFormat::Q4K, GgmlWeightFormat::Q4K)
-            | (GgmlWeightFormat::Iq4Xs, GgmlWeightFormat::Iq4Xs)
             | (GgmlWeightFormat::Iq4Nl, GgmlWeightFormat::Iq4Nl)
-            | (GgmlWeightFormat::Iq3S, GgmlWeightFormat::Iq3S)
             | (GgmlWeightFormat::Q2_0, GgmlWeightFormat::Q2_0)
-            | (
-                GgmlWeightFormat::Q5K
-                    | GgmlWeightFormat::Q6K
-                    | GgmlWeightFormat::Q4K
-                    | GgmlWeightFormat::Iq4Xs,
-                GgmlWeightFormat::Q5K
-                    | GgmlWeightFormat::Q6K
-                    | GgmlWeightFormat::Q4K
-                    | GgmlWeightFormat::Iq4Xs,
-            )
     )
 }
 
 /// Return the deduplicated list of fused `ggml_gate_up_swiglu_*` Metal kernels
-/// required for the given dense GGML weight formats, including the two
-/// mixed-format 256-elem super-block kernels whenever two or more distinct
-/// formats from `{Q5_K, Q6_K, Q4_K, IQ4_XS}` are present.
+/// required for the given dense GGML weight formats, including mixed-format
+/// 256-elem super-block kernels whenever two or more distinct `sb256` formats
+/// are present.
 pub fn required_ggml_gate_up_swiglu_kernels(formats: &[GgmlWeightFormat]) -> Vec<&'static str> {
-    let mut out = Vec::with_capacity(formats.len() * 2 + 2);
+    let mut out = Vec::with_capacity(formats.len() * 2 + 4);
     let mut push_unique = |name: &'static str| {
         if !out.contains(&name) {
             out.push(name);
         }
     };
 
-    let mut mixed_mask = 0u32;
+    let mut mixed4_mask = 0u32;
+    let mut all13_mask = 0u32;
+    let mut has_lowbit_sb256 = false;
     for &fmt in formats {
         if let Some(id) = sb256_mixed_fmt_id(fmt) {
-            mixed_mask |= 1u32 << id;
+            mixed4_mask |= 1u32 << id;
+        }
+        if let Some(id) = sb256_all_fmt_id(fmt) {
+            all13_mask |= 1u32 << id;
+            if id >= 4 {
+                has_lowbit_sb256 = true;
+            }
         }
         let (r1_kernel, skinny_kernel) = match fmt {
             GgmlWeightFormat::Q8_0 => (GGML_GATE_UP_SWIGLU_Q8_0_F32_GEMV_R1_KERNEL, None),
@@ -2289,23 +2382,51 @@ pub fn required_ggml_gate_up_swiglu_kernels(formats: &[GgmlWeightFormat]) -> Vec
                 Some(GGML_GATE_UP_SWIGLU_IQ3_S_F16_SKINNY_R8_KERNEL),
             ),
             GgmlWeightFormat::Q2_0 => (GGML_GATE_UP_SWIGLU_Q2_0_F32_GEMV_R1_KERNEL, None),
-            GgmlWeightFormat::Iq3Xxs
-            | GgmlWeightFormat::Iq2S
-            | GgmlWeightFormat::Iq2Xs
-            | GgmlWeightFormat::Iq2Xxs
-            | GgmlWeightFormat::Iq1M
-            | GgmlWeightFormat::Iq1S
-            | GgmlWeightFormat::Q2K
-            | GgmlWeightFormat::Q3K => continue,
+            GgmlWeightFormat::Iq3Xxs => (
+                GGML_GATE_UP_SWIGLU_IQ3_XXS_F32_GEMV_R1_KERNEL,
+                Some(GGML_GATE_UP_SWIGLU_IQ3_XXS_F16_SKINNY_R8_KERNEL),
+            ),
+            GgmlWeightFormat::Iq2S => (
+                GGML_GATE_UP_SWIGLU_IQ2_S_F32_GEMV_R1_KERNEL,
+                Some(GGML_GATE_UP_SWIGLU_IQ2_S_F16_SKINNY_R8_KERNEL),
+            ),
+            GgmlWeightFormat::Iq2Xs => (
+                GGML_GATE_UP_SWIGLU_IQ2_XS_F32_GEMV_R1_KERNEL,
+                Some(GGML_GATE_UP_SWIGLU_IQ2_XS_F16_SKINNY_R8_KERNEL),
+            ),
+            GgmlWeightFormat::Iq2Xxs => (
+                GGML_GATE_UP_SWIGLU_IQ2_XXS_F32_GEMV_R1_KERNEL,
+                Some(GGML_GATE_UP_SWIGLU_IQ2_XXS_F16_SKINNY_R8_KERNEL),
+            ),
+            GgmlWeightFormat::Iq1M => (
+                GGML_GATE_UP_SWIGLU_IQ1_M_F32_GEMV_R1_KERNEL,
+                Some(GGML_GATE_UP_SWIGLU_IQ1_M_F16_SKINNY_R8_KERNEL),
+            ),
+            GgmlWeightFormat::Iq1S => (
+                GGML_GATE_UP_SWIGLU_IQ1_S_F32_GEMV_R1_KERNEL,
+                Some(GGML_GATE_UP_SWIGLU_IQ1_S_F16_SKINNY_R8_KERNEL),
+            ),
+            GgmlWeightFormat::Q2K => (
+                GGML_GATE_UP_SWIGLU_Q2_K_F32_GEMV_R1_KERNEL,
+                Some(GGML_GATE_UP_SWIGLU_Q2_K_F16_SKINNY_R8_KERNEL),
+            ),
+            GgmlWeightFormat::Q3K => (
+                GGML_GATE_UP_SWIGLU_Q3_K_F32_GEMV_R1_KERNEL,
+                Some(GGML_GATE_UP_SWIGLU_Q3_K_F16_SKINNY_R8_KERNEL),
+            ),
         };
         push_unique(r1_kernel);
         if let Some(sk) = skinny_kernel {
             push_unique(sk);
         }
     }
-    if mixed_mask.count_ones() >= 2 {
+    if mixed4_mask.count_ones() >= 2 {
         push_unique(GGML_GATE_UP_SWIGLU_SB256_MIXED_F32_GEMV_R1_KERNEL);
         push_unique(GGML_GATE_UP_SWIGLU_SB256_MIXED_F16_SKINNY_R8_KERNEL);
+    }
+    if has_lowbit_sb256 && all13_mask.count_ones() >= 2 {
+        push_unique(GGML_GATE_UP_SWIGLU_SB256_LOWBIT_MIXED_F32_GEMV_R1_KERNEL);
+        push_unique(GGML_GATE_UP_SWIGLU_SB256_LOWBIT_MIXED_F16_SKINNY_R8_KERNEL);
     }
     out
 }
@@ -2320,17 +2441,16 @@ fn validate_gate_up_swiglu_common(
 ) -> Result<GgmlGateUpSwigluParams, GpuError> {
     let (gate_fmt, up_fmt) = if gate.format == up.format {
         (
-            sb256_mixed_fmt_id(gate.format).unwrap_or(0),
-            sb256_mixed_fmt_id(up.format).unwrap_or(0),
+            sb256_all_fmt_id(gate.format).unwrap_or(0),
+            sb256_all_fmt_id(up.format).unwrap_or(0),
         )
-    } else if let (Some(gf), Some(uf)) = (
-        sb256_mixed_fmt_id(gate.format),
-        sb256_mixed_fmt_id(up.format),
-    ) {
+    } else if let (Some(gf), Some(uf)) =
+        (sb256_all_fmt_id(gate.format), sb256_all_fmt_id(up.format))
+    {
         (gf, uf)
     } else {
         return Err(GpuError::Encode(format!(
-            "ggml_gate_up_swiglu requires matching formats or mixed {{Q5_K, Q6_K, Q4_K, IQ4_XS}}, got {} vs {}",
+            "ggml_gate_up_swiglu requires matching formats or mixed 256-elem super-block formats, got {} vs {}",
             gate.format.as_str(),
             up.format.as_str()
         )));
@@ -2411,7 +2531,11 @@ pub fn encode_ggml_gate_up_swiglu_f16(
 ) -> Result<(), GpuError> {
     let params = validate_gate_up_swiglu_common(shape, gate, up, out_f32, act_kind, swiglu_limit)?;
     let kernel = if gate.format != up.format {
-        GGML_GATE_UP_SWIGLU_SB256_MIXED_F16_SKINNY_R8_KERNEL
+        if sb256_mixed_fmt_id(gate.format).is_some() && sb256_mixed_fmt_id(up.format).is_some() {
+            GGML_GATE_UP_SWIGLU_SB256_MIXED_F16_SKINNY_R8_KERNEL
+        } else {
+            GGML_GATE_UP_SWIGLU_SB256_LOWBIT_MIXED_F16_SKINNY_R8_KERNEL
+        }
     } else {
         match gate.format {
             GgmlWeightFormat::Q5K => GGML_GATE_UP_SWIGLU_Q5_K_F16_SKINNY_R8_KERNEL,
@@ -2419,6 +2543,14 @@ pub fn encode_ggml_gate_up_swiglu_f16(
             GgmlWeightFormat::Q4K => GGML_GATE_UP_SWIGLU_Q4_K_F16_SKINNY_R8_KERNEL,
             GgmlWeightFormat::Iq4Xs => GGML_GATE_UP_SWIGLU_IQ4_XS_F16_SKINNY_R8_KERNEL,
             GgmlWeightFormat::Iq3S => GGML_GATE_UP_SWIGLU_IQ3_S_F16_SKINNY_R8_KERNEL,
+            GgmlWeightFormat::Iq3Xxs => GGML_GATE_UP_SWIGLU_IQ3_XXS_F16_SKINNY_R8_KERNEL,
+            GgmlWeightFormat::Iq2S => GGML_GATE_UP_SWIGLU_IQ2_S_F16_SKINNY_R8_KERNEL,
+            GgmlWeightFormat::Iq2Xs => GGML_GATE_UP_SWIGLU_IQ2_XS_F16_SKINNY_R8_KERNEL,
+            GgmlWeightFormat::Iq2Xxs => GGML_GATE_UP_SWIGLU_IQ2_XXS_F16_SKINNY_R8_KERNEL,
+            GgmlWeightFormat::Iq1M => GGML_GATE_UP_SWIGLU_IQ1_M_F16_SKINNY_R8_KERNEL,
+            GgmlWeightFormat::Iq1S => GGML_GATE_UP_SWIGLU_IQ1_S_F16_SKINNY_R8_KERNEL,
+            GgmlWeightFormat::Q2K => GGML_GATE_UP_SWIGLU_Q2_K_F16_SKINNY_R8_KERNEL,
+            GgmlWeightFormat::Q3K => GGML_GATE_UP_SWIGLU_Q3_K_F16_SKINNY_R8_KERNEL,
             other => {
                 return Err(GpuError::Encode(format!(
                     "encode_ggml_gate_up_swiglu_f16 supports 256-elem super-block formats only, got {}",
@@ -2511,7 +2643,11 @@ pub fn encode_ggml_gate_up_swiglu(
     }
 
     let kernel = if gate.format != up.format {
-        GGML_GATE_UP_SWIGLU_SB256_MIXED_F32_GEMV_R1_KERNEL
+        if sb256_mixed_fmt_id(gate.format).is_some() && sb256_mixed_fmt_id(up.format).is_some() {
+            GGML_GATE_UP_SWIGLU_SB256_MIXED_F32_GEMV_R1_KERNEL
+        } else {
+            GGML_GATE_UP_SWIGLU_SB256_LOWBIT_MIXED_F32_GEMV_R1_KERNEL
+        }
     } else {
         match gate.format {
             GgmlWeightFormat::Q8_0 => GGML_GATE_UP_SWIGLU_Q8_0_F32_GEMV_R1_KERNEL,
@@ -2522,12 +2658,14 @@ pub fn encode_ggml_gate_up_swiglu(
             GgmlWeightFormat::Iq4Nl => GGML_GATE_UP_SWIGLU_IQ4_NL_F32_GEMV_R1_KERNEL,
             GgmlWeightFormat::Iq3S => GGML_GATE_UP_SWIGLU_IQ3_S_F32_GEMV_R1_KERNEL,
             GgmlWeightFormat::Q2_0 => GGML_GATE_UP_SWIGLU_Q2_0_F32_GEMV_R1_KERNEL,
-            other => {
-                return Err(GpuError::Encode(format!(
-                    "encode_ggml_gate_up_swiglu does not support {}",
-                    other.as_str()
-                )));
-            }
+            GgmlWeightFormat::Iq3Xxs => GGML_GATE_UP_SWIGLU_IQ3_XXS_F32_GEMV_R1_KERNEL,
+            GgmlWeightFormat::Iq2S => GGML_GATE_UP_SWIGLU_IQ2_S_F32_GEMV_R1_KERNEL,
+            GgmlWeightFormat::Iq2Xs => GGML_GATE_UP_SWIGLU_IQ2_XS_F32_GEMV_R1_KERNEL,
+            GgmlWeightFormat::Iq2Xxs => GGML_GATE_UP_SWIGLU_IQ2_XXS_F32_GEMV_R1_KERNEL,
+            GgmlWeightFormat::Iq1M => GGML_GATE_UP_SWIGLU_IQ1_M_F32_GEMV_R1_KERNEL,
+            GgmlWeightFormat::Iq1S => GGML_GATE_UP_SWIGLU_IQ1_S_F32_GEMV_R1_KERNEL,
+            GgmlWeightFormat::Q2K => GGML_GATE_UP_SWIGLU_Q2_K_F32_GEMV_R1_KERNEL,
+            GgmlWeightFormat::Q3K => GGML_GATE_UP_SWIGLU_Q3_K_F32_GEMV_R1_KERNEL,
         }
     };
 

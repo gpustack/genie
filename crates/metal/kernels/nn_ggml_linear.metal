@@ -5124,3 +5124,599 @@ template [[host_name("ggml_q3_k_embed_gather_f32")]]
 kernel void ggml_sb256_lowbit_embed_gather_f32_impl<GGML_SB256_LOWBIT_Q3_K>(
     device const uchar*, device const uint*, device float*,
     constant GgmlEmbedParams&, uint3, uint3);
+
+// ===========================================================================
+// 10. Low-Bit 256-Elem Super-Block Fused `gate + up + SwiGLU` Kernels (+18)
+//     (`IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`, `IQ1_S`, `Q2_K`, `Q3_K`
+//      + general 13-format `sb256_lowbit_mixed` for mixed GSQ-RCO pairs)
+// ===========================================================================
+
+// 10a. Same-format low-bit fused `gate + up + SwiGLU` FP32 GEMV (`_r1`; `0 B` TG SRAM)
+template <uint FMT>
+kernel void ggml_gate_up_swiglu_sb256_lowbit_f32_gemv_r1_impl(
+    device const float* x [[buffer(0)]],
+    device const uchar* gate_weights [[buffer(1)]],
+    device const uchar* up_weights [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant GgmlGateUpSwigluParams& params [[buffer(4)]],
+    uint3 grid [[threadgroup_position_in_grid]],
+    uint sgi [[simdgroup_index_in_threadgroup]],
+    uint slid [[thread_index_in_simdgroup]]
+) {
+    const uint row = grid.y;
+    const uint col0 = grid.x * 8u + sgi * 2u;
+    if (row >= params.rows || col0 >= params.out_features) {
+        return;
+    }
+    const uint valid_cols = min(2u, params.out_features - col0);
+    const uint k = params.in_features;
+    const uint num_sb = k >> 8u;
+    const ulong blk_bytes = ggml_sb256_lowbit_block_bytes<FMT>();
+    const ulong gate_off = ggml_lin_byte_offset(params.gate_offset_lo, params.gate_offset_hi);
+    const ulong up_off = ggml_lin_byte_offset(params.up_offset_lo, params.up_offset_hi);
+    const ulong row_bytes = ulong(num_sb) * blk_bytes;
+    device const uchar* g_base = gate_weights + gate_off + ulong(col0) * row_bytes;
+    device const uchar* u_base = up_weights + up_off + ulong(col0) * row_bytes;
+    device const float* x_row = x + ulong(row) * ulong(k);
+
+    const uint ix = slid >> 4u;
+    const uint it = slid & 15u;
+    float g_sumf[2] = {0.0f, 0.0f};
+    float u_sumf[2] = {0.0f, 0.0f};
+
+    for (uint sb = ix; sb < num_sb; sb += 2u) {
+        device const float* xp = x_row + ulong(sb) * 256ul + ulong(it) * 16ul;
+        const float4 x0 = *reinterpret_cast<device const float4*>(xp + 0u);
+        const float4 x1 = *reinterpret_cast<device const float4*>(xp + 4u);
+        const float4 x2 = *reinterpret_cast<device const float4*>(xp + 8u);
+        const float4 x3 = *reinterpret_cast<device const float4*>(xp + 12u);
+        const ulong sb_off = ulong(sb) * blk_bytes;
+
+        #pragma unroll
+        for (uint r = 0u; r < 2u; ++r) {
+            if (r >= valid_cols) {
+                break;
+            }
+            const ulong col_off = ulong(r) * row_bytes + sb_off;
+            float4 w4[4];
+            ggml_sb256_lowbit_decode_sub16<FMT>(g_base + col_off, it, w4);
+            g_sumf[r] += (dot(w4[0], x0) + dot(w4[1], x1)) + (dot(w4[2], x2) + dot(w4[3], x3));
+            ggml_sb256_lowbit_decode_sub16<FMT>(u_base + col_off, it, w4);
+            u_sumf[r] += (dot(w4[0], x0) + dot(w4[1], x1)) + (dot(w4[2], x2) + dot(w4[3], x3));
+        }
+    }
+
+    const ulong base_out = ulong(row) * ulong(params.out_features) + ulong(col0);
+    #pragma unroll
+    for (uint r = 0u; r < 2u; ++r) {
+        if (r < valid_cols) {
+            const float gt = simd_sum(g_sumf[r]);
+            const float ut = simd_sum(u_sumf[r]);
+            if (slid == 0u) {
+                out[base_out + ulong(r)] =
+                    ggml_lin_eval_swiglu(gt, ut, params.act_kind, params.swiglu_limit);
+            }
+        }
+    }
+}
+
+template [[host_name("ggml_gate_up_swiglu_iq3_xxs_f32_gemv_r1")]]
+kernel void ggml_gate_up_swiglu_sb256_lowbit_f32_gemv_r1_impl<GGML_SB256_LOWBIT_IQ3_XXS>(
+    device const float*, device const uchar*, device const uchar*, device float*,
+    constant GgmlGateUpSwigluParams&, uint3, uint, uint);
+
+template [[host_name("ggml_gate_up_swiglu_iq2_s_f32_gemv_r1")]]
+kernel void ggml_gate_up_swiglu_sb256_lowbit_f32_gemv_r1_impl<GGML_SB256_LOWBIT_IQ2_S>(
+    device const float*, device const uchar*, device const uchar*, device float*,
+    constant GgmlGateUpSwigluParams&, uint3, uint, uint);
+
+template [[host_name("ggml_gate_up_swiglu_iq2_xs_f32_gemv_r1")]]
+kernel void ggml_gate_up_swiglu_sb256_lowbit_f32_gemv_r1_impl<GGML_SB256_LOWBIT_IQ2_XS>(
+    device const float*, device const uchar*, device const uchar*, device float*,
+    constant GgmlGateUpSwigluParams&, uint3, uint, uint);
+
+template [[host_name("ggml_gate_up_swiglu_iq2_xxs_f32_gemv_r1")]]
+kernel void ggml_gate_up_swiglu_sb256_lowbit_f32_gemv_r1_impl<GGML_SB256_LOWBIT_IQ2_XXS>(
+    device const float*, device const uchar*, device const uchar*, device float*,
+    constant GgmlGateUpSwigluParams&, uint3, uint, uint);
+
+template [[host_name("ggml_gate_up_swiglu_iq1_m_f32_gemv_r1")]]
+kernel void ggml_gate_up_swiglu_sb256_lowbit_f32_gemv_r1_impl<GGML_SB256_LOWBIT_IQ1_M>(
+    device const float*, device const uchar*, device const uchar*, device float*,
+    constant GgmlGateUpSwigluParams&, uint3, uint, uint);
+
+template [[host_name("ggml_gate_up_swiglu_iq1_s_f32_gemv_r1")]]
+kernel void ggml_gate_up_swiglu_sb256_lowbit_f32_gemv_r1_impl<GGML_SB256_LOWBIT_IQ1_S>(
+    device const float*, device const uchar*, device const uchar*, device float*,
+    constant GgmlGateUpSwigluParams&, uint3, uint, uint);
+
+template [[host_name("ggml_gate_up_swiglu_q2_k_f32_gemv_r1")]]
+kernel void ggml_gate_up_swiglu_sb256_lowbit_f32_gemv_r1_impl<GGML_SB256_LOWBIT_Q2_K>(
+    device const float*, device const uchar*, device const uchar*, device float*,
+    constant GgmlGateUpSwigluParams&, uint3, uint, uint);
+
+template [[host_name("ggml_gate_up_swiglu_q3_k_f32_gemv_r1")]]
+kernel void ggml_gate_up_swiglu_sb256_lowbit_f32_gemv_r1_impl<GGML_SB256_LOWBIT_Q3_K>(
+    device const float*, device const uchar*, device const uchar*, device float*,
+    constant GgmlGateUpSwigluParams&, uint3, uint, uint);
+
+// 10b. Same-format low-bit fused `gate + up + SwiGLU` skinny HMMA (`2 <= M <= 8`; `8,448 B` TG SRAM)
+template <uint SB_FMT>
+kernel void ggml_gate_up_swiglu_sb256_lowbit_f16_skinny_r8_impl(
+    device const half* x_half [[buffer(0)]],
+    device const uchar* gate_weights [[buffer(1)]],
+    device const uchar* up_weights [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant GgmlGateUpSwigluParams& params [[buffer(4)]],
+    uint3 grid [[threadgroup_position_in_grid]],
+    uint3 tid [[thread_position_in_threadgroup]],
+    uint sgi [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup uint4 x_storage[264];
+    threadgroup uint4 w_storage[264];
+    ggml_gate_up_swiglu_skinny_sb_run<SB_FMT>(
+        x_half, gate_weights, up_weights, out, params, grid, tid.x, sgi,
+        x_storage, w_storage, nullptr, nullptr
+    );
+}
+
+template [[host_name("ggml_gate_up_swiglu_iq3_xxs_f16_skinny_r8")]]
+kernel void ggml_gate_up_swiglu_sb256_lowbit_f16_skinny_r8_impl<GGML_SB_IQ3_XXS>(
+    device const half*, device const uchar*, device const uchar*, device float*,
+    constant GgmlGateUpSwigluParams&, uint3, uint3, uint);
+
+template [[host_name("ggml_gate_up_swiglu_iq2_s_f16_skinny_r8")]]
+kernel void ggml_gate_up_swiglu_sb256_lowbit_f16_skinny_r8_impl<GGML_SB_IQ2_S>(
+    device const half*, device const uchar*, device const uchar*, device float*,
+    constant GgmlGateUpSwigluParams&, uint3, uint3, uint);
+
+template [[host_name("ggml_gate_up_swiglu_iq2_xs_f16_skinny_r8")]]
+kernel void ggml_gate_up_swiglu_sb256_lowbit_f16_skinny_r8_impl<GGML_SB_IQ2_XS>(
+    device const half*, device const uchar*, device const uchar*, device float*,
+    constant GgmlGateUpSwigluParams&, uint3, uint3, uint);
+
+template [[host_name("ggml_gate_up_swiglu_iq2_xxs_f16_skinny_r8")]]
+kernel void ggml_gate_up_swiglu_sb256_lowbit_f16_skinny_r8_impl<GGML_SB_IQ2_XXS>(
+    device const half*, device const uchar*, device const uchar*, device float*,
+    constant GgmlGateUpSwigluParams&, uint3, uint3, uint);
+
+template [[host_name("ggml_gate_up_swiglu_iq1_m_f16_skinny_r8")]]
+kernel void ggml_gate_up_swiglu_sb256_lowbit_f16_skinny_r8_impl<GGML_SB_IQ1_M>(
+    device const half*, device const uchar*, device const uchar*, device float*,
+    constant GgmlGateUpSwigluParams&, uint3, uint3, uint);
+
+template [[host_name("ggml_gate_up_swiglu_iq1_s_f16_skinny_r8")]]
+kernel void ggml_gate_up_swiglu_sb256_lowbit_f16_skinny_r8_impl<GGML_SB_IQ1_S>(
+    device const half*, device const uchar*, device const uchar*, device float*,
+    constant GgmlGateUpSwigluParams&, uint3, uint3, uint);
+
+template [[host_name("ggml_gate_up_swiglu_q2_k_f16_skinny_r8")]]
+kernel void ggml_gate_up_swiglu_sb256_lowbit_f16_skinny_r8_impl<GGML_SB_Q2_K>(
+    device const half*, device const uchar*, device const uchar*, device float*,
+    constant GgmlGateUpSwigluParams&, uint3, uint3, uint);
+
+template [[host_name("ggml_gate_up_swiglu_q3_k_f16_skinny_r8")]]
+kernel void ggml_gate_up_swiglu_sb256_lowbit_f16_skinny_r8_impl<GGML_SB_Q3_K>(
+    device const half*, device const uchar*, device const uchar*, device float*,
+    constant GgmlGateUpSwigluParams&, uint3, uint3, uint);
+
+// 10c. Mixed-format 13-way 256-elem super-block fused `gate + up + SwiGLU`
+//      covering any pair where at least one side is in `{IQ3_S, IQ3_XXS, IQ2_S,
+//      IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S, Q2_K, Q3_K}`. Leaves the 4-way `sb256_mixed`
+//      kernels (`Q5_K`/`Q6_K`/`Q4_K`/`IQ4_XS`) completely untouched.
+GGML_LIN_INLINE ulong ggml_sb_block_bytes_all13(uint fmt) {
+    switch (fmt) {
+        case GGML_SB_Q5_K: return GGML_Q5_K_BLOCK_BYTES;
+        case GGML_SB_Q6_K: return GGML_Q6_K_BLOCK_BYTES;
+        case GGML_SB_Q4_K: return GGML_Q4_K_BLOCK_BYTES;
+        case GGML_SB_IQ4_XS: return GGML_IQ4_XS_BLOCK_BYTES;
+        case GGML_SB_IQ3_S: return GGML_IQ3_S_BLOCK_BYTES;
+        case GGML_SB_IQ3_XXS: return GGML_IQ3_XXS_BLOCK_BYTES;
+        case GGML_SB_IQ2_S: return GGML_IQ2_S_BLOCK_BYTES;
+        case GGML_SB_IQ2_XS: return GGML_IQ2_XS_BLOCK_BYTES;
+        case GGML_SB_IQ2_XXS: return GGML_IQ2_XXS_BLOCK_BYTES;
+        case GGML_SB_IQ1_M: return GGML_IQ1_M_BLOCK_BYTES;
+        case GGML_SB_IQ1_S: return GGML_IQ1_S_BLOCK_BYTES;
+        case GGML_SB_Q2_K: return GGML_Q2_K_BLOCK_BYTES;
+        default: return GGML_Q3_K_BLOCK_BYTES;
+    }
+}
+
+template <uint LOWBIT_FMT>
+GGML_LIN_INLINE void ggml_sb256_lowbit_gemv_proj_impl(
+    device const float* x_row,
+    device const uchar* w_base,
+    ulong row_bytes,
+    uint num_sb,
+    uint valid_cols,
+    uint ix,
+    uint it,
+    thread float& out0,
+    thread float& out1
+) {
+    const ulong blk_bytes = ggml_sb256_lowbit_block_bytes<LOWBIT_FMT>();
+    float sumf[2] = {0.0f, 0.0f};
+    for (uint sb = ix; sb < num_sb; sb += 2u) {
+        device const float* xp = x_row + ulong(sb) * 256ul + ulong(it) * 16ul;
+        const float4 x0 = *reinterpret_cast<device const float4*>(xp + 0u);
+        const float4 x1 = *reinterpret_cast<device const float4*>(xp + 4u);
+        const float4 x2 = *reinterpret_cast<device const float4*>(xp + 8u);
+        const float4 x3 = *reinterpret_cast<device const float4*>(xp + 12u);
+        const ulong sb_off = ulong(sb) * blk_bytes;
+        #pragma unroll
+        for (uint r = 0u; r < 2u; ++r) {
+            if (r >= valid_cols) {
+                break;
+            }
+            float4 w4[4];
+            ggml_sb256_lowbit_decode_sub16<LOWBIT_FMT>(w_base + ulong(r) * row_bytes + sb_off, it, w4);
+            sumf[r] += (dot(w4[0], x0) + dot(w4[1], x1)) + (dot(w4[2], x2) + dot(w4[3], x3));
+        }
+    }
+    out0 = sumf[0];
+    out1 = sumf[1];
+}
+
+GGML_LIN_INLINE void ggml_sb256_all13_gemv_proj(
+    uint fmt,
+    device const float* x_row,
+    device const uchar* w_base,
+    ulong row_bytes,
+    uint num_sb,
+    uint valid_cols,
+    uint ix,
+    uint tid16,
+    threadgroup const float* lut,
+    thread float& out0,
+    thread float& out1
+) {
+    if (fmt <= GGML_SB_IQ4_XS) {
+        ggml_sb256_mixed_gemv_proj(
+            fmt, x_row, w_base, row_bytes, num_sb, valid_cols, ix, tid16, lut, out0, out1
+        );
+        return;
+    }
+    switch (fmt) {
+        case GGML_SB_IQ3_S: {
+            const uint ib32 = tid16 >> 1u;
+            const uint half_sub = tid16 & 1u;
+            const ulong qs_off = 2ul + ulong(ib32) * 8ul + ulong(half_sub) * 4ul;
+            const ulong qh_off = 66ul + ulong(ib32);
+            const ulong signs_off = 74ul + ulong(ib32) * 4ul + ulong(half_sub) * 2ul;
+            const ulong sc_off = 106ul + ulong(ib32 >> 1u);
+            const bool sc_hi = (ib32 & 1u) != 0u;
+            const uint qh_shift_base = half_sub * 4u;
+            float sumf[2] = {0.0f, 0.0f};
+            for (uint sb = ix; sb < num_sb; sb += 2u) {
+                device const float* xp =
+                    x_row + ulong(sb) * 256ul + ulong(ib32 * 32u + half_sub * 16u);
+                const float4 x0 = *reinterpret_cast<device const float4*>(xp + 0u);
+                const float4 x1 = *reinterpret_cast<device const float4*>(xp + 4u);
+                const float4 x2 = *reinterpret_cast<device const float4*>(xp + 8u);
+                const float4 x3 = *reinterpret_cast<device const float4*>(xp + 12u);
+                const ulong sb_off = ulong(sb) * GGML_IQ3_S_BLOCK_BYTES;
+                #pragma unroll
+                for (uint r = 0u; r < 2u; ++r) {
+                    if (r >= valid_cols) {
+                        break;
+                    }
+                    device const uchar* blk = w_base + ulong(r) * row_bytes + sb_off;
+                    const float d = ggml_lin_load_f16(blk);
+                    const uchar sc_byte = blk[sc_off];
+                    const uint sc4 = sc_hi ? uint(sc_byte >> 4u) : uint(sc_byte & 0x0Fu);
+                    const float db = d * float(1u + 2u * sc4);
+                    const uchar qh_b = blk[qh_off];
+                    const packed_uchar4 qa =
+                        *reinterpret_cast<device const packed_uchar4*>(blk + qs_off);
+                    const uint s16 = uint(*reinterpret_cast<device const ushort*>(blk + signs_off));
+                    float dot_acc = 0.0f;
+                    const float4 x_arr[4] = {x0, x1, x2, x3};
+                    #pragma unroll
+                    for (uint u = 0u; u < 4u; ++u) {
+                        const uint idx = uint(qa[u]) | (((uint(qh_b) >> (qh_shift_base + u)) & 1u) << 8u);
+                        const ushort g = GGML_LIN_IQ3_S_GRID[idx];
+                        const uint sh = u * 4u;
+                        const float4 wv = float4(
+                            float((g >> 0u) & 0x0Fu) * ((((s16 >> (sh + 0u)) & 1u) != 0u) ? -1.0f : 1.0f),
+                            float((g >> 4u) & 0x0Fu) * ((((s16 >> (sh + 1u)) & 1u) != 0u) ? -1.0f : 1.0f),
+                            float((g >> 8u) & 0x0Fu) * ((((s16 >> (sh + 2u)) & 1u) != 0u) ? -1.0f : 1.0f),
+                            float((g >> 12u) & 0x0Fu) * ((((s16 >> (sh + 3u)) & 1u) != 0u) ? -1.0f : 1.0f)
+                        );
+                        dot_acc += dot(wv, x_arr[u]);
+                    }
+                    sumf[r] = fma(db, dot_acc, sumf[r]);
+                }
+            }
+            out0 = sumf[0];
+            out1 = sumf[1];
+            break;
+        }
+        case GGML_SB_IQ3_XXS:
+            ggml_sb256_lowbit_gemv_proj_impl<GGML_SB256_LOWBIT_IQ3_XXS>(
+                x_row, w_base, row_bytes, num_sb, valid_cols, ix, tid16, out0, out1);
+            break;
+        case GGML_SB_IQ2_S:
+            ggml_sb256_lowbit_gemv_proj_impl<GGML_SB256_LOWBIT_IQ2_S>(
+                x_row, w_base, row_bytes, num_sb, valid_cols, ix, tid16, out0, out1);
+            break;
+        case GGML_SB_IQ2_XS:
+            ggml_sb256_lowbit_gemv_proj_impl<GGML_SB256_LOWBIT_IQ2_XS>(
+                x_row, w_base, row_bytes, num_sb, valid_cols, ix, tid16, out0, out1);
+            break;
+        case GGML_SB_IQ2_XXS:
+            ggml_sb256_lowbit_gemv_proj_impl<GGML_SB256_LOWBIT_IQ2_XXS>(
+                x_row, w_base, row_bytes, num_sb, valid_cols, ix, tid16, out0, out1);
+            break;
+        case GGML_SB_IQ1_M:
+            ggml_sb256_lowbit_gemv_proj_impl<GGML_SB256_LOWBIT_IQ1_M>(
+                x_row, w_base, row_bytes, num_sb, valid_cols, ix, tid16, out0, out1);
+            break;
+        case GGML_SB_IQ1_S:
+            ggml_sb256_lowbit_gemv_proj_impl<GGML_SB256_LOWBIT_IQ1_S>(
+                x_row, w_base, row_bytes, num_sb, valid_cols, ix, tid16, out0, out1);
+            break;
+        case GGML_SB_Q2_K:
+            ggml_sb256_lowbit_gemv_proj_impl<GGML_SB256_LOWBIT_Q2_K>(
+                x_row, w_base, row_bytes, num_sb, valid_cols, ix, tid16, out0, out1);
+            break;
+        default:
+            ggml_sb256_lowbit_gemv_proj_impl<GGML_SB256_LOWBIT_Q3_K>(
+                x_row, w_base, row_bytes, num_sb, valid_cols, ix, tid16, out0, out1);
+            break;
+    }
+}
+
+/// General 13-format 256-elem super-block mixed fused `gate + up + SwiGLU` FP32 GEMV (`_r1`).
+/// Static TG SRAM: `64 B` (`lut[16]` for `IQ4_XS`).
+kernel void ggml_gate_up_swiglu_sb256_lowbit_mixed_f32_gemv_r1(
+    device const float* x [[buffer(0)]],
+    device const uchar* gate_weights [[buffer(1)]],
+    device const uchar* up_weights [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant GgmlGateUpSwigluParams& params [[buffer(4)]],
+    uint3 grid [[threadgroup_position_in_grid]],
+    uint3 tid [[thread_position_in_threadgroup]],
+    uint sgi [[simdgroup_index_in_threadgroup]],
+    uint slid [[thread_index_in_simdgroup]]
+) {
+    threadgroup float lut[16];
+    if (tid.x < 16u) {
+        lut[tid.x] = float(GGML_LIN_KVALUES_IQ4_NL[tid.x]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint row = grid.y;
+    const uint col0 = grid.x * 8u + sgi * 2u;
+    if (params.gate_fmt > GGML_SB_Q3_K
+        || params.up_fmt > GGML_SB_Q3_K
+        || row >= params.rows
+        || col0 >= params.out_features) {
+        return;
+    }
+    const uint valid_cols = min(2u, params.out_features - col0);
+    const uint k = params.in_features;
+    const uint num_sb = k >> 8u;
+    const ulong gate_off = ggml_lin_byte_offset(params.gate_offset_lo, params.gate_offset_hi);
+    const ulong up_off = ggml_lin_byte_offset(params.up_offset_lo, params.up_offset_hi);
+    const ulong gate_row_bytes = ulong(num_sb) * ggml_sb_block_bytes_all13(params.gate_fmt);
+    const ulong up_row_bytes = ulong(num_sb) * ggml_sb_block_bytes_all13(params.up_fmt);
+    device const uchar* g_base = gate_weights + gate_off + ulong(col0) * gate_row_bytes;
+    device const uchar* u_base = up_weights + up_off + ulong(col0) * up_row_bytes;
+    device const float* x_row = x + ulong(row) * ulong(k);
+
+    const uint ix = slid >> 4u;
+    const uint tid16 = slid & 15u;
+
+    float g0 = 0.0f, g1 = 0.0f;
+    float u0 = 0.0f, u1 = 0.0f;
+    ggml_sb256_all13_gemv_proj(
+        params.gate_fmt, x_row, g_base, gate_row_bytes, num_sb, valid_cols, ix, tid16, lut, g0, g1
+    );
+    ggml_sb256_all13_gemv_proj(
+        params.up_fmt, x_row, u_base, up_row_bytes, num_sb, valid_cols, ix, tid16, lut, u0, u1
+    );
+
+    const ulong base_out = ulong(row) * ulong(params.out_features) + ulong(col0);
+    const float gt0 = simd_sum(g0);
+    const float ut0 = simd_sum(u0);
+    if (slid == 0u) {
+        out[base_out] = ggml_lin_eval_swiglu(gt0, ut0, params.act_kind, params.swiglu_limit);
+    }
+    if (valid_cols > 1u) {
+        const float gt1 = simd_sum(g1);
+        const float ut1 = simd_sum(u1);
+        if (slid == 0u) {
+            out[base_out + 1ul] =
+                ggml_lin_eval_swiglu(gt1, ut1, params.act_kind, params.swiglu_limit);
+        }
+    }
+}
+
+GGML_LIN_INLINE void ggml_skinny_sb_stage_w_all13(
+    uint fmt,
+    device const uchar* weights,
+    ulong base_off,
+    ulong row_bytes,
+    uint out_features,
+    uint n0,
+    uint sb,
+    uint lane,
+    threadgroup half* w_tile,
+    threadgroup const float* s_lut16
+) {
+    if (fmt <= GGML_SB_IQ4_XS) {
+        ggml_skinny_sb_stage_w_mixed4(
+            fmt, weights, base_off, row_bytes, out_features, n0, sb, lane, w_tile, s_lut16
+        );
+        return;
+    }
+    if (fmt == GGML_SB_IQ3_S) {
+        const uint wr = lane >> 4u;
+        const uint lane16 = lane & 15u;
+        threadgroup half* w_row = w_tile + wr * GGML_SKINNY_SB_STRIDE;
+        if (n0 + wr >= out_features) {
+            threadgroup uint4* dst = reinterpret_cast<threadgroup uint4*>(w_row + lane16 * 16u);
+            dst[0] = uint4(0u);
+            dst[1] = uint4(0u);
+            return;
+        }
+        device const uchar* sb_ptr =
+            weights + base_off + ulong(n0 + wr) * row_bytes + ulong(sb) * GGML_IQ3_S_BLOCK_BYTES;
+        const uint ib32 = lane16 >> 1u;
+        const uint half16 = lane16 & 1u;
+        const float d = ggml_lin_load_f16(sb_ptr);
+        const uchar sc_b = sb_ptr[106ul + ulong(ib32 >> 1u)];
+        const uint sc = ((ib32 & 1u) != 0u) ? uint(sc_b >> 4u) : uint(sc_b & 0x0Fu);
+        const float db = d * float(1u + 2u * sc);
+        const uchar qh_b = sb_ptr[66ul + ulong(ib32)];
+        const uint q_base = half16 * 4u;
+        const packed_uchar4 qsv = *reinterpret_cast<device const packed_uchar4*>(
+            sb_ptr + 2ul + ulong(8u * ib32 + 4u * half16)
+        );
+        const uint signs16 =
+            uint(*reinterpret_cast<device const ushort*>(sb_ptr + 74ul + ulong(4u * ib32 + 2u * half16)));
+        threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(w_row + 32u * ib32 + 16u * half16);
+        #pragma unroll
+        for (uint u = 0u; u < 4u; ++u) {
+            const uint idx = uint(qsv[u]) | (((uint(qh_b) >> (q_base + u)) & 1u) << 8u);
+            const ushort g = GGML_LIN_IQ3_S_GRID[idx];
+            const uint sh = u * 4u;
+            const float v0 = float((g >> 0u) & 0x0Fu) * ((((signs16 >> (sh + 0u)) & 1u) != 0u) ? -1.0f : 1.0f);
+            const float v1 = float((g >> 4u) & 0x0Fu) * ((((signs16 >> (sh + 1u)) & 1u) != 0u) ? -1.0f : 1.0f);
+            const float v2 = float((g >> 8u) & 0x0Fu) * ((((signs16 >> (sh + 2u)) & 1u) != 0u) ? -1.0f : 1.0f);
+            const float v3 = float((g >> 12u) & 0x0Fu) * ((((signs16 >> (sh + 3u)) & 1u) != 0u) ? -1.0f : 1.0f);
+            dst[u] = half4(float4(v0, v1, v2, v3) * db);
+        }
+        return;
+    }
+    switch (fmt) {
+        case GGML_SB_IQ3_XXS:
+            ggml_skinny_sb_stage_w<GGML_SB_IQ3_XXS>(
+                weights, base_off, row_bytes, out_features, 0u, n0, sb, lane, w_tile, nullptr, nullptr);
+            break;
+        case GGML_SB_IQ2_S:
+            ggml_skinny_sb_stage_w<GGML_SB_IQ2_S>(
+                weights, base_off, row_bytes, out_features, 0u, n0, sb, lane, w_tile, nullptr, nullptr);
+            break;
+        case GGML_SB_IQ2_XS:
+            ggml_skinny_sb_stage_w<GGML_SB_IQ2_XS>(
+                weights, base_off, row_bytes, out_features, 0u, n0, sb, lane, w_tile, nullptr, nullptr);
+            break;
+        case GGML_SB_IQ2_XXS:
+            ggml_skinny_sb_stage_w<GGML_SB_IQ2_XXS>(
+                weights, base_off, row_bytes, out_features, 0u, n0, sb, lane, w_tile, nullptr, nullptr);
+            break;
+        case GGML_SB_IQ1_M:
+            ggml_skinny_sb_stage_w<GGML_SB_IQ1_M>(
+                weights, base_off, row_bytes, out_features, 0u, n0, sb, lane, w_tile, nullptr, nullptr);
+            break;
+        case GGML_SB_IQ1_S:
+            ggml_skinny_sb_stage_w<GGML_SB_IQ1_S>(
+                weights, base_off, row_bytes, out_features, 0u, n0, sb, lane, w_tile, nullptr, nullptr);
+            break;
+        case GGML_SB_Q2_K:
+            ggml_skinny_sb_stage_w<GGML_SB_Q2_K>(
+                weights, base_off, row_bytes, out_features, 0u, n0, sb, lane, w_tile, nullptr, nullptr);
+            break;
+        default:
+            ggml_skinny_sb_stage_w<GGML_SB_Q3_K>(
+                weights, base_off, row_bytes, out_features, 0u, n0, sb, lane, w_tile, nullptr, nullptr);
+            break;
+    }
+}
+
+/// General 13-format 256-elem super-block mixed fused `gate + up + SwiGLU` coalesced
+/// skinny HMMA (`2 <= M <= 8`). Static TG SRAM: `8,512 B` -> `3` TGs/core on Apple8/9/10.
+kernel void ggml_gate_up_swiglu_sb256_lowbit_mixed_f16_skinny_r8(
+    device const half* x_half [[buffer(0)]],
+    device const uchar* gate_weights [[buffer(1)]],
+    device const uchar* up_weights [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant GgmlGateUpSwigluParams& params [[buffer(4)]],
+    uint3 grid [[threadgroup_position_in_grid]],
+    uint3 tid [[thread_position_in_threadgroup]],
+    uint sgi [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup uint4 x_storage[264];
+    threadgroup uint4 w_storage[264];
+    threadgroup float s_lut16[16];
+    if (tid.x < 16u) {
+        s_lut16[tid.x] = float(GGML_LIN_KVALUES_IQ4_NL[tid.x]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (params.gate_fmt > GGML_SB_Q3_K || params.up_fmt > GGML_SB_Q3_K) {
+        return;
+    }
+    const uint lane = tid.x;
+    const uint rows = params.rows;
+    const uint out_features = params.out_features;
+    const uint in_features = params.in_features;
+    const uint n0 = grid.x * GGML_SKINNY_SB_BN;
+    const uint m0 = grid.y * GGML_SKINNY_SB_BM;
+    const uint num_sb = in_features >> 8u;
+    const ulong gate_off = ggml_lin_byte_offset(params.gate_offset_lo, params.gate_offset_hi);
+    const ulong up_off = ggml_lin_byte_offset(params.up_offset_lo, params.up_offset_hi);
+    const ulong gate_row_bytes = ulong(num_sb) * ggml_sb_block_bytes_all13(params.gate_fmt);
+    const ulong up_row_bytes = ulong(num_sb) * ggml_sb_block_bytes_all13(params.up_fmt);
+
+    threadgroup half* x_tile = reinterpret_cast<threadgroup half*>(x_storage);
+    threadgroup half* w_tile = reinterpret_cast<threadgroup half*>(w_storage);
+
+    simdgroup_matrix<float, 8, 8> acc_gate = simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc_up = simdgroup_matrix<float, 8, 8>(0.0f);
+    const uint k_sg = sgi * 64u;
+
+    for (uint sb = 0u; sb < num_sb; ++sb) {
+        ggml_skinny_sb_stage_x(x_half, rows, in_features, m0, sb, lane, x_tile);
+        ggml_skinny_sb_stage_w_all13(
+            params.gate_fmt, gate_weights, gate_off, gate_row_bytes, out_features, n0, sb, lane,
+            w_tile, s_lut16
+        );
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint sub = 0u; sub < 64u; sub += 8u) {
+            simdgroup_half8x8 a_frag;
+            simdgroup_half8x8 b_frag;
+            simdgroup_load(a_frag, x_tile + k_sg + sub, GGML_SKINNY_SB_STRIDE, ulong2(0, 0), false);
+            simdgroup_load(b_frag, w_tile + k_sg + sub, GGML_SKINNY_SB_STRIDE, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc_gate, a_frag, b_frag, acc_gate);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        ggml_skinny_sb_stage_w_all13(
+            params.up_fmt, up_weights, up_off, up_row_bytes, out_features, n0, sb, lane,
+            w_tile, s_lut16
+        );
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint sub = 0u; sub < 64u; sub += 8u) {
+            simdgroup_half8x8 a_frag;
+            simdgroup_half8x8 b_frag;
+            simdgroup_load(a_frag, x_tile + k_sg + sub, GGML_SKINNY_SB_STRIDE, ulong2(0, 0), false);
+            simdgroup_load(b_frag, w_tile + k_sg + sub, GGML_SKINNY_SB_STRIDE, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc_up, a_frag, b_frag, acc_up);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float* part = reinterpret_cast<threadgroup float*>(w_storage);
+    simdgroup_store(acc_gate, part + sgi * 64u, 8u);
+    simdgroup_store(acc_up, part + 256u + sgi * 64u, 8u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (lane < 64u) {
+        const uint r_loc = lane >> 3u;
+        const uint c_loc = lane & 7u;
+        if (m0 + r_loc < rows && n0 + c_loc < out_features) {
+            const float g = (part[lane] + part[64u + lane])
+                + (part[128u + lane] + part[192u + lane]);
+            const float u = (part[256u + lane] + part[320u + lane])
+                + (part[384u + lane] + part[448u + lane]);
+            out[ulong(m0 + r_loc) * ulong(out_features) + ulong(n0 + c_loc)] =
+                ggml_lin_eval_swiglu(g, u, params.act_kind, params.swiglu_limit);
+        }
+    }
+}

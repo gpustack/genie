@@ -19,10 +19,18 @@ use metal::nn::{
     GgmlLinearBackend, GgmlLinearScratch, GgmlLinearShape, GgmlTensorTileM, GgmlWeight,
     GgmlWeightFormat, GpuError, HardwareTier, GGML_DEQUANT_KERNELS,
     GGML_GATE_UP_SWIGLU_ACT_CLAMPED, GGML_GATE_UP_SWIGLU_ACT_PRE_CLAMPED,
-    GGML_GATE_UP_SWIGLU_ACT_SWIGLU, GGML_GATE_UP_SWIGLU_IQ3_S_F16_SKINNY_R8_KERNEL,
+    GGML_GATE_UP_SWIGLU_ACT_SWIGLU, GGML_GATE_UP_SWIGLU_IQ1_M_F16_SKINNY_R8_KERNEL,
+    GGML_GATE_UP_SWIGLU_IQ1_S_F16_SKINNY_R8_KERNEL, GGML_GATE_UP_SWIGLU_IQ2_S_F16_SKINNY_R8_KERNEL,
+    GGML_GATE_UP_SWIGLU_IQ2_XS_F16_SKINNY_R8_KERNEL,
+    GGML_GATE_UP_SWIGLU_IQ2_XXS_F16_SKINNY_R8_KERNEL,
+    GGML_GATE_UP_SWIGLU_IQ3_S_F16_SKINNY_R8_KERNEL,
+    GGML_GATE_UP_SWIGLU_IQ3_XXS_F16_SKINNY_R8_KERNEL,
     GGML_GATE_UP_SWIGLU_IQ4_XS_F16_SKINNY_R8_KERNEL, GGML_GATE_UP_SWIGLU_KERNELS,
+    GGML_GATE_UP_SWIGLU_Q2_K_F16_SKINNY_R8_KERNEL, GGML_GATE_UP_SWIGLU_Q3_K_F16_SKINNY_R8_KERNEL,
     GGML_GATE_UP_SWIGLU_Q4_K_F16_SKINNY_R8_KERNEL, GGML_GATE_UP_SWIGLU_Q5_K_F16_SKINNY_R8_KERNEL,
     GGML_GATE_UP_SWIGLU_Q6_K_F16_SKINNY_R8_KERNEL,
+    GGML_GATE_UP_SWIGLU_SB256_LOWBIT_MIXED_F16_SKINNY_R8_KERNEL,
+    GGML_GATE_UP_SWIGLU_SB256_LOWBIT_MIXED_F32_GEMV_R1_KERNEL,
     GGML_GATE_UP_SWIGLU_SB256_MIXED_F16_SKINNY_R8_KERNEL,
     GGML_GATE_UP_SWIGLU_SB256_MIXED_F32_GEMV_R1_KERNEL, GGML_IQ1_M_F16_SKINNY_R8_KERNEL,
     GGML_IQ1_S_F16_SKINNY_R8_KERNEL, GGML_IQ2_S_F16_SKINNY_R8_KERNEL,
@@ -2452,11 +2460,11 @@ fn ggml_all_pso_occupancy_and_static_sram_bounds() {
         );
     }
 
-    // 1b. Strict `<= 9,472 B` static TG SRAM bound across all 5 coalesced `BM=8, BN=8, BK=256`
-    //     `skinny_r8` kernels and all 6 fused `gate_up_swiglu_*_skinny_r8` kernels, plus
-    //     exact `64 B` / `8,512 B` static TG SRAM on the 2 mixed sb256 kernels and
-    //     `>= 256` occupancy across all 15 `GGML_GATE_UP_SWIGLU_KERNELS`.
-    assert_eq!(GGML_GATE_UP_SWIGLU_KERNELS.len(), 15);
+    // 1b. Strict `<= 9,472 B` static TG SRAM bound across all coalesced `BM=8, BN=8, BK=256`
+    //     `skinny_r8` kernels and all fused `gate_up_swiglu_*_skinny_r8` kernels, plus
+    //     exact `64 B` / `8,512 B` static TG SRAM on the mixed sb256 kernels and
+    //     `>= 256` occupancy across all 33 `GGML_GATE_UP_SWIGLU_KERNELS`.
+    assert_eq!(GGML_GATE_UP_SWIGLU_KERNELS.len(), 33);
     for kernel in [
         GGML_Q5_K_F16_SKINNY_R8_KERNEL,
         GGML_Q6_K_F16_SKINNY_R8_KERNEL,
@@ -2477,6 +2485,15 @@ fn ggml_all_pso_occupancy_and_static_sram_bounds() {
         GGML_GATE_UP_SWIGLU_IQ4_XS_F16_SKINNY_R8_KERNEL,
         GGML_GATE_UP_SWIGLU_IQ3_S_F16_SKINNY_R8_KERNEL,
         GGML_GATE_UP_SWIGLU_SB256_MIXED_F16_SKINNY_R8_KERNEL,
+        GGML_GATE_UP_SWIGLU_IQ3_XXS_F16_SKINNY_R8_KERNEL,
+        GGML_GATE_UP_SWIGLU_IQ2_S_F16_SKINNY_R8_KERNEL,
+        GGML_GATE_UP_SWIGLU_IQ2_XS_F16_SKINNY_R8_KERNEL,
+        GGML_GATE_UP_SWIGLU_IQ2_XXS_F16_SKINNY_R8_KERNEL,
+        GGML_GATE_UP_SWIGLU_IQ1_M_F16_SKINNY_R8_KERNEL,
+        GGML_GATE_UP_SWIGLU_IQ1_S_F16_SKINNY_R8_KERNEL,
+        GGML_GATE_UP_SWIGLU_Q2_K_F16_SKINNY_R8_KERNEL,
+        GGML_GATE_UP_SWIGLU_Q3_K_F16_SKINNY_R8_KERNEL,
+        GGML_GATE_UP_SWIGLU_SB256_LOWBIT_MIXED_F16_SKINNY_R8_KERNEL,
     ] {
         let max_tg = dev
             .max_threads_per_threadgroup(kernel)
@@ -2506,6 +2523,20 @@ fn ggml_all_pso_occupancy_and_static_sram_bounds() {
         ),
         Some(8_512),
         "mixed sb256 skinny_r8 expected exact 8,512 B TG SRAM (x_storage + w_storage + s_lut16)"
+    );
+    assert_eq!(
+        dev.kernel_static_threadgroup_memory_length(
+            GGML_GATE_UP_SWIGLU_SB256_LOWBIT_MIXED_F32_GEMV_R1_KERNEL
+        ),
+        Some(64),
+        "lowbit mixed sb256 _r1 expected exact 64 B TG SRAM (lut[16])"
+    );
+    assert_eq!(
+        dev.kernel_static_threadgroup_memory_length(
+            GGML_GATE_UP_SWIGLU_SB256_LOWBIT_MIXED_F16_SKINNY_R8_KERNEL
+        ),
+        Some(8_512),
+        "lowbit mixed sb256 skinny_r8 expected exact 8,512 B TG SRAM (x_storage + w_storage + s_lut16)"
     );
 
     // 2. Apple10+ Metal 4 kernels (`nn_ggml_linear_tensor.metal`, all 24 PSOs):
@@ -3182,34 +3213,43 @@ fn ggml_negative_control_perturbation_and_invalid_inputs_rejected() {
         GgmlWeightFormat::Q3K,
     ];
     for &fmt in &low_bit_new8 {
-        assert!(!supports_ggml_gate_up_swiglu_pair(fmt, fmt));
-        assert!(required_ggml_gate_up_swiglu_kernels(&[fmt]).is_empty());
-        let sw_shape = GgmlLinearShape::new(fmt, 1, 8, 256).unwrap();
-        let dummy_sw_w = dev.buffer(4096).unwrap();
-        let dummy_sw_xh = dev.buffer(512).unwrap();
-        assert!(encode_ggml_gate_up_swiglu(
-            &enc,
-            sw_shape,
-            &dummy_x,
-            GgmlWeight::new(fmt, &dummy_sw_w, 0),
-            GgmlWeight::new(fmt, &dummy_sw_w, 0),
-            &dummy_out,
-            None,
-            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
-            0.0,
-        )
-        .is_err());
-        assert!(encode_ggml_gate_up_swiglu_f16(
-            &enc,
-            sw_shape,
-            &dummy_sw_xh,
-            GgmlWeight::new(fmt, &dummy_sw_w, 0),
-            GgmlWeight::new(fmt, &dummy_sw_w, 0),
-            &dummy_out,
-            GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
-            0.0,
-        )
-        .is_err());
+        assert!(supports_ggml_gate_up_swiglu_pair(fmt, fmt));
+        assert_eq!(required_ggml_gate_up_swiglu_kernels(&[fmt]).len(), 2);
+        // Mixing a 256-elem super-block low-bit format with a small-block format
+        // (`Q8_0`/`IQ4_NL`/`Q2_0`) must still be rejected cleanly.
+        for &small_fmt in &[
+            GgmlWeightFormat::Q8_0,
+            GgmlWeightFormat::Iq4Nl,
+            GgmlWeightFormat::Q2_0,
+        ] {
+            assert!(!supports_ggml_gate_up_swiglu_pair(fmt, small_fmt));
+            let sw_shape = GgmlLinearShape::new(fmt, 1, 8, 256).unwrap();
+            let dummy_sw_w = dev.buffer(4096).unwrap();
+            let dummy_sw_xh = dev.buffer(512).unwrap();
+            assert!(encode_ggml_gate_up_swiglu(
+                &enc,
+                sw_shape,
+                &dummy_x,
+                GgmlWeight::new(fmt, &dummy_sw_w, 0),
+                GgmlWeight::new(small_fmt, &dummy_sw_w, 0),
+                &dummy_out,
+                None,
+                GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+                0.0,
+            )
+            .is_err());
+            assert!(encode_ggml_gate_up_swiglu_f16(
+                &enc,
+                sw_shape,
+                &dummy_sw_xh,
+                GgmlWeight::new(fmt, &dummy_sw_w, 0),
+                GgmlWeight::new(small_fmt, &dummy_sw_w, 0),
+                &dummy_out,
+                GGML_GATE_UP_SWIGLU_ACT_SWIGLU,
+                0.0,
+            )
+            .is_err());
+        }
     }
     enc.finish().unwrap();
 }
@@ -4130,7 +4170,7 @@ fn ggml_gate_up_swiglu_r1_and_skinny_r8_all_formats_and_act_kinds_parity() {
             s1,
             &dummy_x,
             GgmlWeight::new(GgmlWeightFormat::Q5K, &dummy_w, 0),
-            GgmlWeight::new(GgmlWeightFormat::Iq3S, &dummy_w, 0),
+            GgmlWeight::new(GgmlWeightFormat::Q2_0, &dummy_w, 0),
             &dummy_o,
             None,
             0,
@@ -4289,6 +4329,102 @@ fn ggml_gate_up_swiglu_sb256_mixed_parity_and_over_4gib() {
             4,
             643,
             512,
+            true,
+        ),
+        (
+            GgmlWeightFormat::Iq3Xxs,
+            GgmlWeightFormat::Iq3Xxs,
+            1,
+            643,
+            256,
+            false,
+        ),
+        (
+            GgmlWeightFormat::Iq3Xxs,
+            GgmlWeightFormat::Iq3Xxs,
+            4,
+            643,
+            256,
+            true,
+        ),
+        (
+            GgmlWeightFormat::Iq2S,
+            GgmlWeightFormat::Q2K,
+            1,
+            643,
+            256,
+            false,
+        ),
+        (
+            GgmlWeightFormat::Iq2S,
+            GgmlWeightFormat::Q2K,
+            4,
+            643,
+            256,
+            true,
+        ),
+        (
+            GgmlWeightFormat::Iq3Xxs,
+            GgmlWeightFormat::Iq3S,
+            1,
+            640,
+            256,
+            false,
+        ),
+        (
+            GgmlWeightFormat::Iq3Xxs,
+            GgmlWeightFormat::Iq3S,
+            4,
+            640,
+            256,
+            true,
+        ),
+        (
+            GgmlWeightFormat::Iq1M,
+            GgmlWeightFormat::Q3K,
+            1,
+            643,
+            256,
+            false,
+        ),
+        (
+            GgmlWeightFormat::Iq1M,
+            GgmlWeightFormat::Q3K,
+            4,
+            643,
+            256,
+            true,
+        ),
+        (
+            GgmlWeightFormat::Iq1S,
+            GgmlWeightFormat::Iq2Xs,
+            1,
+            640,
+            256,
+            false,
+        ),
+        (
+            GgmlWeightFormat::Iq1S,
+            GgmlWeightFormat::Iq2Xs,
+            4,
+            640,
+            256,
+            true,
+        ),
+        (
+            GgmlWeightFormat::Iq2Xxs,
+            GgmlWeightFormat::Q4K,
+            1,
+            643,
+            256,
+            false,
+        ),
+        (
+            GgmlWeightFormat::Iq2Xxs,
+            GgmlWeightFormat::Q4K,
+            4,
+            643,
+            256,
             true,
         ),
     ];
