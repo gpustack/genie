@@ -261,7 +261,7 @@ Tasks are ordered as vertical tracer bullets with disjoint `Owns:` globs so inde
 
 #### Wave 2 — Grouped MoE Metal Primitives
 
-- [ ] **T4 · `Q1_0` Grouped MoE & 2-Matrix `ClampedSquaredRelu` GGML MoE Kernels (Metal 3.1 + Metal 4)**
+- [x] **T4 · `Q1_0` Grouped MoE & 2-Matrix `ClampedSquaredRelu` GGML MoE Kernels (Metal 3.1 + Metal 4)**
       Blocked by: T1
       Owns: `crates/metal/kernels/nn_ggml_moe*`, `crates/metal/src/nn/moe.rs`, `crates/metal/src/nn/moe_pool.rs`, `crates/metal/tests/ggml_moe_q1_and_2mat.rs`
       Gate: review

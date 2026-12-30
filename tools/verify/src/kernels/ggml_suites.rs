@@ -3166,6 +3166,21 @@ fn dequant_iq_row_f64(format: GgmlMoeFormat, row_bytes: &[u8], cols: usize) -> V
         }
         return out;
     }
+    if format == GgmlMoeFormat::Q1_0 {
+        for b in 0..nb {
+            let block = &row_bytes[b * blk_b..(b + 1) * blk_b];
+            let d = f16_to_f64(read_u16_le(block, 0));
+            let base = b * 128;
+            for j in 0..16 {
+                let byte = block[2 + j];
+                for bit in 0..8 {
+                    let sign = if ((byte >> bit) & 1) != 0 { 1.0 } else { -1.0 };
+                    out[base + 8 * j + bit] = d * sign;
+                }
+            }
+        }
+        return out;
+    }
     for sb in 0..nb {
         let block = &row_bytes[sb * blk_b..(sb + 1) * blk_b];
         let base = sb * 256;
@@ -3353,7 +3368,10 @@ fn dequant_iq_row_f64(format: GgmlMoeFormat, row_bytes: &[u8], cols: usize) -> V
                     }
                 }
             }
-            GgmlMoeFormat::Iq4Nl | GgmlMoeFormat::Q2_0 | GgmlMoeFormat::Mxfp4 => {
+            GgmlMoeFormat::Iq4Nl
+            | GgmlMoeFormat::Q2_0
+            | GgmlMoeFormat::Q1_0
+            | GgmlMoeFormat::Mxfp4 => {
                 unreachable!("handled above")
             }
         }
@@ -4243,7 +4261,7 @@ pub(super) fn verify_ggml_moe_iq_and_router(
                 GgmlMoeFormat::Iq3Xxs | GgmlMoeFormat::Iq3S => 0.005,
                 GgmlMoeFormat::Iq4Xs => 0.0006,
                 GgmlMoeFormat::Iq4Nl => 0.005,
-                GgmlMoeFormat::Q2_0 | GgmlMoeFormat::Mxfp4 => 0.03,
+                GgmlMoeFormat::Q2_0 | GgmlMoeFormat::Q1_0 | GgmlMoeFormat::Mxfp4 => 0.03,
             };
             const ROW_PERIOD: usize = 64;
             let gate_raw = fill_iq_weights_periodic(

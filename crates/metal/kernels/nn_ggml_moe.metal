@@ -1,12 +1,12 @@
 // GGML Low-Bit (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`,
-// `IQ4_NL`, `Q2_0`, `MXFP4`) Grouped MoE Kernels (`nn_ggml_moe.metal`):
+// `IQ4_NL`, `Q2_0`, `Q1_0`, `MXFP4`) Grouped MoE Kernels (`nn_ggml_moe.metal`):
 // - `static constant` codebooks in Metal `constant` address space (`0 B` TG SRAM).
-// - 3-regime K-stepper (`Block32` for `IQ4_NL`/`MXFP4`, `Block64` for `Q2_0`, `SuperBlock256`
-//   for `IQ1`..`IQ3`/`IQ4_XS`) supporting `K = 640` without truncation.
+// - 4-regime K-stepper (`Block32` for `IQ4_NL`/`MXFP4`, `Block64` for `Q2_0`, `Block128` for `Q1_0`,
+//   `SuperBlock256` for `IQ1`..`IQ3`/`IQ4_XS`) supporting odd K blocks (`K = 128, 384, 640`) without truncation.
 // - 2-byte-safe packed loads (`device const uchar *`, `*(device const half *)`, `packed_ushort2`) and
 //   64-bit `ulong` byte offsets (`base_byte_offset + ulong(eid) * expert_stride_bytes + ulong(row) * row_stride_bytes`).
-// - Indirect GEMV (`M <= 16`, FP32 activations & accumulation) for `gate_up` and `down`.
-// - Grouped HMMA (`bk32_constlut_m64`, `5,760 B` static TG SRAM -> 5 TGs/core on Apple8) for `gate_up` and `down`.
+// - Indirect GEMV (`M <= 16`, FP32 activations & accumulation) for `gate_up`, `up`, and `down`.
+// - Grouped HMMA (`bk32_constlut_m64`, `5,760 B` static TG SRAM -> 5 TGs/core on Apple8) for `gate_up`, `up`, and `down`.
 // - Standalone `pre_clamped_swiglu_f32` (`silu(min(gate, limit)) * clamp(up, -limit, limit)`).
 
 #include <metal_stdlib>
@@ -26,6 +26,7 @@ constant uint GGML_FMT_IQ3_S = 6u;
 constant uint GGML_FMT_IQ4_XS = 7u;
 constant uint GGML_FMT_IQ4_NL = 8u;
 constant uint GGML_FMT_Q2_0 = 9u;
+constant uint GGML_FMT_Q1_0 = 10u;
 
 // Linear-weight-order (`w = 0..8` at bits `2*w..2*w+1`) 2-bit packing of `iq1s_grid[2048]`,
 // encoding trits `{-1, 0, +1}` as `{0, 1, 2}` (`4.00 KiB` in `constant` address space).
@@ -485,6 +486,24 @@ struct GgmlMoeDownParams {
     uint pad0;
 };
 
+struct GgmlMoeUpParams {
+    ulong up_base_byte_offset;
+    ulong expert_stride_bytes;
+    uint row_stride_bytes;
+    uint hidden_size;
+    uint intermediate_size;
+    uint act_kind;
+    float clamp_scale;
+    uint pad0;
+};
+
+struct GgmlMoePopulateAssignParams {
+    uint num_tokens;
+    uint top_k;
+    uint pad0;
+    uint pad1;
+};
+
 struct PreClampedSwiGluParams {
     uint count;
     float limit;
@@ -546,6 +565,60 @@ GGML_MOE_INLINE float ggml_eval_pair(
     float gt = ggml_tanh_clamped(gate / gate_softcap);
     float ut = ggml_tanh_clamped(up / up_softcap);
     return (gate_softcap * gt * sig) * (up_softcap * ut);
+}
+
+GGML_MOE_INLINE float ggml_eval_single(
+    float up,
+    uint act_kind,
+    float clamp_scale
+) {
+    if (isnan(up)) {
+        return up;
+    }
+    if (act_kind == 6u) {
+        if (up <= 0.0f) {
+            return 0.0f;
+        }
+        float y = clamp_scale * ggml_tanh_clamped(up / clamp_scale);
+        return y * y;
+    }
+    // `act_kind == 5u` (`MoeActivationKind::Silu`)
+    return up * ggml_sigmoid(up);
+}
+
+// Reconstructs `assign_to_grouped` from `(grouped_tokens, expert_offsets, indirect_args[4])`
+// after planners that omit `assign_to_grouped` (`moe_route_remap_plan_e512_f32`).
+kernel void ggml_moe_populate_assign_u32(
+    device const uint* grouped_tokens [[buffer(0)]],
+    device const uint* expert_offsets [[buffer(1)]],
+    device const uint* indirect_args [[buffer(2)]],
+    device uint* assign_to_grouped [[buffer(3)]],
+    constant GgmlMoePopulateAssignParams& p [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint num_active = indirect_args[4];
+    const uint total_grouped = (num_active > 0u) ? expert_offsets[num_active] : 0u;
+    const uint total_assign = p.num_tokens * p.top_k;
+    if (total_grouped == 0u) {
+        for (uint a = tid; a < total_assign; a += 128u) {
+            assign_to_grouped[a] = 0u;
+        }
+        return;
+    }
+    for (uint tok = tid; tok < p.num_tokens; tok += 128u) {
+        uint slot = 0u;
+        const ulong base = ulong(tok) * ulong(p.top_k);
+        for (uint gp = 0u; gp < total_grouped; ++gp) {
+            if (grouped_tokens[gp] == tok && slot < p.top_k) {
+                assign_to_grouped[base + ulong(slot)] = gp;
+                ++slot;
+            }
+        }
+        while (slot < p.top_k) {
+            assign_to_grouped[base + ulong(slot)] = 0u;
+            ++slot;
+        }
+    }
 }
 
 kernel void pre_clamped_swiglu_f32(
@@ -915,6 +988,43 @@ GGML_MOE_INLINE void decode_q2_0_octet_f32(
     dst8[7] = d * float(int((b1 >> 6u) & 3u) - 1);
 }
 
+GGML_MOE_INLINE void decode_q1_0_octet_f32(
+    device const uchar* blk_ptr,
+    uint k_octet,
+    thread float* dst8
+) {
+    const float d = float(*(device const half*)blk_ptr);
+    const float nd = -d;
+    const uint q = uint(blk_ptr[2u + k_octet]);
+    dst8[0] = ((q & 0x01u) != 0u) ? d : nd;
+    dst8[1] = ((q & 0x02u) != 0u) ? d : nd;
+    dst8[2] = ((q & 0x04u) != 0u) ? d : nd;
+    dst8[3] = ((q & 0x08u) != 0u) ? d : nd;
+    dst8[4] = ((q & 0x10u) != 0u) ? d : nd;
+    dst8[5] = ((q & 0x20u) != 0u) ? d : nd;
+    dst8[6] = ((q & 0x40u) != 0u) ? d : nd;
+    dst8[7] = ((q & 0x80u) != 0u) ? d : nd;
+}
+
+GGML_MOE_INLINE float dot_q1_0_octet_f32(
+    device const uchar* blk_ptr,
+    uint k_octet,
+    float4 xv0,
+    float4 xv1
+) {
+    const float d = float(*(device const half*)blk_ptr);
+    const uint q = uint(blk_ptr[2u + k_octet]);
+    float s = ((q & 0x01u) != 0u) ? xv0.x : -xv0.x;
+    s += ((q & 0x02u) != 0u) ? xv0.y : -xv0.y;
+    s += ((q & 0x04u) != 0u) ? xv0.z : -xv0.z;
+    s += ((q & 0x08u) != 0u) ? xv0.w : -xv0.w;
+    s += ((q & 0x10u) != 0u) ? xv1.x : -xv1.x;
+    s += ((q & 0x20u) != 0u) ? xv1.y : -xv1.y;
+    s += ((q & 0x40u) != 0u) ? xv1.z : -xv1.z;
+    s += ((q & 0x80u) != 0u) ? xv1.w : -xv1.w;
+    return d * s;
+}
+
 template <uint FORMAT>
 GGML_MOE_INLINE void decode_ggml_octet_f32(
     device const uchar* sb_ptr,
@@ -939,8 +1049,10 @@ GGML_MOE_INLINE void decode_ggml_octet_f32(
         decode_iq4xs_octet_f32(sb_ptr, k_octet >> 2u, k_octet & 3u, dst8);
     } else if (FORMAT == GGML_FMT_IQ4_NL) {
         decode_iq4nl_octet_f32(sb_ptr, k_octet, dst8);
-    } else {
+    } else if (FORMAT == GGML_FMT_Q2_0) {
         decode_q2_0_octet_f32(sb_ptr, k_octet, dst8);
+    } else {
+        decode_q1_0_octet_f32(sb_ptr, k_octet, dst8);
     }
 }
 
@@ -1006,6 +1118,9 @@ GGML_MOE_INLINE float dot_ggml_octet_f32(
         dot = fma(float((packed >> 12u) & 3u) - 1.0f, xv1.z, dot);
         dot = fma(float((packed >> 14u) & 3u) - 1.0f, xv1.w, dot);
         return dl * dot;
+    }
+    if (FORMAT == GGML_FMT_Q1_0) {
+        return dot_q1_0_octet_f32(sb_ptr, k_octet, xv0, xv1);
     }
     float w8[8];
     decode_ggml_octet_f32<FORMAT>(sb_ptr, k_octet, w8);
@@ -1487,6 +1602,201 @@ GGML_MOE_INLINE void run_ggml_moe_gemv_down(
     }
 }
 
+template <uint FORMAT, uint BLOCK_BYTES, uint BLOCK_SHIFT>
+GGML_MOE_INLINE void run_ggml_moe_gemv_up(
+    device const float* x,
+    device const uchar* up_weights,
+    device const uint* active_experts,
+    device const uint* expert_offsets,
+    device const uint* grouped_tokens,
+    device float* inter_out,
+    constant GgmlMoeUpParams& p,
+    uint3 tg_pos,
+    uint sg_id,
+    uint lane_id
+) {
+    const uint active_idx = tg_pos.y;
+    const uint col0 = tg_pos.x * 8u + sg_id * 2u;
+    if (col0 >= p.intermediate_size) {
+        return;
+    }
+    const bool has_col1 = (col0 + 1u) < p.intermediate_size;
+    const uint eid = active_experts[active_idx];
+    const uint tok_start = expert_offsets[active_idx];
+    const uint tok_end = expert_offsets[active_idx + 1u];
+    const uint tok_cnt = tok_end - tok_start;
+    if (tok_cnt == 0u) {
+        return;
+    }
+
+    const ulong exp_off = ulong(eid) * p.expert_stride_bytes;
+    const ulong row_stride = ulong(p.row_stride_bytes);
+    const ulong row_off0 = exp_off + ulong(col0) * row_stride;
+    device const uchar* up_row0 = up_weights + p.up_base_byte_offset + row_off0;
+    device const uchar* up_row1 = has_col1 ? (up_row0 + row_stride) : up_row0;
+    const uint total_octets = p.hidden_size >> 3u;
+    constexpr uint OCT_SHIFT = BLOCK_SHIFT - 3u;
+    constexpr uint OCT_MASK = (1u << OCT_SHIFT) - 1u;
+
+    if (tok_cnt == 1u) {
+        device const float* x_row =
+            x + ulong(grouped_tokens[tok_start]) * ulong(p.hidden_size);
+        float u_acc0 = 0.0f;
+        float u_acc1 = 0.0f;
+        if (FORMAT == GGML_FMT_IQ1_S) {
+            const uint total_blk32 = p.hidden_size >> 5u;
+            for (uint blk32 = lane_id; blk32 < total_blk32; blk32 += 32u) {
+                const uint sb = blk32 >> 3u;
+                const uint ib32 = blk32 & 7u;
+                const ulong sb_off = ulong(sb) * ulong(BLOCK_BYTES);
+                device const float4* x4 = (device const float4*)(x_row + (blk32 << 5u));
+                float4 xv[8];
+                float4 s4 = float4(0.0f);
+                #pragma unroll
+                for (uint j = 0u; j < 8u; ++j) {
+                    xv[j] = x4[j];
+                    s4 += xv[j];
+                }
+                const float sum_x32 = (s4.x + s4.y) + (s4.z + s4.w);
+                u_acc0 += dot_iq1s_block32_f32(up_row0 + sb_off, ib32, xv, sum_x32);
+                if (has_col1) {
+                    u_acc1 += dot_iq1s_block32_f32(up_row1 + sb_off, ib32, xv, sum_x32);
+                }
+            }
+        } else {
+            for (uint oct = lane_id; oct < total_octets; oct += 32u) {
+                const uint blk = oct >> OCT_SHIFT;
+                const uint k_oct = oct & OCT_MASK;
+                const ulong blk_off = ulong(blk) * ulong(BLOCK_BYTES);
+                device const float4* x4 = (device const float4*)(x_row + (oct << 3u));
+                const float4 xv0 = x4[0];
+                const float4 xv1 = x4[1];
+                const float4 sx = xv0 + xv1;
+                const float sum_x = (sx.x + sx.y) + (sx.z + sx.w);
+
+                u_acc0 += dot_ggml_octet_f32<FORMAT>(up_row0 + blk_off, k_oct, xv0, xv1, sum_x);
+                if (has_col1) {
+                    u_acc1 += dot_ggml_octet_f32<FORMAT>(up_row1 + blk_off, k_oct, xv0, xv1, sum_x);
+                }
+            }
+        }
+        const float u_sum0 = simd_sum(u_acc0);
+        const float u_sum1 = has_col1 ? simd_sum(u_acc1) : 0.0f;
+        if (lane_id == 0u) {
+            const ulong out_base = ulong(tok_start) * ulong(p.intermediate_size) + ulong(col0);
+            inter_out[out_base] = ggml_eval_single(u_sum0, p.act_kind, p.clamp_scale);
+            if (has_col1) {
+                inter_out[out_base + 1ul] = ggml_eval_single(u_sum1, p.act_kind, p.clamp_scale);
+            }
+        }
+        return;
+    }
+
+    for (uint c_idx = 0u; c_idx < 2u; ++c_idx) {
+        if (c_idx == 1u && !has_col1) {
+            break;
+        }
+        const uint col = col0 + c_idx;
+        device const uchar* up_row = (c_idx == 0u) ? up_row0 : up_row1;
+
+        for (uint tok_off = 0u; tok_off < tok_cnt; tok_off += 8u) {
+            const uint cnt = min(tok_cnt - tok_off, 8u);
+            uint tids[8];
+            float u_acc[8];
+            #pragma unroll
+            for (uint t = 0u; t < 8u; ++t) {
+                tids[t] = (t < cnt) ? grouped_tokens[tok_start + tok_off + t] : 0u;
+                u_acc[t] = 0.0f;
+            }
+
+            if (FORMAT == GGML_FMT_IQ1_S) {
+                const uint total_blk32 = p.hidden_size >> 5u;
+                for (uint blk32 = lane_id; blk32 < total_blk32; blk32 += 32u) {
+                    const uint sb = blk32 >> 3u;
+                    const uint ib32 = blk32 & 7u;
+                    const ulong sb_off = ulong(sb * BLOCK_BYTES);
+                    device const uchar* u_sb = up_row + sb_off;
+
+                    const float ud = float(*(device const half*)u_sb);
+                    const uint uqh = uint(((device const ushort*)(u_sb + 34u))[ib32]);
+                    const float udl = ud * float(2u * ((uqh >> 12u) & 7u) + 1u);
+                    const float udelta = ((uqh & 0x8000u) != 0u) ? -1.125f : -0.875f;
+                    device const uchar* uqs = u_sb + 2u + 4u * ib32;
+                    const uint up0 = uint(GGML_IQ1S_GRID_2BIT[uint(uqs[0]) | (((uqh >> 0u) & 7u) << 8u)]);
+                    const uint up1 = uint(GGML_IQ1S_GRID_2BIT[uint(uqs[1]) | (((uqh >> 3u) & 7u) << 8u)]);
+                    const uint up2 = uint(GGML_IQ1S_GRID_2BIT[uint(uqs[2]) | (((uqh >> 6u) & 7u) << 8u)]);
+                    const uint up3 = uint(GGML_IQ1S_GRID_2BIT[uint(uqs[3]) | (((uqh >> 9u) & 7u) << 8u)]);
+
+                    const ulong k_off = ulong(blk32 << 5u);
+                    #pragma unroll
+                    for (uint t = 0u; t < 8u; ++t) {
+                        if (t >= cnt) {
+                            break;
+                        }
+                        device const float4* x4 =
+                            (device const float4*)(x + ulong(tids[t]) * ulong(p.hidden_size) + k_off);
+                        float4 xv[8];
+                        float4 s4 = float4(0.0f);
+                        #pragma unroll
+                        for (uint j = 0u; j < 8u; ++j) {
+                            xv[j] = x4[j];
+                            s4 += xv[j];
+                        }
+                        const float sum_x32 = (s4.x + s4.y) + (s4.z + s4.w);
+                        float udot = udelta * sum_x32;
+                        #define IQ1S_UP_OCT_DOT(UP, A, B) \
+                            udot = fma(float((UP >> 0u) & 3u), A.x, udot); \
+                            udot = fma(float((UP >> 2u) & 3u), A.y, udot); \
+                            udot = fma(float((UP >> 4u) & 3u), A.z, udot); \
+                            udot = fma(float((UP >> 6u) & 3u), A.w, udot); \
+                            udot = fma(float((UP >> 8u) & 3u), B.x, udot); \
+                            udot = fma(float((UP >> 10u) & 3u), B.y, udot); \
+                            udot = fma(float((UP >> 12u) & 3u), B.z, udot); \
+                            udot = fma(float((UP >> 14u) & 3u), B.w, udot);
+                        IQ1S_UP_OCT_DOT(up0, xv[0], xv[1])
+                        IQ1S_UP_OCT_DOT(up1, xv[2], xv[3])
+                        IQ1S_UP_OCT_DOT(up2, xv[4], xv[5])
+                        IQ1S_UP_OCT_DOT(up3, xv[6], xv[7])
+                        #undef IQ1S_UP_OCT_DOT
+                        u_acc[t] = fma(udl, udot, u_acc[t]);
+                    }
+                }
+            } else {
+                for (uint oct = lane_id; oct < total_octets; oct += 32u) {
+                    const uint blk = oct >> OCT_SHIFT;
+                    const uint k_oct = oct & OCT_MASK;
+                    const ulong blk_off = ulong(blk) * ulong(BLOCK_BYTES);
+                    float u8[8];
+                    decode_ggml_octet_f32<FORMAT>(up_row + blk_off, k_oct, u8);
+                    const ulong k_off = ulong(oct << 3u);
+                    #pragma unroll
+                    for (uint t = 0u; t < 8u; ++t) {
+                        if (t < cnt) {
+                            device const float4* x4 =
+                                (device const float4*)(x + ulong(tids[t]) * ulong(p.hidden_size) + k_off);
+                            const float4 xv0 = x4[0];
+                            const float4 xv1 = x4[1];
+                            u_acc[t] += u8[0] * xv0.x + u8[1] * xv0.y + u8[2] * xv0.z + u8[3] * xv0.w
+                                      + u8[4] * xv1.x + u8[5] * xv1.y + u8[6] * xv1.z + u8[7] * xv1.w;
+                        }
+                    }
+                }
+            }
+
+            #pragma unroll
+            for (uint t = 0u; t < 8u; ++t) {
+                if (t < cnt) {
+                    const float u_sum = simd_sum(u_acc[t]);
+                    if (lane_id == 0u) {
+                        inter_out[ulong(tok_start + tok_off + t) * ulong(p.intermediate_size) + ulong(col)] =
+                            ggml_eval_single(u_sum, p.act_kind, p.clamp_scale);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #define INSTANTIATE_GGML_GEMV(SUFFIX, FMT, BLK_B, BLK_SHIFT) \
 kernel void ggml_moe_gemv_gate_up_##SUFFIX##_f32_r16( \
     device const float* x [[buffer(0)]], \
@@ -1503,6 +1813,23 @@ kernel void ggml_moe_gemv_gate_up_##SUFFIX##_f32_r16( \
 ) { \
     run_ggml_moe_gemv_gate_up<FMT, BLK_B, BLK_SHIFT>( \
         x, gate_weights, up_weights, active_experts, expert_offsets, grouped_tokens, inter_out, \
+        p, tg_pos, sg_id, lane_id \
+    ); \
+} \
+kernel void ggml_moe_gemv_up_##SUFFIX##_f32_r16( \
+    device const float* x [[buffer(0)]], \
+    device const uchar* up_weights [[buffer(1)]], \
+    device const uint* active_experts [[buffer(2)]], \
+    device const uint* expert_offsets [[buffer(3)]], \
+    device const uint* grouped_tokens [[buffer(4)]], \
+    device float* inter_out [[buffer(5)]], \
+    constant GgmlMoeUpParams& p [[buffer(6)]], \
+    uint3 tg_pos [[threadgroup_position_in_grid]], \
+    uint sg_id [[simdgroup_index_in_threadgroup]], \
+    uint lane_id [[thread_index_in_simdgroup]] \
+) { \
+    run_ggml_moe_gemv_up<FMT, BLK_B, BLK_SHIFT>( \
+        x, up_weights, active_experts, expert_offsets, grouped_tokens, inter_out, \
         p, tg_pos, sg_id, lane_id \
     ); \
 } \
@@ -1534,6 +1861,7 @@ INSTANTIATE_GGML_GEMV(iq3s, GGML_FMT_IQ3_S, 110u, 8u)
 INSTANTIATE_GGML_GEMV(iq4xs, GGML_FMT_IQ4_XS, 136u, 8u)
 INSTANTIATE_GGML_GEMV(iq4nl, GGML_FMT_IQ4_NL, 18u, 5u)
 INSTANTIATE_GGML_GEMV(q2_0, GGML_FMT_Q2_0, 18u, 6u)
+INSTANTIATE_GGML_GEMV(q1_0, GGML_FMT_Q1_0, 18u, 7u)
 
 // ---------------------------------------------------------------------------
 // 2. Grouped HMMA (`BM=16, BN=64, BK=32`, `5,760 B` = `5.625 KiB` TG SRAM -> 5 TGs/core on Apple8)
@@ -1612,6 +1940,37 @@ GGML_MOE_INLINE void stage_ggml_w_bk32(
             half(fma(float((p1 >> 10u) & 3u), dl, base_v)),
             half(fma(float((p1 >> 12u) & 3u), dl, base_v)),
             half(fma(float((p1 >> 14u) & 3u), dl, base_v))
+        );
+        return;
+    }
+
+    if (FORMAT == GGML_FMT_Q1_0) {
+        const half d = *(device const half*)sb_ptr;
+        const half nd = -d;
+        const uint bits16 = uint(*(device const ushort*)(sb_ptr + 2u + base_oct));
+        *(threadgroup half4*)(&w_tile[col_local][k_slot + 0u]) = half4(
+            ((bits16 & 0x0001u) != 0u) ? d : nd,
+            ((bits16 & 0x0002u) != 0u) ? d : nd,
+            ((bits16 & 0x0004u) != 0u) ? d : nd,
+            ((bits16 & 0x0008u) != 0u) ? d : nd
+        );
+        *(threadgroup half4*)(&w_tile[col_local][k_slot + 4u]) = half4(
+            ((bits16 & 0x0010u) != 0u) ? d : nd,
+            ((bits16 & 0x0020u) != 0u) ? d : nd,
+            ((bits16 & 0x0040u) != 0u) ? d : nd,
+            ((bits16 & 0x0080u) != 0u) ? d : nd
+        );
+        *(threadgroup half4*)(&w_tile[col_local][k_slot + 8u]) = half4(
+            ((bits16 & 0x0100u) != 0u) ? d : nd,
+            ((bits16 & 0x0200u) != 0u) ? d : nd,
+            ((bits16 & 0x0400u) != 0u) ? d : nd,
+            ((bits16 & 0x0800u) != 0u) ? d : nd
+        );
+        *(threadgroup half4*)(&w_tile[col_local][k_slot + 12u]) = half4(
+            ((bits16 & 0x1000u) != 0u) ? d : nd,
+            ((bits16 & 0x2000u) != 0u) ? d : nd,
+            ((bits16 & 0x4000u) != 0u) ? d : nd,
+            ((bits16 & 0x8000u) != 0u) ? d : nd
         );
         return;
     }
@@ -1860,6 +2219,104 @@ GGML_MOE_INLINE void run_ggml_moe_grouped_down(
     }
 }
 
+template <uint FORMAT, uint BLOCK_BYTES, uint BLOCK_SHIFT>
+GGML_MOE_INLINE void run_ggml_moe_grouped_up(
+    device const half* x_half,
+    device const uchar* up_weights,
+    device const uint4* tile_descs,
+    device const uint* grouped_tokens,
+    device half* inter_half,
+    constant GgmlMoeUpParams& p,
+    threadgroup half (*w_tile)[36],
+    threadgroup half (*x_tile)[36],
+    uint3 tg_pos,
+    uint tid,
+    uint sg_id,
+    uint lane_id
+) {
+    const uint4 item = tile_descs[tg_pos.y];
+    const uint expert_id = item.x;
+    const uint row_offset = item.y;
+    const uint valid_rows = item.z;
+    const uint col_base = tg_pos.x * 64u;
+    if (valid_rows == 0u || col_base >= p.intermediate_size) {
+        return;
+    }
+
+    const ulong exp_off = ulong(expert_id) * p.expert_stride_bytes;
+    const ulong up_base = p.up_base_byte_offset + exp_off;
+    const uint col_local = tid >> 1u;
+    const uint half16 = tid & 1u;
+    const uint x_row_loc = tid >> 3u;
+    const uint x_k4 = (tid & 7u) * 4u;
+
+    for (uint m_blk = 0u; m_blk < valid_rows; m_blk += 16u) {
+        const uint blk_rows = min(16u, valid_rows - m_blk);
+        const uint tok_id = (x_row_loc < blk_rows)
+            ? grouped_tokens[row_offset + m_blk + x_row_loc]
+            : 0u;
+
+        simdgroup_float8x8 acc_up[2][2];
+        #pragma unroll
+        for (uint mi = 0u; mi < 2u; ++mi) {
+            #pragma unroll
+            for (uint ni = 0u; ni < 2u; ++ni) {
+                acc_up[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            }
+        }
+
+        for (uint k_base = 0u; k_base < p.hidden_size; k_base += 32u) {
+            if (x_row_loc < blk_rows) {
+                *(threadgroup half4*)(&x_tile[x_row_loc][x_k4]) = *(device const half4*)(
+                    x_half + ulong(tok_id) * ulong(p.hidden_size) + ulong(k_base + x_k4)
+                );
+            } else {
+                *(threadgroup half4*)(&x_tile[x_row_loc][x_k4]) = half4(0.0h);
+            }
+
+            stage_ggml_w_bk32<FORMAT, BLOCK_BYTES, BLOCK_SHIFT>(
+                up_weights, up_base, p.row_stride_bytes, p.intermediate_size,
+                col_base, col_local, half16, k_base, w_tile
+            );
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            hmma_accumulate_bm16_bk32(w_tile, x_tile, sg_id, acc_up);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        threadgroup float* sg_u = (threadgroup float*)(&w_tile[0][0]) + sg_id * 64u;
+        for (uint mi = 0u; mi < 2u; ++mi) {
+            const uint m0 = mi * 8u;
+            if (m0 >= blk_rows) {
+                continue;
+            }
+            for (uint ni = 0u; ni < 2u; ++ni) {
+                const uint n0 = col_base + sg_id * 16u + ni * 8u;
+                if (n0 >= p.intermediate_size) {
+                    continue;
+                }
+                simdgroup_store(acc_up[mi][ni], sg_u, 8ul, ulong2(0, 0), false);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint elem = lane_id; elem < 64u; elem += 32u) {
+                    const uint dr = elem >> 3u;
+                    const uint dc = elem & 7u;
+                    if (m0 + dr < blk_rows && n0 + dc < p.intermediate_size) {
+                        const float act = ggml_eval_single(
+                            sg_u[elem], p.act_kind, p.clamp_scale
+                        );
+                        inter_half[ulong(row_offset + m_blk + m0 + dr) * ulong(p.intermediate_size) + ulong(n0 + dc)] =
+                            isnan(act) ? half(act) : half(clamp(act, -65504.0f, 65504.0f));
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        if (m_blk + 16u < valid_rows) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
 #define INSTANTIATE_GGML_GROUPED_HMMA(SUFFIX, FMT, BLK_B, BLK_SHIFT) \
 kernel void ggml_moe_grouped_gate_up_##SUFFIX##_f16_bk32_constlut_m64( \
     device const half* x_half [[buffer(0)]], \
@@ -1878,6 +2335,25 @@ kernel void ggml_moe_grouped_gate_up_##SUFFIX##_f16_bk32_constlut_m64( \
     alignas(16) threadgroup half x_tile[16][36]; \
     run_ggml_moe_grouped_gate_up<FMT, BLK_B, BLK_SHIFT>( \
         x_half, gate_weights, up_weights, tile_descs, grouped_tokens, inter_half, p, \
+        w_tile, x_tile, tg_pos, tid, sg_id, lane_id \
+    ); \
+} \
+kernel void ggml_moe_grouped_up_##SUFFIX##_f16_bk32_constlut_m64( \
+    device const half* x_half [[buffer(0)]], \
+    device const uchar* up_weights [[buffer(1)]], \
+    device const uint4* tile_descs [[buffer(2)]], \
+    device const uint* grouped_tokens [[buffer(3)]], \
+    device half* inter_half [[buffer(4)]], \
+    constant GgmlMoeUpParams& p [[buffer(5)]], \
+    uint3 tg_pos [[threadgroup_position_in_grid]], \
+    uint tid [[thread_index_in_threadgroup]], \
+    uint sg_id [[simdgroup_index_in_threadgroup]], \
+    uint lane_id [[thread_index_in_simdgroup]] \
+) { \
+    alignas(16) threadgroup half w_tile[64][36]; \
+    alignas(16) threadgroup half x_tile[16][36]; \
+    run_ggml_moe_grouped_up<FMT, BLK_B, BLK_SHIFT>( \
+        x_half, up_weights, tile_descs, grouped_tokens, inter_half, p, \
         w_tile, x_tile, tg_pos, tid, sg_id, lane_id \
     ); \
 } \
@@ -1911,6 +2387,7 @@ INSTANTIATE_GGML_GROUPED_HMMA(iq3s, GGML_FMT_IQ3_S, 110u, 8u)
 INSTANTIATE_GGML_GROUPED_HMMA(iq4xs, GGML_FMT_IQ4_XS, 136u, 8u)
 INSTANTIATE_GGML_GROUPED_HMMA(iq4nl, GGML_FMT_IQ4_NL, 18u, 5u)
 INSTANTIATE_GGML_GROUPED_HMMA(q2_0, GGML_FMT_Q2_0, 18u, 6u)
+INSTANTIATE_GGML_GROUPED_HMMA(q1_0, GGML_FMT_Q1_0, 18u, 7u)
 
 // ===========================================================================
 // 3. Dedicated BK = 32 GGML Interleaved MXFP4 (`GGML_TYPE_MXFP4 = 39`, 17 B / 32)
@@ -2687,6 +3164,272 @@ kernel void ggml_moe_grouped_down_mxfp4_f16_bk32_constlut_m64(
                         }
                         expert_y[ulong(gp) * ulong(p.hidden_size) + ulong(n0 + dc)] =
                             val * grouped_weights[gp];
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        if (m_blk + 16u < valid_rows) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+kernel void ggml_moe_gemv_up_mxfp4_f32_r16(
+    device const float* x [[buffer(0)]],
+    device const uchar* up_weights [[buffer(1)]],
+    device const uint* active_experts [[buffer(2)]],
+    device const uint* expert_offsets [[buffer(3)]],
+    device const uint* grouped_tokens [[buffer(4)]],
+    device float* inter_out [[buffer(5)]],
+    constant GgmlMoeUpParams& p [[buffer(6)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane_id [[thread_index_in_simdgroup]]
+) {
+    const uint active_idx = tg_pos.y;
+    const uint col0 = tg_pos.x * 8u + sg_id * 2u;
+    if (col0 >= p.intermediate_size) {
+        return;
+    }
+    const bool has_col1 = (col0 + 1u) < p.intermediate_size;
+    const uint eid = active_experts[active_idx];
+    const uint tok_start = expert_offsets[active_idx];
+    const uint tok_end = expert_offsets[active_idx + 1u];
+    const uint tok_cnt = tok_end - tok_start;
+    if (tok_cnt == 0u) {
+        return;
+    }
+
+    const ulong exp_off = ulong(eid) * p.expert_stride_bytes;
+    const ulong row_stride = ulong(p.row_stride_bytes);
+    const ulong row_off0 = exp_off + ulong(col0) * row_stride;
+    device const uchar* up_row0 = up_weights + p.up_base_byte_offset + row_off0;
+    device const uchar* up_row1 = has_col1 ? (up_row0 + row_stride) : up_row0;
+    const uint num_blocks = p.hidden_size >> 5u;
+
+    if (tok_cnt == 1u) {
+        device const float* x_row =
+            x + ulong(grouped_tokens[tok_start]) * ulong(p.hidden_size);
+        float u_acc0 = 0.0f;
+        float u_acc1 = 0.0f;
+        for (uint blk = lane_id; blk < num_blocks; blk += 32u) {
+            const ulong b_off = ulong(blk) * 17ul;
+            device const float4* x4 = (device const float4*)(x_row + (blk << 5u));
+            float4 xv[8];
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) {
+                xv[j] = x4[j];
+            }
+            u_acc0 += ggml_mxfp4_dot32_f32(up_row0 + b_off, xv);
+            if (has_col1) {
+                u_acc1 += ggml_mxfp4_dot32_f32(up_row1 + b_off, xv);
+            }
+        }
+        const float u_sum0 = simd_sum(u_acc0);
+        const float u_sum1 = has_col1 ? simd_sum(u_acc1) : 0.0f;
+        if (lane_id == 0u) {
+            const ulong out_base = ulong(tok_start) * ulong(p.intermediate_size) + ulong(col0);
+            inter_out[out_base] = ggml_eval_single(u_sum0, p.act_kind, p.clamp_scale);
+            if (has_col1) {
+                inter_out[out_base + 1ul] = ggml_eval_single(u_sum1, p.act_kind, p.clamp_scale);
+            }
+        }
+        return;
+    }
+
+    for (uint c_idx = 0u; c_idx < 2u; ++c_idx) {
+        if (c_idx == 1u && !has_col1) {
+            break;
+        }
+        const uint col = col0 + c_idx;
+        device const uchar* up_row = (c_idx == 0u) ? up_row0 : up_row1;
+
+        for (uint tok_off = 0u; tok_off < tok_cnt; tok_off += 8u) {
+            const uint cnt = min(tok_cnt - tok_off, 8u);
+            uint tids[8];
+            float u_acc[8];
+            #pragma unroll
+            for (uint t = 0u; t < 8u; ++t) {
+                tids[t] = (t < cnt) ? grouped_tokens[tok_start + tok_off + t] : 0u;
+                u_acc[t] = 0.0f;
+            }
+
+            for (uint blk = lane_id; blk < num_blocks; blk += 32u) {
+                const ulong b_off = ulong(blk) * 17ul;
+                device const uchar* u_blk = up_row + b_off;
+                const uchar ue = u_blk[0];
+                const uchar4 ub0 = uchar4(*(device const packed_uchar4*)(u_blk + 1u));
+                const uchar4 ub1 = uchar4(*(device const packed_uchar4*)(u_blk + 5u));
+                const uchar4 ub2 = uchar4(*(device const packed_uchar4*)(u_blk + 9u));
+                const uchar4 ub3 = uchar4(*(device const packed_uchar4*)(u_blk + 13u));
+
+                const ulong k_off = ulong(blk << 5u);
+                #pragma unroll
+                for (uint t = 0u; t < 8u; ++t) {
+                    if (t >= cnt) {
+                        break;
+                    }
+                    device const float4* x4 =
+                        (device const float4*)(x + ulong(tids[t]) * ulong(p.hidden_size) + k_off);
+                    float4 xv[8];
+                    #pragma unroll
+                    for (uint j = 0u; j < 8u; ++j) {
+                        xv[j] = x4[j];
+                    }
+                    float udot = 0.0f;
+                    #define MXFP4_UP_LO(UB, XV) \
+                        udot = fma(GGML_MXFP4_E2M1_F32[UB.x & 0x0Fu], XV.x, udot); \
+                        udot = fma(GGML_MXFP4_E2M1_F32[UB.y & 0x0Fu], XV.y, udot); \
+                        udot = fma(GGML_MXFP4_E2M1_F32[UB.z & 0x0Fu], XV.z, udot); \
+                        udot = fma(GGML_MXFP4_E2M1_F32[UB.w & 0x0Fu], XV.w, udot);
+                    #define MXFP4_UP_HI(UB, XV) \
+                        udot = fma(GGML_MXFP4_E2M1_F32[UB.x >> 4u], XV.x, udot); \
+                        udot = fma(GGML_MXFP4_E2M1_F32[UB.y >> 4u], XV.y, udot); \
+                        udot = fma(GGML_MXFP4_E2M1_F32[UB.z >> 4u], XV.z, udot); \
+                        udot = fma(GGML_MXFP4_E2M1_F32[UB.w >> 4u], XV.w, udot);
+                    MXFP4_UP_LO(ub0, xv[0])
+                    MXFP4_UP_LO(ub1, xv[1])
+                    MXFP4_UP_LO(ub2, xv[2])
+                    MXFP4_UP_LO(ub3, xv[3])
+                    MXFP4_UP_HI(ub0, xv[4])
+                    MXFP4_UP_HI(ub1, xv[5])
+                    MXFP4_UP_HI(ub2, xv[6])
+                    MXFP4_UP_HI(ub3, xv[7])
+                    #undef MXFP4_UP_LO
+                    #undef MXFP4_UP_HI
+                    u_acc[t] += ggml_mxfp4_apply_scale_f32(udot, ue);
+                }
+            }
+
+            #pragma unroll
+            for (uint t = 0u; t < 8u; ++t) {
+                if (t < cnt) {
+                    const float u_sum = simd_sum(u_acc[t]);
+                    if (lane_id == 0u) {
+                        inter_out[ulong(tok_start + tok_off + t) * ulong(p.intermediate_size) + ulong(col)] =
+                            ggml_eval_single(u_sum, p.act_kind, p.clamp_scale);
+                    }
+                }
+            }
+        }
+    }
+}
+
+kernel void ggml_moe_grouped_up_mxfp4_f16_bk32_constlut_m64(
+    device const half* x_half [[buffer(0)]],
+    device const uchar* up_weights [[buffer(1)]],
+    device const uint4* tile_descs [[buffer(2)]],
+    device const uint* grouped_tokens [[buffer(3)]],
+    device half* inter_half [[buffer(4)]],
+    constant GgmlMoeUpParams& p [[buffer(5)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane_id [[thread_index_in_simdgroup]]
+) {
+    alignas(16) threadgroup half w_tile[64][36];
+    alignas(16) threadgroup half x_tile[16][36];
+
+    const uint4 item = tile_descs[tg_pos.y];
+    const uint expert_id = item.x;
+    const uint row_offset = item.y;
+    const uint valid_rows = item.z;
+    const uint col_base = tg_pos.x * 64u;
+    if (valid_rows == 0u || col_base >= p.intermediate_size) {
+        return;
+    }
+
+    const ulong exp_off = ulong(expert_id) * p.expert_stride_bytes;
+    const ulong up_base = p.up_base_byte_offset + exp_off;
+    const uint col_local = tid >> 1u;
+    const uint half16 = tid & 1u;
+    const uint x_row_loc = tid >> 3u;
+    const uint x_k4 = (tid & 7u) * 4u;
+    const uint num_blocks = p.hidden_size >> 5u;
+
+    for (uint m_blk = 0u; m_blk < valid_rows; m_blk += 16u) {
+        const uint blk_rows = min(16u, valid_rows - m_blk);
+        const uint tok_id = (x_row_loc < blk_rows)
+            ? grouped_tokens[row_offset + m_blk + x_row_loc]
+            : 0u;
+
+        simdgroup_float8x8 acc_up[2][2];
+        #pragma unroll
+        for (uint mi = 0u; mi < 2u; ++mi) {
+            #pragma unroll
+            for (uint ni = 0u; ni < 2u; ++ni) {
+                acc_up[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            }
+        }
+
+        bool lane_saw_extreme = false;
+        for (uint blk = 0u; blk < num_blocks; ++blk) {
+            const uint k_base = blk << 5u;
+            if (x_row_loc < blk_rows) {
+                *(threadgroup half4*)(&x_tile[x_row_loc][x_k4]) = *(device const half4*)(
+                    x_half + ulong(tok_id) * ulong(p.hidden_size) + ulong(k_base + x_k4)
+                );
+            } else {
+                *(threadgroup half4*)(&x_tile[x_row_loc][x_k4]) = half4(0.0h);
+            }
+
+            if (stage_ggml_mxfp4_w_bk32(
+                up_weights, up_base, p.row_stride_bytes, p.intermediate_size,
+                col_base, col_local, half16, blk, w_tile
+            )) {
+                lane_saw_extreme = true;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            hmma_accumulate_bm16_bk32(w_tile, x_tile, sg_id, acc_up);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        const uint sg_any_ext = simd_any(lane_saw_extreme) ? 1u : 0u;
+        threadgroup uint* sg_ext = reinterpret_cast<threadgroup uint*>(&x_tile[0][0]);
+        if (lane_id == 0u) {
+            sg_ext[sg_id] = sg_any_ext;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const bool had_extreme = ((sg_ext[0] | sg_ext[1] | sg_ext[2] | sg_ext[3]) != 0u);
+
+        threadgroup float* sg_u = (threadgroup float*)(&w_tile[0][0]) + sg_id * 64u;
+        for (uint mi = 0u; mi < 2u; ++mi) {
+            const uint m0 = mi * 8u;
+            if (m0 >= blk_rows) {
+                continue;
+            }
+            for (uint ni = 0u; ni < 2u; ++ni) {
+                const uint n0 = col_base + sg_id * 16u + ni * 8u;
+                if (n0 >= p.intermediate_size) {
+                    continue;
+                }
+                simdgroup_store(acc_up[mi][ni], sg_u, 8ul, ulong2(0, 0), false);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint elem = lane_id; elem < 64u; elem += 32u) {
+                    const uint dr = elem >> 3u;
+                    const uint dc = elem & 7u;
+                    if (m0 + dr < blk_rows && n0 + dc < p.intermediate_size) {
+                        float u_val = sg_u[elem];
+                        if (had_extreme) {
+                            const uint gn = n0 + dc;
+                            const uint row_tok = grouped_tokens[row_offset + m_blk + m0 + dr];
+                            device const half* xr = x_half + ulong(row_tok) * ulong(p.hidden_size);
+                            device const uchar* u_row = up_weights + up_base + ulong(gn) * ulong(p.row_stride_bytes);
+                            for (uint blk = 0u; blk < num_blocks; ++blk) {
+                                device const uchar* u_blk = u_row + ulong(blk) * 17ul;
+                                const uchar ue = u_blk[0];
+                                if (ue < 115u || ue > 138u) {
+                                    u_val += ggml_mxfp4_dot32_half_f32(u_blk, xr + ulong(blk << 5u));
+                                }
+                            }
+                        }
+                        const float act = ggml_eval_single(
+                            u_val, p.act_kind, p.clamp_scale
+                        );
+                        inter_half[ulong(row_offset + m_blk + m0 + dr) * ulong(p.intermediate_size) + ulong(n0 + dc)] =
+                            isnan(act) ? half(act) : half(clamp(act, -65504.0f, 65504.0f));
                     }
                 }
                 simdgroup_barrier(mem_flags::mem_threadgroup);
