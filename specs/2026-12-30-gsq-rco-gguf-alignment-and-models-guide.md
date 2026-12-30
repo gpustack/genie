@@ -315,7 +315,7 @@ Tasks are ordered as vertical tracer bullets with disjoint `Owns:` globs so inde
       Acceptance: `engine.rs` routes `hy_v4_flash`, `nemochonk`, and `muse-glimmer` GGUF paths; `qwen4_resident`, `mistral_large5_resident`, and `muse_glimmer_resident` enable SafeTensors `DFlash2` on GGUF targets (explicit `--speculative` fails closed, auto-discovery fails open with logged reason); `hy4_flash_resident` wires `DFly2.1` GGUF auto-discovery/explicit loading; Cold Tier prefix namespaces incorporate `(backbone quant identity, PLE format, mmproj identity)` so format switches miss cleanly while identical runs hit.
       Verify: `cargo test -p engine`
 
-- [ ] **T11 · CLI Hub `dfly` Fix, Local/Remote Planner Routing, & `genie model` Badges**
+- [x] **T11 · CLI Hub `dfly` Fix, Local/Remote Planner Routing, & `genie model` Badges**
       Blocked by: T1, T3, T6, T7, T8, T9
       Owns: `crates/genie/**`
       Acceptance: `hub.rs` filters `dfly` via `blocks::gguf::is_dfly_filename_hint` (fixing `common_dash_prefix_len` and candidate lists on `Hy4.1-flash-GSQ-RCO-GGUF`), adds optional `drafter_file`/`drafter_path` skipped under `--no-speculative`, and handles `Swift` 2-shard / `ISTA` `ngram/` layouts cleanly; `planner.rs` unifies local and remote HTTP Range profiling for all 5 GGUF architectures, emits a drafter-specific error on `--model dfly-*.gguf`, rejects unsupported `(tensor_class, ggml_type)` pairs with tensor name + type, and accounts SafeTensors `DFlash2` bytes on GGUF targets; `genie model ls` shows accurate architecture, quant, `+vision`, and drafter badges.

@@ -27,6 +27,15 @@ use server::engine::{
 
 /// Detect the structured output parser format for a local model directory or GGUF shard.
 pub fn detect_output_format(path: &std::path::Path) -> server::parsers::OutputFormat {
+    if mistral_large5::is_mistral_large5_gguf_path(path) {
+        return server::parsers::OutputFormat::MistralLarge5;
+    }
+    if muse_glimmer::is_muse_glimmer_gguf_path(path) {
+        return server::parsers::OutputFormat::MuseGlimmer;
+    }
+    if crate::is_hy4_flash_gguf_model(path) {
+        return server::parsers::OutputFormat::Hy4Opensource;
+    }
     match engine::detect_model_family(path) {
         engine::ModelFamily::DeepSeekV4Flash => server::parsers::OutputFormat::DeepSeekV4,
         engine::ModelFamily::Hy4Flash => server::parsers::OutputFormat::Hy4Opensource,

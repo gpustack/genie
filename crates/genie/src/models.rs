@@ -265,6 +265,43 @@ fn detect_gguf_bundled_dspark(
         })
 }
 
+fn detect_gguf_bundled_dfly(
+    scope_dir: Option<&Path>,
+    probe: &Path,
+    cfg: &hy4_flash::Hy4Config,
+) -> Option<PathBuf> {
+    let (path, _) = crate::planner::discover_local_hy4_dfly_gguf(probe, &[], cfg)?;
+    if scope_dir.is_none_or(|dir| path.starts_with(dir)) {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+fn classify_bundled_speculator_dir(dir: &Path) -> &'static str {
+    let dir_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if dir_name.contains("dfly") {
+        return "bundled+dfly";
+    }
+    if dir_name.contains("dflash") {
+        return "bundled+dflash2";
+    }
+    if let Ok(raw) = fs::read_to_string(dir.join("config.json")) {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("dfly") {
+            return "bundled+dfly";
+        }
+        if lower.contains("dflash") || lower.contains("target_layer_ids") {
+            return "bundled+dflash2";
+        }
+    }
+    "bundled"
+}
+
 fn detect_gguf_file_quant_label(file: &blocks::gguf::GgufFile) -> String {
     for tensor in &file.tensors {
         if tensor.ggml_type.is_quantized() {
@@ -298,29 +335,34 @@ fn detect_standalone_dspark_metadata(model_dir: &Path) -> Option<(String, String
     gguf_paths.sort();
 
     let mut seen_blobs = HashSet::new();
-    let mut dspark_meta: Option<(PathBuf, blocks::gguf::DsparkHeaderMetadata)> = None;
+    let mut drafter_meta: Option<(PathBuf, String)> = None;
     for path in gguf_paths {
         let dedup_key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         if !seen_blobs.insert(dedup_key) {
             continue;
         }
         if let Ok(meta) = blocks::gguf::inspect_dspark_gguf(&path) {
-            if dspark_meta.is_some() {
-                // Ambiguous standalone DSpark directory: fail open like bundled discovery.
+            if drafter_meta.is_some() {
+                // Ambiguous standalone drafter directory: fail open like bundled discovery.
                 return None;
             }
-            dspark_meta = Some((path, meta));
+            drafter_meta = Some((path, meta.general_architecture));
+        } else if let Ok(meta) = blocks::gguf::inspect_dfly_gguf(&path) {
+            if drafter_meta.is_some() {
+                return None;
+            }
+            drafter_meta = Some((path, meta.general_architecture));
         } else {
-            // Directory also contains a non-DSpark GGUF; let standard discovery handle it.
+            // Directory also contains a non-drafter GGUF; let standard discovery handle it.
             return None;
         }
     }
-    let (path, meta) = dspark_meta?;
+    let (path, arch) = drafter_meta?;
     let quant = blocks::gguf::GgufFile::open(&path)
         .ok()
         .map(|file| detect_gguf_file_quant_label(&file))
         .unwrap_or_else(|| "GGUF".to_string());
-    Some((meta.general_architecture, quant, "drafter".to_string()))
+    Some((arch, quant, "drafter".to_string()))
 }
 
 fn gguf_vision_contract(
@@ -339,6 +381,12 @@ fn gguf_vision_contract(
         qwen4::GGUF_ARCHITECTURE => {
             read_dim("qwen4exp.embedding_length").map(|h| (qwen4::QWEN3VL_MERGER_PROJECTOR_TYPE, h))
         }
+        hy4_flash::HY4_GGUF_ARCHITECTURE => read_dim("hy_v4_flash.embedding_length")
+            .map(|h| (hy4_flash::HY4_MMPROJ_PROJECTOR_TYPE, h)),
+        mistral_large5::NEMOCHONK_GGUF_ARCHITECTURE => read_dim("nemochonk.embedding_length")
+            .map(|h| (mistral_large5::PIXTRAL_MMPROJ_PROJECTOR_TYPE, h)),
+        muse_glimmer::GGUF_ARCHITECTURE => read_dim("muse-glimmer.embedding_length")
+            .map(|h| (muse_glimmer::GGUF_VISION_PROJECTOR_TYPE, h)),
         _ => None,
     }
 }
@@ -387,6 +435,11 @@ fn parse_gguf_discovered_metadata(
     } else {
         None
     };
+    let hy4_cfg = if base_arch == hy4_flash::HY4_GGUF_ARCHITECTURE {
+        hy4_flash::Hy4Config::from_gguf(&shards).ok()
+    } else {
+        None
+    };
     let backbone_probe = discovered
         .backbone_shards
         .first()
@@ -401,11 +454,17 @@ fn parse_gguf_discovered_metadata(
         base_arch.to_string()
     };
     let quant = crate::planner::detect_gguf_quant_label(&shards);
-    let has_bundled = dsv4_cfg.as_ref().is_some_and(|cfg| {
+    let speculator = if dsv4_cfg.as_ref().is_some_and(|cfg| {
         detect_gguf_bundled_dspark(scope_dir, backbone_probe, cfg.hidden_size, cfg.num_layers)
-    }) || crate::planner::discover_local_bundled_speculator(scope_dir).is_some();
-    let speculator = if has_bundled {
-        "bundled".to_string()
+    }) {
+        "bundled+dspark".to_string()
+    } else if hy4_cfg
+        .as_ref()
+        .is_some_and(|cfg| detect_gguf_bundled_dfly(Some(scope_dir), backbone_probe, cfg).is_some())
+    {
+        "bundled+dfly".to_string()
+    } else if let Some(found) = crate::planner::discover_local_bundled_speculator(scope_dir) {
+        classify_bundled_speculator_dir(&found.dir).to_string()
     } else {
         UNKNOWN_METADATA_FIELD.to_string()
     };
@@ -445,10 +504,20 @@ fn parse_gguf_multi_variant_metadata(
                 _ => false,
             }
         });
-    let has_bundled = has_bundled_dspark
-        || crate::planner::discover_local_bundled_speculator(scope_dir).is_some();
-    let speculator = if has_bundled {
-        "bundled".to_string()
+    let has_bundled_dfly = base_arch == hy4_flash::HY4_GGUF_ARCHITECTURE
+        && first_file.as_ref().is_some_and(|file| {
+            hy4_flash::Hy4Config::from_gguf_file(file)
+                .ok()
+                .is_some_and(|cfg| {
+                    detect_gguf_bundled_dfly(Some(scope_dir), probe_path, &cfg).is_some()
+                })
+        });
+    let speculator = if has_bundled_dspark {
+        "bundled+dspark".to_string()
+    } else if has_bundled_dfly {
+        "bundled+dfly".to_string()
+    } else if let Some(found) = crate::planner::discover_local_bundled_speculator(scope_dir) {
+        classify_bundled_speculator_dir(&found.dir).to_string()
     } else {
         UNKNOWN_METADATA_FIELD.to_string()
     };
@@ -594,21 +663,23 @@ fn parse_model_metadata(model_dir: &Path) -> (String, String, String) {
             .and_then(|v| v.get("target_layer_ids"))
             .is_some();
 
-    let has_bundled = crate::planner::discover_local_bundled_speculator(model_dir).is_some()
-        || (engine::is_hy4_flash_directory(model_dir)
+    let speculator =
+        if let Some(found) = crate::planner::discover_local_bundled_speculator(model_dir) {
+            classify_bundled_speculator_dir(&found.dir).to_string()
+        } else if engine::is_hy4_flash_directory(model_dir)
             && matches!(
                 hy4_flash::discover_dfly2_dir(model_dir),
                 hy4_flash::Dfly2Discovery::Found { .. }
-            ));
-    let speculator = if has_bundled {
-        "bundled".to_string()
-    } else if engine::is_clover_directory(model_dir) {
-        "self-spec".to_string()
-    } else if is_drafter {
-        "drafter".to_string()
-    } else {
-        UNKNOWN_METADATA_FIELD.to_string()
-    };
+            )
+        {
+            "bundled+dfly".to_string()
+        } else if engine::is_clover_directory(model_dir) {
+            "self-spec".to_string()
+        } else if is_drafter {
+            "drafter".to_string()
+        } else {
+            UNKNOWN_METADATA_FIELD.to_string()
+        };
 
     (architecture, quantization, speculator)
 }
@@ -635,6 +706,7 @@ fn inspect_pulled_gguf_file(
     primary_path: &Path,
     extra_ple: Option<&Path>,
     extra_mmproj: Option<&Path>,
+    extra_drafter: Option<&Path>,
 ) -> PulledModelSummary {
     let mut seen_files = HashSet::new();
     let mut size_bytes = 0u64;
@@ -645,8 +717,24 @@ fn inspect_pulled_gguf_file(
     if let Some(mmproj) = extra_mmproj {
         add_unique_file_bytes(&mut seen_files, &mut size_bytes, mmproj);
     }
+    if let Some(drafter) = extra_drafter {
+        add_unique_file_bytes(&mut seen_files, &mut size_bytes, drafter);
+    }
 
     if let Ok(meta) = blocks::gguf::inspect_dspark_gguf(primary_path) {
+        let quant = blocks::gguf::GgufFile::open(primary_path)
+            .ok()
+            .map(|file| detect_gguf_file_quant_label(&file))
+            .unwrap_or_else(|| "GGUF".to_string());
+        return PulledModelSummary {
+            architecture: meta.general_architecture,
+            quantization: quant,
+            speculator: "drafter".to_string(),
+            size_bytes,
+            has_weights: size_bytes > 0,
+        };
+    }
+    if let Ok(meta) = blocks::gguf::inspect_dfly_gguf(primary_path) {
         let quant = blocks::gguf::GgufFile::open(primary_path)
             .ok()
             .map(|file| detect_gguf_file_quant_label(&file))
@@ -703,7 +791,7 @@ fn inspect_pulled_gguf_file(
                 base_arch.to_string()
             };
             let quant = crate::planner::detect_gguf_quant_label(&shards);
-            let mut has_bundled = false;
+            let mut speculator = UNKNOWN_METADATA_FIELD.to_string();
             if base_arch == deepseek_v4_flash::ARCHITECTURE {
                 if let Ok(cfg) = deepseek_v4_flash::DeepSeekV4FlashConfig::from_shard_set(&shards) {
                     if let Ok(blocks::gguf::DsparkDiscovery::Selected { path, .. }) =
@@ -714,15 +802,23 @@ fn inspect_pulled_gguf_file(
                         )
                     {
                         add_unique_file_bytes(&mut seen_files, &mut size_bytes, &path);
-                        has_bundled = true;
+                        speculator = "bundled+dspark".to_string();
+                    }
+                }
+            } else if base_arch == hy4_flash::HY4_GGUF_ARCHITECTURE {
+                if let Ok(cfg) = hy4_flash::Hy4Config::from_gguf(&shards) {
+                    if let Some(drafter) = extra_drafter {
+                        if blocks::gguf::inspect_dfly_gguf(drafter).is_ok() {
+                            speculator = "bundled+dfly".to_string();
+                        }
+                    } else if let Some(path) =
+                        detect_gguf_bundled_dfly(scope_dir, primary_path, &cfg)
+                    {
+                        add_unique_file_bytes(&mut seen_files, &mut size_bytes, &path);
+                        speculator = "bundled+dfly".to_string();
                     }
                 }
             }
-            let speculator = if has_bundled {
-                "bundled".to_string()
-            } else {
-                UNKNOWN_METADATA_FIELD.to_string()
-            };
             return PulledModelSummary {
                 architecture: arch,
                 quantization: quant,
@@ -762,7 +858,7 @@ fn inspect_pulled_gguf_file(
 /// without opening any Metal device.
 pub fn inspect_pulled_model_dir(model_path: &Path) -> PulledModelSummary {
     if model_path.is_file() {
-        return inspect_pulled_gguf_file(model_path, None, None);
+        return inspect_pulled_gguf_file(model_path, None, None, None);
     }
     let (architecture, quantization, speculator) = parse_model_metadata(model_path);
     let size_bytes = dir_real_size_bytes(model_path, true);
@@ -777,13 +873,14 @@ pub fn inspect_pulled_model_dir(model_path: &Path) -> PulledModelSummary {
 }
 
 /// Inspect a [`hub::ResolvedHfModel`] (SafeTensors directory or GGUF primary shard
-/// plus optional PLE and `mmproj` paths) without opening any Metal device.
+/// plus optional PLE, `mmproj`, and drafter paths) without opening any Metal device.
 pub fn inspect_pulled_resolved_model(resolved: &hub::ResolvedHfModel) -> PulledModelSummary {
     if resolved.primary_path.is_file() {
         return inspect_pulled_gguf_file(
             &resolved.primary_path,
             resolved.ple_path.as_deref(),
             resolved.mmproj_path.as_deref(),
+            resolved.drafter_path.as_deref(),
         );
     }
     inspect_pulled_model_dir(&resolved.primary_path)
@@ -2672,7 +2769,7 @@ mod tests {
         assert_eq!(entries[0].name, "gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic");
         assert_eq!(entries[0].architecture, "qwen4_moe+vision");
         assert_eq!(entries[0].quantization, "Q4G64");
-        assert_eq!(entries[0].speculator, "bundled");
+        assert_eq!(entries[0].speculator, "bundled+dflash2");
         assert!(entries[0].complete);
         assert_eq!(entries[0].source, ModelCacheSource::HfCache);
 
@@ -2962,12 +3059,12 @@ mod tests {
             .iter()
             .find(|e| e.name == "Blackfrost-AI/Cyber-Frost-35B")
             .expect("cyber-frost entry");
-        assert_eq!(cf.speculator, "bundled");
+        assert_eq!(cf.speculator, "bundled+dflash2");
 
         let summary = format_pulled_model_summary("Blackfrost-AI/Cyber-Frost-35B", &with_dflash2);
         assert!(summary.contains("genie: pulled Blackfrost-AI/Cyber-Frost-35B"));
         assert!(summary.contains("qwen4_moe"));
-        assert!(summary.contains("spec=bundled"));
+        assert!(summary.contains("spec=bundled+dflash2"));
         assert!(summary.contains("ready"));
 
         let _ = fs::remove_dir_all(&root);
@@ -3122,9 +3219,12 @@ mod tests {
             .expect("bundled DSpark entry");
         assert_eq!(bundled.architecture, "deepseek41");
         assert_eq!(bundled.quantization, "IQ1_M");
-        assert_eq!(bundled.speculator, "bundled");
+        assert_eq!(bundled.speculator, "bundled+dspark");
         let summary = format_pulled_model_summary("ISTA-DASLab/DeepSeek-With-DSpark", &bundled_dir);
-        assert!(summary.contains("spec=bundled"), "summary: {summary}");
+        assert!(
+            summary.contains("spec=bundled+dspark"),
+            "summary: {summary}"
+        );
 
         let mismatch = entries
             .iter()
@@ -3160,7 +3260,7 @@ mod tests {
             .expect("multi-GGUF with DSpark entry");
         assert_eq!(multi.architecture, "deepseek41");
         assert_eq!(multi.quantization, "multi-GGUF");
-        assert_eq!(multi.speculator, "bundled");
+        assert_eq!(multi.speculator, "bundled+dspark");
 
         let isolated_entries = list_local_models_in(None, Some(&parent_models));
         let isolated = isolated_entries
@@ -3530,6 +3630,7 @@ Filesystem   1024-blocks Used Available Capacity Mounted on
             primary_path: s1.clone(),
             ple_path: None,
             mmproj_path: Some(single_mmproj.clone()),
+            drafter_path: None,
         };
         let resolved_summary = format_pulled_resolved_model_summary(
             "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF:IQ1_M",
@@ -3544,6 +3645,204 @@ Filesystem   1024-blocks Used Available Capacity Mounted on
         assert_eq!(
             inspect_pulled_resolved_model(&resolved).size_bytes,
             expected_single_bytes
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_local_models_renders_all_four_mmproj_vision_badges_dual_key_and_dfly_badge() {
+        use crate::planner::tests::gguf_test_fixtures;
+        use std::os::unix::fs::symlink;
+
+        let root = temp_dir("gguf-4arch-vision-dfly-badges");
+        let hf_hub = root.join("hf-hub");
+        let genie_models = root.join("genie-models");
+        fs::create_dir_all(&hf_hub).unwrap();
+        fs::create_dir_all(&genie_models).unwrap();
+
+        // 1. `qwen4exp` + `qwen3vl_merger` mmproj (`clip.projector_type`) via HF snapshot symlinks.
+        let q4_repo = hf_hub.join("models--ukisai--Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF");
+        let q4_blobs = q4_repo.join("blobs");
+        let q4_snap = q4_repo.join("snapshots").join("aaaa1111").join("IQ3_XXS");
+        fs::create_dir_all(&q4_blobs).unwrap();
+        fs::create_dir_all(&q4_snap).unwrap();
+        let (q4_s1, q4_s2, _, _) = gguf_test_fixtures::build_qwen4exp_split_ple_bytes(
+            gguf_test_fixtures::GGML_TYPE_IQ3_XXS,
+            gguf_test_fixtures::GGML_TYPE_Q2_0,
+            1_024,
+        );
+        let (q4_mm, _) = gguf_test_fixtures::build_qwen4exp_mmproj_bytes(
+            256,
+            gguf_test_fixtures::GGML_TYPE_BF16,
+            32,
+        );
+        fs::write(q4_blobs.join("blob_q4_s1"), &q4_s1).unwrap();
+        fs::write(q4_blobs.join("blob_q4_s2"), &q4_s2).unwrap();
+        fs::write(q4_blobs.join("blob_q4_mm"), &q4_mm).unwrap();
+        symlink(
+            "../../../blobs/blob_q4_s1",
+            q4_snap.join("Swift-Qwen4-IQ3_XXS-00001-of-00002.gguf"),
+        )
+        .unwrap();
+        symlink(
+            "../../../blobs/blob_q4_s2",
+            q4_snap.join("Swift-Qwen4-IQ3_XXS-00002-of-00002.gguf"),
+        )
+        .unwrap();
+        symlink(
+            "../../blobs/blob_q4_mm",
+            q4_repo
+                .join("snapshots")
+                .join("aaaa1111")
+                .join("mmproj-Qwen4-BF16.gguf"),
+        )
+        .unwrap();
+
+        // 2. `hy_v4_flash` + `hy_v4_flash` mmproj (`clip.projector_type`) + `dfly-Hy4.1-flash-BF16.gguf`.
+        let hy4_dir = genie_models
+            .join("ISTA-DASLab")
+            .join("Hy4.1-flash-GSQ-RCO-GGUF");
+        fs::create_dir_all(&hy4_dir).unwrap();
+        let (hy4_bb, _, _) = gguf_test_fixtures::build_hy4_flash_gguf_bytes(
+            gguf_test_fixtures::GGML_TYPE_Q1_0,
+            gguf_test_fixtures::GGML_TYPE_Q8_0,
+        );
+        let (hy4_mm, _) = gguf_test_fixtures::build_mmproj_with_key_bytes(
+            "clip.projector_type",
+            hy4_flash::HY4_MMPROJ_PROJECTOR_TYPE,
+            256,
+            gguf_test_fixtures::GGML_TYPE_BF16,
+        );
+        let hy4_dfly =
+            gguf_test_fixtures::build_hy4_dfly_bytes(256, gguf_test_fixtures::GGML_TYPE_BF16);
+        let hy4_bb_path = hy4_dir.join("Hy4.1-flash-IQ2_S.gguf");
+        let hy4_mm_path = hy4_dir.join("mmproj-Hy4.1-flash-BF16.gguf");
+        let hy4_dfly_path = hy4_dir.join("dfly-Hy4.1-flash-BF16.gguf");
+        fs::write(&hy4_bb_path, &hy4_bb).unwrap();
+        fs::write(&hy4_mm_path, &hy4_mm).unwrap();
+        fs::write(&hy4_dfly_path, &hy4_dfly).unwrap();
+
+        // 3. `nemochonk` + `pixtral` mmproj (`clip.projector_type`).
+        let nemo_dir = genie_models
+            .join("ISTA-DASLab")
+            .join("NemoChonk-Nano-95B-GSQ-RCO-GGUF");
+        fs::create_dir_all(&nemo_dir).unwrap();
+        let (nemo_bb, _, _) = gguf_test_fixtures::build_nemochonk_gguf_bytes(
+            gguf_test_fixtures::GGML_TYPE_IQ3_XXS,
+            gguf_test_fixtures::GGML_TYPE_IQ3_XXS,
+            gguf_test_fixtures::GGML_TYPE_Q8_0,
+        );
+        let (nemo_mm, _) = gguf_test_fixtures::build_mmproj_with_key_bytes(
+            "clip.projector_type",
+            mistral_large5::PIXTRAL_MMPROJ_PROJECTOR_TYPE,
+            256,
+            gguf_test_fixtures::GGML_TYPE_BF16,
+        );
+        fs::write(nemo_dir.join("NemoChonk-IQ3_XXS.gguf"), &nemo_bb).unwrap();
+        fs::write(nemo_dir.join("mmproj-NemoChonk-BF16.gguf"), &nemo_mm).unwrap();
+
+        // 4. `muse-glimmer` + `muse-glimmer-1.5` mmproj via fallback **`clip.vision.projector_type`**!
+        let muse_dir = genie_models
+            .join("ISTA-DASLab")
+            .join("Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF");
+        fs::create_dir_all(&muse_dir).unwrap();
+        let (muse_bb, _) = gguf_test_fixtures::build_muse_glimmer_gguf_bytes(
+            gguf_test_fixtures::GGML_TYPE_IQ3_XXS,
+        );
+        let (muse_mm, _) = gguf_test_fixtures::build_mmproj_with_key_bytes(
+            "clip.vision.projector_type",
+            muse_glimmer::GGUF_VISION_PROJECTOR_TYPE,
+            256,
+            gguf_test_fixtures::GGML_TYPE_BF16,
+        );
+        fs::write(muse_dir.join("Muse-Glimmer-IQ3_XXS.gguf"), &muse_bb).unwrap();
+        fs::write(muse_dir.join("mmproj-Muse-Glimmer-BF16.gguf"), &muse_mm).unwrap();
+
+        // 5. Standalone DFly2.1 directory.
+        let standalone_dfly_dir = genie_models.join("ISTA-DASLab").join("Hy4-DFly-Only");
+        fs::create_dir_all(&standalone_dfly_dir).unwrap();
+        fs::write(
+            standalone_dfly_dir.join("dfly-Hy4.1-flash-BF16.gguf"),
+            &hy4_dfly,
+        )
+        .unwrap();
+
+        let entries = list_local_models_in(Some(&hf_hub), Some(&genie_models));
+
+        let q4_entry = entries
+            .iter()
+            .find(|e| e.name == "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF")
+            .expect("qwen4exp entry");
+        assert_eq!(q4_entry.architecture, "qwen4exp+vision");
+        assert_eq!(q4_entry.quantization, "IQ3_XXS");
+
+        let hy4_entry = entries
+            .iter()
+            .find(|e| e.name == "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF")
+            .expect("hy_v4_flash entry");
+        assert_eq!(hy4_entry.architecture, "hy_v4_flash+vision");
+        assert_eq!(hy4_entry.quantization, "Q1_0");
+        assert_eq!(hy4_entry.speculator, "bundled+dfly");
+
+        let nemo_entry = entries
+            .iter()
+            .find(|e| e.name == "ISTA-DASLab/NemoChonk-Nano-95B-GSQ-RCO-GGUF")
+            .expect("nemochonk entry");
+        assert_eq!(nemo_entry.architecture, "nemochonk+vision");
+        assert_eq!(nemo_entry.quantization, "IQ3_XXS");
+        assert_eq!(nemo_entry.speculator, "-");
+
+        let muse_entry = entries
+            .iter()
+            .find(|e| e.name == "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF")
+            .expect("muse-glimmer entry");
+        assert_eq!(muse_entry.architecture, "muse-glimmer+vision");
+        assert_eq!(muse_entry.quantization, "IQ3_XXS");
+        assert_eq!(muse_entry.speculator, "-");
+
+        let dfly_only = entries
+            .iter()
+            .find(|e| e.name == "ISTA-DASLab/Hy4-DFly-Only")
+            .expect("standalone dfly entry");
+        assert_eq!(dfly_only.architecture, "hy_v4_next_dfly");
+        assert_eq!(dfly_only.quantization, "BF16");
+        assert_eq!(dfly_only.speculator, "drafter");
+
+        let rendered = format_models_report(
+            &entries,
+            Some(&hf_hub),
+            Some(&genie_models),
+            None,
+            180,
+            false,
+        );
+        assert!(rendered.contains("qwen4exp+vision"), "{rendered}");
+        assert!(rendered.contains("hy_v4_flash+vision"), "{rendered}");
+        assert!(rendered.contains("nemochonk+vision"), "{rendered}");
+        assert!(rendered.contains("muse-glimmer+vision"), "{rendered}");
+        assert!(rendered.contains("bundled+dfly"), "{rendered}");
+
+        // Pulled ResolvedHfModel summary accounts drafter_path bytes and renders `spec=bundled+dfly`.
+        let resolved_hy4 = hub::ResolvedHfModel {
+            primary_path: hy4_bb_path.clone(),
+            ple_path: None,
+            mmproj_path: Some(hy4_mm_path.clone()),
+            drafter_path: Some(hy4_dfly_path.clone()),
+        };
+        let pulled_summary = format_pulled_resolved_model_summary(
+            "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF:IQ2_S",
+            &resolved_hy4,
+        );
+        assert!(
+            pulled_summary.contains("hy_v4_flash+vision")
+                && pulled_summary.contains("spec=bundled+dfly"),
+            "pulled summary: {pulled_summary}"
+        );
+        let inspected = inspect_pulled_resolved_model(&resolved_hy4);
+        assert_eq!(
+            inspected.size_bytes,
+            (hy4_bb.len() + hy4_mm.len() + hy4_dfly.len()) as u64
         );
 
         let _ = fs::remove_dir_all(&root);
