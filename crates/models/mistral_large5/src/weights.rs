@@ -4218,7 +4218,11 @@ pub fn validate_nemochonk_text_norm_scale(
     Ok(mean)
 }
 
-/// Per-tensor ViT norm check for `pixtral` `mmproj`: all finite, `mean > 0.010`, `pos_frac >= 0.85`.
+/// Per-tensor ViT norm check for `pixtral` `mmproj`: all finite, `mean > 0.010`,
+/// `pos_frac >= 0.55`, and predominantly positive L1 mass (`mean / abs_mean >= 0.70`).
+/// Early Pixtral `v.pre_ln` / `v.blk.{0,1}.ln{1,2}` tensors carry small-magnitude
+/// negative channels (`pos_frac ~ 0.61–0.69`, `mean / abs_mean >= 0.86`) while
+/// remaining `OneCentered`.
 pub fn validate_pixtral_vit_norm_tensor(
     name: &str,
     vals: &[f32],
@@ -4229,6 +4233,7 @@ pub fn validate_pixtral_vit_norm_tensor(
         )));
     }
     let mut sum = 0.0f64;
+    let mut abs_sum = 0.0f64;
     let mut pos = 0usize;
     for &v in vals {
         if !v.is_finite() {
@@ -4237,15 +4242,18 @@ pub fn validate_pixtral_vit_norm_tensor(
             )));
         }
         sum += f64::from(v);
+        abs_sum += f64::from(v.abs());
         if v > 0.0 {
             pos += 1;
         }
     }
     let mean = (sum / vals.len() as f64) as f32;
+    let abs_mean = (abs_sum / vals.len() as f64) as f32;
     let pos_frac = (pos as f64 / vals.len() as f64) as f32;
-    if mean <= 0.010 || pos_frac < 0.85 {
+    let pos_mass_ratio = if abs_mean > 0.0 { mean / abs_mean } else { 0.0 };
+    if mean <= 0.010 || pos_frac < 0.55 || pos_mass_ratio < 0.70 {
         return Err(MistralLarge5WeightsError::InvalidSafetensors(format!(
-            "Pixtral norm tensor '{name}' failed per-tensor positive-scale gate: mean={mean:.5} (expected > 0.010), pos_frac={pos_frac:.3} (expected >= 0.85)"
+            "Pixtral norm tensor '{name}' failed per-tensor positive-scale gate: mean={mean:.5} (expected > 0.010), pos_frac={pos_frac:.3} (expected >= 0.55), mean/abs_mean={pos_mass_ratio:.3} (expected >= 0.70)"
         )));
     }
     Ok((mean, pos_frac))
