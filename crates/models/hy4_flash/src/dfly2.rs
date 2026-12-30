@@ -335,6 +335,7 @@ pub fn discover_dfly2_gguf(
     target_cfg: &Hy4Config,
 ) -> Dfly2GgufDiscovery {
     let mut valid_aux: Vec<(bool, PathBuf, DflyHeaderMetadata, Dfly2Config)> = Vec::new();
+    let mut first_invalid_aux: Option<(PathBuf, String)> = None;
     for aux in auxiliary_paths {
         let is_dfly_name = aux
             .file_name()
@@ -343,10 +344,11 @@ pub fn discover_dfly2_gguf(
         let parsed = match GgufFile::open(aux) {
             Ok(f) => f,
             Err(err) if is_dfly_name => {
-                return Dfly2GgufDiscovery::Invalid {
-                    path: aux.clone(),
-                    reason: format!("cannot open dfly GGUF: {err}"),
-                };
+                if first_invalid_aux.is_none() {
+                    first_invalid_aux =
+                        Some((aux.clone(), format!("cannot open dfly GGUF: {err}")));
+                }
+                continue;
             }
             Err(_) => continue,
         };
@@ -361,26 +363,28 @@ pub fn discover_dfly2_gguf(
         let meta = match inspect_dfly_gguf(aux) {
             Ok(m) => m,
             Err(err) => {
-                return Dfly2GgufDiscovery::Invalid {
-                    path: aux.clone(),
-                    reason: format!("invalid dfly GGUF header: {err}"),
-                };
+                if first_invalid_aux.is_none() {
+                    first_invalid_aux =
+                        Some((aux.clone(), format!("invalid dfly GGUF header: {err}")));
+                }
+                continue;
             }
         };
         let config = match Dfly2Config::from_dfly_metadata(&meta, &parsed) {
             Ok(c) => c,
             Err(err) => {
-                return Dfly2GgufDiscovery::Invalid {
-                    path: aux.clone(),
-                    reason: format!("invalid DFly2.1 config: {err}"),
-                };
+                if first_invalid_aux.is_none() {
+                    first_invalid_aux =
+                        Some((aux.clone(), format!("invalid DFly2.1 config: {err}")));
+                }
+                continue;
             }
         };
         if let Err(err) = config.validate_against_target(target_cfg) {
-            return Dfly2GgufDiscovery::Invalid {
-                path: aux.clone(),
-                reason: format!("DFly2.1 target mismatch: {err}"),
-            };
+            if first_invalid_aux.is_none() {
+                first_invalid_aux = Some((aux.clone(), format!("DFly2.1 target mismatch: {err}")));
+            }
+            continue;
         }
         let prefer_bf16 = meta.weight_type == GgmlType::Bf16;
         valid_aux.push((prefer_bf16, aux.clone(), meta, config));
@@ -393,6 +397,9 @@ pub fn discover_dfly2_gguf(
             meta,
             config: Box::new(config),
         };
+    }
+    if let Some((path, reason)) = first_invalid_aux {
+        return Dfly2GgufDiscovery::Invalid { path, reason };
     }
 
     let base_dir = if model_path.is_dir() {

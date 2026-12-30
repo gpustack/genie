@@ -5497,23 +5497,31 @@ impl Hy4GgufWeights {
             let gate_expert_bytes = moe_inter * gate_row_stride_bytes;
             let up_expert_bytes = moe_inter * gate_row_stride_bytes;
             let down_expert_bytes = latent_dim * down_row_stride_bytes;
-            for (name, actual, expected) in [
+            for (name, actual, exp_bytes) in [
                 (
                     format!("blk.{l}.ffn_gate_exps.weight"),
                     g_st.info.byte_len,
-                    (num_experts as u64).saturating_mul(gate_expert_bytes as u64),
+                    gate_expert_bytes,
                 ),
                 (
                     format!("blk.{l}.ffn_up_exps.weight"),
                     u_st.info.byte_len,
-                    (num_experts as u64).saturating_mul(up_expert_bytes as u64),
+                    up_expert_bytes,
                 ),
                 (
                     format!("blk.{l}.ffn_down_exps.weight"),
                     d_st.info.byte_len,
-                    (num_experts as u64).saturating_mul(down_expert_bytes as u64),
+                    down_expert_bytes,
                 ),
             ] {
+                let expected = (num_experts as u64)
+                    .checked_mul(exp_bytes as u64)
+                    .ok_or_else(|| WeightsError::ShapeDisagreement {
+                        key: name.clone(),
+                        reason: format!(
+                            "expert matrix byte size overflow ({num_experts} experts * {exp_bytes} B)"
+                        ),
+                    })?;
                 if actual != expected {
                     return Err(WeightsError::ShapeDisagreement {
                         key: name,
