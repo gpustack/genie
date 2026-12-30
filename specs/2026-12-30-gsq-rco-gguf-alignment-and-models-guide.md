@@ -270,7 +270,7 @@ Tasks are ordered as vertical tracer bullets with disjoint `Owns:` globs so inde
 
 #### Wave 3 — Dense GGML Metal Primitives & `Hy4.1-Flash` GGUF (Parallel)
 
-- [ ] **T5 · 8 Low-Bit Dense GGML Linear & Embed Kernels (Metal 3.1 + Metal 4) + `tools/verify` Suites**
+- [x] **T5 · 8 Low-Bit Dense GGML Linear & Embed Kernels (Metal 3.1 + Metal 4) + `tools/verify` Suites**
       Blocked by: T4
       Owns: `crates/metal/kernels/nn_ggml_dequant*`, `crates/metal/kernels/nn_ggml_linear*`, `crates/metal/src/nn/ggml_linear.rs`, `crates/metal/src/nn/linear_dispatch.rs`, `crates/metal/src/metallib.rs`, `crates/metal/src/attribution.rs`, `tools/verify/src/**`
       Gate: review

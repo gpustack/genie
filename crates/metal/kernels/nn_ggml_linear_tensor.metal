@@ -29,6 +29,7 @@
 #define __TENSOR_OPS_SUPPORT_DEPLOYMENT_TARGET_27_3 ((__ENVIRONMENT_OS_VERSION_MIN_REQUIRED__) >= 270300)
 #endif
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include "nn_ggml_dequant_tables.h"
 
 using namespace metal;
 using namespace mpp::tensor_ops;
@@ -1483,3 +1484,150 @@ template [[host_name("ggml_q2_0_f16_matmul_tensor_m64")]]
 kernel void ggml_q2_0_f16_matmul_tensor_impl<64u>(
     device const half*, device const uchar*, device float*,
     constant GgmlLinearParams&, uint2, uint);
+
+// ===========================================================================
+// 9-16. Low-Bit 256-Elem Super-Block Apple10 Metal 4 `matmul2d` (+24)
+//       (`IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`, `IQ1_S`, `Q2_K`, `Q3_K`)
+//       Tile: `BM ∈ {16, 32, 64}`, `BN = 64`, `BK = 32`, `w_tile = 4,096 B`.
+// ===========================================================================
+
+template <uint BM, uint FMT>
+kernel void ggml_sb256_new8_f16_matmul_tensor_impl(
+    device const half* x_half [[buffer(0)]],
+    device const uchar* weights [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant GgmlLinearParams& params [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint rows = params.rows;
+    const uint out_features = params.out_features;
+    const uint in_features = params.in_features;
+    const uint out_stride = (params.out_stride == 0u) ? out_features : params.out_stride;
+
+    const uint grid_cols = (out_features + GGML_LINT_BN - 1u) / GGML_LINT_BN;
+    const uint grid_rows = (rows + BM - 1u) / BM;
+    const uint2 swizzled = ggml_lint_swizzle_tile(tg, grid_cols, grid_rows);
+    const uint n_base = swizzled.x * GGML_LINT_BN;
+    const uint m_base = swizzled.y * BM;
+    if (n_base >= out_features || m_base >= rows) {
+        return;
+    }
+    const uint tile_rows = min(BM, rows - m_base);
+
+    alignas(16) threadgroup half w_tile[GGML_LINT_BN * GGML_LINT_BK];
+
+    constexpr auto desc = matmul2d_descriptor(
+        int(BM),
+        int(GGML_LINT_BN),
+        int(GGML_LINT_BK),
+        false,
+        true,
+        false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+
+    device half* x_tile = const_cast<device half*>(x_half) + ulong(m_base) * ulong(in_features);
+    auto tA0 = tensor(x_tile,
+                      dextents<int32_t, 2>(int(GGML_LINT_BK), int(tile_rows)),
+                      array<int, 2>({1, int(in_features)}));
+    auto tW = tensor(w_tile,
+                     dextents<int32_t, 2>(int(GGML_LINT_BK), int(GGML_LINT_BN)),
+                     array<int, 2>({1, int(GGML_LINT_BK)}));
+
+    auto acc = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tW), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        acc[i] = 0.0f;
+    }
+
+    const uint b_row = tid >> 1u;
+    const uint wk = (tid & 1u) * 16u;
+    const uint half16 = wk >> 4u;
+    const bool valid_col = (n_base + b_row) < out_features;
+    threadgroup half4* w_dst = reinterpret_cast<threadgroup half4*>(w_tile + b_row * GGML_LINT_BK + wk);
+
+    const uint num_sb = in_features >> 8u;
+    const ulong blk_bytes = ggml_new8_block_bytes<FMT>();
+    const ulong base_off = ggml_lint_byte_offset(params.byte_offset_lo, params.byte_offset_hi);
+    const ulong row_bytes = ulong(num_sb) * blk_bytes;
+    const ulong global_col = ulong(params.start_row) + ulong(n_base + b_row);
+    device const uchar* w_col_base = valid_col ? (weights + base_off + global_col * row_bytes) : weights;
+
+    if (!valid_col) {
+        w_dst[0] = half4(0.0h);
+        w_dst[1] = half4(0.0h);
+        w_dst[2] = half4(0.0h);
+        w_dst[3] = half4(0.0h);
+    }
+
+    for (uint sb = 0u; sb < num_sb; ++sb) {
+        device const uchar* blk_ptr = w_col_base + ulong(sb) * blk_bytes;
+        GgmlNew8SbHeader hdr{};
+        if (valid_col) {
+            hdr = ggml_new8_load_sb_header<FMT>(blk_ptr);
+        }
+        const ulong sb_k_base = ulong(sb) * 256ul;
+
+        #pragma unroll
+        for (uint ib = 0u; ib < 8u; ++ib) {
+            if (valid_col) {
+                const uint sub16 = ib * 2u + half16;
+                float4 w4[4];
+                ggml_new8_decode_sub16_hdr<FMT>(blk_ptr, hdr, sub16, w4);
+                w_dst[0] = half4(w4[0]);
+                w_dst[1] = half4(w4[1]);
+                w_dst[2] = half4(w4[2]);
+                w_dst[3] = half4(w4[3]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            {
+                auto lop = tensor(x_tile + sb_k_base + ulong(ib * GGML_LINT_BK),
+                                  dextents<int32_t, 2>(int(GGML_LINT_BK), int(tile_rows)),
+                                  array<int, 2>({1, int(in_features)}));
+                auto rop = tensor(w_tile,
+                                  dextents<int32_t, 2>(int(GGML_LINT_BK), int(GGML_LINT_BN)),
+                                  array<int, 2>({1, int(GGML_LINT_BK)}));
+                op.run(lop, rop, acc);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            auto idx = acc.get_multidimensional_index(i);
+            const uint gm = m_base + uint(idx[1]);
+            const uint gn = n_base + uint(idx[0]);
+            if (gm < rows && gn < out_features) {
+                out[ulong(gm) * ulong(out_stride) + ulong(gn)] = acc[i];
+            }
+        }
+    }
+}
+
+#define GGML_NEW8_TENSOR_INST(STEM, TAG) \
+    template [[host_name("ggml_" #STEM "_f16_matmul_tensor_m16")]] \
+    kernel void ggml_sb256_new8_f16_matmul_tensor_impl<16u, TAG>( \
+        device const half*, device const uchar*, device float*, \
+        constant GgmlLinearParams&, uint2, uint); \
+    template [[host_name("ggml_" #STEM "_f16_matmul_tensor_m32")]] \
+    kernel void ggml_sb256_new8_f16_matmul_tensor_impl<32u, TAG>( \
+        device const half*, device const uchar*, device float*, \
+        constant GgmlLinearParams&, uint2, uint); \
+    template [[host_name("ggml_" #STEM "_f16_matmul_tensor_m64")]] \
+    kernel void ggml_sb256_new8_f16_matmul_tensor_impl<64u, TAG>( \
+        device const half*, device const uchar*, device float*, \
+        constant GgmlLinearParams&, uint2, uint);
+
+GGML_NEW8_TENSOR_INST(iq3_xxs, GGML_NEW8_IQ3_XXS)
+GGML_NEW8_TENSOR_INST(iq2_s,   GGML_NEW8_IQ2_S)
+GGML_NEW8_TENSOR_INST(iq2_xs,  GGML_NEW8_IQ2_XS)
+GGML_NEW8_TENSOR_INST(iq2_xxs, GGML_NEW8_IQ2_XXS)
+GGML_NEW8_TENSOR_INST(iq1_m,   GGML_NEW8_IQ1_M)
+GGML_NEW8_TENSOR_INST(iq1_s,   GGML_NEW8_IQ1_S)
+GGML_NEW8_TENSOR_INST(q2_k,    GGML_NEW8_Q2_K)
+GGML_NEW8_TENSOR_INST(q3_k,    GGML_NEW8_Q3_K)
+
+#undef GGML_NEW8_TENSOR_INST

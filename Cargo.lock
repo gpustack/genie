@@ -950,6 +950,7 @@ dependencies = [
 name = "genie-verify"
 version = "0.0.0"
 dependencies = [
+ "blocks",
  "metal",
  "serde",
  "serde_json",

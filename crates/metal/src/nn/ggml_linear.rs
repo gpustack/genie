@@ -49,6 +49,14 @@ pub const GGML_IQ3_S_DEQUANT_F16_TILED_KERNEL: &str = "ggml_iq3_s_dequant_f16_ti
 
 /// `Q2_0` `N`-paneled column-tiled `[N_panel / 64, K, 64]` FP16 dequantization kernel.
 pub const GGML_Q2_0_DEQUANT_F16_TILED_KERNEL: &str = "ggml_q2_0_dequant_f16_tiled";
+pub const GGML_IQ3_XXS_DEQUANT_F16_TILED_KERNEL: &str = "ggml_iq3_xxs_dequant_f16_tiled";
+pub const GGML_IQ2_S_DEQUANT_F16_TILED_KERNEL: &str = "ggml_iq2_s_dequant_f16_tiled";
+pub const GGML_IQ2_XS_DEQUANT_F16_TILED_KERNEL: &str = "ggml_iq2_xs_dequant_f16_tiled";
+pub const GGML_IQ2_XXS_DEQUANT_F16_TILED_KERNEL: &str = "ggml_iq2_xxs_dequant_f16_tiled";
+pub const GGML_IQ1_M_DEQUANT_F16_TILED_KERNEL: &str = "ggml_iq1_m_dequant_f16_tiled";
+pub const GGML_IQ1_S_DEQUANT_F16_TILED_KERNEL: &str = "ggml_iq1_s_dequant_f16_tiled";
+pub const GGML_Q2_K_DEQUANT_F16_TILED_KERNEL: &str = "ggml_q2_k_dequant_f16_tiled";
+pub const GGML_Q3_K_DEQUANT_F16_TILED_KERNEL: &str = "ggml_q3_k_dequant_f16_tiled";
 
 /// `Q8_0` single-token / small-row FP32 decode GEMV (`_r1`).
 pub const GGML_Q8_0_F32_GEMV_R1_KERNEL: &str = "ggml_q8_0_f32_gemv_r1";
@@ -73,6 +81,14 @@ pub const GGML_IQ3_S_F32_GEMV_R1_KERNEL: &str = "ggml_iq3_s_f32_gemv_r1";
 
 /// `Q2_0` single-token / small-row FP32 decode GEMV (`_r1`).
 pub const GGML_Q2_0_F32_GEMV_R1_KERNEL: &str = "ggml_q2_0_f32_gemv_r1";
+pub const GGML_IQ3_XXS_F32_GEMV_R1_KERNEL: &str = "ggml_iq3_xxs_f32_gemv_r1";
+pub const GGML_IQ2_S_F32_GEMV_R1_KERNEL: &str = "ggml_iq2_s_f32_gemv_r1";
+pub const GGML_IQ2_XS_F32_GEMV_R1_KERNEL: &str = "ggml_iq2_xs_f32_gemv_r1";
+pub const GGML_IQ2_XXS_F32_GEMV_R1_KERNEL: &str = "ggml_iq2_xxs_f32_gemv_r1";
+pub const GGML_IQ1_M_F32_GEMV_R1_KERNEL: &str = "ggml_iq1_m_f32_gemv_r1";
+pub const GGML_IQ1_S_F32_GEMV_R1_KERNEL: &str = "ggml_iq1_s_f32_gemv_r1";
+pub const GGML_Q2_K_F32_GEMV_R1_KERNEL: &str = "ggml_q2_k_f32_gemv_r1";
+pub const GGML_Q3_K_F32_GEMV_R1_KERNEL: &str = "ggml_q3_k_f32_gemv_r1";
 
 /// `Q8_0` small-batch (`2 <= M <= 4`) weight-sharing FP32 GEMV (`_r4`).
 pub const GGML_Q8_0_F32_GEMV_R4_KERNEL: &str = "ggml_q8_0_f32_gemv_r4";
@@ -109,6 +125,14 @@ pub const GGML_IQ3_S_F16_SKINNY_R8_KERNEL: &str = "ggml_iq3_s_f16_skinny_r8";
 
 /// `Q2_0` small-batch (`5 <= M <= 8`) FP16-staged skinny HMMA (`_r8`).
 pub const GGML_Q2_0_F16_SKINNY_R8_KERNEL: &str = "ggml_q2_0_f16_skinny_r8";
+pub const GGML_IQ3_XXS_F16_SKINNY_R8_KERNEL: &str = "ggml_iq3_xxs_f16_skinny_r8";
+pub const GGML_IQ2_S_F16_SKINNY_R8_KERNEL: &str = "ggml_iq2_s_f16_skinny_r8";
+pub const GGML_IQ2_XS_F16_SKINNY_R8_KERNEL: &str = "ggml_iq2_xs_f16_skinny_r8";
+pub const GGML_IQ2_XXS_F16_SKINNY_R8_KERNEL: &str = "ggml_iq2_xxs_f16_skinny_r8";
+pub const GGML_IQ1_M_F16_SKINNY_R8_KERNEL: &str = "ggml_iq1_m_f16_skinny_r8";
+pub const GGML_IQ1_S_F16_SKINNY_R8_KERNEL: &str = "ggml_iq1_s_f16_skinny_r8";
+pub const GGML_Q2_K_F16_SKINNY_R8_KERNEL: &str = "ggml_q2_k_f16_skinny_r8";
+pub const GGML_Q3_K_F16_SKINNY_R8_KERNEL: &str = "ggml_q3_k_f16_skinny_r8";
 
 /// `Q8_0` direct `64x64x32` FP16-staged HMMA (`9 <= M < 320` and `N % 64 != 0`).
 pub const GGML_Q8_0_F16_MATMUL_M64_KERNEL: &str = "ggml_q8_0_f16_matmul_m64";
@@ -133,6 +157,14 @@ pub const GGML_IQ3_S_F16_MATMUL_M64_KERNEL: &str = "ggml_iq3_s_f16_matmul_m64";
 
 /// `Q2_0` direct `64x64x32` FP16-staged HMMA (`9 <= M < 320` and `N % 64 != 0`).
 pub const GGML_Q2_0_F16_MATMUL_M64_KERNEL: &str = "ggml_q2_0_f16_matmul_m64";
+pub const GGML_IQ3_XXS_F16_MATMUL_M64_KERNEL: &str = "ggml_iq3_xxs_f16_matmul_m64";
+pub const GGML_IQ2_S_F16_MATMUL_M64_KERNEL: &str = "ggml_iq2_s_f16_matmul_m64";
+pub const GGML_IQ2_XS_F16_MATMUL_M64_KERNEL: &str = "ggml_iq2_xs_f16_matmul_m64";
+pub const GGML_IQ2_XXS_F16_MATMUL_M64_KERNEL: &str = "ggml_iq2_xxs_f16_matmul_m64";
+pub const GGML_IQ1_M_F16_MATMUL_M64_KERNEL: &str = "ggml_iq1_m_f16_matmul_m64";
+pub const GGML_IQ1_S_F16_MATMUL_M64_KERNEL: &str = "ggml_iq1_s_f16_matmul_m64";
+pub const GGML_Q2_K_F16_MATMUL_M64_KERNEL: &str = "ggml_q2_k_f16_matmul_m64";
+pub const GGML_Q3_K_F16_MATMUL_M64_KERNEL: &str = "ggml_q3_k_f16_matmul_m64";
 
 /// `Q8_0` Apple10+ Metal 4 `matmul2d` (`BM = 16`, `BN = 64`, `BK = 32`, `4 KiB` `w_tile`).
 pub const GGML_Q8_0_F16_MATMUL_TENSOR_M16_KERNEL: &str = "ggml_q8_0_f16_matmul_tensor_m16";
@@ -205,6 +237,30 @@ pub const GGML_Q2_0_F16_MATMUL_TENSOR_M32_KERNEL: &str = "ggml_q2_0_f16_matmul_t
 
 /// `Q2_0` Apple10+ Metal 4 `matmul2d` (`BM = 64`, `BN = 64`, `BK = 32`, `4 KiB` `w_tile`).
 pub const GGML_Q2_0_F16_MATMUL_TENSOR_M64_KERNEL: &str = "ggml_q2_0_f16_matmul_tensor_m64";
+pub const GGML_IQ3_XXS_F16_MATMUL_TENSOR_M16_KERNEL: &str = "ggml_iq3_xxs_f16_matmul_tensor_m16";
+pub const GGML_IQ3_XXS_F16_MATMUL_TENSOR_M32_KERNEL: &str = "ggml_iq3_xxs_f16_matmul_tensor_m32";
+pub const GGML_IQ3_XXS_F16_MATMUL_TENSOR_M64_KERNEL: &str = "ggml_iq3_xxs_f16_matmul_tensor_m64";
+pub const GGML_IQ2_S_F16_MATMUL_TENSOR_M16_KERNEL: &str = "ggml_iq2_s_f16_matmul_tensor_m16";
+pub const GGML_IQ2_S_F16_MATMUL_TENSOR_M32_KERNEL: &str = "ggml_iq2_s_f16_matmul_tensor_m32";
+pub const GGML_IQ2_S_F16_MATMUL_TENSOR_M64_KERNEL: &str = "ggml_iq2_s_f16_matmul_tensor_m64";
+pub const GGML_IQ2_XS_F16_MATMUL_TENSOR_M16_KERNEL: &str = "ggml_iq2_xs_f16_matmul_tensor_m16";
+pub const GGML_IQ2_XS_F16_MATMUL_TENSOR_M32_KERNEL: &str = "ggml_iq2_xs_f16_matmul_tensor_m32";
+pub const GGML_IQ2_XS_F16_MATMUL_TENSOR_M64_KERNEL: &str = "ggml_iq2_xs_f16_matmul_tensor_m64";
+pub const GGML_IQ2_XXS_F16_MATMUL_TENSOR_M16_KERNEL: &str = "ggml_iq2_xxs_f16_matmul_tensor_m16";
+pub const GGML_IQ2_XXS_F16_MATMUL_TENSOR_M32_KERNEL: &str = "ggml_iq2_xxs_f16_matmul_tensor_m32";
+pub const GGML_IQ2_XXS_F16_MATMUL_TENSOR_M64_KERNEL: &str = "ggml_iq2_xxs_f16_matmul_tensor_m64";
+pub const GGML_IQ1_M_F16_MATMUL_TENSOR_M16_KERNEL: &str = "ggml_iq1_m_f16_matmul_tensor_m16";
+pub const GGML_IQ1_M_F16_MATMUL_TENSOR_M32_KERNEL: &str = "ggml_iq1_m_f16_matmul_tensor_m32";
+pub const GGML_IQ1_M_F16_MATMUL_TENSOR_M64_KERNEL: &str = "ggml_iq1_m_f16_matmul_tensor_m64";
+pub const GGML_IQ1_S_F16_MATMUL_TENSOR_M16_KERNEL: &str = "ggml_iq1_s_f16_matmul_tensor_m16";
+pub const GGML_IQ1_S_F16_MATMUL_TENSOR_M32_KERNEL: &str = "ggml_iq1_s_f16_matmul_tensor_m32";
+pub const GGML_IQ1_S_F16_MATMUL_TENSOR_M64_KERNEL: &str = "ggml_iq1_s_f16_matmul_tensor_m64";
+pub const GGML_Q2_K_F16_MATMUL_TENSOR_M16_KERNEL: &str = "ggml_q2_k_f16_matmul_tensor_m16";
+pub const GGML_Q2_K_F16_MATMUL_TENSOR_M32_KERNEL: &str = "ggml_q2_k_f16_matmul_tensor_m32";
+pub const GGML_Q2_K_F16_MATMUL_TENSOR_M64_KERNEL: &str = "ggml_q2_k_f16_matmul_tensor_m64";
+pub const GGML_Q3_K_F16_MATMUL_TENSOR_M16_KERNEL: &str = "ggml_q3_k_f16_matmul_tensor_m16";
+pub const GGML_Q3_K_F16_MATMUL_TENSOR_M32_KERNEL: &str = "ggml_q3_k_f16_matmul_tensor_m32";
+pub const GGML_Q3_K_F16_MATMUL_TENSOR_M64_KERNEL: &str = "ggml_q3_k_f16_matmul_tensor_m64";
 
 /// `Q8_0` embedding gather writing FP32 rows.
 pub const GGML_Q8_0_EMBED_GATHER_F32_KERNEL: &str = "ggml_q8_0_embed_gather_f32";
@@ -229,6 +285,14 @@ pub const GGML_IQ3_S_EMBED_GATHER_F32_KERNEL: &str = "ggml_iq3_s_embed_gather_f3
 
 /// `Q2_0` embedding gather writing FP32 rows.
 pub const GGML_Q2_0_EMBED_GATHER_F32_KERNEL: &str = "ggml_q2_0_embed_gather_f32";
+pub const GGML_IQ3_XXS_EMBED_GATHER_F32_KERNEL: &str = "ggml_iq3_xxs_embed_gather_f32";
+pub const GGML_IQ2_S_EMBED_GATHER_F32_KERNEL: &str = "ggml_iq2_s_embed_gather_f32";
+pub const GGML_IQ2_XS_EMBED_GATHER_F32_KERNEL: &str = "ggml_iq2_xs_embed_gather_f32";
+pub const GGML_IQ2_XXS_EMBED_GATHER_F32_KERNEL: &str = "ggml_iq2_xxs_embed_gather_f32";
+pub const GGML_IQ1_M_EMBED_GATHER_F32_KERNEL: &str = "ggml_iq1_m_embed_gather_f32";
+pub const GGML_IQ1_S_EMBED_GATHER_F32_KERNEL: &str = "ggml_iq1_s_embed_gather_f32";
+pub const GGML_Q2_K_EMBED_GATHER_F32_KERNEL: &str = "ggml_q2_k_embed_gather_f32";
+pub const GGML_Q3_K_EMBED_GATHER_F32_KERNEL: &str = "ggml_q3_k_embed_gather_f32";
 
 /// `Q8_0` fused dense `gate + up + SwiGLU` FP32 GEMV (`_r1`).
 pub const GGML_GATE_UP_SWIGLU_Q8_0_F32_GEMV_R1_KERNEL: &str =
@@ -342,6 +406,22 @@ pub const GGML_IQ3_S_BLOCK_BYTES: usize = 110;
 pub const GGML_Q2_0_BLOCK_ELEMS: usize = 64;
 /// Byte size of one `Q2_0` block (`2 B half d + 16 B qs`).
 pub const GGML_Q2_0_BLOCK_BYTES: usize = 18;
+pub const GGML_IQ3_XXS_BLOCK_ELEMS: usize = 256;
+pub const GGML_IQ3_XXS_BLOCK_BYTES: usize = 98;
+pub const GGML_IQ2_S_BLOCK_ELEMS: usize = 256;
+pub const GGML_IQ2_S_BLOCK_BYTES: usize = 82;
+pub const GGML_IQ2_XS_BLOCK_ELEMS: usize = 256;
+pub const GGML_IQ2_XS_BLOCK_BYTES: usize = 74;
+pub const GGML_IQ2_XXS_BLOCK_ELEMS: usize = 256;
+pub const GGML_IQ2_XXS_BLOCK_BYTES: usize = 66;
+pub const GGML_IQ1_M_BLOCK_ELEMS: usize = 256;
+pub const GGML_IQ1_M_BLOCK_BYTES: usize = 56;
+pub const GGML_IQ1_S_BLOCK_ELEMS: usize = 256;
+pub const GGML_IQ1_S_BLOCK_BYTES: usize = 50;
+pub const GGML_Q2_K_BLOCK_ELEMS: usize = 256;
+pub const GGML_Q2_K_BLOCK_BYTES: usize = 84;
+pub const GGML_Q3_K_BLOCK_ELEMS: usize = 256;
+pub const GGML_Q3_K_BLOCK_BYTES: usize = 110;
 
 /// Minimum row count where two-pass `N`-paneled FP16 tiled dequantization +
 /// `f16_matmul_mma_tiled` activates (`M >= 320`, matching Apple8 Roofline crossover).
@@ -474,11 +554,27 @@ pub enum GgmlWeightFormat {
     Iq3S,
     /// GGML `Q2_0` (`ggml_type = 42`, `64` elements / `18 B` block).
     Q2_0,
+    /// GGML `IQ3_XXS` (`256` elements / `98 B` super-block).
+    Iq3Xxs,
+    /// GGML `IQ2_S` (`256` elements / `82 B` super-block).
+    Iq2S,
+    /// GGML `IQ2_XS` (`256` elements / `74 B` super-block).
+    Iq2Xs,
+    /// GGML `IQ2_XXS` (`256` elements / `66 B` super-block).
+    Iq2Xxs,
+    /// GGML `IQ1_M` (`256` elements / `56 B` super-block).
+    Iq1M,
+    /// GGML `IQ1_S` (`256` elements / `50 B` super-block).
+    Iq1S,
+    /// GGML `Q2_K` (`256` elements / `84 B` super-block).
+    Q2K,
+    /// GGML `Q3_K` (`256` elements / `110 B` super-block).
+    Q3K,
 }
 
 impl GgmlWeightFormat {
     /// Every supported GGML dense linear format in canonical order.
-    pub const ALL: [GgmlWeightFormat; 8] = [
+    pub const ALL: [GgmlWeightFormat; 16] = [
         Self::Q8_0,
         Self::Q5K,
         Self::Q6K,
@@ -487,6 +583,14 @@ impl GgmlWeightFormat {
         Self::Iq4Nl,
         Self::Iq3S,
         Self::Q2_0,
+        Self::Iq3Xxs,
+        Self::Iq2S,
+        Self::Iq2Xs,
+        Self::Iq2Xxs,
+        Self::Iq1M,
+        Self::Iq1S,
+        Self::Q2K,
+        Self::Q3K,
     ];
 
     /// Short human-readable label.
@@ -500,6 +604,14 @@ impl GgmlWeightFormat {
             Self::Iq4Nl => "ggml_iq4_nl",
             Self::Iq3S => "ggml_iq3_s",
             Self::Q2_0 => "ggml_q2_0",
+            Self::Iq3Xxs => "ggml_iq3_xxs",
+            Self::Iq2S => "ggml_iq2_s",
+            Self::Iq2Xs => "ggml_iq2_xs",
+            Self::Iq2Xxs => "ggml_iq2_xxs",
+            Self::Iq1M => "ggml_iq1_m",
+            Self::Iq1S => "ggml_iq1_s",
+            Self::Q2K => "ggml_q2_k",
+            Self::Q3K => "ggml_q3_k",
         }
     }
 
@@ -514,6 +626,14 @@ impl GgmlWeightFormat {
             Self::Iq4Nl => GGML_IQ4_NL_BLOCK_ELEMS,
             Self::Iq3S => GGML_IQ3_S_BLOCK_ELEMS,
             Self::Q2_0 => GGML_Q2_0_BLOCK_ELEMS,
+            Self::Iq3Xxs => GGML_IQ3_XXS_BLOCK_ELEMS,
+            Self::Iq2S => GGML_IQ2_S_BLOCK_ELEMS,
+            Self::Iq2Xs => GGML_IQ2_XS_BLOCK_ELEMS,
+            Self::Iq2Xxs => GGML_IQ2_XXS_BLOCK_ELEMS,
+            Self::Iq1M => GGML_IQ1_M_BLOCK_ELEMS,
+            Self::Iq1S => GGML_IQ1_S_BLOCK_ELEMS,
+            Self::Q2K => GGML_Q2_K_BLOCK_ELEMS,
+            Self::Q3K => GGML_Q3_K_BLOCK_ELEMS,
         }
     }
 
@@ -528,6 +648,41 @@ impl GgmlWeightFormat {
             Self::Iq4Nl => GGML_IQ4_NL_BLOCK_BYTES,
             Self::Iq3S => GGML_IQ3_S_BLOCK_BYTES,
             Self::Q2_0 => GGML_Q2_0_BLOCK_BYTES,
+            Self::Iq3Xxs => GGML_IQ3_XXS_BLOCK_BYTES,
+            Self::Iq2S => GGML_IQ2_S_BLOCK_BYTES,
+            Self::Iq2Xs => GGML_IQ2_XS_BLOCK_BYTES,
+            Self::Iq2Xxs => GGML_IQ2_XXS_BLOCK_BYTES,
+            Self::Iq1M => GGML_IQ1_M_BLOCK_BYTES,
+            Self::Iq1S => GGML_IQ1_S_BLOCK_BYTES,
+            Self::Q2K => GGML_Q2_K_BLOCK_BYTES,
+            Self::Q3K => GGML_Q3_K_BLOCK_BYTES,
+        }
+    }
+
+    /// Minimum required byte alignment for base offsets and row strides.
+    pub const fn min_alignment(self) -> usize {
+        2
+    }
+
+    /// Wire GGUF `ggml_type` discriminant matching `blocks::gguf::GgmlType`.
+    pub const fn ggml_type_id(self) -> u32 {
+        match self {
+            Self::Q8_0 => 8,
+            Self::Q2K => 10,
+            Self::Q3K => 11,
+            Self::Q4K => 12,
+            Self::Q5K => 13,
+            Self::Q6K => 14,
+            Self::Iq2Xxs => 16,
+            Self::Iq2Xs => 17,
+            Self::Iq3Xxs => 18,
+            Self::Iq1S => 19,
+            Self::Iq4Nl => 20,
+            Self::Iq3S => 21,
+            Self::Iq2S => 22,
+            Self::Iq4Xs => 23,
+            Self::Iq1M => 29,
+            Self::Q2_0 => 42,
         }
     }
 
@@ -718,6 +873,70 @@ pub enum GgmlLinearBackend {
     Q2_0TensorM16,
     Q2_0TensorM32,
     Q2_0TensorM64,
+    Iq3XxsGemvR1,
+    Iq3XxsGemvR4,
+    Iq3XxsSkinnyR8,
+    Iq3XxsMatmulM64,
+    Iq3XxsTiledF16,
+    Iq3XxsTensorM16,
+    Iq3XxsTensorM32,
+    Iq3XxsTensorM64,
+    Iq2SGemvR1,
+    Iq2SGemvR4,
+    Iq2SSkinnyR8,
+    Iq2SMatmulM64,
+    Iq2STiledF16,
+    Iq2STensorM16,
+    Iq2STensorM32,
+    Iq2STensorM64,
+    Iq2XsGemvR1,
+    Iq2XsGemvR4,
+    Iq2XsSkinnyR8,
+    Iq2XsMatmulM64,
+    Iq2XsTiledF16,
+    Iq2XsTensorM16,
+    Iq2XsTensorM32,
+    Iq2XsTensorM64,
+    Iq2XxsGemvR1,
+    Iq2XxsGemvR4,
+    Iq2XxsSkinnyR8,
+    Iq2XxsMatmulM64,
+    Iq2XxsTiledF16,
+    Iq2XxsTensorM16,
+    Iq2XxsTensorM32,
+    Iq2XxsTensorM64,
+    Iq1MGemvR1,
+    Iq1MGemvR4,
+    Iq1MSkinnyR8,
+    Iq1MMatmulM64,
+    Iq1MTiledF16,
+    Iq1MTensorM16,
+    Iq1MTensorM32,
+    Iq1MTensorM64,
+    Iq1SGemvR1,
+    Iq1SGemvR4,
+    Iq1SSkinnyR8,
+    Iq1SMatmulM64,
+    Iq1STiledF16,
+    Iq1STensorM16,
+    Iq1STensorM32,
+    Iq1STensorM64,
+    Q2KGemvR1,
+    Q2KGemvR4,
+    Q2KSkinnyR8,
+    Q2KMatmulM64,
+    Q2KTiledF16,
+    Q2KTensorM16,
+    Q2KTensorM32,
+    Q2KTensorM64,
+    Q3KGemvR1,
+    Q3KGemvR4,
+    Q3KSkinnyR8,
+    Q3KMatmulM64,
+    Q3KTiledF16,
+    Q3KTensorM16,
+    Q3KTensorM32,
+    Q3KTensorM64,
 }
 
 /// Matrix-M tile width for Apple10+ Metal 4 dense GGML `matmul2d` kernels.
@@ -890,6 +1109,14 @@ pub fn encode_ggml_dequant_f16_panel(
             GGML_Q2_0_DEQUANT_F16_TILED_KERNEL,
             in_features / GGML_Q2_0_BLOCK_ELEMS,
         ),
+        GgmlWeightFormat::Iq3Xxs => (GGML_IQ3_XXS_DEQUANT_F16_TILED_KERNEL, in_features / 64),
+        GgmlWeightFormat::Iq2S => (GGML_IQ2_S_DEQUANT_F16_TILED_KERNEL, in_features / 64),
+        GgmlWeightFormat::Iq2Xs => (GGML_IQ2_XS_DEQUANT_F16_TILED_KERNEL, in_features / 64),
+        GgmlWeightFormat::Iq2Xxs => (GGML_IQ2_XXS_DEQUANT_F16_TILED_KERNEL, in_features / 64),
+        GgmlWeightFormat::Iq1M => (GGML_IQ1_M_DEQUANT_F16_TILED_KERNEL, in_features / 64),
+        GgmlWeightFormat::Iq1S => (GGML_IQ1_S_DEQUANT_F16_TILED_KERNEL, in_features / 64),
+        GgmlWeightFormat::Q2K => (GGML_Q2_K_DEQUANT_F16_TILED_KERNEL, in_features / 64),
+        GgmlWeightFormat::Q3K => (GGML_Q3_K_DEQUANT_F16_TILED_KERNEL, in_features / 64),
     };
     encoder.dispatch_threadgroups(kernel, n_panel / GGML_TILE_COLS, grid_y, GGML_DEQUANT_LANES)
 }
@@ -1205,6 +1432,102 @@ pub fn encode_ggml_linear_tensor_f16(
             GGML_Q2_0_F16_MATMUL_TENSOR_M64_KERNEL,
             GgmlLinearBackend::Q2_0TensorM64,
         ),
+        (GgmlWeightFormat::Iq3Xxs, GgmlTensorTileM::M16) => (
+            GGML_IQ3_XXS_F16_MATMUL_TENSOR_M16_KERNEL,
+            GgmlLinearBackend::Iq3XxsTensorM16,
+        ),
+        (GgmlWeightFormat::Iq3Xxs, GgmlTensorTileM::M32) => (
+            GGML_IQ3_XXS_F16_MATMUL_TENSOR_M32_KERNEL,
+            GgmlLinearBackend::Iq3XxsTensorM32,
+        ),
+        (GgmlWeightFormat::Iq3Xxs, GgmlTensorTileM::M64) => (
+            GGML_IQ3_XXS_F16_MATMUL_TENSOR_M64_KERNEL,
+            GgmlLinearBackend::Iq3XxsTensorM64,
+        ),
+        (GgmlWeightFormat::Iq2S, GgmlTensorTileM::M16) => (
+            GGML_IQ2_S_F16_MATMUL_TENSOR_M16_KERNEL,
+            GgmlLinearBackend::Iq2STensorM16,
+        ),
+        (GgmlWeightFormat::Iq2S, GgmlTensorTileM::M32) => (
+            GGML_IQ2_S_F16_MATMUL_TENSOR_M32_KERNEL,
+            GgmlLinearBackend::Iq2STensorM32,
+        ),
+        (GgmlWeightFormat::Iq2S, GgmlTensorTileM::M64) => (
+            GGML_IQ2_S_F16_MATMUL_TENSOR_M64_KERNEL,
+            GgmlLinearBackend::Iq2STensorM64,
+        ),
+        (GgmlWeightFormat::Iq2Xs, GgmlTensorTileM::M16) => (
+            GGML_IQ2_XS_F16_MATMUL_TENSOR_M16_KERNEL,
+            GgmlLinearBackend::Iq2XsTensorM16,
+        ),
+        (GgmlWeightFormat::Iq2Xs, GgmlTensorTileM::M32) => (
+            GGML_IQ2_XS_F16_MATMUL_TENSOR_M32_KERNEL,
+            GgmlLinearBackend::Iq2XsTensorM32,
+        ),
+        (GgmlWeightFormat::Iq2Xs, GgmlTensorTileM::M64) => (
+            GGML_IQ2_XS_F16_MATMUL_TENSOR_M64_KERNEL,
+            GgmlLinearBackend::Iq2XsTensorM64,
+        ),
+        (GgmlWeightFormat::Iq2Xxs, GgmlTensorTileM::M16) => (
+            GGML_IQ2_XXS_F16_MATMUL_TENSOR_M16_KERNEL,
+            GgmlLinearBackend::Iq2XxsTensorM16,
+        ),
+        (GgmlWeightFormat::Iq2Xxs, GgmlTensorTileM::M32) => (
+            GGML_IQ2_XXS_F16_MATMUL_TENSOR_M32_KERNEL,
+            GgmlLinearBackend::Iq2XxsTensorM32,
+        ),
+        (GgmlWeightFormat::Iq2Xxs, GgmlTensorTileM::M64) => (
+            GGML_IQ2_XXS_F16_MATMUL_TENSOR_M64_KERNEL,
+            GgmlLinearBackend::Iq2XxsTensorM64,
+        ),
+        (GgmlWeightFormat::Iq1M, GgmlTensorTileM::M16) => (
+            GGML_IQ1_M_F16_MATMUL_TENSOR_M16_KERNEL,
+            GgmlLinearBackend::Iq1MTensorM16,
+        ),
+        (GgmlWeightFormat::Iq1M, GgmlTensorTileM::M32) => (
+            GGML_IQ1_M_F16_MATMUL_TENSOR_M32_KERNEL,
+            GgmlLinearBackend::Iq1MTensorM32,
+        ),
+        (GgmlWeightFormat::Iq1M, GgmlTensorTileM::M64) => (
+            GGML_IQ1_M_F16_MATMUL_TENSOR_M64_KERNEL,
+            GgmlLinearBackend::Iq1MTensorM64,
+        ),
+        (GgmlWeightFormat::Iq1S, GgmlTensorTileM::M16) => (
+            GGML_IQ1_S_F16_MATMUL_TENSOR_M16_KERNEL,
+            GgmlLinearBackend::Iq1STensorM16,
+        ),
+        (GgmlWeightFormat::Iq1S, GgmlTensorTileM::M32) => (
+            GGML_IQ1_S_F16_MATMUL_TENSOR_M32_KERNEL,
+            GgmlLinearBackend::Iq1STensorM32,
+        ),
+        (GgmlWeightFormat::Iq1S, GgmlTensorTileM::M64) => (
+            GGML_IQ1_S_F16_MATMUL_TENSOR_M64_KERNEL,
+            GgmlLinearBackend::Iq1STensorM64,
+        ),
+        (GgmlWeightFormat::Q2K, GgmlTensorTileM::M16) => (
+            GGML_Q2_K_F16_MATMUL_TENSOR_M16_KERNEL,
+            GgmlLinearBackend::Q2KTensorM16,
+        ),
+        (GgmlWeightFormat::Q2K, GgmlTensorTileM::M32) => (
+            GGML_Q2_K_F16_MATMUL_TENSOR_M32_KERNEL,
+            GgmlLinearBackend::Q2KTensorM32,
+        ),
+        (GgmlWeightFormat::Q2K, GgmlTensorTileM::M64) => (
+            GGML_Q2_K_F16_MATMUL_TENSOR_M64_KERNEL,
+            GgmlLinearBackend::Q2KTensorM64,
+        ),
+        (GgmlWeightFormat::Q3K, GgmlTensorTileM::M16) => (
+            GGML_Q3_K_F16_MATMUL_TENSOR_M16_KERNEL,
+            GgmlLinearBackend::Q3KTensorM16,
+        ),
+        (GgmlWeightFormat::Q3K, GgmlTensorTileM::M32) => (
+            GGML_Q3_K_F16_MATMUL_TENSOR_M32_KERNEL,
+            GgmlLinearBackend::Q3KTensorM32,
+        ),
+        (GgmlWeightFormat::Q3K, GgmlTensorTileM::M64) => (
+            GGML_Q3_K_F16_MATMUL_TENSOR_M64_KERNEL,
+            GgmlLinearBackend::Q3KTensorM64,
+        ),
     };
 
     encode_ggml_direct_kernel(
@@ -1365,6 +1688,14 @@ pub fn encode_ggml_linear_f16_metal3(
                         GgmlWeightFormat::Iq4Nl => GGML_IQ4_NL_F16_MATMUL_M64_KERNEL,
                         GgmlWeightFormat::Iq3S => GGML_IQ3_S_F16_MATMUL_M64_KERNEL,
                         GgmlWeightFormat::Q2_0 => GGML_Q2_0_F16_MATMUL_M64_KERNEL,
+                        GgmlWeightFormat::Iq3Xxs => GGML_IQ3_XXS_F16_MATMUL_M64_KERNEL,
+                        GgmlWeightFormat::Iq2S => GGML_IQ2_S_F16_MATMUL_M64_KERNEL,
+                        GgmlWeightFormat::Iq2Xs => GGML_IQ2_XS_F16_MATMUL_M64_KERNEL,
+                        GgmlWeightFormat::Iq2Xxs => GGML_IQ2_XXS_F16_MATMUL_M64_KERNEL,
+                        GgmlWeightFormat::Iq1M => GGML_IQ1_M_F16_MATMUL_M64_KERNEL,
+                        GgmlWeightFormat::Iq1S => GGML_IQ1_S_F16_MATMUL_M64_KERNEL,
+                        GgmlWeightFormat::Q2K => GGML_Q2_K_F16_MATMUL_M64_KERNEL,
+                        GgmlWeightFormat::Q3K => GGML_Q3_K_F16_MATMUL_M64_KERNEL,
                     };
                     encode_ggml_direct_kernel(
                         encoder,
@@ -1390,6 +1721,14 @@ pub fn encode_ggml_linear_f16_metal3(
                     GgmlWeightFormat::Iq4Nl => GgmlLinearBackend::Iq4NlTiledF16,
                     GgmlWeightFormat::Iq3S => GgmlLinearBackend::Iq3STiledF16,
                     GgmlWeightFormat::Q2_0 => GgmlLinearBackend::Q2_0TiledF16,
+                    GgmlWeightFormat::Iq3Xxs => GgmlLinearBackend::Iq3XxsTiledF16,
+                    GgmlWeightFormat::Iq2S => GgmlLinearBackend::Iq2STiledF16,
+                    GgmlWeightFormat::Iq2Xs => GgmlLinearBackend::Iq2XsTiledF16,
+                    GgmlWeightFormat::Iq2Xxs => GgmlLinearBackend::Iq2XxsTiledF16,
+                    GgmlWeightFormat::Iq1M => GgmlLinearBackend::Iq1MTiledF16,
+                    GgmlWeightFormat::Iq1S => GgmlLinearBackend::Iq1STiledF16,
+                    GgmlWeightFormat::Q2K => GgmlLinearBackend::Q2KTiledF16,
+                    GgmlWeightFormat::Q3K => GgmlLinearBackend::Q3KTiledF16,
                 });
             }
         }
@@ -1439,6 +1778,38 @@ pub fn encode_ggml_linear_f16_metal3(
             GgmlWeightFormat::Q2_0 => (
                 GGML_Q2_0_F16_SKINNY_R8_KERNEL,
                 GgmlLinearBackend::Q2_0SkinnyR8,
+            ),
+            GgmlWeightFormat::Iq3Xxs => (
+                GGML_IQ3_XXS_F16_SKINNY_R8_KERNEL,
+                GgmlLinearBackend::Iq3XxsSkinnyR8,
+            ),
+            GgmlWeightFormat::Iq2S => (
+                GGML_IQ2_S_F16_SKINNY_R8_KERNEL,
+                GgmlLinearBackend::Iq2SSkinnyR8,
+            ),
+            GgmlWeightFormat::Iq2Xs => (
+                GGML_IQ2_XS_F16_SKINNY_R8_KERNEL,
+                GgmlLinearBackend::Iq2XsSkinnyR8,
+            ),
+            GgmlWeightFormat::Iq2Xxs => (
+                GGML_IQ2_XXS_F16_SKINNY_R8_KERNEL,
+                GgmlLinearBackend::Iq2XxsSkinnyR8,
+            ),
+            GgmlWeightFormat::Iq1M => (
+                GGML_IQ1_M_F16_SKINNY_R8_KERNEL,
+                GgmlLinearBackend::Iq1MSkinnyR8,
+            ),
+            GgmlWeightFormat::Iq1S => (
+                GGML_IQ1_S_F16_SKINNY_R8_KERNEL,
+                GgmlLinearBackend::Iq1SSkinnyR8,
+            ),
+            GgmlWeightFormat::Q2K => (
+                GGML_Q2_K_F16_SKINNY_R8_KERNEL,
+                GgmlLinearBackend::Q2KSkinnyR8,
+            ),
+            GgmlWeightFormat::Q3K => (
+                GGML_Q3_K_F16_SKINNY_R8_KERNEL,
+                GgmlLinearBackend::Q3KSkinnyR8,
             ),
         };
         let col_tile = if weight.format.block_elems() == 256 {
@@ -1493,6 +1864,38 @@ pub fn encode_ggml_linear_f16_metal3(
             GgmlWeightFormat::Q2_0 => (
                 GGML_Q2_0_F16_MATMUL_M64_KERNEL,
                 GgmlLinearBackend::Q2_0MatmulM64,
+            ),
+            GgmlWeightFormat::Iq3Xxs => (
+                GGML_IQ3_XXS_F16_MATMUL_M64_KERNEL,
+                GgmlLinearBackend::Iq3XxsMatmulM64,
+            ),
+            GgmlWeightFormat::Iq2S => (
+                GGML_IQ2_S_F16_MATMUL_M64_KERNEL,
+                GgmlLinearBackend::Iq2SMatmulM64,
+            ),
+            GgmlWeightFormat::Iq2Xs => (
+                GGML_IQ2_XS_F16_MATMUL_M64_KERNEL,
+                GgmlLinearBackend::Iq2XsMatmulM64,
+            ),
+            GgmlWeightFormat::Iq2Xxs => (
+                GGML_IQ2_XXS_F16_MATMUL_M64_KERNEL,
+                GgmlLinearBackend::Iq2XxsMatmulM64,
+            ),
+            GgmlWeightFormat::Iq1M => (
+                GGML_IQ1_M_F16_MATMUL_M64_KERNEL,
+                GgmlLinearBackend::Iq1MMatmulM64,
+            ),
+            GgmlWeightFormat::Iq1S => (
+                GGML_IQ1_S_F16_MATMUL_M64_KERNEL,
+                GgmlLinearBackend::Iq1SMatmulM64,
+            ),
+            GgmlWeightFormat::Q2K => (
+                GGML_Q2_K_F16_MATMUL_M64_KERNEL,
+                GgmlLinearBackend::Q2KMatmulM64,
+            ),
+            GgmlWeightFormat::Q3K => (
+                GGML_Q3_K_F16_MATMUL_M64_KERNEL,
+                GgmlLinearBackend::Q3KMatmulM64,
             ),
         };
         encode_ggml_direct_kernel(
@@ -1683,6 +2086,102 @@ pub fn encode_ggml_linear(
                 8,
                 1,
             ),
+            (GgmlWeightFormat::Iq3Xxs, 1) => (
+                GGML_IQ3_XXS_F32_GEMV_R1_KERNEL,
+                GgmlLinearBackend::Iq3XxsGemvR1,
+                8,
+                1,
+            ),
+            (GgmlWeightFormat::Iq3Xxs, _) => (
+                GGML_IQ3_XXS_F32_GEMV_R1_KERNEL,
+                GgmlLinearBackend::Iq3XxsGemvR4,
+                8,
+                shape.rows,
+            ),
+            (GgmlWeightFormat::Iq2S, 1) => (
+                GGML_IQ2_S_F32_GEMV_R1_KERNEL,
+                GgmlLinearBackend::Iq2SGemvR1,
+                8,
+                1,
+            ),
+            (GgmlWeightFormat::Iq2S, _) => (
+                GGML_IQ2_S_F32_GEMV_R1_KERNEL,
+                GgmlLinearBackend::Iq2SGemvR4,
+                8,
+                shape.rows,
+            ),
+            (GgmlWeightFormat::Iq2Xs, 1) => (
+                GGML_IQ2_XS_F32_GEMV_R1_KERNEL,
+                GgmlLinearBackend::Iq2XsGemvR1,
+                8,
+                1,
+            ),
+            (GgmlWeightFormat::Iq2Xs, _) => (
+                GGML_IQ2_XS_F32_GEMV_R1_KERNEL,
+                GgmlLinearBackend::Iq2XsGemvR4,
+                8,
+                shape.rows,
+            ),
+            (GgmlWeightFormat::Iq2Xxs, 1) => (
+                GGML_IQ2_XXS_F32_GEMV_R1_KERNEL,
+                GgmlLinearBackend::Iq2XxsGemvR1,
+                8,
+                1,
+            ),
+            (GgmlWeightFormat::Iq2Xxs, _) => (
+                GGML_IQ2_XXS_F32_GEMV_R1_KERNEL,
+                GgmlLinearBackend::Iq2XxsGemvR4,
+                8,
+                shape.rows,
+            ),
+            (GgmlWeightFormat::Iq1M, 1) => (
+                GGML_IQ1_M_F32_GEMV_R1_KERNEL,
+                GgmlLinearBackend::Iq1MGemvR1,
+                8,
+                1,
+            ),
+            (GgmlWeightFormat::Iq1M, _) => (
+                GGML_IQ1_M_F32_GEMV_R1_KERNEL,
+                GgmlLinearBackend::Iq1MGemvR4,
+                8,
+                shape.rows,
+            ),
+            (GgmlWeightFormat::Iq1S, 1) => (
+                GGML_IQ1_S_F32_GEMV_R1_KERNEL,
+                GgmlLinearBackend::Iq1SGemvR1,
+                8,
+                1,
+            ),
+            (GgmlWeightFormat::Iq1S, _) => (
+                GGML_IQ1_S_F32_GEMV_R1_KERNEL,
+                GgmlLinearBackend::Iq1SGemvR4,
+                8,
+                shape.rows,
+            ),
+            (GgmlWeightFormat::Q2K, 1) => (
+                GGML_Q2_K_F32_GEMV_R1_KERNEL,
+                GgmlLinearBackend::Q2KGemvR1,
+                8,
+                1,
+            ),
+            (GgmlWeightFormat::Q2K, _) => (
+                GGML_Q2_K_F32_GEMV_R1_KERNEL,
+                GgmlLinearBackend::Q2KGemvR4,
+                8,
+                shape.rows,
+            ),
+            (GgmlWeightFormat::Q3K, 1) => (
+                GGML_Q3_K_F32_GEMV_R1_KERNEL,
+                GgmlLinearBackend::Q3KGemvR1,
+                8,
+                1,
+            ),
+            (GgmlWeightFormat::Q3K, _) => (
+                GGML_Q3_K_F32_GEMV_R1_KERNEL,
+                GgmlLinearBackend::Q3KGemvR4,
+                8,
+                shape.rows,
+            ),
         };
         encode_ggml_direct_kernel(
             encoder,
@@ -1790,6 +2289,14 @@ pub fn required_ggml_gate_up_swiglu_kernels(formats: &[GgmlWeightFormat]) -> Vec
                 Some(GGML_GATE_UP_SWIGLU_IQ3_S_F16_SKINNY_R8_KERNEL),
             ),
             GgmlWeightFormat::Q2_0 => (GGML_GATE_UP_SWIGLU_Q2_0_F32_GEMV_R1_KERNEL, None),
+            GgmlWeightFormat::Iq3Xxs
+            | GgmlWeightFormat::Iq2S
+            | GgmlWeightFormat::Iq2Xs
+            | GgmlWeightFormat::Iq2Xxs
+            | GgmlWeightFormat::Iq1M
+            | GgmlWeightFormat::Iq1S
+            | GgmlWeightFormat::Q2K
+            | GgmlWeightFormat::Q3K => continue,
         };
         push_unique(r1_kernel);
         if let Some(sk) = skinny_kernel {
@@ -2015,6 +2522,12 @@ pub fn encode_ggml_gate_up_swiglu(
             GgmlWeightFormat::Iq4Nl => GGML_GATE_UP_SWIGLU_IQ4_NL_F32_GEMV_R1_KERNEL,
             GgmlWeightFormat::Iq3S => GGML_GATE_UP_SWIGLU_IQ3_S_F32_GEMV_R1_KERNEL,
             GgmlWeightFormat::Q2_0 => GGML_GATE_UP_SWIGLU_Q2_0_F32_GEMV_R1_KERNEL,
+            other => {
+                return Err(GpuError::Encode(format!(
+                    "encode_ggml_gate_up_swiglu does not support {}",
+                    other.as_str()
+                )));
+            }
         }
     };
 
@@ -2219,6 +2732,54 @@ pub fn encode_ggml_embed_gather(
             hidden_size.div_ceil(GGML_EMBED_Q8_LANES),
             token_count,
             GGML_EMBED_Q8_LANES,
+        ),
+        GgmlWeightFormat::Iq3Xxs => encoder.dispatch_threadgroups(
+            GGML_IQ3_XXS_EMBED_GATHER_F32_KERNEL,
+            hidden_size / GGML_IQ3_XXS_BLOCK_ELEMS,
+            token_count,
+            GGML_EMBED_Q5_LANES,
+        ),
+        GgmlWeightFormat::Iq2S => encoder.dispatch_threadgroups(
+            GGML_IQ2_S_EMBED_GATHER_F32_KERNEL,
+            hidden_size / GGML_IQ2_S_BLOCK_ELEMS,
+            token_count,
+            GGML_EMBED_Q5_LANES,
+        ),
+        GgmlWeightFormat::Iq2Xs => encoder.dispatch_threadgroups(
+            GGML_IQ2_XS_EMBED_GATHER_F32_KERNEL,
+            hidden_size / GGML_IQ2_XS_BLOCK_ELEMS,
+            token_count,
+            GGML_EMBED_Q5_LANES,
+        ),
+        GgmlWeightFormat::Iq2Xxs => encoder.dispatch_threadgroups(
+            GGML_IQ2_XXS_EMBED_GATHER_F32_KERNEL,
+            hidden_size / GGML_IQ2_XXS_BLOCK_ELEMS,
+            token_count,
+            GGML_EMBED_Q5_LANES,
+        ),
+        GgmlWeightFormat::Iq1M => encoder.dispatch_threadgroups(
+            GGML_IQ1_M_EMBED_GATHER_F32_KERNEL,
+            hidden_size / GGML_IQ1_M_BLOCK_ELEMS,
+            token_count,
+            GGML_EMBED_Q5_LANES,
+        ),
+        GgmlWeightFormat::Iq1S => encoder.dispatch_threadgroups(
+            GGML_IQ1_S_EMBED_GATHER_F32_KERNEL,
+            hidden_size / GGML_IQ1_S_BLOCK_ELEMS,
+            token_count,
+            GGML_EMBED_Q5_LANES,
+        ),
+        GgmlWeightFormat::Q2K => encoder.dispatch_threadgroups(
+            GGML_Q2_K_EMBED_GATHER_F32_KERNEL,
+            hidden_size / GGML_Q2_K_BLOCK_ELEMS,
+            token_count,
+            GGML_EMBED_Q5_LANES,
+        ),
+        GgmlWeightFormat::Q3K => encoder.dispatch_threadgroups(
+            GGML_Q3_K_EMBED_GATHER_F32_KERNEL,
+            hidden_size / GGML_Q3_K_BLOCK_ELEMS,
+            token_count,
+            GGML_EMBED_Q5_LANES,
         ),
     }
 }
