@@ -153,6 +153,10 @@ genie start --port 8000
 genie attach --served-model-name qwen4 --model-hf gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic
 genie attach --served-model-name inkling --model-hf gpustack/Inkling-2-Mini-MLX-4bit-dynamic --preload
 
+# Attach and automatically sync coding-agent configurations (repeatable or comma-separated):
+genie attach --served-model-name qwen4 --model-hf gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic --agent pi,codex,claude-code,kimi-code,qwen
+genie attach --served-model-name clef-flash --model-hf gpustack/Clef-Flash-MLX-4bit-dynamic --agent all
+
 # Replace an existing attached model name:
 genie attach --served-model-name qwen4 --model /path/to/checkpoint --replace
 
@@ -160,12 +164,13 @@ genie attach --served-model-name qwen4 --model /path/to/checkpoint --replace
 genie ps
 genie ps --args
 
-# Detach and unload one or all models from Metal memory:
-genie detach --served-model-name inkling
-genie detach --all
+# Detach and unload one or all models from Metal memory (and clean synced agent configs):
+genie detach --served-model-name inkling --agent all
+genie detach --all --agent all
 ```
 
 - **Local-only UDS control plane**: All management calls (`status`, `attach`, `detach`) use `--control-socket` (default `~/.cache/genie/control.sock`, env `GENIE_CONTROL_SOCKET`). External inference ports (`0.0.0.0:8000`) never expose admin endpoints.
+- **Client-side coding-agent config sync (`--agent`)**: Both `genie attach` and `genie detach` accept repeatable or comma-separated `--agent <pi|codex|claude-code|kimi-code|qwen|all>` (case-insensitive, stripped before persisting `attached-models.json`). Genie performs lossless JSON/TOML merges scoped strictly to Genie-owned keys and entries—preserving existing providers, API keys, secrets, comments, symlinks, and POSIX permissions (creating new files with mode `0600`). Passing `--agent all` updates only agents whose config file or parent directory already exists on disk (never creating directories for uninstalled agents), while explicit agent names create missing config files on `attach`. `Generation` models sync across all five agents; `Decision` models (`/v1/systemone`) sync as `type: "classifier"` (`api: "typesafe-system-one"`) on `pi` only (skipped with a notice under `--agent all`, rejected when non-`pi` agents are named explicitly); `Transcription` models are rejected by `--agent`.
 - **Persistent sleeping registry**: Attached specifications are saved atomically to `--registry` (default `~/.cache/genie/attached-models.json`, env `GENIE_REGISTRY`) and restored in `sleeping` state on restart.
 - **Two-level token-aware scheduling, model-kind separation, serialized transitions & UMA budgeting**: OpenAI (`/v1/models`, `/v1/chat/completions`, `/v1/responses`), Anthropic (`/v1/messages`, `/v1/messages/count_tokens`), SystemOne (`/v1/systemone`), and Audio (`/v1/audio/transcriptions`, `/v1/audio/alignments`) requests route dynamically by `model`. Every attached model records its `kind` (`generation`, `decision`, or `transcription`) persistently in `attached-models.json`; mismatched endpoints (such as sending `/v1/chat/completions` to a `decision` or `transcription` model, or `/v1/audio/*` to a `generation` model) return `400` immediately **before waking a sleeping model**. Single-model and uncontended warm traffic takes an inline O(1) fast path with zero queueing or `spawn_blocking` overhead. Metal load/unload transitions are globally serialized so an evicted model finishes shutting down (spilling live hot prefix leaves to SSD cold tier) before the next model opens. `--max-loaded-models` defaults to `1` (pass `2` or `auto` on large-UMA Macs for co-residency, e.g., keeping one generative model and one Clef decision model warm simultaneously). Un-drained resident models keep a `5s` post-active idle grace window to bridge multi-turn agent tool-execution gaps, while already-idle (`>= 5s`) or drained models switch immediately (`0 ms`). Under concurrent multi-model traffic, requests queue per model, resident models amortize the round-trip switch cost (`max(2 × T_resident, T_resident + T_waiting)`, capped at `60s`) before entering anchor-based Smart Drain (admitting only short piggybacks that fit inside remaining in-flight time), cold queues are elected by starvation guard + prefill/decode amortization + batch fill + aging score, and up to `max_concurrency` waiting requests cohort-admit together into L2 continuous batching. Any idle loaded model sleeps after `--idle-timeout` (default `10m`, or `off` to keep resident), releasing Metal memory (and spilling live prefix leaves to the SSD cold tier) until the next matching request wakes it on demand.
 
@@ -548,6 +553,15 @@ Reserved error shapes defined in [crates/server/src/error.rs](../crates/server/s
 
 ### Coding Agent Configuration
 
+You can sync any attached model automatically with `--agent` (or `--agent all` for installed agents) without overwriting existing providers, secrets, or comments:
+
+```sh
+genie attach --served-model-name qwen4 --model-hf gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic --agent pi,codex,claude-code,kimi-code,qwen
+genie detach qwen4 --agent all
+```
+
+Or edit the agent configuration files manually:
+
 #### Claude Code
 
 Create or edit `~/.claude/settings.json` (note that `ANTHROPIC_BASE_URL` omits `/v1`):
@@ -575,6 +589,89 @@ name = "Genie"
 base_url = "http://127.0.0.1:8000/v1"
 wire_api = "responses"
 requires_openai_auth = true
+```
+
+#### Pi
+
+Create or edit `~/.pi/agent/models.json`. Pi supports both standard `Generation` models and SystemOne `Decision` classifiers (`type: "classifier"`, `api: "typesafe-system-one"`):
+
+```json
+{
+  "providers": {
+    "genie": {
+      "api": "openai-completions",
+      "baseUrl": "http://127.0.0.1:8000/v1",
+      "apiKey": "local",
+      "models": [
+        {
+          "id": "qwen4",
+          "name": "[Genie] qwen4",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "contextWindow": 262144,
+          "maxTokens": 128000
+        },
+        {
+          "type": "classifier",
+          "id": "clef-flash",
+          "name": "[Genie] clef-flash",
+          "api": "typesafe-system-one",
+          "input": ["text", "image"],
+          "contextWindow": 65536
+        }
+      ]
+    }
+  }
+}
+```
+
+#### Kimi Code
+
+Create or edit `$KIMI_CODE_HOME/config.toml` (defaults to `~/.kimi-code/config.toml`):
+
+```toml
+[providers.genie]
+type = "openai"
+base_url = "http://127.0.0.1:8000/v1"
+api_key = "local"
+
+[models."genie/qwen4"]
+provider = "genie"
+model = "qwen4"
+display_name = "[Genie] qwen4"
+max_context_size = 262144
+max_output_size = 128000
+default_effort = "max"
+capabilities = ["thinking", "always_thinking", "image_in", "tool_use", "dynamically_loaded_tools"]
+support_efforts = []
+```
+
+#### Qwen
+
+Create or edit `~/.qwen/settings.json`:
+
+```json
+{
+  "env": {
+    "GENIE_API_KEY": "local"
+  },
+  "modelProviders": {
+    "openai": [
+      {
+        "id": "qwen4",
+        "name": "[Genie] qwen4",
+        "baseUrl": "http://127.0.0.1:8000/v1",
+        "envKey": "GENIE_API_KEY",
+        "generationConfig": {
+          "modalities": { "image": true },
+          "extra_body": { "enable_thinking": true, "reasoning_effort": "max" },
+          "samplingParams": { "temperature": 1, "top_p": 0.9 },
+          "contextWindowSize": 262144
+        }
+      }
+    ]
+  }
+}
 ```
 
 ### HTTP Examples
