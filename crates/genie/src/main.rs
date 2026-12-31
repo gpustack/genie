@@ -14,6 +14,7 @@
 //! not implemented, and the command does not pretend otherwise.
 
 mod adapter;
+mod agent_config;
 mod completion;
 mod hub;
 mod launchd;
@@ -361,8 +362,10 @@ genie attach --served-model-name <name>
              (--model <dir-or-gguf> | --model-hf <owner/repo[:variant][/subdir][@rev]>)
              [--gguf-shard <path> ... | --ple <path>]
              [--mmproj <path> | --no-vision]
-             [--preload] [--replace] [--idle-timeout <dur|off>]
-             [--control-socket <path>] [per-model `genie serve` options...]
+             [--preload] [--replace]
+             [--agent <pi|codex|claude-code|kimi-code|qwen|all>]
+             [--idle-timeout <dur|off>] [--control-socket <path>]
+             [per-model `genie serve` options...]
 
   Register a model with a running Genie service over its local Unix Domain
   Socket control plane. By default the model is registered in `sleeping` state
@@ -383,18 +386,26 @@ genie attach --served-model-name <name>
   --preload                   download (if needed) and load into Metal memory
                               immediately instead of waiting for the first request
   --replace                   overwrite an existing model with the same name
+  --agent <target[,...]>      sync model config to coding agent(s): pi, codex,
+                              claude-code, kimi-code, qwen, or all (repeatable
+                              or comma-separated; client-side only)
   --idle-timeout <dur|off>    override per-model idle sleep timeout
   --control-socket <path>     override control UDS path (env: GENIE_CONTROL_SOCKET)
 ";
 
 const DETACH_USAGE: &str = "\
-genie detach (--served-model-name <name> | <name> | --all) [--control-socket <path>]
+genie detach (--served-model-name <name> | <name> | --all)
+             [--agent <pi|codex|claude-code|kimi-code|qwen|all>]
+             [--control-socket <path>]
 
   Remove one or all attached models from a running Genie service over its local
   Unix Domain Socket control plane, unloading them from Metal memory if resident.
 
   --served-model-name <name>  attached model name to remove
   --all                       detach and unload every attached model
+  --agent <target[,...]>      remove detached model(s) from coding agent config(s):
+                              pi, codex, claude-code, kimi-code, qwen, or all
+                              (repeatable or comma-separated; client-side only)
   --control-socket <path>     override control UDS path (env: GENIE_CONTROL_SOCKET)
 ";
 
@@ -6574,6 +6585,8 @@ struct ParsedAttachCli {
     preload: bool,
     replace: bool,
     control_socket: PathBuf,
+    agents: agent_config::AgentSelection,
+    model_source: Option<ModelSource>,
 }
 
 fn parse_attach_cli(
@@ -6585,6 +6598,7 @@ fn parse_attach_cli(
     let mut preload = false;
     let mut replace = false;
     let mut control_socket: Option<PathBuf> = None;
+    let mut agents = agent_config::AgentSelection::default();
     let mut forwarded = Vec::with_capacity(arguments.len());
 
     let mut i = 0usize;
@@ -6603,6 +6617,18 @@ fn parse_attach_cli(
             }
             "--replace" => {
                 replace = true;
+                i += 1;
+            }
+            "--agent" => {
+                let raw = arguments
+                    .get(i + 1)
+                    .ok_or_else(|| "--agent needs a value".to_string())?;
+                agents.parse_arg(raw)?;
+                i += 2;
+            }
+            other if other.starts_with("--agent=") => {
+                let raw = &other["--agent=".len()..];
+                agents.parse_arg(raw)?;
                 i += 1;
             }
             "--control-socket" => {
@@ -6651,7 +6677,69 @@ fn parse_attach_cli(
         preload,
         replace,
         control_socket: socket,
+        agents,
+        model_source: validated.model,
     })
+}
+
+fn detect_known_local_model_kind(
+    source: Option<&ModelSource>,
+) -> Option<server::engine::ModelKind> {
+    match source? {
+        ModelSource::LocalDir(dir) => detect_model_kind(dir).ok(),
+        ModelSource::HfRepo(spec) => hub::resolve_cached_hf_model(spec)
+            .and_then(|resolved| detect_model_kind(&resolved.primary_path).ok()),
+    }
+}
+
+fn validate_attach_agents_pre_rpc(parsed: &ParsedAttachCli) -> Result<(), String> {
+    if parsed.agents.is_empty() {
+        return Ok(());
+    }
+    if let Some(known_kind) = detect_known_local_model_kind(parsed.model_source.as_ref()) {
+        agent_config::validate_selection_for_model_kind(&parsed.agents, known_kind)?;
+    }
+    Ok(())
+}
+
+fn print_agent_sync_report(report: &agent_config::AgentSyncReport) -> Result<(), String> {
+    if let Some(global_error) = &report.global_error {
+        return Err(global_error.clone());
+    }
+    if report.outcomes.is_empty() {
+        if let Some(notice) = &report.notice {
+            println!("genie: agent sync: {notice}");
+        }
+        return Ok(());
+    }
+    for outcome in &report.outcomes {
+        let path_display = outcome
+            .path
+            .as_deref()
+            .map(status::display_path_tilde)
+            .unwrap_or_default();
+        match &outcome.status {
+            agent_config::AgentSyncStatus::Updated => {
+                println!(
+                    "genie: agent {}: updated {path_display}",
+                    outcome.agent.as_str()
+                );
+            }
+            agent_config::AgentSyncStatus::Skipped(reason) => {
+                println!(
+                    "genie: agent {}: skipped ({reason})",
+                    outcome.agent.as_str()
+                );
+            }
+            agent_config::AgentSyncStatus::Failed(err) => {
+                eprintln!("genie: agent {}: failed: {err}", outcome.agent.as_str());
+            }
+        }
+    }
+    if let Some(summary) = report.error_summary() {
+        return Err(summary);
+    }
+    Ok(())
 }
 
 fn attach_command(arguments: &[String]) -> Result<(), String> {
@@ -6664,6 +6752,12 @@ fn attach_command(arguments: &[String]) -> Result<(), String> {
     let parsed = parse_attach_cli(arguments, &cwd, env_lookup)
         .map_err(|err| format!("{err}\n\n{ATTACH_USAGE}"))?;
 
+    // Fast-fail before mutating the daemon or starting a `--preload` download
+    // when local/cached inspection already knows the model kind is incompatible
+    // with the requested `--agent` target(s).
+    validate_attach_agents_pre_rpc(&parsed)?;
+
+    let control_socket = parsed.control_socket.clone();
     // Preloading downloads/loads weights and `--replace` may drain active leases,
     // so neither should abort after the short 30s metadata timeout.
     let timeout = if parsed.preload || parsed.replace {
@@ -6671,7 +6765,7 @@ fn attach_command(arguments: &[String]) -> Result<(), String> {
     } else {
         Some(server::control::DEFAULT_CONTROL_TIMEOUT)
     };
-    let client = server::control::ControlClient::new(parsed.control_socket).with_timeout(timeout);
+    let client = server::control::ControlClient::new(control_socket.clone()).with_timeout(timeout);
     let attach_req = server::control::AttachRequest {
         served_model_name: parsed.served_model_name,
         arguments: parsed.model_arguments,
@@ -6721,6 +6815,36 @@ fn attach_command(arguments: &[String]) -> Result<(), String> {
         "genie: {verb} model '{}' (state={}{ctx_suffix}, source={})",
         resp.model.served_model_name, resp.model.state, resp.model.source
     );
+
+    if !parsed.agents.is_empty() {
+        if !resp.model.agent_metadata.kind_verified {
+            eprintln!(
+                "genie: warning: model '{}' is not yet cached locally; agent sync is using \
+                 unverified fallback kind and capabilities until `genie attach --preload` or \
+                 `genie attach --replace` is run after caching",
+                resp.model.served_model_name
+            );
+        }
+        let status_client = server::control::ControlClient::new(control_socket)
+            .with_timeout(Some(server::control::DEFAULT_CONTROL_TIMEOUT));
+        let status = status_client.status().map_err(|err| {
+            format!("model {verb}, but failed to query Genie endpoint for --agent sync: {err}")
+        })?;
+        let env = agent_config::AgentPathsEnv::from_process();
+        let report = agent_config::sync_attach(
+            &parsed.agents,
+            &env,
+            &agent_config::AttachSyncInput {
+                served_model_name: resp.model.served_model_name.clone(),
+                kind: resp.model.kind,
+                context: resp.model.context,
+                metadata: resp.model.agent_metadata.clone(),
+                endpoint: status.endpoint,
+            },
+        );
+        print_agent_sync_report(&report)?;
+    }
+
     Ok(())
 }
 
@@ -6729,6 +6853,7 @@ struct ParsedDetachCli {
     served_model_name: Option<String>,
     all: bool,
     control_socket: PathBuf,
+    agents: agent_config::AgentSelection,
 }
 
 fn parse_detach_cli(
@@ -6738,6 +6863,7 @@ fn parse_detach_cli(
     let mut name: Option<String> = None;
     let mut all = false;
     let mut control_socket: Option<PathBuf> = None;
+    let mut agents = agent_config::AgentSelection::default();
     let mut i = 0usize;
     while i < arguments.len() {
         match arguments[i].as_str() {
@@ -6751,6 +6877,18 @@ fn parse_detach_cli(
                     .ok_or_else(|| "--served-model-name needs a value".to_string())?;
                 name = Some(raw.clone());
                 i += 2;
+            }
+            "--agent" => {
+                let raw = arguments
+                    .get(i + 1)
+                    .ok_or_else(|| "--agent needs a value".to_string())?;
+                agents.parse_arg(raw)?;
+                i += 2;
+            }
+            other if other.starts_with("--agent=") => {
+                let raw = &other["--agent=".len()..];
+                agents.parse_arg(raw)?;
+                i += 1;
             }
             "--control-socket" => {
                 control_socket = Some(parse_control_socket_arg(arguments, i)?);
@@ -6780,6 +6918,7 @@ fn parse_detach_cli(
         served_model_name,
         all,
         control_socket: socket,
+        agents,
     })
 }
 
@@ -6802,16 +6941,34 @@ fn detach_command(arguments: &[String]) -> Result<(), String> {
     }
     let parsed = parse_detach_cli(arguments, env_lookup)
         .map_err(|err| format!("{err}\n\n{DETACH_USAGE}"))?;
+    let control_socket = parsed.control_socket.clone();
     // Detach may wait for an in-flight download/load or active generation to drain.
-    let client = server::control::ControlClient::new(parsed.control_socket).with_timeout(None);
+    let client = server::control::ControlClient::new(control_socket.clone()).with_timeout(None);
     if parsed.all {
-        let status = client.status()?;
+        let status_client = server::control::ControlClient::new(control_socket)
+            .with_timeout(Some(server::control::DEFAULT_CONTROL_TIMEOUT));
+        let status = status_client.status()?;
         if status.models.is_empty() {
             println!("genie: no models attached");
+            if !parsed.agents.is_empty() {
+                let env = agent_config::AgentPathsEnv::from_process();
+                let report = agent_config::sync_detach(
+                    &parsed.agents,
+                    &env,
+                    &agent_config::DetachSyncInput {
+                        scope: agent_config::DetachScope::All,
+                        endpoint: status.endpoint,
+                        remaining_generation_model_count: 0,
+                    },
+                );
+                print_agent_sync_report(&report)?;
+            }
             return Ok(());
         }
         let mut detached_count = 0usize;
         let mut unloaded_count = 0usize;
+        let mut detached_names = Vec::new();
+        let mut remaining_generation_model_count = 0usize;
         let mut errors = Vec::new();
         for model in status.models {
             match client.detach(&server::control::DetachRequest {
@@ -6822,12 +6979,16 @@ fn detach_command(arguments: &[String]) -> Result<(), String> {
                     if resp.was_loaded {
                         unloaded_count += 1;
                     }
+                    detached_names.push(resp.served_model_name.clone());
                     print_detach_response(&resp);
                 }
                 Err(err) if err.contains("is not attached") => {
                     // Already detached concurrently; continue detaching the rest.
                 }
                 Err(err) => {
+                    if model.kind == server::engine::ModelKind::Generation {
+                        remaining_generation_model_count += 1;
+                    }
                     errors.push(format!("{}: {err}", model.served_model_name));
                 }
             }
@@ -6836,11 +6997,40 @@ fn detach_command(arguments: &[String]) -> Result<(), String> {
             "genie: detached {detached_count} model{} ({unloaded_count} unloaded from Metal memory)",
             if detached_count == 1 { "" } else { "s" }
         );
+        let mut agent_sync_err: Option<String> = None;
+        if !parsed.agents.is_empty() {
+            let scope = if errors.is_empty() {
+                agent_config::DetachScope::All
+            } else {
+                agent_config::DetachScope::Models(detached_names)
+            };
+            let should_sync = matches!(&scope, agent_config::DetachScope::All)
+                || matches!(&scope, agent_config::DetachScope::Models(names) if !names.is_empty());
+            if should_sync {
+                let env = agent_config::AgentPathsEnv::from_process();
+                let report = agent_config::sync_detach(
+                    &parsed.agents,
+                    &env,
+                    &agent_config::DetachSyncInput {
+                        scope,
+                        endpoint: status.endpoint,
+                        remaining_generation_model_count,
+                    },
+                );
+                if let Err(err) = print_agent_sync_report(&report) {
+                    agent_sync_err = Some(err);
+                }
+            }
+        }
         if !errors.is_empty() {
-            return Err(format!(
-                "failed to detach some models: {}",
-                errors.join("; ")
-            ));
+            let mut msg = format!("failed to detach some models: {}", errors.join("; "));
+            if let Some(sync_err) = agent_sync_err {
+                msg.push_str(&format!("; {sync_err}"));
+            }
+            return Err(msg);
+        }
+        if let Some(sync_err) = agent_sync_err {
+            return Err(sync_err);
         }
         return Ok(());
     }
@@ -6850,6 +7040,29 @@ fn detach_command(arguments: &[String]) -> Result<(), String> {
             .expect("single detach requires model name"),
     })?;
     print_detach_response(&resp);
+    if !parsed.agents.is_empty() {
+        let status_client = server::control::ControlClient::new(control_socket)
+            .with_timeout(Some(server::control::DEFAULT_CONTROL_TIMEOUT));
+        let status = status_client.status().map_err(|err| {
+            format!("model detached, but failed to query Genie endpoint for --agent sync: {err}")
+        })?;
+        let remaining_generation_model_count = status
+            .models
+            .iter()
+            .filter(|m| m.kind == server::engine::ModelKind::Generation)
+            .count();
+        let env = agent_config::AgentPathsEnv::from_process();
+        let report = agent_config::sync_detach(
+            &parsed.agents,
+            &env,
+            &agent_config::DetachSyncInput {
+                scope: agent_config::DetachScope::Models(vec![resp.served_model_name]),
+                endpoint: status.endpoint,
+                remaining_generation_model_count,
+            },
+        );
+        print_agent_sync_report(&report)?;
+    }
     Ok(())
 }
 
@@ -8335,6 +8548,78 @@ fn plan_runtime_for_serve_dir(
     (host, plan)
 }
 
+fn sampling_f32_to_json_number(value: f32) -> Option<serde_json::Number> {
+    if !value.is_finite() {
+        return None;
+    }
+    let normalized = if value == 0.0 { 0.0 } else { value };
+    serde_json::from_str::<serde_json::Number>(&format!("{normalized}")).ok()
+}
+
+fn read_generation_config_sampling_numbers(
+    model_path: &Path,
+) -> (Option<serde_json::Number>, Option<serde_json::Number>) {
+    let dir = if model_path.is_dir() {
+        model_path
+    } else if let Some(parent) = model_path.parent() {
+        parent
+    } else {
+        return (None, None);
+    };
+    let path = dir.join("generation_config.json");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return (None, None);
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return (None, None);
+    };
+    let temperature = value
+        .get("temperature")
+        .and_then(serde_json::Value::as_number)
+        .filter(|n| n.as_f64().is_some_and(|v| v.is_finite() && v >= 0.0))
+        .cloned();
+    let top_p = value
+        .get("top_p")
+        .and_then(serde_json::Value::as_number)
+        .filter(|n| {
+            n.as_f64()
+                .is_some_and(|v| v.is_finite() && v > 0.0 && v <= 1.0)
+        })
+        .cloned();
+    (temperature, top_p)
+}
+
+fn resolve_model_agent_metadata(
+    model_path: Option<&Path>,
+    profile: Option<&planner::ModelProfile>,
+    kind_verified: bool,
+    overrides: &engine::SamplingOverrides,
+    ignore_model_generation_config: bool,
+) -> server::control::ModelAgentMetadata {
+    let (cfg_temp, cfg_top_p) = if ignore_model_generation_config {
+        (None, None)
+    } else {
+        model_path
+            .map(read_generation_config_sampling_numbers)
+            .unwrap_or((None, None))
+    };
+    let default_temperature = overrides
+        .temperature
+        .and_then(sampling_f32_to_json_number)
+        .or(cfg_temp);
+    let default_top_p = overrides
+        .top_p
+        .and_then(sampling_f32_to_json_number)
+        .or(cfg_top_p);
+    server::control::ModelAgentMetadata {
+        supports_vision: profile.is_some_and(|p| p.supports_vision),
+        supports_video: profile.is_some_and(|p| p.supports_video),
+        kind_verified,
+        default_temperature,
+        default_top_p,
+    }
+}
+
 impl registry::ModelLoader for RealModelLoader {
     fn validate(
         &self,
@@ -8357,7 +8642,7 @@ impl registry::ModelLoader for RealModelLoader {
         let plan_for_local_dir = |dir: &Path,
                                   extra_gguf_shards: &[PathBuf],
                                   mmproj_path: Option<&Path>|
-         -> Option<(usize, usize)> {
+         -> Option<(usize, usize, planner::ModelProfile)> {
             let profile = planner::ModelProfile::from_local_path_with_gguf_options(
                 dir,
                 planner::GgufAuxOptions {
@@ -8418,10 +8703,10 @@ impl registry::ModelLoader for RealModelLoader {
                 expert_residency,
                 evictable_bytes,
             });
-            Some((plan.context, plan.concurrency))
+            Some((plan.context, plan.concurrency, profile))
         };
 
-        let (kind, output_format, default_context, max_concurrency) = match model {
+        let (kind, output_format, default_context, max_concurrency, agent_metadata) = match model {
             ModelSource::LocalDir(dir) => {
                 let kind = detect_model_kind(dir)?;
                 let planned = plan_for_local_dir(
@@ -8429,19 +8714,27 @@ impl registry::ModelLoader for RealModelLoader {
                     &options.extra_gguf_shards,
                     options.mmproj_path.as_deref(),
                 );
+                let agent_metadata = resolve_model_agent_metadata(
+                    Some(dir),
+                    planned.as_ref().map(|(_, _, p)| p),
+                    true,
+                    &options.overrides,
+                    options.ignore_model_generation_config,
+                );
                 (
                     Some(kind),
                     detect_model_output_format(dir),
                     options
                         .context
-                        .or_else(|| planned.map(|(ctx, _)| ctx))
+                        .or_else(|| planned.as_ref().map(|(ctx, _, _)| *ctx))
                         .or_else(|| read_local_config_context_hint(dir))
                         .or(Some(planner::DEFAULT_TARGET_CONTEXT)),
                     if options.concurrency_explicit {
                         options.concurrency
                     } else {
-                        planned.map_or(options.concurrency, |(_, c)| c)
+                        planned.as_ref().map_or(options.concurrency, |(_, c, _)| *c)
                     },
+                    agent_metadata,
                 )
             }
             ModelSource::HfRepo(spec) => {
@@ -8456,26 +8749,42 @@ impl registry::ModelLoader for RealModelLoader {
                     let kind = detect_model_kind(cached_path)?;
                     let planned =
                         plan_for_local_dir(cached_path, &merged_shards, merged_mmproj.as_deref());
+                    let agent_metadata = resolve_model_agent_metadata(
+                        Some(cached_path),
+                        planned.as_ref().map(|(_, _, p)| p),
+                        true,
+                        &options.overrides,
+                        options.ignore_model_generation_config,
+                    );
                     (
                         Some(kind),
                         detect_model_output_format(cached_path),
                         options
                             .context
-                            .or_else(|| planned.map(|(ctx, _)| ctx))
+                            .or_else(|| planned.as_ref().map(|(ctx, _, _)| *ctx))
                             .or_else(|| read_local_config_context_hint(cached_path))
                             .or(Some(planner::DEFAULT_TARGET_CONTEXT)),
                         if options.concurrency_explicit {
                             options.concurrency
                         } else {
-                            planned.map_or(options.concurrency, |(_, c)| c)
+                            planned.as_ref().map_or(options.concurrency, |(_, c, _)| *c)
                         },
+                        agent_metadata,
                     )
                 } else {
+                    let agent_metadata = resolve_model_agent_metadata(
+                        None,
+                        None,
+                        false,
+                        &options.overrides,
+                        options.ignore_model_generation_config,
+                    );
                     (
                         None,
                         server::parsers::OutputFormat::QwenXml,
                         options.context.or(Some(planner::DEFAULT_TARGET_CONTEXT)),
                         options.concurrency,
+                        agent_metadata,
                     )
                 }
             }
@@ -8488,6 +8797,7 @@ impl registry::ModelLoader for RealModelLoader {
             max_images: options.max_images,
             output_format,
             idle_timeout_override: options.idle_timeout_override,
+            agent_metadata,
         })
     }
 
@@ -8744,6 +9054,13 @@ impl registry::ModelLoader for RealModelLoader {
         let disable_vision = options.disable_vision;
         let disable_async_schedule = options.disable_async_schedule;
         let mask_eos_on_ignore_eos = options.mask_eos_on_ignore_eos;
+        let agent_metadata = resolve_model_agent_metadata(
+            Some(&model_dir),
+            Some(&profile),
+            true,
+            &overrides,
+            ignore_model_generation_config,
+        );
 
         Ok(registry::PreparedModel {
             kind,
@@ -8752,6 +9069,7 @@ impl registry::ModelLoader for RealModelLoader {
             max_concurrency: pre_max_concurrency,
             max_images,
             output_format,
+            agent_metadata: agent_metadata.clone(),
             opener: Box::new(move || {
                 // Re-plan after `ModelManager::reserve_loading_slot` finishes victim eviction.
                 // Every evicted victim's Metal buffers have already been shut down and unwired,
@@ -8858,6 +9176,7 @@ impl registry::ModelLoader for RealModelLoader {
                             max_images,
                             output_format,
                             estimated_uma_bytes: actual_uma_bytes,
+                            agent_metadata,
                         })
                     }
                     server::engine::ModelKind::Transcription => {
@@ -8877,6 +9196,7 @@ impl registry::ModelLoader for RealModelLoader {
                             max_images,
                             output_format,
                             estimated_uma_bytes,
+                            agent_metadata,
                         })
                     }
                     server::engine::ModelKind::Generation => {
@@ -8898,6 +9218,7 @@ impl registry::ModelLoader for RealModelLoader {
                             max_images,
                             output_format,
                             estimated_uma_bytes: actual_uma_bytes,
+                            agent_metadata,
                         })
                     }
                 }
@@ -11334,6 +11655,8 @@ mod tests {
             is_remote: false,
             kind: server::engine::ModelKind::Generation,
             architecture: planner::ModelArchitecture::Qwen35,
+            supports_vision: true,
+            supports_video: false,
             quant_label: "Q4G64".to_string(),
             max_position_embeddings: 262_144,
             full_attention_layers: 16,
@@ -11480,6 +11803,8 @@ mod tests {
             is_remote: false,
             kind: server::engine::ModelKind::Generation,
             architecture: planner::ModelArchitecture::Qwen35,
+            supports_vision: true,
+            supports_video: false,
             quant_label: "Q5G64".to_string(),
             max_position_embeddings: 262_144,
             full_attention_layers: 16,
@@ -11602,6 +11927,8 @@ mod tests {
             is_remote: false,
             kind: server::engine::ModelKind::Generation,
             architecture: planner::ModelArchitecture::Qwen35,
+            supports_vision: true,
+            supports_video: false,
             quant_label: "Q4G64".to_string(),
             max_position_embeddings: 131_072,
             full_attention_layers: 16,
@@ -11994,6 +12321,8 @@ mod tests {
             is_remote: false,
             kind: server::engine::ModelKind::Generation,
             architecture: planner::ModelArchitecture::Qwen35,
+            supports_vision: true,
+            supports_video: false,
             quant_label: "Q4G64".to_string(),
             max_position_embeddings: 262_144,
             full_attention_layers: 16,
@@ -13123,6 +13452,8 @@ mod tests {
                 is_remote: false,
                 kind: server::engine::ModelKind::Generation,
                 architecture: planner::ModelArchitecture::Inkling2Loop,
+                supports_vision: true,
+                supports_video: false,
                 quant_label: "Q4G64".to_string(),
                 max_position_embeddings: 1_048_576,
                 full_attention_layers: 8,
@@ -14002,6 +14333,250 @@ mod tests {
         assert!(run(&["detach".to_string(), "--help".to_string()]).is_ok());
         assert!(run(&["stop".to_string(), "--unknown".to_string()]).is_err());
         assert!(run(&["ps".to_string(), "--unknown".to_string()]).is_err());
+    }
+
+    #[test]
+    fn attach_and_detach_cli_parse_agent_flags_strip_before_model_args_and_fast_fail() {
+        let cwd = PathBuf::from("/tmp");
+
+        // Repeatable, comma-separated, `--agent=<val>`, and case-insensitive parsing on attach.
+        let attached = parse_attach_cli(
+            &arguments(&[
+                "--served-model-name",
+                "qwen4",
+                "--model-hf",
+                "gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic",
+                "--agent",
+                "Pi,qwen",
+                "--agent=codex,pi",
+            ]),
+            &cwd,
+            |_| None,
+        )
+        .expect("attach with --agent parses");
+        assert_eq!(
+            attached.agents.explicit,
+            vec![
+                agent_config::AgentTarget::Pi,
+                agent_config::AgentTarget::Qwen,
+                agent_config::AgentTarget::Codex,
+            ]
+        );
+        assert!(!attached.agents.include_installed_all);
+        // `--agent` must be stripped before building `AttachRequest.arguments`.
+        assert!(
+            !attached
+                .model_arguments
+                .iter()
+                .any(|arg| arg == "--agent" || arg.starts_with("--agent=")),
+            "--agent leaked into model_arguments: {:?}",
+            attached.model_arguments
+        );
+
+        // Fast-fail on invalid `--agent` values on attach.
+        for bad in [
+            vec![
+                "--served-model-name",
+                "qwen4",
+                "--model-hf",
+                "org/repo",
+                "--agent",
+            ],
+            vec![
+                "--served-model-name",
+                "qwen4",
+                "--model-hf",
+                "org/repo",
+                "--agent",
+                "",
+            ],
+            vec![
+                "--served-model-name",
+                "qwen4",
+                "--model-hf",
+                "org/repo",
+                "--agent=",
+            ],
+            vec![
+                "--served-model-name",
+                "qwen4",
+                "--model-hf",
+                "org/repo",
+                "--agent",
+                "pi,",
+            ],
+            vec![
+                "--served-model-name",
+                "qwen4",
+                "--model-hf",
+                "org/repo",
+                "--agent",
+                ",qwen",
+            ],
+            vec![
+                "--served-model-name",
+                "qwen4",
+                "--model-hf",
+                "org/repo",
+                "--agent",
+                "pi,,qwen",
+            ],
+            vec![
+                "--served-model-name",
+                "qwen4",
+                "--model-hf",
+                "org/repo",
+                "--agent",
+                "cursor",
+            ],
+        ] {
+            assert!(
+                parse_attach_cli(&arguments(&bad), &cwd, |_| None).is_err(),
+                "expected attach parse failure for {bad:?}"
+            );
+        }
+
+        // Detach accepts `--agent <val>` and `--agent=<val>` with model name or `--all`.
+        let detached = parse_detach_cli(
+            &arguments(&["qwen4", "--agent", "kimi-code", "--agent=Claude-Code,all"]),
+            |_| None,
+        )
+        .expect("detach with --agent parses");
+        assert_eq!(detached.served_model_name.as_deref(), Some("qwen4"));
+        assert!(detached.agents.include_installed_all);
+        assert_eq!(
+            detached.agents.explicit,
+            vec![
+                agent_config::AgentTarget::KimiCode,
+                agent_config::AgentTarget::ClaudeCode,
+            ]
+        );
+
+        // Passing `--agent` on detach without model or `--all` fails with existing validation error.
+        let detach_missing = parse_detach_cli(&arguments(&["--agent", "pi"]), |_| None)
+            .expect_err("detach --agent without model or --all must fail");
+        assert!(detach_missing.contains("--served-model-name"));
+
+        // Invalid `--agent` on detach fails fast.
+        assert!(parse_detach_cli(&arguments(&["--all", "--agent", "cursor"]), |_| None).is_err());
+        assert!(parse_detach_cli(&arguments(&["--all", "--agent=pi,"]), |_| None).is_err());
+
+        // Help text documents `--agent` and all target names.
+        for target in ["pi", "codex", "claude-code", "kimi-code", "qwen", "all"] {
+            assert!(ATTACH_USAGE.contains("--agent") && ATTACH_USAGE.contains(target));
+            assert!(DETACH_USAGE.contains("--agent") && DETACH_USAGE.contains(target));
+        }
+    }
+
+    #[test]
+    fn attach_pre_rpc_agent_validation_rejects_incompatible_local_model_kinds() {
+        let cwd = PathBuf::from("/tmp");
+
+        // 1. Local Transcription (cohere_asr_v2) directory fails fast for any `--agent`.
+        let asr_dir = TempDir::new("attach_pre_rpc_asr");
+        asr_dir.write(
+            "config.json",
+            br#"{"model_type":"cohere_asr_v2","architectures":["CohereAsrV2ForConditionalGeneration"]}"#,
+        );
+        let asr_str = asr_dir.path().to_string_lossy().to_string();
+        for target in ["pi", "all", "codex"] {
+            let parsed = parse_attach_cli(
+                &arguments(&[
+                    "--served-model-name",
+                    "asr",
+                    "--model",
+                    &asr_str,
+                    "--agent",
+                    target,
+                ]),
+                &cwd,
+                |_| None,
+            )
+            .expect("asr attach parses");
+            let err = validate_attach_agents_pre_rpc(&parsed)
+                .expect_err("pre-RPC validation must reject transcription model with --agent");
+            assert!(err.contains("transcription"));
+        }
+
+        // 2. Local Decision (Clef) directory accepts `pi` and `all`, rejects `codex` and `pi,codex`.
+        let clef_dir = TempDir::new("attach_pre_rpc_clef");
+        clef_dir.write(
+            "config.json",
+            br#"{"model_type":"qwen3_5","hidden_size":64,"num_hidden_layers":1}"#,
+        );
+        let head_cfg = joint_schema::JointHeadConfig {
+            hidden_size: 64,
+            width: 8,
+            routing_layers: 1,
+            layers: 1,
+            heads: 2,
+            feedforward: 16,
+        };
+        clef_dir.write(
+            joint_schema::JOINT_HEAD_CONFIG_FILE,
+            serde_json::to_string(&head_cfg).unwrap().as_bytes(),
+        );
+        let mut jh_header = serde_json::Map::new();
+        let mut jh_offset = 0usize;
+        for (name, shape) in head_cfg.expected_tensors() {
+            let elems: usize = shape.iter().product::<usize>().max(1);
+            let byte_len = elems * 2;
+            jh_header.insert(
+                name,
+                serde_json::json!({
+                    "dtype": "BF16",
+                    "shape": shape,
+                    "data_offsets": [jh_offset, jh_offset + byte_len],
+                }),
+            );
+            jh_offset += byte_len;
+        }
+        let jh_header_bytes = serde_json::Value::Object(jh_header)
+            .to_string()
+            .into_bytes();
+        let mut head_payload = Vec::with_capacity(8 + jh_header_bytes.len() + jh_offset);
+        head_payload.extend_from_slice(&(jh_header_bytes.len() as u64).to_le_bytes());
+        head_payload.extend_from_slice(&jh_header_bytes);
+        head_payload.resize(8 + jh_header_bytes.len() + jh_offset, 0u8);
+        clef_dir.write(joint_schema::JOINT_HEAD_WEIGHTS_FILE, &head_payload);
+        let clef_str = clef_dir.path().to_string_lossy().to_string();
+
+        for allowed in ["pi", "all", "pi,all"] {
+            let parsed = parse_attach_cli(
+                &arguments(&[
+                    "--served-model-name",
+                    "clef",
+                    "--model",
+                    &clef_str,
+                    "--agent",
+                    allowed,
+                ]),
+                &cwd,
+                |_| None,
+            )
+            .expect("clef attach parses");
+            validate_attach_agents_pre_rpc(&parsed).unwrap_or_else(|err| {
+                panic!("expected '{allowed}' to be accepted for Decision: {err}")
+            });
+        }
+        for rejected in ["codex", "pi,codex", "qwen"] {
+            let parsed = parse_attach_cli(
+                &arguments(&[
+                    "--served-model-name",
+                    "clef",
+                    "--model",
+                    &clef_str,
+                    "--agent",
+                    rejected,
+                ]),
+                &cwd,
+                |_| None,
+            )
+            .expect("clef attach parses");
+            let err = validate_attach_agents_pre_rpc(&parsed)
+                .expect_err("expected non-pi explicit agent to fail pre-RPC for Decision");
+            assert!(err.contains("only 'pi'"));
+        }
     }
 
     #[test]
@@ -17177,6 +17752,205 @@ mod tests {
         assert!(loader.lookup_cached_snapshot(&spec, true).is_none());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn real_model_loader_populates_agent_metadata_and_sampling_precedence() {
+        assert_eq!(
+            sampling_f32_to_json_number(0.9_f32).map(|n| n.to_string()),
+            Some("0.9".to_string()),
+            "f32 0.9 must serialize as exact 0.9 without f32->f64 drift"
+        );
+        assert_eq!(
+            sampling_f32_to_json_number(0.0_f32).map(|n| n.to_string()),
+            Some("0".to_string())
+        );
+        assert_eq!(
+            sampling_f32_to_json_number(-0.0_f32).map(|n| n.to_string()),
+            Some("0".to_string())
+        );
+        assert_eq!(sampling_f32_to_json_number(f32::NAN), None);
+        assert_eq!(sampling_f32_to_json_number(f32::INFINITY), None);
+
+        let dir = TempDir::new("real_loader_agent_metadata");
+        let cfg = serde_json::json!({
+            "model_type": "qwen4_moe",
+            "text_config": {
+                "model_type": "qwen4_moe",
+                "hidden_size": 256,
+                "intermediate_size": 128,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "vocab_size": 128,
+                "max_position_embeddings": 65536,
+                "rms_norm_eps": 1e-6,
+                "layer_types": ["linear_attention", "qwen_sparse_attention"],
+                "linear_num_key_heads": 4,
+                "linear_num_value_heads": 4,
+                "linear_key_head_dim": 64,
+                "linear_value_head_dim": 64,
+                "linear_conv_kernel_dim": 4,
+                "num_experts": 8,
+                "num_experts_per_tok": 2,
+                "moe_intermediate_size": 128,
+                "shared_expert_intermediate_size": 128
+            },
+            "vision_config": {
+                "model_type": "qwen4_moe_vision",
+                "depth": 2,
+                "hidden_size": 64,
+                "num_heads": 4,
+                "intermediate_size": 128,
+                "out_hidden_size": 256,
+                "patch_size": 16,
+                "temporal_patch_size": 2,
+                "spatial_merge_size": 2,
+                "in_channels": 3,
+                "num_position_embeddings": 64,
+                "deepstack_visual_indexes": []
+            }
+        });
+        std::fs::write(dir.path().join("config.json"), cfg.to_string()).unwrap();
+        std::fs::write(
+            dir.path().join("generation_config.json"),
+            r#"{"temperature": 0.6, "top_p": 0.95}"#,
+        )
+        .unwrap();
+
+        let loader = RealModelLoader::default();
+        let dir_str = dir.path().display().to_string();
+
+        // 1. Default flags inherit generation_config.json and vision capability.
+        let v_default = <RealModelLoader as registry::ModelLoader>::validate(
+            &loader,
+            "qwen4",
+            &["--model".to_string(), dir_str.clone()],
+        )
+        .expect("validate local qwen4 vlm");
+        assert!(v_default.agent_metadata.kind_verified);
+        assert!(v_default.agent_metadata.supports_vision);
+        assert!(!v_default.agent_metadata.supports_video);
+        assert_eq!(
+            v_default
+                .agent_metadata
+                .default_temperature
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("0.6")
+        );
+        assert_eq!(
+            v_default
+                .agent_metadata
+                .default_top_p
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("0.95")
+        );
+
+        // 2. Explicit CLI overrides beat generation_config.json with exact JSON decimal representation.
+        let v_override = <RealModelLoader as registry::ModelLoader>::validate(
+            &loader,
+            "qwen4",
+            &[
+                "--model".to_string(),
+                dir_str.clone(),
+                "--temperature".to_string(),
+                "0.9".to_string(),
+                "--no-vision".to_string(),
+            ],
+        )
+        .expect("validate with temperature override and --no-vision");
+        assert!(!v_override.agent_metadata.supports_vision);
+        assert_eq!(
+            v_override
+                .agent_metadata
+                .default_temperature
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("0.9")
+        );
+        assert_eq!(
+            v_override
+                .agent_metadata
+                .default_top_p
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("0.95")
+        );
+
+        // 3. `--no-generation-config` skips generation_config.json while keeping explicit overrides.
+        let v_no_gen = <RealModelLoader as registry::ModelLoader>::validate(
+            &loader,
+            "qwen4",
+            &[
+                "--model".to_string(),
+                dir_str.clone(),
+                "--no-generation-config".to_string(),
+            ],
+        )
+        .expect("validate with --no-generation-config");
+        assert_eq!(v_no_gen.agent_metadata.default_temperature, None);
+        assert_eq!(v_no_gen.agent_metadata.default_top_p, None);
+
+        let v_no_gen_with_override = <RealModelLoader as registry::ModelLoader>::validate(
+            &loader,
+            "qwen4",
+            &[
+                "--model".to_string(),
+                dir_str,
+                "--no-generation-config".to_string(),
+                "--top-p".to_string(),
+                "0.85".to_string(),
+            ],
+        )
+        .expect("validate with --no-generation-config and --top-p");
+        assert_eq!(
+            v_no_gen_with_override.agent_metadata.default_temperature,
+            None
+        );
+        assert_eq!(
+            v_no_gen_with_override
+                .agent_metadata
+                .default_top_p
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("0.85")
+        );
+
+        // 4. Uncached remote HF repo reports kind_verified=false, vision/video=false,
+        // while preserving explicit CLI sampling overrides.
+        let v_remote = <RealModelLoader as registry::ModelLoader>::validate(
+            &loader,
+            "remote",
+            &[
+                "--model-hf".to_string(),
+                "nonexistent-owner-genie-test/uncached-repo-metadata".to_string(),
+                "--temperature".to_string(),
+                "0.9".to_string(),
+            ],
+        )
+        .expect("validate uncached remote hf repo");
+        assert_eq!(v_remote.kind, None);
+        assert!(!v_remote.agent_metadata.kind_verified);
+        assert!(!v_remote.agent_metadata.supports_vision);
+        assert!(!v_remote.agent_metadata.supports_video);
+        assert_eq!(
+            v_remote
+                .agent_metadata
+                .default_temperature
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("0.9")
+        );
+        assert_eq!(v_remote.agent_metadata.default_top_p, None);
     }
 
     #[test]

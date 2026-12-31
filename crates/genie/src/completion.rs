@@ -450,7 +450,7 @@ _genie_completions() {
 
     local attach_flags="
         --served-model-name --model --model-hf --gguf-shard --ple --mmproj --no-vision --preload --replace
-        --idle-timeout --control-socket
+        --agent --idle-timeout --control-socket
         --context --kv-format --activation-format --cached-state-format
         --kv-pool-bytes --concurrency --max-images
         --no-ane-accelerate --no-expert-streaming --no-gpu-keepalive
@@ -560,6 +560,10 @@ _genie_completions() {
             COMPREPLY=( $(compgen -W "$(_genie_attached_models)" -- "$cur") )
             return 0
             ;;
+        --agent)
+            COMPREPLY=( $(compgen -W "pi codex claude-code kimi-code qwen all" -- "$cur") )
+            return 0
+            ;;
     esac
 
     case "$cmd" in
@@ -574,7 +578,7 @@ _genie_completions() {
             ;;
         detach)
             if [[ "$cur" == -* ]]; then
-                COMPREPLY=( $(compgen -W "--served-model-name --all --control-socket -h --help" -- "$cur") )
+                COMPREPLY=( $(compgen -W "--served-model-name --agent --all --control-socket -h --help" -- "$cur") )
             else
                 COMPREPLY=( $(compgen -W "$(_genie_attached_models)" -- "$cur") )
             fi
@@ -798,12 +802,14 @@ _genie() {
                     _arguments -s \
                         '--preload[Download and load into Metal memory immediately]' \
                         '--replace[Overwrite an existing attached model with the same name]' \
+                        '*--agent[Sync model configuration to coding agent(s)]:agent:(pi codex claude-code kimi-code qwen all)' \
                         '--control-socket[Control Unix domain socket path]:file:_files' \
                         "${reply[@]}"
                     ;;
                 detach)
                     _arguments -s \
                         '--served-model-name[Attached model name to detach]:model:_genie_attached_models' \
+                        '*--agent[Sync model configuration to coding agent(s)]:agent:(pi codex claude-code kimi-code qwen all)' \
                         '--all[Detach and unload every attached model]' \
                         '--control-socket[Control Unix domain socket path]:file:_files' \
                         '(-h --help)'{-h,--help}'[Show help message]' \
@@ -1244,5 +1250,73 @@ mod tests {
         assert!(zsh.contains("--mmproj"));
         assert!(zsh.contains("--no-vision"));
         assert!(zsh.contains("--reasoning-effort"));
+    }
+
+    fn slice_between<'a>(haystack: &'a str, start: &str, end: &str) -> &'a str {
+        let from = haystack
+            .find(start)
+            .unwrap_or_else(|| panic!("missing start marker '{start}'"));
+        let rest = &haystack[from..];
+        let to = rest
+            .find(end)
+            .unwrap_or_else(|| panic!("missing end marker '{end}' after '{start}'"));
+        &rest[..to]
+    }
+
+    #[test]
+    fn completion_scripts_scope_agent_flag_to_attach_and_detach() {
+        let expected_agents = ["pi", "codex", "claude-code", "kimi-code", "qwen", "all"];
+
+        let bash = generate_completion_script(CompletionShell::Bash);
+        let bash_serve_flags =
+            slice_between(bash, "local serve_flags=\"", "\"\n\n    local attach_flags");
+        let bash_attach_flags =
+            slice_between(bash, "local attach_flags=\"", "\"\n\n    if [[ $cword");
+        let bash_start_case = slice_between(bash, "        start)\n", "        attach)\n");
+        let bash_detach_case = slice_between(bash, "        detach)\n", "        ps)\n");
+        let bash_agent_prev = slice_between(bash, "        --agent)\n", "    esac\n");
+
+        assert!(!bash_serve_flags.contains("--agent"));
+        assert!(!bash_start_case.contains("--agent"));
+        assert!(bash_attach_flags.contains("--agent"));
+        assert!(bash_detach_case.contains("--agent"));
+        for agent in expected_agents {
+            assert!(
+                bash_agent_prev.contains(agent),
+                "bash --agent value completion missing '{agent}'"
+            );
+        }
+
+        let zsh = generate_completion_script(CompletionShell::Zsh);
+        let zsh_common_args = slice_between(zsh, "_genie_serve_common_args() {", "\n}\n\n_genie()");
+        let zsh_serve_case =
+            slice_between(zsh, "                serve)\n", "                start)\n");
+        let zsh_start_case =
+            slice_between(zsh, "                start)\n", "                attach)\n");
+        let zsh_attach_case = slice_between(
+            zsh,
+            "                attach)\n",
+            "                detach)\n",
+        );
+        let zsh_detach_case =
+            slice_between(zsh, "                detach)\n", "                ps)\n");
+        let expected_zsh_spec =
+            "'*--agent[Sync model configuration to coding agent(s)]:agent:(pi codex claude-code kimi-code qwen all)'";
+
+        assert!(!zsh_common_args.contains("--agent"));
+        assert!(!zsh_serve_case.contains("--agent"));
+        assert!(!zsh_start_case.contains("--agent"));
+        assert!(zsh_attach_case.contains(expected_zsh_spec));
+        assert!(zsh_detach_case.contains(expected_zsh_spec));
+        for agent in expected_agents {
+            assert!(
+                zsh_attach_case.contains(agent),
+                "zsh attach --agent completion missing '{agent}'"
+            );
+            assert!(
+                zsh_detach_case.contains(agent),
+                "zsh detach --agent completion missing '{agent}'"
+            );
+        }
     }
 }

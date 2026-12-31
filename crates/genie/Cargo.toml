@@ -39,6 +39,7 @@ serde_json = "1.0.154"
 server = { path = "../server" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 tokio-util = { version = "0.7", default-features = false }
+toml_edit = { version = "0.22", default-features = false, features = ["parse", "display"] }
 # The visual front end: the command line plans an image or a frame sequence
 # with the same code the engine admits a request through.
 vision = { path = "../vision" }

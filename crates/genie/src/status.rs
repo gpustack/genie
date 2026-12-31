@@ -2359,6 +2359,10 @@ fn collect_attached_models_for_args(
             last_active_secs_ago: None,
             last_error: None,
             arguments: spec.arguments,
+            agent_metadata: server::control::ModelAgentMetadata {
+                kind_verified: spec.kind_verified,
+                ..Default::default()
+            },
         })
         .collect())
 }
@@ -2472,6 +2476,7 @@ mod tests {
                 "--prefix-cache-salt".to_string(),
                 "my salt's value".to_string(),
             ],
+            agent_metadata: server::control::ModelAgentMetadata::default(),
         };
         assert_eq!(
             format_attach_replace_command(&model),
@@ -2575,6 +2580,7 @@ mod tests {
                 last_active_secs_ago: Some(12),
                 last_error: None,
                 arguments: vec![],
+                agent_metadata: server::control::ModelAgentMetadata::default(),
             }],
             total_rss_bytes: 512 * 1024 * 1024,
             total_phys_footprint_bytes: None,
@@ -2701,6 +2707,7 @@ mod tests {
                 last_active_secs_ago: None,
                 last_error: None,
                 arguments: vec![],
+                agent_metadata: server::control::ModelAgentMetadata::default(),
             }],
             total_rss_bytes: 0,
             total_phys_footprint_bytes: None,
