@@ -1160,6 +1160,39 @@ fn attach_codex(path: &Path, input: &AttachSyncInput, base_url: &str) -> Result<
     write_file_atomic(&target, doc.to_string().as_bytes())
 }
 
+fn remove_toml_root_key_preserving_comments(doc: &mut DocumentMut, key: &str) {
+    let saved_comments: Option<String> = doc
+        .key(key)
+        .and_then(|k| k.leaf_decor().prefix())
+        .and_then(|raw| raw.as_str())
+        .and_then(|prefix| {
+            prefix.contains('#').then(|| {
+                let mut kept = String::new();
+                for line in prefix.lines() {
+                    if line.trim_start().starts_with('#') {
+                        kept.push_str(line);
+                        kept.push('\n');
+                    }
+                }
+                kept
+            })
+        })
+        .filter(|s| !s.is_empty());
+
+    doc.remove(key);
+
+    if let Some(comments) = saved_comments {
+        let mut combined = doc
+            .decor()
+            .prefix()
+            .and_then(|raw| raw.as_str())
+            .unwrap_or("")
+            .to_string();
+        combined.push_str(&comments);
+        doc.decor_mut().set_prefix(combined);
+    }
+}
+
 fn detach_codex(
     path: &Path,
     scope: &DetachScope,
@@ -1187,8 +1220,8 @@ fn detach_codex(
         };
 
     if root_matches {
-        doc.remove("model");
-        doc.remove("model_provider");
+        remove_toml_root_key_preserving_comments(&mut doc, "model");
+        remove_toml_root_key_preserving_comments(&mut doc, "model_provider");
         changed = true;
     }
 
@@ -1421,7 +1454,7 @@ fn detach_kimi_code(path: &Path, scope: &DetachScope) -> Result<Option<()>, Stri
         .map(str::to_string)
     {
         if removed_keys.iter().any(|key| key == &default_model) {
-            doc.remove("default_model");
+            remove_toml_root_key_preserving_comments(&mut doc, "default_model");
             changed = true;
         }
     }
@@ -1991,7 +2024,13 @@ base_url = \"https://api.openai.com/v1\"
             },
         );
         assert!(report.error_summary().is_none());
-        let parsed: DocumentMut = fs::read_to_string(&codex_path).unwrap().parse().unwrap();
+        let after_detach = fs::read_to_string(&codex_path).unwrap();
+        assert!(
+            after_detach.contains("# User top comment"),
+            "top comment above removed root model key must survive detach:\n{after_detach}"
+        );
+        assert!(after_detach.contains("# Keep sibling provider intact"));
+        let parsed: DocumentMut = after_detach.parse().unwrap();
         assert!(parsed.get("model").is_none());
         assert!(parsed.get("model_provider").is_none());
         assert!(parsed["model_providers"].get("genie").is_some());

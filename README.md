@@ -106,7 +106,7 @@ genie detach qwen4 --agent all
         "apiKey": "local",
         "models": [
           { "id": "qwen4", "name": "[Genie] qwen4", "reasoning": true, "input": ["text", "image"], "contextWindow": 262144, "maxTokens": 128000 },
-          { "type": "classifier", "id": "clef-flash", "name": "[Genie] clef-flash", "api": "typesafe-system-one", "input": ["text", "image"], "contextWindow": 65536 }
+          { "type": "classifier", "id": "clef-flash", "name": "[Genie] clef-flash", "api": "typesafe-system-one", "input": ["text", "image"], "contextWindow": 65536, "compat": { "imageInput": "images", "sendImageOptInHeader": false } }
         ]
       }
     }

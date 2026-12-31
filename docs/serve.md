@@ -617,7 +617,11 @@ Create or edit `~/.pi/agent/models.json`. Pi supports both standard `Generation`
           "name": "[Genie] clef-flash",
           "api": "typesafe-system-one",
           "input": ["text", "image"],
-          "contextWindow": 65536
+          "contextWindow": 65536,
+          "compat": {
+            "imageInput": "images",
+            "sendImageOptInHeader": false
+          }
         }
       ]
     }
