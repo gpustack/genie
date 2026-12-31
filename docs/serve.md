@@ -164,7 +164,11 @@ genie attach --served-model-name qwen4 --model /path/to/checkpoint --replace
 genie ps
 genie ps --args
 
-# Detach and unload one or all models from Metal memory (and clean synced agent configs):
+# Detach and unload one or all models from Metal memory:
+genie detach --served-model-name inkling
+genie detach --all
+
+# Detach and also clean synced coding-agent configs:
 genie detach --served-model-name inkling --agent all
 genie detach --all --agent all
 ```

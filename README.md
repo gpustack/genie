@@ -71,6 +71,7 @@ Sync coding-agent configs automatically on `attach` / `detach` (preserving exist
 ```sh
 # Sync automatically on attach (targets: pi, codex, claude-code, kimi-code, qwen, all)
 genie attach --served-model-name qwen4 --model-hf gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic --agent pi,codex,claude-code,kimi-code,qwen
+# Decision classifiers sync to pi only (other agents are skipped under --agent all)
 genie attach --served-model-name clef-flash --model-hf gpustack/Clef-Flash-MLX-4bit-dynamic --agent all
 genie detach qwen4 --agent all
 ```
