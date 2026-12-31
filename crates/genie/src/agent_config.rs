@@ -637,6 +637,8 @@ struct FileSnapshot {
     len: u64,
     mtime_sec: i64,
     mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
 }
 
 impl FileSnapshot {
@@ -647,6 +649,8 @@ impl FileSnapshot {
             len: meta.len(),
             mtime_sec: meta.mtime(),
             mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
         }
     }
 }
@@ -657,6 +661,7 @@ struct ResolvedConfigTarget {
     existing_mode: Option<u32>,
     exists: bool,
     snapshot: Option<FileSnapshot>,
+    existing_bytes: Option<Vec<u8>>,
 }
 
 fn resolve_config_target(path: &Path) -> Result<ResolvedConfigTarget, String> {
@@ -667,6 +672,7 @@ fn resolve_config_target(path: &Path) -> Result<ResolvedConfigTarget, String> {
             existing_mode: None,
             exists: false,
             snapshot: None,
+            existing_bytes: None,
         }),
         Err(err) => Err(format!(
             "cannot inspect config path '{}': {err}",
@@ -694,20 +700,26 @@ fn resolve_config_target(path: &Path) -> Result<ResolvedConfigTarget, String> {
                         canonical.display()
                     ));
                 }
+                let bytes = fs::read(&canonical)
+                    .map_err(|err| format!("failed to read config '{}': {err}", path.display()))?;
                 Ok(ResolvedConfigTarget {
                     original_path: path.to_path_buf(),
                     write_path: canonical,
                     existing_mode: Some(target_meta.permissions().mode() & 0o777),
                     exists: true,
                     snapshot: Some(FileSnapshot::from_metadata(&target_meta)),
+                    existing_bytes: Some(bytes),
                 })
             } else if meta.file_type().is_file() {
+                let bytes = fs::read(path)
+                    .map_err(|err| format!("failed to read config '{}': {err}", path.display()))?;
                 Ok(ResolvedConfigTarget {
                     original_path: path.to_path_buf(),
                     write_path: path.to_path_buf(),
                     existing_mode: Some(meta.permissions().mode() & 0o777),
                     exists: true,
                     snapshot: Some(FileSnapshot::from_metadata(&meta)),
+                    existing_bytes: Some(bytes),
                 })
             } else {
                 Err(format!(
@@ -724,6 +736,7 @@ fn verify_target_unchanged(target: &ResolvedConfigTarget) -> Result<(), String> 
     if current.exists != target.exists
         || current.write_path != target.write_path
         || current.snapshot != target.snapshot
+        || current.existing_bytes != target.existing_bytes
     {
         return Err(format!(
             "config path '{}' changed concurrently during update; aborting without overwriting",
@@ -861,10 +874,10 @@ fn load_json_object(
     target: &ResolvedConfigTarget,
     display_path: &Path,
 ) -> Result<Map<String, JsonValue>, String> {
-    if !target.exists {
+    let Some(bytes) = target.existing_bytes.as_deref() else {
         return Ok(Map::new());
-    }
-    let raw = fs::read_to_string(&target.write_path).map_err(|err| {
+    };
+    let raw = std::str::from_utf8(bytes).map_err(|err| {
         format!(
             "failed to read JSON config '{}': {err}",
             display_path.display()
@@ -876,7 +889,7 @@ fn load_json_object(
             display_path.display()
         ));
     }
-    let value: JsonValue = serde_json::from_str(&raw).map_err(|err| {
+    let value: JsonValue = serde_json::from_str(raw).map_err(|err| {
         format!(
             "failed to parse JSON in '{}': {err}",
             display_path.display()
@@ -905,17 +918,17 @@ fn load_toml_document(
     target: &ResolvedConfigTarget,
     display_path: &Path,
 ) -> Result<DocumentMut, String> {
-    if !target.exists {
+    let Some(bytes) = target.existing_bytes.as_deref() else {
         return Ok(DocumentMut::new());
-    }
-    let raw = fs::read_to_string(&target.write_path).map_err(|err| {
+    };
+    let raw = std::str::from_utf8(bytes).map_err(|err| {
         format!(
             "failed to read TOML config '{}': {err}",
             display_path.display()
         )
     })?;
     raw.parse::<DocumentMut>()
-        .map_err(|err| format_toml_error_redacted(display_path, &raw, &err))
+        .map_err(|err| format_toml_error_redacted(display_path, raw, &err))
 }
 
 fn ensure_json_object<'a>(
@@ -2879,6 +2892,21 @@ model = \"k2\"
             leftover_tmps.is_empty(),
             "temp file must be cleaned up on abort"
         );
+
+        // 1b. Same-length concurrent modification (even if timestamps matched)
+        fs::write(&regular_path, "model = \"aaaa\"\n").unwrap();
+        let mut resolved_same_len = resolve_config_target(&regular_path).unwrap();
+        let same_len_edit = "model = \"bbbb\"\n";
+        fs::write(&regular_path, same_len_edit).unwrap();
+        // Force identical metadata snapshot to prove content comparison catches
+        // same-length edits even on coarse-timestamp filesystems.
+        resolved_same_len.snapshot = Some(FileSnapshot::from_metadata(
+            &fs::metadata(&regular_path).unwrap(),
+        ));
+        let err = write_file_atomic(&resolved_same_len, b"model = \"cccc\"\n")
+            .expect_err("same-length concurrent edit with identical stat must abort fail-closed");
+        assert!(err.contains("changed concurrently"), "err={err}");
+        assert_eq!(fs::read_to_string(&regular_path).unwrap(), same_len_edit);
 
         // 2. Concurrent creation when target did not exist at resolve time
         let new_path = home.path().join(".claude/settings.json");
