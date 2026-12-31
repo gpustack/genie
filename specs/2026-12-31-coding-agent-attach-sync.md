@@ -1,6 +1,6 @@
 # Spec: Coding Agent Config Sync on Attach/Detach and README Model Table Alignment
 
-Status: Building
+Status: Built
 Type: Feature
 
 ## Summary
@@ -304,7 +304,7 @@ fn parse_detach_cli(
       Acceptance: Add `toml_edit` (minimal `parse` + `display` features, `#![deny(unsafe_code)]` compliant) to `crates/genie/Cargo.toml`. Implement `crates/genie/src/agent_config.rs` with `--agent <val>` / `--agent=<val>` repeatable CSV parsing and validation, wildcard/IPv6 endpoint normalization, symlink-preserving atomic `0600` (or preserved-mode) temp-file writes, secret-redacted `toml_edit` error formatting, fail-closed malformed/type-conflict guards, and surgical JSON/TOML attach/replace/detach logic for all five agents (`pi` Generation + Decision `type: "classifier"` / `api: "typesafe-system-one"`, `codex` with dangling-provider protection, `claude-code` with normalized URL ownership guard, `kimi-code` with `$KIMI_CODE_HOME` + literal key insertion, and `qwen` with exact `serde_json::Number` sampling params and `envKey == "GENIE_API_KEY"` ownership). Wire `--agent` into `parse_attach_cli`, `attach_command`, `parse_detach_cli`, `detach_command`, `ATTACH_USAGE`, and `DETACH_USAGE` in `crates/genie/src/main.rs` (stripping `--agent` from `AttachRequest.arguments`, pre-RPC fast-fail on known incompatible local/cached model kinds, unverified-kind warning for uncached sleeping HF models, empty-daemon `detach --all --agent` cleanup, bounded `DEFAULT_CONTROL_TIMEOUT` status fetch, and multi-agent error isolation). Add comprehensive unit tests covering every agent, edge case, and negative control inside isolated temp directories.
       Verify: `cargo test -p genie --no-default-features --bin genie -- agent_config::tests && cargo test -p genie --no-default-features --bin genie -- attach detach`
 
-- [ ] **T5 · End-to-end UDS binary integration tests and full workspace lint/test gate**
+- [x] **T5 · End-to-end UDS binary integration tests and full workspace lint/test gate**
       Blocked by: T1, T2, T3, T4
       Owns: `crates/genie/tests/agent_attach_sync.rs`
       Acceptance: Add `crates/genie/tests/agent_attach_sync.rs` running the compiled `genie` binary against an in-process mock `ControlHandler` UDS server and isolated temporary `$HOME` / `$KIMI_CODE_HOME` directories, verifying full attach, `--replace` (including `Generation <-> Decision` kind flip), `Decision` classifier sync on `pi` and refusal on non-`pi`, `Transcription` refusal, single `detach`, `detach --all`, empty-daemon `detach --all --agent all`, symlinked dotfile preservation, POSIX mode preservation, multi-agent partial-failure isolation, malformed-config secret-redaction negative controls, and legacy `ManagedModelInfo` deserialization. Confirm `make lint`, `make lint specs`, and `make test cpu` pass with zero warnings.
