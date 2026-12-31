@@ -297,7 +297,7 @@ fn parse_detach_cli(
       Acceptance: Add `--agent` and value completion (`pi codex claude-code kimi-code qwen all`) to `attach` and `detach` in both Bash and Zsh scripts (repeatable `*--agent[...]` in Zsh), strictly excluding `serve` and `start`, and extend completion unit tests to assert `--agent` and all six target tokens in both shells.
       Verify: `cargo test -p genie --no-default-features --bin genie -- completion::tests`
 
-- [ ] **T4 · Lossless coding-agent config sync module (`agent_config.rs`), `toml_edit`, and `attach`/`detach` CLI wiring**
+- [x] **T4 · Lossless coding-agent config sync module (`agent_config.rs`), `toml_edit`, and `attach`/`detach` CLI wiring**
       Blocked by: T1
       Owns: `crates/genie/Cargo.toml`, `Cargo.lock`, `crates/genie/src/agent_config.rs`, `crates/genie/src/main.rs`
       Gate: review

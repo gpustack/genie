@@ -14,6 +14,7 @@
 //! not implemented, and the command does not pretend otherwise.
 
 mod adapter;
+mod agent_config;
 mod completion;
 mod hub;
 mod launchd;
@@ -361,8 +362,10 @@ genie attach --served-model-name <name>
              (--model <dir-or-gguf> | --model-hf <owner/repo[:variant][/subdir][@rev]>)
              [--gguf-shard <path> ... | --ple <path>]
              [--mmproj <path> | --no-vision]
-             [--preload] [--replace] [--idle-timeout <dur|off>]
-             [--control-socket <path>] [per-model `genie serve` options...]
+             [--preload] [--replace]
+             [--agent <pi|codex|claude-code|kimi-code|qwen|all>]
+             [--idle-timeout <dur|off>] [--control-socket <path>]
+             [per-model `genie serve` options...]
 
   Register a model with a running Genie service over its local Unix Domain
   Socket control plane. By default the model is registered in `sleeping` state
@@ -383,18 +386,26 @@ genie attach --served-model-name <name>
   --preload                   download (if needed) and load into Metal memory
                               immediately instead of waiting for the first request
   --replace                   overwrite an existing model with the same name
+  --agent <target[,...]>      sync model config to coding agent(s): pi, codex,
+                              claude-code, kimi-code, qwen, or all (repeatable
+                              or comma-separated; client-side only)
   --idle-timeout <dur|off>    override per-model idle sleep timeout
   --control-socket <path>     override control UDS path (env: GENIE_CONTROL_SOCKET)
 ";
 
 const DETACH_USAGE: &str = "\
-genie detach (--served-model-name <name> | <name> | --all) [--control-socket <path>]
+genie detach (--served-model-name <name> | <name> | --all)
+             [--agent <pi|codex|claude-code|kimi-code|qwen|all>]
+             [--control-socket <path>]
 
   Remove one or all attached models from a running Genie service over its local
   Unix Domain Socket control plane, unloading them from Metal memory if resident.
 
   --served-model-name <name>  attached model name to remove
   --all                       detach and unload every attached model
+  --agent <target[,...]>      remove detached model(s) from coding agent config(s):
+                              pi, codex, claude-code, kimi-code, qwen, or all
+                              (repeatable or comma-separated; client-side only)
   --control-socket <path>     override control UDS path (env: GENIE_CONTROL_SOCKET)
 ";
 
@@ -6574,6 +6585,8 @@ struct ParsedAttachCli {
     preload: bool,
     replace: bool,
     control_socket: PathBuf,
+    agents: agent_config::AgentSelection,
+    model_source: Option<ModelSource>,
 }
 
 fn parse_attach_cli(
@@ -6585,6 +6598,7 @@ fn parse_attach_cli(
     let mut preload = false;
     let mut replace = false;
     let mut control_socket: Option<PathBuf> = None;
+    let mut agents = agent_config::AgentSelection::default();
     let mut forwarded = Vec::with_capacity(arguments.len());
 
     let mut i = 0usize;
@@ -6603,6 +6617,18 @@ fn parse_attach_cli(
             }
             "--replace" => {
                 replace = true;
+                i += 1;
+            }
+            "--agent" => {
+                let raw = arguments
+                    .get(i + 1)
+                    .ok_or_else(|| "--agent needs a value".to_string())?;
+                agents.parse_arg(raw)?;
+                i += 2;
+            }
+            other if other.starts_with("--agent=") => {
+                let raw = &other["--agent=".len()..];
+                agents.parse_arg(raw)?;
                 i += 1;
             }
             "--control-socket" => {
@@ -6651,7 +6677,69 @@ fn parse_attach_cli(
         preload,
         replace,
         control_socket: socket,
+        agents,
+        model_source: validated.model,
     })
+}
+
+fn detect_known_local_model_kind(
+    source: Option<&ModelSource>,
+) -> Option<server::engine::ModelKind> {
+    match source? {
+        ModelSource::LocalDir(dir) => detect_model_kind(dir).ok(),
+        ModelSource::HfRepo(spec) => hub::resolve_cached_hf_model(spec)
+            .and_then(|resolved| detect_model_kind(&resolved.primary_path).ok()),
+    }
+}
+
+fn validate_attach_agents_pre_rpc(parsed: &ParsedAttachCli) -> Result<(), String> {
+    if parsed.agents.is_empty() {
+        return Ok(());
+    }
+    if let Some(known_kind) = detect_known_local_model_kind(parsed.model_source.as_ref()) {
+        agent_config::validate_selection_for_model_kind(&parsed.agents, known_kind)?;
+    }
+    Ok(())
+}
+
+fn print_agent_sync_report(report: &agent_config::AgentSyncReport) -> Result<(), String> {
+    if let Some(global_error) = &report.global_error {
+        return Err(global_error.clone());
+    }
+    if report.outcomes.is_empty() {
+        if let Some(notice) = &report.notice {
+            println!("genie: agent sync: {notice}");
+        }
+        return Ok(());
+    }
+    for outcome in &report.outcomes {
+        let path_display = outcome
+            .path
+            .as_deref()
+            .map(status::display_path_tilde)
+            .unwrap_or_default();
+        match &outcome.status {
+            agent_config::AgentSyncStatus::Updated => {
+                println!(
+                    "genie: agent {}: updated {path_display}",
+                    outcome.agent.as_str()
+                );
+            }
+            agent_config::AgentSyncStatus::Skipped(reason) => {
+                println!(
+                    "genie: agent {}: skipped ({reason})",
+                    outcome.agent.as_str()
+                );
+            }
+            agent_config::AgentSyncStatus::Failed(err) => {
+                eprintln!("genie: agent {}: failed: {err}", outcome.agent.as_str());
+            }
+        }
+    }
+    if let Some(summary) = report.error_summary() {
+        return Err(summary);
+    }
+    Ok(())
 }
 
 fn attach_command(arguments: &[String]) -> Result<(), String> {
@@ -6664,6 +6752,12 @@ fn attach_command(arguments: &[String]) -> Result<(), String> {
     let parsed = parse_attach_cli(arguments, &cwd, env_lookup)
         .map_err(|err| format!("{err}\n\n{ATTACH_USAGE}"))?;
 
+    // Fast-fail before mutating the daemon or starting a `--preload` download
+    // when local/cached inspection already knows the model kind is incompatible
+    // with the requested `--agent` target(s).
+    validate_attach_agents_pre_rpc(&parsed)?;
+
+    let control_socket = parsed.control_socket.clone();
     // Preloading downloads/loads weights and `--replace` may drain active leases,
     // so neither should abort after the short 30s metadata timeout.
     let timeout = if parsed.preload || parsed.replace {
@@ -6671,7 +6765,7 @@ fn attach_command(arguments: &[String]) -> Result<(), String> {
     } else {
         Some(server::control::DEFAULT_CONTROL_TIMEOUT)
     };
-    let client = server::control::ControlClient::new(parsed.control_socket).with_timeout(timeout);
+    let client = server::control::ControlClient::new(control_socket.clone()).with_timeout(timeout);
     let attach_req = server::control::AttachRequest {
         served_model_name: parsed.served_model_name,
         arguments: parsed.model_arguments,
@@ -6721,6 +6815,36 @@ fn attach_command(arguments: &[String]) -> Result<(), String> {
         "genie: {verb} model '{}' (state={}{ctx_suffix}, source={})",
         resp.model.served_model_name, resp.model.state, resp.model.source
     );
+
+    if !parsed.agents.is_empty() {
+        if !resp.model.agent_metadata.kind_verified {
+            eprintln!(
+                "genie: warning: model '{}' is not yet cached locally; agent sync is using \
+                 unverified fallback kind and capabilities until `genie attach --preload` or \
+                 `genie attach --replace` is run after caching",
+                resp.model.served_model_name
+            );
+        }
+        let status_client = server::control::ControlClient::new(control_socket)
+            .with_timeout(Some(server::control::DEFAULT_CONTROL_TIMEOUT));
+        let status = status_client.status().map_err(|err| {
+            format!("model {verb}, but failed to query Genie endpoint for --agent sync: {err}")
+        })?;
+        let env = agent_config::AgentPathsEnv::from_process();
+        let report = agent_config::sync_attach(
+            &parsed.agents,
+            &env,
+            &agent_config::AttachSyncInput {
+                served_model_name: resp.model.served_model_name.clone(),
+                kind: resp.model.kind,
+                context: resp.model.context,
+                metadata: resp.model.agent_metadata.clone(),
+                endpoint: status.endpoint,
+            },
+        );
+        print_agent_sync_report(&report)?;
+    }
+
     Ok(())
 }
 
@@ -6729,6 +6853,7 @@ struct ParsedDetachCli {
     served_model_name: Option<String>,
     all: bool,
     control_socket: PathBuf,
+    agents: agent_config::AgentSelection,
 }
 
 fn parse_detach_cli(
@@ -6738,6 +6863,7 @@ fn parse_detach_cli(
     let mut name: Option<String> = None;
     let mut all = false;
     let mut control_socket: Option<PathBuf> = None;
+    let mut agents = agent_config::AgentSelection::default();
     let mut i = 0usize;
     while i < arguments.len() {
         match arguments[i].as_str() {
@@ -6751,6 +6877,18 @@ fn parse_detach_cli(
                     .ok_or_else(|| "--served-model-name needs a value".to_string())?;
                 name = Some(raw.clone());
                 i += 2;
+            }
+            "--agent" => {
+                let raw = arguments
+                    .get(i + 1)
+                    .ok_or_else(|| "--agent needs a value".to_string())?;
+                agents.parse_arg(raw)?;
+                i += 2;
+            }
+            other if other.starts_with("--agent=") => {
+                let raw = &other["--agent=".len()..];
+                agents.parse_arg(raw)?;
+                i += 1;
             }
             "--control-socket" => {
                 control_socket = Some(parse_control_socket_arg(arguments, i)?);
@@ -6780,6 +6918,7 @@ fn parse_detach_cli(
         served_model_name,
         all,
         control_socket: socket,
+        agents,
     })
 }
 
@@ -6802,16 +6941,34 @@ fn detach_command(arguments: &[String]) -> Result<(), String> {
     }
     let parsed = parse_detach_cli(arguments, env_lookup)
         .map_err(|err| format!("{err}\n\n{DETACH_USAGE}"))?;
+    let control_socket = parsed.control_socket.clone();
     // Detach may wait for an in-flight download/load or active generation to drain.
-    let client = server::control::ControlClient::new(parsed.control_socket).with_timeout(None);
+    let client = server::control::ControlClient::new(control_socket.clone()).with_timeout(None);
     if parsed.all {
-        let status = client.status()?;
+        let status_client = server::control::ControlClient::new(control_socket)
+            .with_timeout(Some(server::control::DEFAULT_CONTROL_TIMEOUT));
+        let status = status_client.status()?;
         if status.models.is_empty() {
             println!("genie: no models attached");
+            if !parsed.agents.is_empty() {
+                let env = agent_config::AgentPathsEnv::from_process();
+                let report = agent_config::sync_detach(
+                    &parsed.agents,
+                    &env,
+                    &agent_config::DetachSyncInput {
+                        scope: agent_config::DetachScope::All,
+                        endpoint: status.endpoint,
+                        remaining_generation_model_count: 0,
+                    },
+                );
+                print_agent_sync_report(&report)?;
+            }
             return Ok(());
         }
         let mut detached_count = 0usize;
         let mut unloaded_count = 0usize;
+        let mut detached_names = Vec::new();
+        let mut remaining_generation_model_count = 0usize;
         let mut errors = Vec::new();
         for model in status.models {
             match client.detach(&server::control::DetachRequest {
@@ -6822,12 +6979,16 @@ fn detach_command(arguments: &[String]) -> Result<(), String> {
                     if resp.was_loaded {
                         unloaded_count += 1;
                     }
+                    detached_names.push(resp.served_model_name.clone());
                     print_detach_response(&resp);
                 }
                 Err(err) if err.contains("is not attached") => {
                     // Already detached concurrently; continue detaching the rest.
                 }
                 Err(err) => {
+                    if model.kind == server::engine::ModelKind::Generation {
+                        remaining_generation_model_count += 1;
+                    }
                     errors.push(format!("{}: {err}", model.served_model_name));
                 }
             }
@@ -6836,11 +6997,40 @@ fn detach_command(arguments: &[String]) -> Result<(), String> {
             "genie: detached {detached_count} model{} ({unloaded_count} unloaded from Metal memory)",
             if detached_count == 1 { "" } else { "s" }
         );
+        let mut agent_sync_err: Option<String> = None;
+        if !parsed.agents.is_empty() {
+            let scope = if errors.is_empty() {
+                agent_config::DetachScope::All
+            } else {
+                agent_config::DetachScope::Models(detached_names)
+            };
+            let should_sync = matches!(&scope, agent_config::DetachScope::All)
+                || matches!(&scope, agent_config::DetachScope::Models(names) if !names.is_empty());
+            if should_sync {
+                let env = agent_config::AgentPathsEnv::from_process();
+                let report = agent_config::sync_detach(
+                    &parsed.agents,
+                    &env,
+                    &agent_config::DetachSyncInput {
+                        scope,
+                        endpoint: status.endpoint,
+                        remaining_generation_model_count,
+                    },
+                );
+                if let Err(err) = print_agent_sync_report(&report) {
+                    agent_sync_err = Some(err);
+                }
+            }
+        }
         if !errors.is_empty() {
-            return Err(format!(
-                "failed to detach some models: {}",
-                errors.join("; ")
-            ));
+            let mut msg = format!("failed to detach some models: {}", errors.join("; "));
+            if let Some(sync_err) = agent_sync_err {
+                msg.push_str(&format!("; {sync_err}"));
+            }
+            return Err(msg);
+        }
+        if let Some(sync_err) = agent_sync_err {
+            return Err(sync_err);
         }
         return Ok(());
     }
@@ -6850,6 +7040,29 @@ fn detach_command(arguments: &[String]) -> Result<(), String> {
             .expect("single detach requires model name"),
     })?;
     print_detach_response(&resp);
+    if !parsed.agents.is_empty() {
+        let status_client = server::control::ControlClient::new(control_socket)
+            .with_timeout(Some(server::control::DEFAULT_CONTROL_TIMEOUT));
+        let status = status_client.status().map_err(|err| {
+            format!("model detached, but failed to query Genie endpoint for --agent sync: {err}")
+        })?;
+        let remaining_generation_model_count = status
+            .models
+            .iter()
+            .filter(|m| m.kind == server::engine::ModelKind::Generation)
+            .count();
+        let env = agent_config::AgentPathsEnv::from_process();
+        let report = agent_config::sync_detach(
+            &parsed.agents,
+            &env,
+            &agent_config::DetachSyncInput {
+                scope: agent_config::DetachScope::Models(vec![resp.served_model_name]),
+                endpoint: status.endpoint,
+                remaining_generation_model_count,
+            },
+        );
+        print_agent_sync_report(&report)?;
+    }
     Ok(())
 }
 
@@ -14120,6 +14333,250 @@ mod tests {
         assert!(run(&["detach".to_string(), "--help".to_string()]).is_ok());
         assert!(run(&["stop".to_string(), "--unknown".to_string()]).is_err());
         assert!(run(&["ps".to_string(), "--unknown".to_string()]).is_err());
+    }
+
+    #[test]
+    fn attach_and_detach_cli_parse_agent_flags_strip_before_model_args_and_fast_fail() {
+        let cwd = PathBuf::from("/tmp");
+
+        // Repeatable, comma-separated, `--agent=<val>`, and case-insensitive parsing on attach.
+        let attached = parse_attach_cli(
+            &arguments(&[
+                "--served-model-name",
+                "qwen4",
+                "--model-hf",
+                "gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic",
+                "--agent",
+                "Pi,qwen",
+                "--agent=codex,pi",
+            ]),
+            &cwd,
+            |_| None,
+        )
+        .expect("attach with --agent parses");
+        assert_eq!(
+            attached.agents.explicit,
+            vec![
+                agent_config::AgentTarget::Pi,
+                agent_config::AgentTarget::Qwen,
+                agent_config::AgentTarget::Codex,
+            ]
+        );
+        assert!(!attached.agents.include_installed_all);
+        // `--agent` must be stripped before building `AttachRequest.arguments`.
+        assert!(
+            !attached
+                .model_arguments
+                .iter()
+                .any(|arg| arg == "--agent" || arg.starts_with("--agent=")),
+            "--agent leaked into model_arguments: {:?}",
+            attached.model_arguments
+        );
+
+        // Fast-fail on invalid `--agent` values on attach.
+        for bad in [
+            vec![
+                "--served-model-name",
+                "qwen4",
+                "--model-hf",
+                "org/repo",
+                "--agent",
+            ],
+            vec![
+                "--served-model-name",
+                "qwen4",
+                "--model-hf",
+                "org/repo",
+                "--agent",
+                "",
+            ],
+            vec![
+                "--served-model-name",
+                "qwen4",
+                "--model-hf",
+                "org/repo",
+                "--agent=",
+            ],
+            vec![
+                "--served-model-name",
+                "qwen4",
+                "--model-hf",
+                "org/repo",
+                "--agent",
+                "pi,",
+            ],
+            vec![
+                "--served-model-name",
+                "qwen4",
+                "--model-hf",
+                "org/repo",
+                "--agent",
+                ",qwen",
+            ],
+            vec![
+                "--served-model-name",
+                "qwen4",
+                "--model-hf",
+                "org/repo",
+                "--agent",
+                "pi,,qwen",
+            ],
+            vec![
+                "--served-model-name",
+                "qwen4",
+                "--model-hf",
+                "org/repo",
+                "--agent",
+                "cursor",
+            ],
+        ] {
+            assert!(
+                parse_attach_cli(&arguments(&bad), &cwd, |_| None).is_err(),
+                "expected attach parse failure for {bad:?}"
+            );
+        }
+
+        // Detach accepts `--agent <val>` and `--agent=<val>` with model name or `--all`.
+        let detached = parse_detach_cli(
+            &arguments(&["qwen4", "--agent", "kimi-code", "--agent=Claude-Code,all"]),
+            |_| None,
+        )
+        .expect("detach with --agent parses");
+        assert_eq!(detached.served_model_name.as_deref(), Some("qwen4"));
+        assert!(detached.agents.include_installed_all);
+        assert_eq!(
+            detached.agents.explicit,
+            vec![
+                agent_config::AgentTarget::KimiCode,
+                agent_config::AgentTarget::ClaudeCode,
+            ]
+        );
+
+        // Passing `--agent` on detach without model or `--all` fails with existing validation error.
+        let detach_missing = parse_detach_cli(&arguments(&["--agent", "pi"]), |_| None)
+            .expect_err("detach --agent without model or --all must fail");
+        assert!(detach_missing.contains("--served-model-name"));
+
+        // Invalid `--agent` on detach fails fast.
+        assert!(parse_detach_cli(&arguments(&["--all", "--agent", "cursor"]), |_| None).is_err());
+        assert!(parse_detach_cli(&arguments(&["--all", "--agent=pi,"]), |_| None).is_err());
+
+        // Help text documents `--agent` and all target names.
+        for target in ["pi", "codex", "claude-code", "kimi-code", "qwen", "all"] {
+            assert!(ATTACH_USAGE.contains("--agent") && ATTACH_USAGE.contains(target));
+            assert!(DETACH_USAGE.contains("--agent") && DETACH_USAGE.contains(target));
+        }
+    }
+
+    #[test]
+    fn attach_pre_rpc_agent_validation_rejects_incompatible_local_model_kinds() {
+        let cwd = PathBuf::from("/tmp");
+
+        // 1. Local Transcription (cohere_asr_v2) directory fails fast for any `--agent`.
+        let asr_dir = TempDir::new("attach_pre_rpc_asr");
+        asr_dir.write(
+            "config.json",
+            br#"{"model_type":"cohere_asr_v2","architectures":["CohereAsrV2ForConditionalGeneration"]}"#,
+        );
+        let asr_str = asr_dir.path().to_string_lossy().to_string();
+        for target in ["pi", "all", "codex"] {
+            let parsed = parse_attach_cli(
+                &arguments(&[
+                    "--served-model-name",
+                    "asr",
+                    "--model",
+                    &asr_str,
+                    "--agent",
+                    target,
+                ]),
+                &cwd,
+                |_| None,
+            )
+            .expect("asr attach parses");
+            let err = validate_attach_agents_pre_rpc(&parsed)
+                .expect_err("pre-RPC validation must reject transcription model with --agent");
+            assert!(err.contains("transcription"));
+        }
+
+        // 2. Local Decision (Clef) directory accepts `pi` and `all`, rejects `codex` and `pi,codex`.
+        let clef_dir = TempDir::new("attach_pre_rpc_clef");
+        clef_dir.write(
+            "config.json",
+            br#"{"model_type":"qwen3_5","hidden_size":64,"num_hidden_layers":1}"#,
+        );
+        let head_cfg = joint_schema::JointHeadConfig {
+            hidden_size: 64,
+            width: 8,
+            routing_layers: 1,
+            layers: 1,
+            heads: 2,
+            feedforward: 16,
+        };
+        clef_dir.write(
+            joint_schema::JOINT_HEAD_CONFIG_FILE,
+            serde_json::to_string(&head_cfg).unwrap().as_bytes(),
+        );
+        let mut jh_header = serde_json::Map::new();
+        let mut jh_offset = 0usize;
+        for (name, shape) in head_cfg.expected_tensors() {
+            let elems: usize = shape.iter().product::<usize>().max(1);
+            let byte_len = elems * 2;
+            jh_header.insert(
+                name,
+                serde_json::json!({
+                    "dtype": "BF16",
+                    "shape": shape,
+                    "data_offsets": [jh_offset, jh_offset + byte_len],
+                }),
+            );
+            jh_offset += byte_len;
+        }
+        let jh_header_bytes = serde_json::Value::Object(jh_header)
+            .to_string()
+            .into_bytes();
+        let mut head_payload = Vec::with_capacity(8 + jh_header_bytes.len() + jh_offset);
+        head_payload.extend_from_slice(&(jh_header_bytes.len() as u64).to_le_bytes());
+        head_payload.extend_from_slice(&jh_header_bytes);
+        head_payload.resize(8 + jh_header_bytes.len() + jh_offset, 0u8);
+        clef_dir.write(joint_schema::JOINT_HEAD_WEIGHTS_FILE, &head_payload);
+        let clef_str = clef_dir.path().to_string_lossy().to_string();
+
+        for allowed in ["pi", "all", "pi,all"] {
+            let parsed = parse_attach_cli(
+                &arguments(&[
+                    "--served-model-name",
+                    "clef",
+                    "--model",
+                    &clef_str,
+                    "--agent",
+                    allowed,
+                ]),
+                &cwd,
+                |_| None,
+            )
+            .expect("clef attach parses");
+            validate_attach_agents_pre_rpc(&parsed).unwrap_or_else(|err| {
+                panic!("expected '{allowed}' to be accepted for Decision: {err}")
+            });
+        }
+        for rejected in ["codex", "pi,codex", "qwen"] {
+            let parsed = parse_attach_cli(
+                &arguments(&[
+                    "--served-model-name",
+                    "clef",
+                    "--model",
+                    &clef_str,
+                    "--agent",
+                    rejected,
+                ]),
+                &cwd,
+                |_| None,
+            )
+            .expect("clef attach parses");
+            let err = validate_attach_agents_pre_rpc(&parsed)
+                .expect_err("expected non-pi explicit agent to fail pre-RPC for Decision");
+            assert!(err.contains("only 'pi'"));
+        }
     }
 
     #[test]
