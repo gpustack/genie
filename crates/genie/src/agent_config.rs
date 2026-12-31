@@ -7,7 +7,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -630,18 +630,43 @@ pub(crate) fn sync_detach(
 // Safe symlink-preserving atomic file I/O & secret-redacted error formatting
 // ============================================================================
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileSnapshot {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+}
+
+impl FileSnapshot {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+        }
+    }
+}
+
 struct ResolvedConfigTarget {
+    original_path: PathBuf,
     write_path: PathBuf,
     existing_mode: Option<u32>,
     exists: bool,
+    snapshot: Option<FileSnapshot>,
 }
 
 fn resolve_config_target(path: &Path) -> Result<ResolvedConfigTarget, String> {
     match fs::symlink_metadata(path) {
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(ResolvedConfigTarget {
+            original_path: path.to_path_buf(),
             write_path: path.to_path_buf(),
             existing_mode: None,
             exists: false,
+            snapshot: None,
         }),
         Err(err) => Err(format!(
             "cannot inspect config path '{}': {err}",
@@ -670,15 +695,19 @@ fn resolve_config_target(path: &Path) -> Result<ResolvedConfigTarget, String> {
                     ));
                 }
                 Ok(ResolvedConfigTarget {
+                    original_path: path.to_path_buf(),
                     write_path: canonical,
                     existing_mode: Some(target_meta.permissions().mode() & 0o777),
                     exists: true,
+                    snapshot: Some(FileSnapshot::from_metadata(&target_meta)),
                 })
             } else if meta.file_type().is_file() {
                 Ok(ResolvedConfigTarget {
+                    original_path: path.to_path_buf(),
                     write_path: path.to_path_buf(),
                     existing_mode: Some(meta.permissions().mode() & 0o777),
                     exists: true,
+                    snapshot: Some(FileSnapshot::from_metadata(&meta)),
                 })
             } else {
                 Err(format!(
@@ -688,6 +717,20 @@ fn resolve_config_target(path: &Path) -> Result<ResolvedConfigTarget, String> {
             }
         }
     }
+}
+
+fn verify_target_unchanged(target: &ResolvedConfigTarget) -> Result<(), String> {
+    let current = resolve_config_target(&target.original_path)?;
+    if current.exists != target.exists
+        || current.write_path != target.write_path
+        || current.snapshot != target.snapshot
+    {
+        return Err(format!(
+            "config path '{}' changed concurrently during update; aborting without overwriting",
+            target.original_path.display()
+        ));
+    }
+    Ok(())
 }
 
 fn write_file_atomic(target: &ResolvedConfigTarget, bytes: &[u8]) -> Result<(), String> {
@@ -764,12 +807,23 @@ fn write_file_atomic(target: &ResolvedConfigTarget, bytes: &[u8]) -> Result<(), 
         ));
     }
 
+    if let Err(err) = verify_target_unchanged(target) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err);
+    }
+
     if let Err(err) = fs::rename(&temp_path, &target.write_path) {
         let _ = fs::remove_file(&temp_path);
         return Err(format!(
             "failed to atomically replace '{}': {err}",
             target.write_path.display()
         ));
+    }
+
+    // Best-effort directory fsync so the atomic rename entry is durable across
+    // power loss; ignore errors on filesystems that do not support dir sync.
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
     }
 
     Ok(())
@@ -2793,5 +2847,67 @@ model = \"k2\"
             .as_array()
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn write_file_atomic_aborts_fail_closed_on_concurrent_modification_or_symlink_repoint() {
+        let home = TempHome::new("toctou");
+
+        // 1. Concurrent modification of an existing regular file
+        let regular_path = home.path().join(".codex/config.toml");
+        fs::create_dir_all(regular_path.parent().unwrap()).unwrap();
+        fs::write(&regular_path, "model = \"old\"\n").unwrap();
+        let resolved = resolve_config_target(&regular_path).unwrap();
+
+        // Another writer modifies the file between resolve and atomic rename
+        let concurrent_content = "model = \"concurrent-edit-from-agent\"\n";
+        fs::write(&regular_path, concurrent_content).unwrap();
+
+        let err = write_file_atomic(&resolved, b"model = \"stale-genie-write\"\n")
+            .expect_err("concurrent file edit must abort fail-closed");
+        assert!(err.contains("changed concurrently"), "err={err}");
+        assert_eq!(
+            fs::read_to_string(&regular_path).unwrap(),
+            concurrent_content
+        );
+        let leftover_tmps: Vec<_> = fs::read_dir(regular_path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".genie-tmp-"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "temp file must be cleaned up on abort"
+        );
+
+        // 2. Concurrent creation when target did not exist at resolve time
+        let new_path = home.path().join(".claude/settings.json");
+        let resolved_absent = resolve_config_target(&new_path).unwrap();
+        fs::create_dir_all(new_path.parent().unwrap()).unwrap();
+        let created_content = r#"{"env":{"SECRET":"created-concurrently"}}"#;
+        fs::write(&new_path, created_content).unwrap();
+        let err = write_file_atomic(&resolved_absent, b"{}")
+            .expect_err("concurrent file creation must abort fail-closed");
+        assert!(err.contains("changed concurrently"), "err={err}");
+        assert_eq!(fs::read_to_string(&new_path).unwrap(), created_content);
+
+        // 3. Symlink repointed between resolve and atomic rename
+        let target_a = home.path().join("target-a.json");
+        let target_b = home.path().join("target-b.json");
+        fs::write(&target_a, "{\"from\":\"a\"}\n").unwrap();
+        fs::write(&target_b, "{\"from\":\"b\"}\n").unwrap();
+        let link_path = home.path().join(".pi/agent/models.json");
+        fs::create_dir_all(link_path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target_a, &link_path).unwrap();
+
+        let resolved_link = resolve_config_target(&link_path).unwrap();
+        fs::remove_file(&link_path).unwrap();
+        std::os::unix::fs::symlink(&target_b, &link_path).unwrap();
+
+        let err = write_file_atomic(&resolved_link, b"{\"overwritten\":true}\n")
+            .expect_err("repointed symlink must abort fail-closed");
+        assert!(err.contains("changed concurrently"), "err={err}");
+        assert_eq!(fs::read_to_string(&target_a).unwrap(), "{\"from\":\"a\"}\n");
+        assert_eq!(fs::read_to_string(&target_b).unwrap(), "{\"from\":\"b\"}\n");
     }
 }
