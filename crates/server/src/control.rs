@@ -49,6 +49,28 @@ pub const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Short timeout used by `genie ps` so status display never stalls.
 pub const STATUS_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
 
+/// Additive model capability and sampling metadata exposed on [`ManagedModelInfo`]
+/// for client-side coding-agent configuration sync.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelAgentMetadata {
+    #[serde(default)]
+    pub supports_vision: bool,
+    #[serde(default)]
+    pub supports_video: bool,
+    #[serde(default)]
+    pub kind_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_temperature: Option<serde_json::Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_top_p: Option<serde_json::Number>,
+}
+
+impl ModelAgentMetadata {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
 /// Live status summary for one attached model managed by Genie.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ManagedModelInfo {
@@ -67,6 +89,9 @@ pub struct ManagedModelInfo {
     /// Canonical per-model `genie serve` flags persisted for this attached model.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arguments: Vec<String>,
+    /// Additive capability and default sampling metadata for coding-agent sync.
+    #[serde(default, skip_serializing_if = "ModelAgentMetadata::is_default")]
+    pub agent_metadata: ModelAgentMetadata,
 }
 
 /// Live server + attached-model snapshot returned by `GET /v1/admin/status`.
@@ -202,7 +227,7 @@ pub enum AttachStreamEvent {
         in_place: bool,
     },
     Done {
-        response: AttachResponse,
+        response: Box<AttachResponse>,
     },
     Error {
         status: u16,
@@ -302,7 +327,9 @@ async fn handle_attach(
             }
         });
         let final_event = match handler.attach_with_progress(request, on_progress) {
-            Ok(response) => AttachStreamEvent::Done { response },
+            Ok(response) => AttachStreamEvent::Done {
+                response: Box::new(response),
+            },
             Err(error) => AttachStreamEvent::Error {
                 status: error.status,
                 message: error.message,
@@ -522,7 +549,7 @@ impl ControlClient {
                     AttachStreamEvent::Progress { line, in_place } => {
                         on_progress(&AttachProgressUpdate { line, in_place });
                     }
-                    AttachStreamEvent::Done { response } => return Ok(response),
+                    AttachStreamEvent::Done { response } => return Ok(*response),
                     AttachStreamEvent::Error { message, .. } => return Err(message),
                 }
             }
@@ -917,6 +944,7 @@ mod tests {
                 last_active_secs_ago: None,
                 last_error: None,
                 arguments: request.arguments,
+                agent_metadata: ModelAgentMetadata::default(),
             };
             map.insert(request.served_model_name, info.clone());
             Ok(AttachResponse {
@@ -1115,6 +1143,7 @@ mod tests {
                     last_active_secs_ago: None,
                     last_error: None,
                     arguments: request.arguments,
+                    agent_metadata: ModelAgentMetadata::default(),
                 },
                 replaced: false,
             })
@@ -1249,5 +1278,76 @@ mod tests {
         let head_err = read_http_response_head(&mut std::io::Cursor::new(&huge_header[..]))
             .expect_err("oversized header line must be rejected");
         assert!(head_err.contains("exceeded"));
+    }
+
+    #[test]
+    fn model_agent_metadata_roundtrips_and_omits_default_on_wire() {
+        let default_info = ManagedModelInfo {
+            served_model_name: "qwen4".to_string(),
+            source: "hf:org/qwen4".to_string(),
+            kind: crate::engine::ModelKind::Generation,
+            state: "sleeping".to_string(),
+            active_requests: 0,
+            estimated_uma_bytes: 0,
+            context: Some(262_144),
+            max_concurrency: 2,
+            idle_timeout_secs: Some(600),
+            last_active_secs_ago: None,
+            last_error: None,
+            arguments: Vec::new(),
+            agent_metadata: ModelAgentMetadata::default(),
+        };
+        assert!(default_info.agent_metadata.is_default());
+        let wire_default = serde_json::to_string(&default_info).expect("serialize default");
+        assert!(
+            !wire_default.contains("agent_metadata"),
+            "default agent_metadata must be skipped on the wire: {wire_default}"
+        );
+        let decoded_default: ManagedModelInfo =
+            serde_json::from_str(&wire_default).expect("deserialize default");
+        assert_eq!(decoded_default, default_info);
+
+        let meta = ModelAgentMetadata {
+            supports_vision: true,
+            supports_video: true,
+            kind_verified: true,
+            default_temperature: Some(serde_json::from_str("0.6").unwrap()),
+            default_top_p: Some(serde_json::from_str("0.95").unwrap()),
+        };
+        assert!(!meta.is_default());
+        let populated_info = ManagedModelInfo {
+            agent_metadata: meta,
+            ..default_info
+        };
+        let wire_populated = serde_json::to_string(&populated_info).expect("serialize populated");
+        assert!(wire_populated.contains("\"agent_metadata\""));
+        assert!(wire_populated.contains("\"default_temperature\":0.6"));
+        assert!(wire_populated.contains("\"default_top_p\":0.95"));
+        let decoded_populated: ManagedModelInfo =
+            serde_json::from_str(&wire_populated).expect("deserialize populated");
+        assert_eq!(decoded_populated, populated_info);
+    }
+
+    #[test]
+    fn managed_model_info_deserializes_legacy_payload_without_agent_metadata() {
+        let legacy_json = r#"{
+            "served_model_name": "legacy-model",
+            "source": "/tmp/legacy",
+            "state": "loaded",
+            "active_requests": 1,
+            "estimated_uma_bytes": 4096,
+            "context": 32768,
+            "max_concurrency": 2,
+            "idle_timeout_secs": 600,
+            "last_active_secs_ago": 5,
+            "last_error": null
+        }"#;
+        let decoded: ManagedModelInfo =
+            serde_json::from_str(legacy_json).expect("legacy ManagedModelInfo must deserialize");
+        assert_eq!(decoded.served_model_name, "legacy-model");
+        assert_eq!(decoded.kind, crate::engine::ModelKind::Generation);
+        assert!(decoded.arguments.is_empty());
+        assert_eq!(decoded.agent_metadata, ModelAgentMetadata::default());
+        assert!(decoded.agent_metadata.is_default());
     }
 }

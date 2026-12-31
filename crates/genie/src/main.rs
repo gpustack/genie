@@ -8335,6 +8335,78 @@ fn plan_runtime_for_serve_dir(
     (host, plan)
 }
 
+fn sampling_f32_to_json_number(value: f32) -> Option<serde_json::Number> {
+    if !value.is_finite() {
+        return None;
+    }
+    let normalized = if value == 0.0 { 0.0 } else { value };
+    serde_json::from_str::<serde_json::Number>(&format!("{normalized}")).ok()
+}
+
+fn read_generation_config_sampling_numbers(
+    model_path: &Path,
+) -> (Option<serde_json::Number>, Option<serde_json::Number>) {
+    let dir = if model_path.is_dir() {
+        model_path
+    } else if let Some(parent) = model_path.parent() {
+        parent
+    } else {
+        return (None, None);
+    };
+    let path = dir.join("generation_config.json");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return (None, None);
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return (None, None);
+    };
+    let temperature = value
+        .get("temperature")
+        .and_then(serde_json::Value::as_number)
+        .filter(|n| n.as_f64().is_some_and(|v| v.is_finite() && v >= 0.0))
+        .cloned();
+    let top_p = value
+        .get("top_p")
+        .and_then(serde_json::Value::as_number)
+        .filter(|n| {
+            n.as_f64()
+                .is_some_and(|v| v.is_finite() && v > 0.0 && v <= 1.0)
+        })
+        .cloned();
+    (temperature, top_p)
+}
+
+fn resolve_model_agent_metadata(
+    model_path: Option<&Path>,
+    profile: Option<&planner::ModelProfile>,
+    kind_verified: bool,
+    overrides: &engine::SamplingOverrides,
+    ignore_model_generation_config: bool,
+) -> server::control::ModelAgentMetadata {
+    let (cfg_temp, cfg_top_p) = if ignore_model_generation_config {
+        (None, None)
+    } else {
+        model_path
+            .map(read_generation_config_sampling_numbers)
+            .unwrap_or((None, None))
+    };
+    let default_temperature = overrides
+        .temperature
+        .and_then(sampling_f32_to_json_number)
+        .or(cfg_temp);
+    let default_top_p = overrides
+        .top_p
+        .and_then(sampling_f32_to_json_number)
+        .or(cfg_top_p);
+    server::control::ModelAgentMetadata {
+        supports_vision: profile.is_some_and(|p| p.supports_vision),
+        supports_video: profile.is_some_and(|p| p.supports_video),
+        kind_verified,
+        default_temperature,
+        default_top_p,
+    }
+}
+
 impl registry::ModelLoader for RealModelLoader {
     fn validate(
         &self,
@@ -8357,7 +8429,7 @@ impl registry::ModelLoader for RealModelLoader {
         let plan_for_local_dir = |dir: &Path,
                                   extra_gguf_shards: &[PathBuf],
                                   mmproj_path: Option<&Path>|
-         -> Option<(usize, usize)> {
+         -> Option<(usize, usize, planner::ModelProfile)> {
             let profile = planner::ModelProfile::from_local_path_with_gguf_options(
                 dir,
                 planner::GgufAuxOptions {
@@ -8418,10 +8490,10 @@ impl registry::ModelLoader for RealModelLoader {
                 expert_residency,
                 evictable_bytes,
             });
-            Some((plan.context, plan.concurrency))
+            Some((plan.context, plan.concurrency, profile))
         };
 
-        let (kind, output_format, default_context, max_concurrency) = match model {
+        let (kind, output_format, default_context, max_concurrency, agent_metadata) = match model {
             ModelSource::LocalDir(dir) => {
                 let kind = detect_model_kind(dir)?;
                 let planned = plan_for_local_dir(
@@ -8429,19 +8501,27 @@ impl registry::ModelLoader for RealModelLoader {
                     &options.extra_gguf_shards,
                     options.mmproj_path.as_deref(),
                 );
+                let agent_metadata = resolve_model_agent_metadata(
+                    Some(dir),
+                    planned.as_ref().map(|(_, _, p)| p),
+                    true,
+                    &options.overrides,
+                    options.ignore_model_generation_config,
+                );
                 (
                     Some(kind),
                     detect_model_output_format(dir),
                     options
                         .context
-                        .or_else(|| planned.map(|(ctx, _)| ctx))
+                        .or_else(|| planned.as_ref().map(|(ctx, _, _)| *ctx))
                         .or_else(|| read_local_config_context_hint(dir))
                         .or(Some(planner::DEFAULT_TARGET_CONTEXT)),
                     if options.concurrency_explicit {
                         options.concurrency
                     } else {
-                        planned.map_or(options.concurrency, |(_, c)| c)
+                        planned.as_ref().map_or(options.concurrency, |(_, c, _)| *c)
                     },
+                    agent_metadata,
                 )
             }
             ModelSource::HfRepo(spec) => {
@@ -8456,26 +8536,42 @@ impl registry::ModelLoader for RealModelLoader {
                     let kind = detect_model_kind(cached_path)?;
                     let planned =
                         plan_for_local_dir(cached_path, &merged_shards, merged_mmproj.as_deref());
+                    let agent_metadata = resolve_model_agent_metadata(
+                        Some(cached_path),
+                        planned.as_ref().map(|(_, _, p)| p),
+                        true,
+                        &options.overrides,
+                        options.ignore_model_generation_config,
+                    );
                     (
                         Some(kind),
                         detect_model_output_format(cached_path),
                         options
                             .context
-                            .or_else(|| planned.map(|(ctx, _)| ctx))
+                            .or_else(|| planned.as_ref().map(|(ctx, _, _)| *ctx))
                             .or_else(|| read_local_config_context_hint(cached_path))
                             .or(Some(planner::DEFAULT_TARGET_CONTEXT)),
                         if options.concurrency_explicit {
                             options.concurrency
                         } else {
-                            planned.map_or(options.concurrency, |(_, c)| c)
+                            planned.as_ref().map_or(options.concurrency, |(_, c, _)| *c)
                         },
+                        agent_metadata,
                     )
                 } else {
+                    let agent_metadata = resolve_model_agent_metadata(
+                        None,
+                        None,
+                        false,
+                        &options.overrides,
+                        options.ignore_model_generation_config,
+                    );
                     (
                         None,
                         server::parsers::OutputFormat::QwenXml,
                         options.context.or(Some(planner::DEFAULT_TARGET_CONTEXT)),
                         options.concurrency,
+                        agent_metadata,
                     )
                 }
             }
@@ -8488,6 +8584,7 @@ impl registry::ModelLoader for RealModelLoader {
             max_images: options.max_images,
             output_format,
             idle_timeout_override: options.idle_timeout_override,
+            agent_metadata,
         })
     }
 
@@ -8744,6 +8841,13 @@ impl registry::ModelLoader for RealModelLoader {
         let disable_vision = options.disable_vision;
         let disable_async_schedule = options.disable_async_schedule;
         let mask_eos_on_ignore_eos = options.mask_eos_on_ignore_eos;
+        let agent_metadata = resolve_model_agent_metadata(
+            Some(&model_dir),
+            Some(&profile),
+            true,
+            &overrides,
+            ignore_model_generation_config,
+        );
 
         Ok(registry::PreparedModel {
             kind,
@@ -8752,6 +8856,7 @@ impl registry::ModelLoader for RealModelLoader {
             max_concurrency: pre_max_concurrency,
             max_images,
             output_format,
+            agent_metadata: agent_metadata.clone(),
             opener: Box::new(move || {
                 // Re-plan after `ModelManager::reserve_loading_slot` finishes victim eviction.
                 // Every evicted victim's Metal buffers have already been shut down and unwired,
@@ -8858,6 +8963,7 @@ impl registry::ModelLoader for RealModelLoader {
                             max_images,
                             output_format,
                             estimated_uma_bytes: actual_uma_bytes,
+                            agent_metadata,
                         })
                     }
                     server::engine::ModelKind::Transcription => {
@@ -8877,6 +8983,7 @@ impl registry::ModelLoader for RealModelLoader {
                             max_images,
                             output_format,
                             estimated_uma_bytes,
+                            agent_metadata,
                         })
                     }
                     server::engine::ModelKind::Generation => {
@@ -8898,6 +9005,7 @@ impl registry::ModelLoader for RealModelLoader {
                             max_images,
                             output_format,
                             estimated_uma_bytes: actual_uma_bytes,
+                            agent_metadata,
                         })
                     }
                 }
@@ -11334,6 +11442,8 @@ mod tests {
             is_remote: false,
             kind: server::engine::ModelKind::Generation,
             architecture: planner::ModelArchitecture::Qwen35,
+            supports_vision: true,
+            supports_video: false,
             quant_label: "Q4G64".to_string(),
             max_position_embeddings: 262_144,
             full_attention_layers: 16,
@@ -11480,6 +11590,8 @@ mod tests {
             is_remote: false,
             kind: server::engine::ModelKind::Generation,
             architecture: planner::ModelArchitecture::Qwen35,
+            supports_vision: true,
+            supports_video: false,
             quant_label: "Q5G64".to_string(),
             max_position_embeddings: 262_144,
             full_attention_layers: 16,
@@ -11602,6 +11714,8 @@ mod tests {
             is_remote: false,
             kind: server::engine::ModelKind::Generation,
             architecture: planner::ModelArchitecture::Qwen35,
+            supports_vision: true,
+            supports_video: false,
             quant_label: "Q4G64".to_string(),
             max_position_embeddings: 131_072,
             full_attention_layers: 16,
@@ -11994,6 +12108,8 @@ mod tests {
             is_remote: false,
             kind: server::engine::ModelKind::Generation,
             architecture: planner::ModelArchitecture::Qwen35,
+            supports_vision: true,
+            supports_video: false,
             quant_label: "Q4G64".to_string(),
             max_position_embeddings: 262_144,
             full_attention_layers: 16,
@@ -13123,6 +13239,8 @@ mod tests {
                 is_remote: false,
                 kind: server::engine::ModelKind::Generation,
                 architecture: planner::ModelArchitecture::Inkling2Loop,
+                supports_vision: true,
+                supports_video: false,
                 quant_label: "Q4G64".to_string(),
                 max_position_embeddings: 1_048_576,
                 full_attention_layers: 8,
@@ -17177,6 +17295,205 @@ mod tests {
         assert!(loader.lookup_cached_snapshot(&spec, true).is_none());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn real_model_loader_populates_agent_metadata_and_sampling_precedence() {
+        assert_eq!(
+            sampling_f32_to_json_number(0.9_f32).map(|n| n.to_string()),
+            Some("0.9".to_string()),
+            "f32 0.9 must serialize as exact 0.9 without f32->f64 drift"
+        );
+        assert_eq!(
+            sampling_f32_to_json_number(0.0_f32).map(|n| n.to_string()),
+            Some("0".to_string())
+        );
+        assert_eq!(
+            sampling_f32_to_json_number(-0.0_f32).map(|n| n.to_string()),
+            Some("0".to_string())
+        );
+        assert_eq!(sampling_f32_to_json_number(f32::NAN), None);
+        assert_eq!(sampling_f32_to_json_number(f32::INFINITY), None);
+
+        let dir = TempDir::new("real_loader_agent_metadata");
+        let cfg = serde_json::json!({
+            "model_type": "qwen4_moe",
+            "text_config": {
+                "model_type": "qwen4_moe",
+                "hidden_size": 256,
+                "intermediate_size": 128,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "vocab_size": 128,
+                "max_position_embeddings": 65536,
+                "rms_norm_eps": 1e-6,
+                "layer_types": ["linear_attention", "qwen_sparse_attention"],
+                "linear_num_key_heads": 4,
+                "linear_num_value_heads": 4,
+                "linear_key_head_dim": 64,
+                "linear_value_head_dim": 64,
+                "linear_conv_kernel_dim": 4,
+                "num_experts": 8,
+                "num_experts_per_tok": 2,
+                "moe_intermediate_size": 128,
+                "shared_expert_intermediate_size": 128
+            },
+            "vision_config": {
+                "model_type": "qwen4_moe_vision",
+                "depth": 2,
+                "hidden_size": 64,
+                "num_heads": 4,
+                "intermediate_size": 128,
+                "out_hidden_size": 256,
+                "patch_size": 16,
+                "temporal_patch_size": 2,
+                "spatial_merge_size": 2,
+                "in_channels": 3,
+                "num_position_embeddings": 64,
+                "deepstack_visual_indexes": []
+            }
+        });
+        std::fs::write(dir.path().join("config.json"), cfg.to_string()).unwrap();
+        std::fs::write(
+            dir.path().join("generation_config.json"),
+            r#"{"temperature": 0.6, "top_p": 0.95}"#,
+        )
+        .unwrap();
+
+        let loader = RealModelLoader::default();
+        let dir_str = dir.path().display().to_string();
+
+        // 1. Default flags inherit generation_config.json and vision capability.
+        let v_default = <RealModelLoader as registry::ModelLoader>::validate(
+            &loader,
+            "qwen4",
+            &["--model".to_string(), dir_str.clone()],
+        )
+        .expect("validate local qwen4 vlm");
+        assert!(v_default.agent_metadata.kind_verified);
+        assert!(v_default.agent_metadata.supports_vision);
+        assert!(!v_default.agent_metadata.supports_video);
+        assert_eq!(
+            v_default
+                .agent_metadata
+                .default_temperature
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("0.6")
+        );
+        assert_eq!(
+            v_default
+                .agent_metadata
+                .default_top_p
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("0.95")
+        );
+
+        // 2. Explicit CLI overrides beat generation_config.json with exact JSON decimal representation.
+        let v_override = <RealModelLoader as registry::ModelLoader>::validate(
+            &loader,
+            "qwen4",
+            &[
+                "--model".to_string(),
+                dir_str.clone(),
+                "--temperature".to_string(),
+                "0.9".to_string(),
+                "--no-vision".to_string(),
+            ],
+        )
+        .expect("validate with temperature override and --no-vision");
+        assert!(!v_override.agent_metadata.supports_vision);
+        assert_eq!(
+            v_override
+                .agent_metadata
+                .default_temperature
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("0.9")
+        );
+        assert_eq!(
+            v_override
+                .agent_metadata
+                .default_top_p
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("0.95")
+        );
+
+        // 3. `--no-generation-config` skips generation_config.json while keeping explicit overrides.
+        let v_no_gen = <RealModelLoader as registry::ModelLoader>::validate(
+            &loader,
+            "qwen4",
+            &[
+                "--model".to_string(),
+                dir_str.clone(),
+                "--no-generation-config".to_string(),
+            ],
+        )
+        .expect("validate with --no-generation-config");
+        assert_eq!(v_no_gen.agent_metadata.default_temperature, None);
+        assert_eq!(v_no_gen.agent_metadata.default_top_p, None);
+
+        let v_no_gen_with_override = <RealModelLoader as registry::ModelLoader>::validate(
+            &loader,
+            "qwen4",
+            &[
+                "--model".to_string(),
+                dir_str,
+                "--no-generation-config".to_string(),
+                "--top-p".to_string(),
+                "0.85".to_string(),
+            ],
+        )
+        .expect("validate with --no-generation-config and --top-p");
+        assert_eq!(
+            v_no_gen_with_override.agent_metadata.default_temperature,
+            None
+        );
+        assert_eq!(
+            v_no_gen_with_override
+                .agent_metadata
+                .default_top_p
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("0.85")
+        );
+
+        // 4. Uncached remote HF repo reports kind_verified=false, vision/video=false,
+        // while preserving explicit CLI sampling overrides.
+        let v_remote = <RealModelLoader as registry::ModelLoader>::validate(
+            &loader,
+            "remote",
+            &[
+                "--model-hf".to_string(),
+                "nonexistent-owner-genie-test/uncached-repo-metadata".to_string(),
+                "--temperature".to_string(),
+                "0.9".to_string(),
+            ],
+        )
+        .expect("validate uncached remote hf repo");
+        assert_eq!(v_remote.kind, None);
+        assert!(!v_remote.agent_metadata.kind_verified);
+        assert!(!v_remote.agent_metadata.supports_vision);
+        assert!(!v_remote.agent_metadata.supports_video);
+        assert_eq!(
+            v_remote
+                .agent_metadata
+                .default_temperature
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("0.9")
+        );
+        assert_eq!(v_remote.agent_metadata.default_top_p, None);
     }
 
     #[test]

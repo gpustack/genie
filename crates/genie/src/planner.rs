@@ -459,6 +459,12 @@ pub struct ModelProfile {
     pub is_zero_copy_gguf: bool,
     pub kind: ModelKind,
     pub architecture: ModelArchitecture,
+    /// True when the checkpoint exposes an active multimodal vision encoder
+    /// (not disabled via `--no-vision`, and with a compatible `mmproj` for GGUF).
+    pub supports_vision: bool,
+    /// True when the checkpoint exposes active video input support
+    /// (`supports_vision && architecture == ModelArchitecture::MuseGlimmer`).
+    pub supports_video: bool,
     pub quant_label: String,
     pub max_position_embeddings: usize,
     pub full_attention_layers: usize,
@@ -1129,6 +1135,8 @@ fn build_deepseek_v4_gguf_profile(
         is_remote,
         kind: ModelKind::Generation,
         architecture: ModelArchitecture::DeepSeekV4Flash,
+        supports_vision: mmproj_bytes > 0,
+        supports_video: false,
         quant_label,
         max_position_embeddings: cfg.max_context_length,
         full_attention_layers: cfg.kv_source_layers.len(),
@@ -1237,6 +1245,8 @@ fn build_qwen4_gguf_profile(
         is_remote,
         kind: ModelKind::Generation,
         architecture: ModelArchitecture::Qwen4Moe,
+        supports_vision: mmproj_bytes > 0,
+        supports_video: false,
         quant_label,
         max_position_embeddings: cfg.text.max_position_embeddings,
         full_attention_layers: qsa_layers,
@@ -1395,6 +1405,8 @@ fn build_hy4_flash_gguf_profile(
         is_remote,
         kind: ModelKind::Generation,
         architecture: ModelArchitecture::Hy4Flash,
+        supports_vision: mmproj_bytes > 0,
+        supports_video: false,
         quant_label,
         max_position_embeddings: cfg.text.max_position_embeddings,
         full_attention_layers: dsa_layers,
@@ -1570,6 +1582,8 @@ fn build_nemochonk_gguf_profile(
         is_remote,
         kind: ModelKind::Generation,
         architecture: ModelArchitecture::MistralLarge5,
+        supports_vision: mmproj_bytes > 0,
+        supports_video: false,
         quant_label,
         max_position_embeddings: tc.max_position_embeddings,
         full_attention_layers,
@@ -1640,6 +1654,8 @@ fn build_muse_glimmer_gguf_profile(
         is_remote,
         kind: ModelKind::Generation,
         architecture: ModelArchitecture::MuseGlimmer,
+        supports_vision: mmproj_bytes > 0,
+        supports_video: mmproj_bytes > 0,
         quant_label,
         max_position_embeddings: tc.max_position_embeddings,
         full_attention_layers: global_layers,
@@ -2152,6 +2168,7 @@ impl ModelProfile {
         build_profile_from_config(
             model_dir.display().to_string(),
             false,
+            aux.disable_vision,
             kind,
             arch,
             quant_label,
@@ -2487,6 +2504,7 @@ impl ModelProfile {
         build_profile_from_config(
             format!("hf:{}", meta.spec),
             true,
+            false,
             kind,
             arch,
             quant_label,
@@ -3318,7 +3336,14 @@ impl ModelProfile {
             return Ok((Self::from_remote_gguf_metadata(&gguf_meta, aux)?, true));
         }
         match hub::fetch_remote_repo_metadata_blocking(spec) {
-            Ok(meta) => Ok((Self::from_remote_metadata(&meta)?, false)),
+            Ok(meta) => {
+                let mut profile = Self::from_remote_metadata(&meta)?;
+                if aux.disable_vision {
+                    profile.supports_vision = false;
+                    profile.supports_video = false;
+                }
+                Ok((profile, false))
+            }
             Err(hub::HfDownloadError::GgufOnlyRepo { .. }) => {
                 let gguf_meta = hub::fetch_remote_gguf_metadata_blocking_with_options(
                     spec,
@@ -5821,6 +5846,7 @@ fn detect_quant_label(config: &Value) -> String {
 fn build_profile_from_config(
     source_label: String,
     is_remote: bool,
+    disable_vision: bool,
     kind: ModelKind,
     architecture: ModelArchitecture,
     quant_label: String,
@@ -5872,11 +5898,14 @@ fn build_profile_from_config(
                 (conv_state_elems as u64).saturating_mul(std::mem::size_of::<f32>() as u64);
             let gdn_state_bytes =
                 (conv_state_elems.saturating_add(rec_state_elems) as u64).saturating_mul(4);
+            let supports_vision = !disable_vision && cfg.vision.is_some();
             Ok(ModelProfile {
                 source_label,
                 is_remote,
                 kind,
                 architecture,
+                supports_vision,
+                supports_video: false,
                 quant_label,
                 max_position_embeddings: cfg.text.max_position_embeddings,
                 full_attention_layers: qsa_layers,
@@ -5920,11 +5949,14 @@ fn build_profile_from_config(
             let swa_bytes_per_layer = hy4_flash::hy4_swa_fixed_bytes_per_lane(&cfg, 2048)
                 .checked_div(swa_layers)
                 .unwrap_or(0) as u64;
+            let supports_vision = !disable_vision && cfg.vision.is_some();
             Ok(ModelProfile {
                 source_label,
                 is_remote,
                 kind,
                 architecture,
+                supports_vision,
+                supports_video: false,
                 quant_label,
                 max_position_embeddings: cfg.text.max_position_embeddings,
                 full_attention_layers: dsa_layers,
@@ -5967,6 +5999,8 @@ fn build_profile_from_config(
                 is_remote,
                 kind,
                 architecture,
+                supports_vision: false,
+                supports_video: false,
                 quant_label,
                 max_position_embeddings: cfg.max_position_embeddings,
                 full_attention_layers: cfg.num_hidden_layers,
@@ -6033,11 +6067,14 @@ fn build_profile_from_config(
                         .saturating_add((cfg.text.num_key_value_heads as u64).saturating_mul(8)),
                 )
                 .saturating_add(sconv_bytes_per_visit);
+            let supports_vision = !disable_vision && cfg.vision.is_some();
             Ok(ModelProfile {
                 source_label,
                 is_remote,
                 kind,
                 architecture,
+                supports_vision,
+                supports_video: false,
                 quant_label,
                 max_position_embeddings: cfg.text.model_max_length,
                 full_attention_layers: global_visits,
@@ -6089,11 +6126,14 @@ fn build_profile_from_config(
                 .saturating_mul(cfg.text.linear_value_head_dim);
             let conv_bytes = (conv_elems as u64).saturating_mul(std::mem::size_of::<f32>() as u64);
             let gdn_bytes = (conv_elems.saturating_add(rec_elems) as u64).saturating_mul(4);
+            let supports_vision = !disable_vision && cfg.vision.is_some();
             Ok(ModelProfile {
                 source_label,
                 is_remote,
                 kind,
                 architecture,
+                supports_vision,
+                supports_video: false,
                 quant_label,
                 max_position_embeddings: cfg.text.max_position_embeddings,
                 full_attention_layers,
@@ -6144,6 +6184,8 @@ fn build_profile_from_config(
                 is_remote,
                 kind,
                 architecture,
+                supports_vision: false,
+                supports_video: false,
                 quant_label,
                 max_position_embeddings: cfg.max_position_embeddings,
                 full_attention_layers,
@@ -6191,11 +6233,14 @@ fn build_profile_from_config(
                 .saturating_mul(tc.kv_dim() as u64)
                 .saturating_mul(2)
                 .saturating_mul(2);
+            let supports_vision = !disable_vision && cfg.vision_config.is_some();
             Ok(ModelProfile {
                 source_label,
                 is_remote,
                 kind,
                 architecture,
+                supports_vision,
+                supports_video: supports_vision,
                 quant_label,
                 max_position_embeddings: tc.max_position_embeddings,
                 full_attention_layers: global_layers,
@@ -6238,6 +6283,8 @@ fn build_profile_from_config(
                 is_remote,
                 kind,
                 architecture,
+                supports_vision: false,
+                supports_video: false,
                 quant_label,
                 max_position_embeddings: max_len,
                 full_attention_layers: 0,
@@ -6289,11 +6336,14 @@ fn build_profile_from_config(
                 .checked_div(gdp_layers.max(1) as u64)
                 .unwrap_or(0);
             let dsa_bytes_per_tok = tc.dsa_indexer_bytes_per_token() as u64;
+            let supports_vision = !disable_vision && cfg.vision_config.is_some();
             Ok(ModelProfile {
                 source_label,
                 is_remote,
                 kind,
                 architecture,
+                supports_vision,
+                supports_video: false,
                 quant_label,
                 max_position_embeddings: tc.max_position_embeddings,
                 full_attention_layers,
@@ -7765,6 +7815,8 @@ pub(crate) mod tests {
             is_remote: true,
             kind: ModelKind::Generation,
             architecture: ModelArchitecture::Qwen4Moe,
+            supports_vision: true,
+            supports_video: false,
             quant_label: "Q4G64-dynamic".to_string(),
             max_position_embeddings: 1_048_576,
             full_attention_layers: 10,
@@ -7804,6 +7856,8 @@ pub(crate) mod tests {
             is_remote: true,
             kind: ModelKind::Generation,
             architecture: ModelArchitecture::Qwen35,
+            supports_vision: true,
+            supports_video: false,
             quant_label: "Q4G64".to_string(),
             max_position_embeddings: 262_144,
             full_attention_layers: 16,
@@ -9099,6 +9153,8 @@ pub(crate) mod tests {
             is_remote: false,
             kind,
             architecture: arch,
+            supports_vision: false,
+            supports_video: false,
             quant_label: "Q4G64".to_string(),
             max_position_embeddings: 262_144,
             full_attention_layers,
@@ -12502,6 +12558,8 @@ pub(crate) mod tests {
             is_remote: false,
             kind: ModelKind::Generation,
             architecture: ModelArchitecture::DeepSeekV4Flash,
+            supports_vision: false,
+            supports_video: false,
             quant_label: "IQ1_M".to_string(),
             max_position_embeddings: 131_072,
             full_attention_layers: 4,
@@ -13403,6 +13461,8 @@ pub(crate) mod tests {
             is_remote: false,
             kind: ModelKind::Generation,
             architecture: ModelArchitecture::Qwen4Moe,
+            supports_vision: true,
+            supports_video: false,
             quant_label: "Q4G64".to_string(),
             max_position_embeddings: 262_144,
             full_attention_layers: 10,
@@ -15508,6 +15568,8 @@ pub(crate) mod tests {
             is_zero_copy_gguf: true,
             kind: ModelKind::Generation,
             architecture: ModelArchitecture::MistralLarge5,
+            supports_vision: true,
+            supports_video: false,
             quant_label: "IQ3_XXS".to_string(),
             max_position_embeddings: 1_048_576,
             full_attention_layers: 8,
@@ -15596,5 +15658,764 @@ pub(crate) mod tests {
             plan_48g.expert_streaming_expected,
             "48 GiB host cannot fit 34.5 GiB full-resident and must fall back to streamed MoE"
         );
+    }
+
+    #[test]
+    fn model_profile_detects_vision_and_video_across_safetensors_and_gguf() {
+        let root =
+            std::env::temp_dir().join(format!("genie-planner-vision-video-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let no_vision = GgufAuxOptions {
+            disable_vision: true,
+            ..GgufAuxOptions::default()
+        };
+
+        // 1. SafeTensors Qwen4Moe VLM + Clef Decision VLM + text-only Qwen4Moe.
+        let qwen4_text_cfg = json!({
+            "model_type": "qwen4_moe",
+            "hidden_size": 256,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "vocab_size": 128,
+            "max_position_embeddings": 65536,
+            "rms_norm_eps": 1e-6,
+            "layer_types": ["linear_attention", "qwen_sparse_attention"],
+            "linear_num_key_heads": 4,
+            "linear_num_value_heads": 4,
+            "linear_key_head_dim": 64,
+            "linear_value_head_dim": 64,
+            "linear_conv_kernel_dim": 4,
+            "num_experts": 8,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 128,
+            "shared_expert_intermediate_size": 128
+        });
+        let qwen4_vision_cfg = json!({
+            "model_type": "qwen4_moe_vision",
+            "depth": 2,
+            "hidden_size": 64,
+            "num_heads": 4,
+            "intermediate_size": 128,
+            "out_hidden_size": 256,
+            "patch_size": 16,
+            "temporal_patch_size": 2,
+            "spatial_merge_size": 2,
+            "in_channels": 3,
+            "num_position_embeddings": 64,
+            "deepstack_visual_indexes": []
+        });
+        let qwen4_vlm_dir = root.join("qwen4_vlm");
+        std::fs::create_dir_all(&qwen4_vlm_dir).unwrap();
+        std::fs::write(
+            qwen4_vlm_dir.join("config.json"),
+            json!({
+                "model_type": "qwen4_moe",
+                "text_config": qwen4_text_cfg,
+                "vision_config": qwen4_vision_cfg,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let qwen4_vlm = ModelProfile::from_local_path_with_gguf_options(
+            &qwen4_vlm_dir,
+            GgufAuxOptions::default(),
+        )
+        .expect("qwen4 vlm profile");
+        assert_eq!(qwen4_vlm.kind, ModelKind::Generation);
+        assert!(qwen4_vlm.supports_vision);
+        assert!(!qwen4_vlm.supports_video);
+        let qwen4_vlm_disabled =
+            ModelProfile::from_local_path_with_gguf_options(&qwen4_vlm_dir, no_vision)
+                .expect("qwen4 vlm --no-vision profile");
+        assert!(!qwen4_vlm_disabled.supports_vision);
+        assert!(!qwen4_vlm_disabled.supports_video);
+
+        // Clef Decision VLM (`Qwen4Moe` + `joint_head.json` + `joint_head.safetensors` + `vision_config`).
+        let clef_vlm_dir = root.join("clef_vlm");
+        std::fs::create_dir_all(&clef_vlm_dir).unwrap();
+        std::fs::write(
+            clef_vlm_dir.join("config.json"),
+            json!({
+                "model_type": "qwen4_moe",
+                "text_config": qwen4_text_cfg,
+                "vision_config": qwen4_vision_cfg,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let head_cfg = joint_schema::JointHeadConfig {
+            hidden_size: 256,
+            width: 64,
+            routing_layers: 2,
+            layers: 2,
+            heads: 4,
+            feedforward: 128,
+        };
+        std::fs::write(
+            clef_vlm_dir.join(JOINT_HEAD_CONFIG_FILE),
+            serde_json::to_string(&head_cfg).unwrap(),
+        )
+        .unwrap();
+        let expected_joint = head_cfg.expected_tensors();
+        let joint_specs: Vec<(&str, &str, Vec<usize>, usize)> = expected_joint
+            .iter()
+            .map(|(name, shape)| {
+                let count: usize = shape.iter().product::<usize>().max(1);
+                (name.as_str(), "BF16", shape.clone(), count * 2)
+            })
+            .collect();
+        write_safetensors_file(&clef_vlm_dir.join(JOINT_HEAD_WEIGHTS_FILE), &joint_specs);
+        let clef_vlm = ModelProfile::from_local_path_with_gguf_options(
+            &clef_vlm_dir,
+            GgufAuxOptions::default(),
+        )
+        .expect("clef decision vlm profile");
+        assert_eq!(clef_vlm.kind, ModelKind::Decision);
+        assert!(clef_vlm.supports_vision);
+        assert!(!clef_vlm.supports_video);
+        let clef_vlm_disabled =
+            ModelProfile::from_local_path_with_gguf_options(&clef_vlm_dir, no_vision)
+                .expect("clef decision vlm --no-vision");
+        assert!(!clef_vlm_disabled.supports_vision);
+        assert!(!clef_vlm_disabled.supports_video);
+
+        // 2. SafeTensors Qwen35 VLM vs `language_model_only: true`.
+        let qwen35_text = json!({
+            "model_type": "qwen3_5_text",
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "full_attention_interval": 4,
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 32,
+            "linear_value_head_dim": 32,
+            "linear_num_key_heads": 4,
+            "linear_num_value_heads": 8,
+            "vocab_size": 1024,
+            "max_position_embeddings": 32768,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10000000.0
+        });
+        let qwen35_vision = json!({
+            "model_type": "qwen3_5_vision",
+            "depth": 2,
+            "hidden_size": 64,
+            "num_heads": 4,
+            "intermediate_size": 128,
+            "out_hidden_size": 256,
+            "in_channels": 3,
+            "patch_size": 16,
+            "temporal_patch_size": 2,
+            "spatial_merge_size": 2,
+            "hidden_act": "gelu_pytorch_tanh",
+            "deepstack_visual_indexes": [],
+            "rope_parameters": { "rope_theta": 10000.0, "rope_type": "axial" }
+        });
+        let qwen35_vlm_dir = root.join("qwen35_vlm");
+        std::fs::create_dir_all(&qwen35_vlm_dir).unwrap();
+        std::fs::write(
+            qwen35_vlm_dir.join("config.json"),
+            json!({
+                "model_type": "qwen3_5",
+                "architectures": ["Qwen3_5ForConditionalGeneration"],
+                "language_model_only": false,
+                "text_config": qwen35_text,
+                "vision_config": qwen35_vision,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let qwen35_vlm = ModelProfile::from_local_path_with_gguf_options(
+            &qwen35_vlm_dir,
+            GgufAuxOptions::default(),
+        )
+        .expect("qwen35 vlm");
+        assert!(qwen35_vlm.supports_vision);
+        assert!(!qwen35_vlm.supports_video);
+        let qwen35_vlm_disabled =
+            ModelProfile::from_local_path_with_gguf_options(&qwen35_vlm_dir, no_vision)
+                .expect("qwen35 vlm --no-vision");
+        assert!(!qwen35_vlm_disabled.supports_vision);
+
+        let qwen35_text_only_dir = root.join("qwen35_text_only");
+        std::fs::create_dir_all(&qwen35_text_only_dir).unwrap();
+        std::fs::write(
+            qwen35_text_only_dir.join("config.json"),
+            json!({
+                "model_type": "qwen3_5",
+                "architectures": ["Qwen3_5ForConditionalGeneration"],
+                "language_model_only": true,
+                "text_config": qwen35_text,
+                "vision_config": qwen35_vision,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let qwen35_text_only = ModelProfile::from_local_dir(&qwen35_text_only_dir)
+            .expect("qwen35 language_model_only");
+        assert!(!qwen35_text_only.supports_vision);
+        assert!(!qwen35_text_only.supports_video);
+
+        // 3. SafeTensors Inkling2Loop, Hy4Flash, MistralLarge5 VLMs.
+        let inkling_dir = root.join("inkling2_vlm");
+        std::fs::create_dir_all(&inkling_dir).unwrap();
+        std::fs::write(
+            inkling_dir.join("config.json"),
+            r#"{
+                "model_type": "inkling2_loop",
+                "architectures": ["Inkling2LoopForConditionalGeneration"],
+                "eos_token_id": 200006,
+                "text_config": {
+                    "model_type": "inkling2_loop_text",
+                    "model_max_length": 1048576,
+                    "hidden_size": 2304,
+                    "num_hidden_layers": 24,
+                    "vocab_size": 201024,
+                    "num_attention_heads": 24,
+                    "num_key_value_heads": 8,
+                    "head_dim": 128,
+                    "d_rel": 16,
+                    "rel_extent": 1024,
+                    "q_bias": false,
+                    "o_bias": false,
+                    "log_scaling_n_floor": 8192,
+                    "log_scaling_alpha": 0.1,
+                    "rms_norm_eps": 1e-6,
+                    "use_value_norm_no_gamma": true,
+                    "qk_l2_clip_threshold": 22.627416997969522,
+                    "rel_l2_clip_threshold": 8.0,
+                    "local_layer_ids": [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22],
+                    "sconv_kernel_size": 4,
+                    "unpadded_vocab_size": 200058,
+                    "final_logit_softcapping": 30.0,
+                    "swa_head_dim": 128,
+                    "swa_num_attention_heads": 24,
+                    "swa_num_key_value_heads": 8,
+                    "sliding_window_size": 1024,
+                    "n_layers_per_attn_res_block": 6,
+                    "attn_res_normalize_values": true,
+                    "n_routed_experts": 128,
+                    "num_experts_per_tok": 8,
+                    "n_shared_experts": 0,
+                    "intermediate_size": 1152,
+                    "mlp_gate_softcap": 4.0,
+                    "mlp_up_softcap": 25.0,
+                    "route_scale": 8.0,
+                    "use_gate_bias": true,
+                    "loop_config": {
+                        "core_start": 6,
+                        "core_end": 18,
+                        "num_passes": 3,
+                        "gate_rank": 64,
+                        "is_varloop": false
+                    }
+                },
+                "vision_config": {
+                    "model_type": "inkling2_vision",
+                    "text_hidden_size": 2304,
+                    "temporal_patch_size": 2,
+                    "native_patch_size": 20,
+                    "adapter_merge_size": 2,
+                    "projection_hidden_dim": 4096,
+                    "projector_bias": false,
+                    "hidden_size": 1024,
+                    "num_hidden_layers": 23,
+                    "num_attention_heads": 16,
+                    "mlp_ratio": 4.0,
+                    "posemb_grid_size": 32,
+                    "layer_norm_eps": 1e-5
+                }
+            }"#,
+        )
+        .unwrap();
+        let inkling_vlm = ModelProfile::from_local_path_with_gguf_options(
+            &inkling_dir,
+            GgufAuxOptions::default(),
+        )
+        .expect("inkling2 vlm");
+        assert!(inkling_vlm.supports_vision);
+        assert!(!inkling_vlm.supports_video);
+        assert!(
+            !ModelProfile::from_local_path_with_gguf_options(&inkling_dir, no_vision)
+                .unwrap()
+                .supports_vision
+        );
+
+        let hy4_dir = root.join("hy4_vlm");
+        std::fs::create_dir_all(&hy4_dir).unwrap();
+        std::fs::write(
+            hy4_dir.join("config.json"),
+            r#"{
+                "architectures": ["HYV4FlashForConditionalGeneration"],
+                "model_type": "hy_v4_flash",
+                "eos_token_id": 120025,
+                "tie_word_embeddings": false,
+                "text_config": {
+                    "model_type": "hy_v4_flash",
+                    "architectures": ["HYV4FlashForCausalLM"],
+                    "hidden_size": 3072,
+                    "intermediate_size": 13824,
+                    "moe_intermediate_size": 1536,
+                    "routed_expert_hidden_size": 1536,
+                    "num_hidden_layers": 2,
+                    "num_attention_heads": 32,
+                    "num_key_value_heads": 32,
+                    "swa_num_attention_heads": 64,
+                    "head_dim": 64,
+                    "qk_nope_head_dim": 192,
+                    "qk_rope_head_dim": 64,
+                    "qk_head_dim": 256,
+                    "v_head_dim": 256,
+                    "q_lora_rank": 1024,
+                    "kv_lora_rank": 512,
+                    "sliding_window": 512,
+                    "max_position_embeddings": 1048576,
+                    "vocab_size": 120832,
+                    "rms_norm_eps": 1e-5,
+                    "swa_pattern": [1, 0],
+                    "layer_types": ["sliding_attention", "deepseek_sparse_attention"],
+                    "mlp_layer_types": ["dense", "sparse"],
+                    "rope_parameters": {
+                        "sliding_attention": {
+                            "mrope_interleaved": true,
+                            "mrope_section": [12, 10, 10],
+                            "rope_theta": 10000,
+                            "rope_type": "default"
+                        },
+                        "deepseek_sparse_attention": {
+                            "mrope_interleaved": true,
+                            "mrope_section": [12, 10, 10],
+                            "rope_theta": 10000000,
+                            "rope_type": "default"
+                        }
+                    },
+                    "use_mla": true,
+                    "use_dsa": true,
+                    "use_compressed_indexer": true,
+                    "index_n_heads": 16,
+                    "index_head_dim": 128,
+                    "index_topk": 2048,
+                    "compressed_indexer_compress_ratio": 4,
+                    "gated_mla": true,
+                    "learnable_sink": true,
+                    "sandwich_norm": true,
+                    "qk_norm": true,
+                    "enable_ihc": true,
+                    "hc_mult": 4,
+                    "n_routed_experts": 16,
+                    "num_experts_per_tok": 2,
+                    "n_shared_experts": 1,
+                    "swiglu_limit": 10.0,
+                    "routed_scaling_factor": 3.998,
+                    "norm_topk_prob": true,
+                    "moe_router_use_sigmoid": true,
+                    "moe_router_enable_expert_bias": true
+                },
+                "vision_config": {
+                    "model_type": "hy_v4_flash",
+                    "hidden_size": 1152,
+                    "intermediate_size": 4304,
+                    "num_hidden_layers": 27,
+                    "num_attention_heads": 16,
+                    "num_key_value_heads": 16,
+                    "patch_size": 16,
+                    "spatial_merge_size": 2,
+                    "out_hidden_size": 3072,
+                    "interpolate_mode": "bilinear",
+                    "rope_2d_theta": 10000.0,
+                    "perceive_pre_norm": true,
+                    "perceive_post_norm": false,
+                    "min_image_size": 512,
+                    "max_image_size": 2048
+                }
+            }"#,
+        )
+        .unwrap();
+        let hy4_vlm =
+            ModelProfile::from_local_path_with_gguf_options(&hy4_dir, GgufAuxOptions::default())
+                .expect("hy4 vlm");
+        assert!(hy4_vlm.supports_vision);
+        assert!(!hy4_vlm.supports_video);
+        assert!(
+            !ModelProfile::from_local_path_with_gguf_options(&hy4_dir, no_vision)
+                .unwrap()
+                .supports_vision
+        );
+
+        let ml5_dir = root.join("ml5_vlm");
+        std::fs::create_dir_all(&ml5_dir).unwrap();
+        std::fs::write(
+            ml5_dir.join("config.json"),
+            r#"{
+                "architectures": ["MistralLarge5ForConditionalGeneration"],
+                "model_type": "mistral_large5",
+                "image_token_index": 10,
+                "image_break_token_id": 12,
+                "image_end_token_id": 13,
+                "text_config": {
+                    "model_type": "mistral_large5",
+                    "vocab_size": 262144,
+                    "hidden_size": 3072,
+                    "num_hidden_layers": 4,
+                    "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+                    "ffn_layer_types": ["dense", "dense", "none", "moe"],
+                    "num_residual_streams": 3,
+                    "wide_residual_max_forget": 0.1,
+                    "linear_num_key_heads": 24,
+                    "linear_num_value_heads": 24,
+                    "linear_key_head_dim": 128,
+                    "linear_value_head_dim": 64,
+                    "linear_num_householder": 3,
+                    "linear_conv_kernel_dim": 4,
+                    "num_attention_heads": 16,
+                    "num_key_value_heads": 1,
+                    "head_dim": 256,
+                    "v_head_dim": 256,
+                    "index_topk": 2048,
+                    "index_n_heads": 4,
+                    "index_head_dim": 128,
+                    "indexer_norm_eps": 1e-6,
+                    "n_routed_experts": 512,
+                    "num_experts_per_tok": 10,
+                    "n_shared_experts": 1,
+                    "moe_latent_size": 768,
+                    "moe_intermediate_size": 4096,
+                    "intermediate_size": 12288,
+                    "routed_scaling_factor": 3.16,
+                    "activation_tanh_clamp_scale": 16.0,
+                    "scoring_func": "sigmoid",
+                    "router_bias_space": "score",
+                    "norm_topk_prob": true,
+                    "use_load_balancing_bias": true,
+                    "shortcut_moe_pos1": true,
+                    "rms_norm_eps": 1e-5,
+                    "tie_word_embeddings": false,
+                    "unemb_logits_in_fp32": true
+                },
+                "vision_config": {
+                    "model_type": "pixtral",
+                    "hidden_size": 2048,
+                    "intermediate_size": 6144,
+                    "num_hidden_layers": 30,
+                    "num_attention_heads": 16,
+                    "head_dim": 128,
+                    "patch_size": 14,
+                    "image_size": 1540,
+                    "spatial_merge_size": 2,
+                    "rope_theta": 10000.0
+                }
+            }"#,
+        )
+        .unwrap();
+        let ml5_vlm =
+            ModelProfile::from_local_path_with_gguf_options(&ml5_dir, GgufAuxOptions::default())
+                .expect("mistral_large5 vlm");
+        assert!(ml5_vlm.supports_vision);
+        assert!(!ml5_vlm.supports_video);
+        assert!(
+            !ModelProfile::from_local_path_with_gguf_options(&ml5_dir, no_vision)
+                .unwrap()
+                .supports_vision
+        );
+
+        // 4. SafeTensors MuseGlimmer VLM (supports_vision && supports_video) vs text-only vs `--no-vision`.
+        let muse_text_cfg = json!({
+            "model_type": "muse_glimmer_text",
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "vocab_size": 1024,
+            "max_position_embeddings": 65536,
+            "sliding_window": 512,
+            "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+            "layer_rope_theta": [500000.0, 500000.0, 500000.0, 0.0],
+            "rope_parameters": { "rope_theta": 500000.0, "rope_type": "default" },
+            "rms_norm_eps": 1e-5,
+            "post_norm_eps": 1e-8,
+            "qk_scale_factor": 3.87,
+            "output_multiplier": 0.25,
+            "final_logit_softcapping": 20.0,
+            "hidden_activation": "silu",
+            "attention_bias": false,
+            "tie_word_embeddings": false,
+            "bos_token_id": 1,
+            "eos_token_id": [2],
+            "pad_token_id": 0
+        });
+        let muse_vlm_dir = root.join("muse_vlm");
+        std::fs::create_dir_all(&muse_vlm_dir).unwrap();
+        std::fs::write(
+            muse_vlm_dir.join("config.json"),
+            json!({
+                "architectures": ["MuseGlimmerForConditionalGeneration"],
+                "model_type": "muse_glimmer",
+                "text_config": muse_text_cfg,
+                "vision_config": {
+                    "model_type": "muse_glimmer_vision",
+                    "hidden_size": 64,
+                    "intermediate_size": 128,
+                    "num_hidden_layers": 2,
+                    "num_attention_heads": 4,
+                    "patch_size": 14,
+                    "patch_temporal": 2,
+                    "merge_size": 2,
+                    "pos_emb_height": 8,
+                    "pos_emb_width": 8,
+                    "max_position_embeddings": 64,
+                    "layer_norm_eps": 1e-5,
+                    "hidden_act": "gelu",
+                    "use_ij_pos_encoding": true,
+                    "video_compression_ratio": 4,
+                    "rope_parameters": { "rope_theta": 10000.0, "rope_type": "default" },
+                    "layer_types": ["full_attention", "full_attention"]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let muse_vlm = ModelProfile::from_local_path_with_gguf_options(
+            &muse_vlm_dir,
+            GgufAuxOptions::default(),
+        )
+        .expect("muse_glimmer vlm");
+        assert!(muse_vlm.supports_vision);
+        assert!(muse_vlm.supports_video);
+        let muse_vlm_disabled =
+            ModelProfile::from_local_path_with_gguf_options(&muse_vlm_dir, no_vision)
+                .expect("muse_glimmer --no-vision");
+        assert!(!muse_vlm_disabled.supports_vision);
+        assert!(!muse_vlm_disabled.supports_video);
+
+        let muse_text_dir = root.join("muse_text");
+        std::fs::create_dir_all(&muse_text_dir).unwrap();
+        std::fs::write(
+            muse_text_dir.join("config.json"),
+            json!({
+                "architectures": ["MuseGlimmerForConditionalGeneration"],
+                "model_type": "muse_glimmer",
+                "text_config": muse_text_cfg,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let muse_text = ModelProfile::from_local_dir(&muse_text_dir).expect("muse_glimmer text");
+        assert!(!muse_text.supports_vision);
+        assert!(!muse_text.supports_video);
+
+        // 5. Text-only architectures (`CloverMoe`, `MiniCpm5Moe`, `CohereAsrV2`).
+        let clover_dir = root.join("clover");
+        std::fs::create_dir_all(&clover_dir).unwrap();
+        std::fs::write(
+            clover_dir.join("config.json"),
+            json!({
+                "model_type": "clover_moe",
+                "architectures": ["CloverMoeModelLM"],
+                "hidden_size": 256,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 64,
+                "vocab_size": 1024,
+                "max_position_embeddings": 32768,
+                "rms_norm_eps": 1e-6,
+                "full_attention_interval": 4,
+                "linear_num_key_heads": 4,
+                "linear_num_value_heads": 4,
+                "linear_key_head_dim": 32,
+                "linear_value_head_dim": 32,
+                "linear_conv_kernel_dim": 4,
+                "num_experts": 4,
+                "num_experts_per_tok": 2,
+                "moe_intermediate_size": 128,
+                "shared_expert_intermediate_size": 128,
+                "num_shared_experts": 1,
+                "block_size": 32,
+                "mask_token_id": 100
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let clover_profile = ModelProfile::from_local_dir(&clover_dir).expect("clover profile");
+        assert!(!clover_profile.supports_vision);
+        assert!(!clover_profile.supports_video);
+
+        let minicpm_dir = root.join("minicpm5");
+        std::fs::create_dir_all(&minicpm_dir).unwrap();
+        std::fs::write(
+            minicpm_dir.join("config.json"),
+            r#"{
+                "architectures": ["MiniCPM5MoEForCausalLM"],
+                "model_type": "minicpm5_moe",
+                "hidden_act": "silu",
+                "hidden_size": 256,
+                "intermediate_size": 512,
+                "moe_intermediate_size": 128,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 64,
+                "max_position_embeddings": 32768,
+                "vocab_size": 1024,
+                "n_routed_experts": 4,
+                "n_shared_experts": 1,
+                "num_experts_per_tok": 2,
+                "first_k_dense_replace": 1,
+                "routed_scaling_factor": 1.0,
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 1000000.0,
+                "use_gated_attention": true,
+                "tie_word_embeddings": false
+            }"#,
+        )
+        .unwrap();
+        let minicpm_profile = ModelProfile::from_local_dir(&minicpm_dir).expect("minicpm5 profile");
+        assert!(!minicpm_profile.supports_vision);
+        assert!(!minicpm_profile.supports_video);
+
+        let asr_dir = root.join("cohere_asr");
+        std::fs::create_dir_all(&asr_dir).unwrap();
+        std::fs::write(
+            asr_dir.join("config.json"),
+            json!({
+                "model_type": "cohere_asr_v2",
+                "architectures": ["CohereAsrV2ForConditionalGeneration"],
+                "vocab_size": 1024,
+                "tie_word_embeddings": true,
+                "is_encoder_decoder": true,
+                "pad_token_id": 2,
+                "bos_token_id": 4,
+                "eos_token_id": 3,
+                "decoder_start_token_id": 5,
+                "encoder_config": {
+                    "model_type": "cohere_asr_v2_encoder",
+                    "hidden_size": 64,
+                    "intermediate_size": 128,
+                    "num_hidden_layers": 2,
+                    "num_attention_heads": 4,
+                    "num_mel_bins": 128,
+                    "subsampling_conv_channels": 64,
+                    "conv_kernel_size": 9
+                },
+                "decoder_config": {
+                    "model_type": "cohere_asr_v2_decoder",
+                    "vocab_size": 1024,
+                    "hidden_size": 64,
+                    "intermediate_size": 128,
+                    "num_hidden_layers": 2,
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 2,
+                    "head_dim": 16,
+                    "max_position_embeddings": 1024,
+                    "pad_token_id": 2,
+                    "bos_token_id": 4,
+                    "eos_token_id": 3,
+                    "encoder_hidden_size": 64
+                },
+                "alignment_head_config": {
+                    "model_type": "cohere_asr_v2_alignment_head",
+                    "hidden_size": 64,
+                    "vocab_size": 1024,
+                    "word_timestamp_layer": 0,
+                    "word_boundary_layer": 1,
+                    "kernel_size": 5,
+                    "word_boundary_dilations": [1, 2]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        write_safetensors_file(
+            &asr_dir.join("model.safetensors"),
+            &[("encoder.final_norm.weight", "BF16", vec![64], 128)],
+        );
+        let asr_profile = ModelProfile::from_local_dir(&asr_dir).expect("cohere_asr_v2 profile");
+        assert_eq!(asr_profile.kind, ModelKind::Transcription);
+        assert!(!asr_profile.supports_vision);
+        assert!(!asr_profile.supports_video);
+
+        // 6. GGUF with mmproj vs without mmproj vs `--no-vision` (DeepSeekV4 + MuseGlimmer).
+        let gguf_ds_dir = root.join("gguf_ds");
+        std::fs::create_dir_all(&gguf_ds_dir).unwrap();
+        let (ds_shard, _, _) = gguf_test_fixtures::write_split_backbone(
+            &gguf_ds_dir,
+            "DeepSeek-V4.1-IQ1_M",
+            gguf_test_fixtures::GGML_TYPE_IQ1_M,
+        );
+        let ds_no_mmproj =
+            ModelProfile::from_local_path_with_gguf_options(&ds_shard, GgufAuxOptions::default())
+                .expect("ds gguf without mmproj");
+        assert!(!ds_no_mmproj.supports_vision);
+        assert!(!ds_no_mmproj.supports_video);
+
+        let ds_mmproj = gguf_ds_dir.join("mmproj-DeepSeek-V4.1-BF16.gguf");
+        gguf_test_fixtures::write_mmproj(
+            &ds_mmproj,
+            deepseek_v4_flash::VISION_PROJECTOR_TYPE,
+            256,
+            gguf_test_fixtures::GGML_TYPE_BF16,
+            256,
+        );
+        let ds_with_mmproj =
+            ModelProfile::from_local_path_with_gguf_options(&ds_shard, GgufAuxOptions::default())
+                .expect("ds gguf with mmproj");
+        assert!(ds_with_mmproj.supports_vision);
+        assert!(!ds_with_mmproj.supports_video);
+        let ds_disabled = ModelProfile::from_local_path_with_gguf_options(&ds_shard, no_vision)
+            .expect("ds gguf --no-vision");
+        assert!(!ds_disabled.supports_vision);
+        assert!(!ds_disabled.supports_video);
+
+        let gguf_muse_dir = root.join("gguf_muse");
+        std::fs::create_dir_all(&gguf_muse_dir).unwrap();
+        let (muse_bb, _) =
+            gguf_test_fixtures::build_muse_glimmer_gguf_bytes(gguf_test_fixtures::GGML_TYPE_Q2_K);
+        let muse_bb_path = gguf_muse_dir.join("Muse-Glimmer-1.5-30B-IQ3_XXS.gguf");
+        std::fs::write(&muse_bb_path, &muse_bb).unwrap();
+
+        // MuseGlimmer GGUF without mmproj MUST report supports_vision=false, supports_video=false.
+        let muse_gguf_no_mm = ModelProfile::from_local_path_with_gguf_options(
+            &muse_bb_path,
+            GgufAuxOptions::default(),
+        )
+        .expect("muse gguf without mmproj");
+        assert!(!muse_gguf_no_mm.supports_vision);
+        assert!(!muse_gguf_no_mm.supports_video);
+
+        let (muse_mm, _) = gguf_test_fixtures::build_mmproj_with_key_bytes(
+            "clip.vision.projector_type",
+            muse_glimmer::GGUF_VISION_PROJECTOR_TYPE,
+            256,
+            gguf_test_fixtures::GGML_TYPE_BF16,
+        );
+        std::fs::write(
+            gguf_muse_dir.join("mmproj-Muse-Glimmer-1.5-30B-BF16.gguf"),
+            &muse_mm,
+        )
+        .unwrap();
+        let muse_gguf_with_mm = ModelProfile::from_local_path_with_gguf_options(
+            &muse_bb_path,
+            GgufAuxOptions::default(),
+        )
+        .expect("muse gguf with mmproj");
+        assert!(muse_gguf_with_mm.supports_vision);
+        assert!(muse_gguf_with_mm.supports_video);
+        let muse_gguf_disabled =
+            ModelProfile::from_local_path_with_gguf_options(&muse_bb_path, no_vision)
+                .expect("muse gguf --no-vision");
+        assert!(!muse_gguf_disabled.supports_vision);
+        assert!(!muse_gguf_disabled.supports_video);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

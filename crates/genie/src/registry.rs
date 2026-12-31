@@ -47,6 +47,7 @@ use serde_json::{json, Value};
 use server::control::{
     AttachProgressCallback, AttachProgressUpdate, AttachRequest, AttachResponse, ControlError,
     ControlHandler, ControlStatusResponse, DetachRequest, DetachResponse, ManagedModelInfo,
+    ModelAgentMetadata,
 };
 use server::engine::{
     CancelToken, ModelEntry, ModelKind, ModelRouter, ModelRuntime, RequestTokenEstimate,
@@ -233,6 +234,8 @@ pub struct ValidatedModelSpec {
     /// `Some(Some(d))` = explicit per-model idle timeout; `Some(None)` = explicitly disabled;
     /// `None` = inherit server default.
     pub idle_timeout_override: Option<Option<Duration>>,
+    /// Additive capability and sampling metadata derived during validation.
+    pub agent_metadata: ModelAgentMetadata,
 }
 
 /// Prepared on-disk model ready to open on Metal after UMA headroom check.
@@ -243,6 +246,7 @@ pub struct PreparedModel {
     pub max_concurrency: usize,
     pub max_images: usize,
     pub output_format: OutputFormat,
+    pub agent_metadata: ModelAgentMetadata,
     pub opener: Box<dyn FnOnce() -> Result<LoadedModelHandle, String> + Send>,
 }
 
@@ -255,6 +259,7 @@ pub struct LoadedModelHandle {
     pub max_images: usize,
     pub output_format: OutputFormat,
     pub estimated_uma_bytes: u64,
+    pub agent_metadata: ModelAgentMetadata,
 }
 
 /// Model validation, preparation/download, and Metal loading seam.
@@ -480,6 +485,7 @@ struct ManagedModelSlot {
     max_concurrency: usize,
     max_images: usize,
     output_format: OutputFormat,
+    agent_metadata: ModelAgentMetadata,
     /// Current resident UMA footprint (`0` when sleeping so `genie ps` shows `-`).
     estimated_uma_bytes: u64,
     /// Last measured UMA footprint remembered across sleep/wake cycles for scheduling.
@@ -507,6 +513,8 @@ impl ManagedModelSlot {
         let kind = valid.kind.unwrap_or(spec.kind);
         spec.kind = kind;
         spec.kind_verified = kind_verified;
+        let mut agent_metadata = valid.agent_metadata;
+        agent_metadata.kind_verified = kind_verified;
         Self {
             spec,
             source_label: valid.source_label,
@@ -524,6 +532,7 @@ impl ManagedModelSlot {
             max_concurrency,
             max_images: valid.max_images.max(1),
             output_format: valid.output_format,
+            agent_metadata,
             estimated_uma_bytes: 0,
             last_known_uma_bytes: 0,
             idle_timeout,
@@ -683,6 +692,7 @@ impl ManagedModelSlot {
                 .map(|ts| now.saturating_duration_since(ts).as_secs()),
             last_error: self.last_error.clone(),
             arguments: self.spec.arguments.clone(),
+            agent_metadata: self.agent_metadata.clone(),
         }
     }
 }
@@ -1852,6 +1862,8 @@ impl ModelManager {
                     slot.max_concurrency = prepared.max_concurrency.max(1);
                     slot.max_images = prepared.max_images.max(1);
                     slot.output_format = prepared.output_format;
+                    slot.agent_metadata = prepared.agent_metadata.clone();
+                    slot.agent_metadata.kind_verified = true;
                     guard.recompute_cold_waiting();
                     self.cv.notify_all();
                     return Ok((
@@ -2327,6 +2339,8 @@ impl ModelManager {
             slot.max_concurrency = loaded.max_concurrency.max(1);
             slot.max_images = loaded.max_images.max(1);
             slot.output_format = loaded.output_format;
+            slot.agent_metadata = loaded.agent_metadata;
+            slot.agent_metadata.kind_verified = true;
             slot.estimated_uma_bytes = loaded.estimated_uma_bytes;
             slot.last_known_uma_bytes = loaded.estimated_uma_bytes;
             slot.epoch_started_at = Some(now);
@@ -2663,6 +2677,10 @@ mod tests {
                 max_images: server::DEFAULT_MAX_IMAGES,
                 output_format: OutputFormat::QwenXml,
                 idle_timeout_override: None,
+                agent_metadata: ModelAgentMetadata {
+                    kind_verified: kind.is_some(),
+                    ..Default::default()
+                },
             })
         }
 
@@ -2702,6 +2720,10 @@ mod tests {
                 max_concurrency,
                 max_images: server::DEFAULT_MAX_IMAGES,
                 output_format: OutputFormat::QwenXml,
+                agent_metadata: ModelAgentMetadata {
+                    kind_verified: true,
+                    ..Default::default()
+                },
                 opener: Box::new(move || {
                     let current = live.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(current, Ordering::SeqCst);
@@ -2735,6 +2757,10 @@ mod tests {
                         max_images: server::DEFAULT_MAX_IMAGES,
                         output_format: OutputFormat::QwenXml,
                         estimated_uma_bytes: bytes,
+                        agent_metadata: ModelAgentMetadata {
+                            kind_verified: true,
+                            ..Default::default()
+                        },
                     })
                 }),
             })
@@ -4100,6 +4126,10 @@ mod tests {
                     max_images: self.max_images,
                     output_format: OutputFormat::Qwen4,
                     idle_timeout_override: None,
+                    agent_metadata: ModelAgentMetadata {
+                        kind_verified: true,
+                        ..Default::default()
+                    },
                 })
             }
 
@@ -4117,6 +4147,10 @@ mod tests {
                     max_concurrency: 4,
                     max_images,
                     output_format: OutputFormat::Qwen4,
+                    agent_metadata: ModelAgentMetadata {
+                        kind_verified: true,
+                        ..Default::default()
+                    },
                     opener: Box::new(move || {
                         Ok(LoadedModelHandle {
                             runtime: ModelRuntime::Decision(Arc::new(DummyDecisionEngine)),
@@ -4126,6 +4160,10 @@ mod tests {
                             max_images,
                             output_format: OutputFormat::Qwen4,
                             estimated_uma_bytes: 16 * 1024 * 1024 * 1024,
+                            agent_metadata: ModelAgentMetadata {
+                                kind_verified: true,
+                                ..Default::default()
+                            },
                         })
                     }),
                 })
@@ -4431,6 +4469,8 @@ mod tests {
             is_remote: false,
             kind: ModelKind::Generation,
             architecture: ModelArchitecture::Qwen4Moe,
+            supports_vision: true,
+            supports_video: false,
             quant_label: "Q4G64".to_string(),
             max_position_embeddings: 262_144,
             full_attention_layers: 10,
@@ -4516,6 +4556,12 @@ mod tests {
                     max_images: 16,
                     output_format: OutputFormat::Qwen4,
                     idle_timeout_override: None,
+                    agent_metadata: ModelAgentMetadata {
+                        supports_vision: profile.supports_vision,
+                        supports_video: profile.supports_video,
+                        kind_verified: true,
+                        ..Default::default()
+                    },
                 })
             }
 
@@ -4539,6 +4585,12 @@ mod tests {
                     peak_uma_bytes: plan.estimated_peak_uma_bytes,
                 });
                 let kind = profile.kind;
+                let agent_metadata = ModelAgentMetadata {
+                    supports_vision: profile.supports_vision,
+                    supports_video: profile.supports_video,
+                    kind_verified: true,
+                    ..Default::default()
+                };
                 let shutdowns = Arc::clone(&self.shutdowns);
                 Ok(PreparedModel {
                     kind,
@@ -4547,6 +4599,7 @@ mod tests {
                     max_concurrency: plan.concurrency,
                     max_images: 16,
                     output_format: OutputFormat::Qwen4,
+                    agent_metadata: agent_metadata.clone(),
                     opener: Box::new(move || {
                         let runtime = match kind {
                             ModelKind::Decision => {
@@ -4564,6 +4617,7 @@ mod tests {
                             max_images: 16,
                             output_format: OutputFormat::Qwen4,
                             estimated_uma_bytes: plan.estimated_peak_uma_bytes,
+                            agent_metadata,
                         })
                     }),
                 })
@@ -4812,6 +4866,10 @@ mod tests {
                     max_images: 1,
                     output_format: OutputFormat::Qwen4,
                     idle_timeout_override: None,
+                    agent_metadata: ModelAgentMetadata {
+                        kind_verified: true,
+                        ..Default::default()
+                    },
                 })
             }
 
@@ -4848,6 +4906,10 @@ mod tests {
                     max_concurrency: 2,
                     max_images: 1,
                     output_format: OutputFormat::Qwen4,
+                    agent_metadata: ModelAgentMetadata {
+                        kind_verified: true,
+                        ..Default::default()
+                    },
                     opener: Box::new(move || {
                         let observed_shutdowns = shutdowns.load(Ordering::SeqCst);
                         seen_open_shutdowns
@@ -4864,6 +4926,10 @@ mod tests {
                             max_images: 1,
                             output_format: OutputFormat::Qwen4,
                             estimated_uma_bytes: uma_bytes,
+                            agent_metadata: ModelAgentMetadata {
+                                kind_verified: true,
+                                ..Default::default()
+                            },
                         })
                     }),
                 })
@@ -4979,6 +5045,247 @@ mod tests {
                 ("small".to_string(), 30 * GIB),
             ]
         );
+
+        mgr.shutdown_all();
+        let _ = fs::remove_file(&reg_path);
+    }
+
+    #[test]
+    fn agent_metadata_propagates_across_sleep_preload_and_replace() {
+        struct MetadataLoader;
+
+        impl ModelLoader for MetadataLoader {
+            fn validate(
+                &self,
+                _served_model_name: &str,
+                arguments: &[String],
+            ) -> Result<ValidatedModelSpec, String> {
+                let is_uncached = arguments.iter().any(|a| a == "org/uncached-muse");
+                let is_clef = arguments.iter().any(|a| a == "/tmp/clef-2");
+                if is_uncached {
+                    Ok(ValidatedModelSpec {
+                        source_label: "hf:org/uncached-muse".to_string(),
+                        kind: None,
+                        default_context: Some(262_144),
+                        max_concurrency: 2,
+                        max_images: 16,
+                        output_format: OutputFormat::QwenXml,
+                        idle_timeout_override: None,
+                        agent_metadata: ModelAgentMetadata {
+                            supports_vision: false,
+                            supports_video: false,
+                            kind_verified: false,
+                            default_temperature: Some(serde_json::from_str("0.7").unwrap()),
+                            default_top_p: None,
+                        },
+                    })
+                } else if is_clef {
+                    Ok(ValidatedModelSpec {
+                        source_label: "/tmp/clef-2".to_string(),
+                        kind: Some(ModelKind::Decision),
+                        default_context: Some(65_536),
+                        max_concurrency: 4,
+                        max_images: 16,
+                        output_format: OutputFormat::Qwen4,
+                        idle_timeout_override: None,
+                        agent_metadata: ModelAgentMetadata {
+                            supports_vision: true,
+                            supports_video: false,
+                            kind_verified: true,
+                            default_temperature: None,
+                            default_top_p: None,
+                        },
+                    })
+                } else {
+                    Ok(ValidatedModelSpec {
+                        source_label: "/tmp/qwen4".to_string(),
+                        kind: Some(ModelKind::Generation),
+                        default_context: Some(131_072),
+                        max_concurrency: 2,
+                        max_images: 16,
+                        output_format: OutputFormat::Qwen4,
+                        idle_timeout_override: None,
+                        agent_metadata: ModelAgentMetadata {
+                            supports_vision: true,
+                            supports_video: false,
+                            kind_verified: true,
+                            default_temperature: Some(serde_json::from_str("0.6").unwrap()),
+                            default_top_p: Some(serde_json::from_str("0.95").unwrap()),
+                        },
+                    })
+                }
+            }
+
+            fn prepare(
+                &self,
+                _served_model_name: &str,
+                arguments: &[String],
+                _cancel: &AtomicBool,
+            ) -> Result<PreparedModel, String> {
+                let is_clef = arguments.iter().any(|a| a == "/tmp/clef-2");
+                if is_clef {
+                    let meta = ModelAgentMetadata {
+                        supports_vision: true,
+                        supports_video: false,
+                        kind_verified: true,
+                        default_temperature: None,
+                        default_top_p: None,
+                    };
+                    Ok(PreparedModel {
+                        kind: ModelKind::Decision,
+                        estimated_uma_bytes: 8 * 1024 * 1024 * 1024,
+                        context: 65_536,
+                        max_concurrency: 4,
+                        max_images: 16,
+                        output_format: OutputFormat::Qwen4,
+                        agent_metadata: meta.clone(),
+                        opener: Box::new(move || {
+                            Ok(LoadedModelHandle {
+                                runtime: ModelRuntime::Decision(Arc::new(DummyDecisionEngine)),
+                                shutdown: Box::new(|| {}),
+                                context: 65_536,
+                                max_concurrency: 4,
+                                max_images: 16,
+                                output_format: OutputFormat::Qwen4,
+                                estimated_uma_bytes: 8 * 1024 * 1024 * 1024,
+                                agent_metadata: meta,
+                            })
+                        }),
+                    })
+                } else {
+                    let meta = ModelAgentMetadata {
+                        supports_vision: true,
+                        supports_video: true,
+                        kind_verified: true,
+                        default_temperature: Some(serde_json::from_str("0.6").unwrap()),
+                        default_top_p: Some(serde_json::from_str("0.95").unwrap()),
+                    };
+                    Ok(PreparedModel {
+                        kind: ModelKind::Generation,
+                        estimated_uma_bytes: 12 * 1024 * 1024 * 1024,
+                        context: 131_072,
+                        max_concurrency: 2,
+                        max_images: 16,
+                        output_format: OutputFormat::Qwen4,
+                        agent_metadata: meta.clone(),
+                        opener: Box::new(move || {
+                            Ok(LoadedModelHandle {
+                                runtime: ModelRuntime::Generation(Arc::new(DummyEngine)),
+                                shutdown: Box::new(|| {}),
+                                context: 131_072,
+                                max_concurrency: 2,
+                                max_images: 16,
+                                output_format: OutputFormat::Qwen4,
+                                estimated_uma_bytes: 12 * 1024 * 1024 * 1024,
+                                agent_metadata: meta,
+                            })
+                        }),
+                    })
+                }
+            }
+        }
+
+        let reg_path = temp_registry_path("agent-metadata-prop");
+        let _ = fs::remove_file(&reg_path);
+        let mgr = ModelManager::new(
+            Arc::new(MetadataLoader),
+            ModelManagerConfig {
+                endpoint: "http://127.0.0.1:8000".to_string(),
+                registry_path: Some(reg_path.clone()),
+                uma_total_bytes: Some(64 * 1024 * 1024 * 1024),
+                uma_budget_bytes: Some(48 * 1024 * 1024 * 1024),
+                max_loaded_models: MaxLoadedModels::Fixed(1),
+                default_idle_timeout: None,
+                max_epoch_duration: DEFAULT_MAX_EPOCH_WINDOW,
+                idle_switch_grace: Duration::from_secs(0),
+            },
+        )
+        .unwrap();
+
+        // 1. Sleeping attach of uncached remote repo preserves unverified metadata.
+        let sleeping = mgr
+            .attach_model(AttachRequest {
+                served_model_name: "muse".to_string(),
+                arguments: vec!["--model-hf".to_string(), "org/uncached-muse".to_string()],
+                preload: false,
+                replace: false,
+            })
+            .expect("sleeping attach");
+        assert_eq!(sleeping.model.state, "sleeping");
+        assert!(!sleeping.model.agent_metadata.kind_verified);
+        assert!(!sleeping.model.agent_metadata.supports_vision);
+        assert!(!sleeping.model.agent_metadata.supports_video);
+        assert_eq!(
+            sleeping
+                .model
+                .agent_metadata
+                .default_temperature
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("0.7")
+        );
+        assert_eq!(sleeping.model.agent_metadata.default_top_p, None);
+
+        // 2. `--replace --preload` wakes and refreshes metadata from LoadedModelHandle.
+        let preloaded = mgr
+            .attach_model(AttachRequest {
+                served_model_name: "muse".to_string(),
+                arguments: vec!["--model-hf".to_string(), "org/uncached-muse".to_string()],
+                preload: true,
+                replace: true,
+            })
+            .expect("preload replace");
+        assert!(preloaded.replaced);
+        assert_eq!(preloaded.model.state, "loaded");
+        assert!(preloaded.model.agent_metadata.kind_verified);
+        assert!(preloaded.model.agent_metadata.supports_vision);
+        assert!(preloaded.model.agent_metadata.supports_video);
+        assert_eq!(
+            preloaded
+                .model
+                .agent_metadata
+                .default_temperature
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("0.6")
+        );
+        assert_eq!(
+            preloaded
+                .model
+                .agent_metadata
+                .default_top_p
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("0.95")
+        );
+
+        let shared = SharedModelManager(Arc::clone(&mgr));
+        let status = shared.status();
+        assert_eq!(status.models.len(), 1);
+        assert_eq!(
+            status.models[0].agent_metadata,
+            preloaded.model.agent_metadata
+        );
+
+        // 3. `--replace` onto a Decision VLM replaces metadata cleanly (no stale video/sampling).
+        let replaced_clef = mgr
+            .attach_model(AttachRequest {
+                served_model_name: "muse".to_string(),
+                arguments: vec!["--model".to_string(), "/tmp/clef-2".to_string()],
+                preload: false,
+                replace: true,
+            })
+            .expect("replace with decision vlm");
+        assert!(replaced_clef.replaced);
+        assert_eq!(replaced_clef.model.kind, ModelKind::Decision);
+        assert!(replaced_clef.model.agent_metadata.kind_verified);
+        assert!(replaced_clef.model.agent_metadata.supports_vision);
+        assert!(!replaced_clef.model.agent_metadata.supports_video);
+        assert_eq!(replaced_clef.model.agent_metadata.default_temperature, None);
+        assert_eq!(replaced_clef.model.agent_metadata.default_top_p, None);
 
         mgr.shutdown_all();
         let _ = fs::remove_file(&reg_path);
