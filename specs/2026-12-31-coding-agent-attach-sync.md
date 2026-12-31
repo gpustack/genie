@@ -1,6 +1,6 @@
 # Spec: Coding Agent Config Sync on Attach/Detach and README Model Table Alignment
 
-Status: Built
+Status: Shipped
 Type: Feature
 
 ## Summary
