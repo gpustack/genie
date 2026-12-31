@@ -291,7 +291,7 @@ fn parse_detach_cli(
       Acceptance: Reorder all 14 Language & Multimodal rows in `README.md` strictly by `Min UMA` descending then `Rec UMA` descending (`64 -> 48 -> 32 -> 24 -> 16`) with zero rows added or lost; link `Qwen3.8-27B` `Checkpoints` to `[4bit](https://huggingface.co/mlx-community/Qwen3.8-27B-4bit)`; document `genie attach/detach --agent` and `kimi-code`/`qwen`/`pi` classifier examples in `README.md` and `docs/serve.md` with all internal Markdown anchors passing `docs_validation`.
       Verify: `cargo test -p genie --no-default-features --test docs_validation`
 
-- [ ] **T3 · Bash and Zsh shell completions for `attach`/`detach --agent`**
+- [x] **T3 · Bash and Zsh shell completions for `attach`/`detach --agent`**
       Blocked by: None
       Owns: `crates/genie/src/completion.rs`
       Acceptance: Add `--agent` and value completion (`pi codex claude-code kimi-code qwen all`) to `attach` and `detach` in both Bash and Zsh scripts (repeatable `*--agent[...]` in Zsh), strictly excluding `serve` and `start`, and extend completion unit tests to assert `--agent` and all six target tokens in both shells.
