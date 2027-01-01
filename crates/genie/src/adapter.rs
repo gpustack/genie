@@ -173,6 +173,183 @@ impl AudioEngine for ResidentAsrEngine {
     }
 }
 
+#[derive(Debug)]
+pub struct ResidentTinyAsrEngine {
+    config: tinyasr::TinyAsrConfig,
+    tokenizer: tinyasr::TinyAsrTokenizer,
+    weights: tinyasr::TinyAsrWeights,
+    extractor: tinyasr::TinyAsrFeatureExtractor,
+}
+
+impl ResidentTinyAsrEngine {
+    pub fn open(directory: &std::path::Path) -> Result<Self, String> {
+        let config = tinyasr::TinyAsrConfig::from_dir(directory).map_err(|err| err.to_string())?;
+        let tokenizer = tinyasr::TinyAsrTokenizer::from_dir(directory, &config)
+            .map_err(|err| err.to_string())?;
+        let weights = tinyasr::TinyAsrWeights::open(directory).map_err(|err| err.to_string())?;
+        Ok(Self {
+            config,
+            tokenizer,
+            weights,
+            extractor: tinyasr::TinyAsrFeatureExtractor::new(),
+        })
+    }
+
+    pub fn shutdown(&self) {}
+
+    fn transcribe_request(
+        &self,
+        request: AudioTranscriptionRequest,
+        cancel: CancelToken,
+    ) -> Result<AudioTranscriptionResponse, EngineError> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(EngineError::cancelled());
+        }
+        if !request.timestamp_granularities.is_empty()
+            || request.transcript_mode != ServerTranscriptMode::Verbatim
+        {
+            return Err(EngineError {
+                kind: EngineErrorKind::Unsupported,
+                message:
+                    "TinyASR currently supports only verbatim transcription without timestamps"
+                        .to_owned(),
+            });
+        }
+        let language = tiny_asr_language(&self.config, request.language.as_deref())?;
+        let decoded = audio::decode_audio_owned_with_hint(
+            request.audio,
+            request.filename.as_deref(),
+            &audio::DecodeOptions::default(),
+        )
+        .map_err(|err| EngineError {
+            kind: EngineErrorKind::InvalidRequest,
+            message: err.to_string(),
+        })?;
+        let features = self
+            .extractor
+            .extract(&decoded.samples)
+            .map_err(|err| EngineError {
+                kind: EngineErrorKind::InvalidRequest,
+                message: err.to_string(),
+            })?;
+        let text = tinyasr::transcribe(
+            &self.weights,
+            &self.config,
+            &features,
+            language,
+            self.tokenizer.pieces(),
+        )
+        .map_err(|err| EngineError {
+            kind: EngineErrorKind::Device,
+            message: err.to_string(),
+        })?;
+        if cancel.load(Ordering::SeqCst) {
+            return Err(EngineError::cancelled());
+        }
+        let language = self
+            .config
+            .text_config
+            .get(&format!("lang.{language}"))
+            .cloned();
+        Ok(AudioTranscriptionResponse {
+            text,
+            language,
+            duration: decoded.duration_secs,
+            words: Vec::new(),
+            segments: Vec::new(),
+        })
+    }
+}
+
+fn tiny_asr_language(
+    config: &tinyasr::TinyAsrConfig,
+    requested: Option<&str>,
+) -> Result<usize, EngineError> {
+    let count = config.language_count().map_err(|err| EngineError {
+        kind: EngineErrorKind::InvalidRequest,
+        message: err.to_string(),
+    })?;
+    if let Some(requested) = requested {
+        for index in 0..count {
+            if config
+                .text_config
+                .get(&format!("lang.{index}"))
+                .map(String::as_str)
+                == Some(requested)
+            {
+                return Ok(index);
+            }
+        }
+        return Err(EngineError {
+            kind: EngineErrorKind::InvalidRequest,
+            message: format!("language '{requested}' is not available in this TinyASR pack"),
+        });
+    }
+    for index in 0..count {
+        if config
+            .text_config
+            .get(&format!("lang.{index}"))
+            .map(String::as_str)
+            == Some("en")
+        {
+            return Ok(index);
+        }
+    }
+    Ok(0)
+}
+
+pub enum ResidentAudioEngine {
+    Cohere(ResidentAsrEngine),
+    Tiny(ResidentTinyAsrEngine),
+}
+
+impl ResidentAudioEngine {
+    pub fn open(
+        directory: &std::path::Path,
+        config: engine::AsrEngineConfig,
+    ) -> Result<Self, String> {
+        if tinyasr::is_tinyasr_directory(directory) {
+            Ok(Self::Tiny(ResidentTinyAsrEngine::open(directory)?))
+        } else {
+            Ok(Self::Cohere(ResidentAsrEngine::open(directory, config)?))
+        }
+    }
+
+    pub fn shutdown(&self) {
+        match self {
+            Self::Cohere(engine) => engine.shutdown(),
+            Self::Tiny(engine) => engine.shutdown(),
+        }
+    }
+}
+
+impl AudioEngine for ResidentAudioEngine {
+    fn transcribe(
+        &self,
+        request: AudioTranscriptionRequest,
+        cancel: CancelToken,
+    ) -> Result<AudioTranscriptionResponse, EngineError> {
+        match self {
+            Self::Cohere(engine) => engine.transcribe(request, cancel),
+            Self::Tiny(engine) => engine.transcribe_request(request, cancel),
+        }
+    }
+
+    fn align(
+        &self,
+        request: AudioAlignmentRequest,
+        cancel: CancelToken,
+    ) -> Result<AudioAlignmentResponse, EngineError> {
+        match self {
+            Self::Cohere(engine) => engine.align(request, cancel),
+            Self::Tiny(_) => Err(EngineError {
+                kind: EngineErrorKind::Unsupported,
+                message: "TinyASR does not support forced alignment".to_owned(),
+            }),
+        }
+    }
+}
+
 pub(crate) fn map_transcript_mode(mode: ServerTranscriptMode) -> engine::TranscriptMode {
     match mode {
         ServerTranscriptMode::Verbatim => engine::TranscriptMode::Verbatim,

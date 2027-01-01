@@ -7954,7 +7954,9 @@ fn detect_model_kind(directory: &Path) -> Result<server::engine::ModelKind, Stri
     if is_deepseek_v4_flash_model(directory) || is_gguf_file_path(directory) {
         return Ok(server::engine::ModelKind::Generation);
     }
-    if cohere_asr_v2::is_cohere_asr_v2_directory(directory) {
+    if tinyasr::is_tinyasr_directory(directory)
+        || cohere_asr_v2::is_cohere_asr_v2_directory(directory)
+    {
         return Ok(server::engine::ModelKind::Transcription);
     }
     match joint_schema::detect_joint_head(directory).map_err(|err| {
@@ -9266,7 +9268,7 @@ impl registry::ModelLoader for RealModelLoader {
                             max_concurrency,
                             ..engine::AsrEngineConfig::default()
                         };
-                        let resident = adapter::ResidentAsrEngine::open(&model_dir, asr_config)?;
+                        let resident = adapter::ResidentAudioEngine::open(&model_dir, asr_config)?;
                         let resident = Arc::new(resident);
                         let shutdown_handle = Arc::clone(&resident);
                         Ok(registry::LoadedModelHandle {

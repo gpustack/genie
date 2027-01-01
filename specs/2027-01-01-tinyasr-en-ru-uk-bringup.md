@@ -99,7 +99,9 @@ python3 hack/lib/verify-specs.py specs/2027-01-01-tinyasr-en-ru-uk-bringup.md
 ```text
 crates/genie/
   Cargo.toml
+  src/adapter.rs
   src/main.rs
+  src/planner.rs
 crates/models/tinyasr/
   src/audio.rs
   src/config.rs
