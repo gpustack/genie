@@ -99,6 +99,7 @@ python3 hack/lib/verify-specs.py specs/2027-01-01-tinyasr-en-ru-uk-bringup.md
 crates/models/tinyasr/
   src/audio.rs
   src/config.rs
+  src/encoder.rs
   src/tensor.rs
   src/tokenizer.rs
   src/weights.rs

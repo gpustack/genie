@@ -26,6 +26,8 @@ pub enum TinyAsrAudioError {
     EmptyFrameInput,
     #[error("frame output must contain {TINYASR_BINS} values")]
     InvalidOutputLength,
+    #[error("feature data does not match the frame count")]
+    InvalidFeatureShape,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -35,6 +37,13 @@ pub struct TinyAsrFeatures {
 }
 
 impl TinyAsrFeatures {
+    pub fn from_data(data: Vec<f32>, num_frames: usize) -> Result<Self, TinyAsrAudioError> {
+        if data.len() != num_frames * TINYASR_BINS {
+            return Err(TinyAsrAudioError::InvalidFeatureShape);
+        }
+        Ok(Self { data, num_frames })
+    }
+
     pub fn data(&self) -> &[f32] {
         &self.data
     }
