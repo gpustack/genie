@@ -59,6 +59,192 @@ pub fn zip_layer(
     residual_scale(&original, &normalized, &scale)
 }
 
+pub fn encode(
+    weights: &TinyAsrWeights,
+    config: &crate::config::TinyAsrConfig,
+    features: &crate::audio::TinyAsrFeatures,
+    language: usize,
+) -> Result<Tensor, TensorError> {
+    let mut x = super::encoder_embed(weights, features, language)?;
+    let stacks = runtime_usize(config, "n_stacks")?;
+    let mut outputs = Vec::with_capacity(stacks);
+    for stack in 0..stacks {
+        let dim = runtime_usize(config, &format!("encoder_dim.{stack}"))?;
+        let layers = runtime_usize(config, &format!("num_encoder_layers.{stack}"))?;
+        let downsample_factor = runtime_usize(config, &format!("downsampling_factor.{stack}"))?;
+        let num_heads = runtime_usize(config, &format!("num_heads.{stack}"))?;
+        let query_dim = runtime_usize(config, &format!("query_head_dim.{stack}"))?;
+        let pos_head_dim = runtime_usize(config, &format!("pos_head_dim.{stack}"))?;
+        let pos_dim = runtime_usize(config, "pos_dim")?;
+        let stack_input = if downsample_factor > 1 {
+            pad_or_truncate_channels(&x, dim)?
+        } else {
+            x.clone()
+        };
+        let mut y = if downsample_factor > 1 {
+            let bias = load_tensor(
+                weights,
+                &format!("encoder.encoders.{stack}.downsample.bias"),
+            )?;
+            downsample(&stack_input, &bias)?
+        } else {
+            stack_input.clone()
+        };
+        let positions = positions(y.shape()[0], pos_dim)?;
+        for layer in 0..layers {
+            let prefix = if downsample_factor > 1 {
+                format!("encoder.encoders.{stack}.encoder.layers.{layer}.")
+            } else {
+                format!("encoder.encoders.{stack}.layers.{layer}.")
+            };
+            y = zip_layer(
+                &y,
+                weights,
+                &prefix,
+                &positions,
+                num_heads,
+                query_dim,
+                pos_head_dim,
+            )?;
+        }
+        x = if downsample_factor > 1 {
+            let upsampled = repeat_frames(&y, downsample_factor)?;
+            let upsampled = truncate_rows(&upsampled, stack_input.shape()[0])?;
+            let scale = load_tensor(
+                weights,
+                &format!("encoder.encoders.{stack}.out_combiner.bypass_scale"),
+            )?;
+            residual_scale(&stack_input, &upsampled, &scale)?
+        } else {
+            y
+        };
+        outputs.push(x.clone());
+    }
+    for earlier in outputs[..outputs.len().saturating_sub(1)].iter().rev() {
+        if earlier.shape()[1] > x.shape()[1] {
+            let extra = select_columns(earlier, x.shape()[1], earlier.shape()[1] - x.shape()[1])?;
+            x = concat_columns(&x, &extra)?;
+        }
+    }
+    let bias = load_tensor(weights, "encoder.downsample_output.bias")?;
+    downsample(&x, &bias)
+}
+
+pub fn positions(frames: usize, dimensions: usize) -> Result<Tensor, TensorError> {
+    if frames == 0 || dimensions < 2 || !dimensions.is_multiple_of(2) {
+        return Err(TensorError::Invalid(
+            "invalid position dimensions".to_owned(),
+        ));
+    }
+    let rows = 2 * frames - 1;
+    let mut data = vec![0.0; rows * dimensions];
+    for row in 0..rows {
+        let lag = row as i64 - (frames as i64 - 1);
+        let lag_float = lag as f64;
+        let root = (dimensions as f64).sqrt();
+        let value = root * lag_float.signum() * (1.0 + lag_float.abs() / root).ln();
+        for index in 0..dimensions / 2 {
+            let angle = (value * (2.0 * core::f64::consts::PI / dimensions as f64)).atan()
+                * (index + 1) as f64;
+            data[row * dimensions + index * 2] = angle.cos() as f32;
+            data[row * dimensions + index * 2 + 1] = angle.sin() as f32;
+        }
+        data[row * dimensions + dimensions - 1] = 1.0;
+    }
+    Tensor::new(vec![rows, dimensions], data)
+}
+
+fn runtime_usize(config: &crate::config::TinyAsrConfig, key: &str) -> Result<usize, TensorError> {
+    let value = config
+        .runtime_config
+        .get(key)
+        .ok_or_else(|| TensorError::Invalid(format!("missing runtime_config entry '{key}'")))?;
+    usize::try_from(*value)
+        .map_err(|_| TensorError::Invalid(format!("runtime_config entry '{key}' is negative")))
+}
+
+fn downsample(input: &Tensor, bias: &Tensor) -> Result<Tensor, TensorError> {
+    if input.shape().len() != 2 || bias.data().is_empty() {
+        return Err(TensorError::Invalid("invalid downsample shapes".to_owned()));
+    }
+    let factor = bias.data().len();
+    let rows = input.shape()[0];
+    let columns = input.shape()[1];
+    let weights = softmax(&Tensor::new(vec![1, factor], bias.data().to_vec())?)?;
+    let output_rows = rows.div_ceil(factor);
+    let mut output = vec![0.0; output_rows * columns];
+    for row in 0..output_rows {
+        for column in 0..columns {
+            let mut value = 0.0;
+            for index in 0..factor {
+                let source = (row * factor + index).min(rows - 1);
+                value += input.data()[source * columns + column] * weights.data()[index];
+            }
+            output[row * columns + column] = value;
+        }
+    }
+    Tensor::new(vec![output_rows, columns], output)
+}
+
+fn repeat_frames(input: &Tensor, factor: usize) -> Result<Tensor, TensorError> {
+    if input.shape().len() != 2 || factor == 0 {
+        return Err(TensorError::Invalid("invalid repeat shape".to_owned()));
+    }
+    let rows = input.shape()[0];
+    let columns = input.shape()[1];
+    let mut output = Vec::with_capacity(rows * factor * columns);
+    for row in 0..rows {
+        for _ in 0..factor {
+            output.extend_from_slice(&input.data()[row * columns..(row + 1) * columns]);
+        }
+    }
+    Tensor::new(vec![rows * factor, columns], output)
+}
+
+fn truncate_rows(input: &Tensor, rows: usize) -> Result<Tensor, TensorError> {
+    if input.shape().len() != 2 || rows > input.shape()[0] {
+        return Err(TensorError::Invalid(
+            "row truncation is out of range".to_owned(),
+        ));
+    }
+    let columns = input.shape()[1];
+    Tensor::new(vec![rows, columns], input.data()[..rows * columns].to_vec())
+}
+
+fn pad_or_truncate_channels(input: &Tensor, columns: usize) -> Result<Tensor, TensorError> {
+    if input.shape().len() != 2 {
+        return Err(TensorError::Invalid("expected a matrix".to_owned()));
+    }
+    let rows = input.shape()[0];
+    let current = input.shape()[1];
+    if current >= columns {
+        return select_columns(input, 0, columns);
+    }
+    let mut data = vec![0.0; rows * columns];
+    for row in 0..rows {
+        data[row * columns..row * columns + current]
+            .copy_from_slice(&input.data()[row * current..(row + 1) * current]);
+    }
+    Tensor::new(vec![rows, columns], data)
+}
+
+fn concat_columns(left: &Tensor, right: &Tensor) -> Result<Tensor, TensorError> {
+    if left.shape().len() != 2 || right.shape().len() != 2 || left.shape()[0] != right.shape()[0] {
+        return Err(TensorError::Invalid(
+            "cannot concatenate tensor columns".to_owned(),
+        ));
+    }
+    let rows = left.shape()[0];
+    let left_columns = left.shape()[1];
+    let right_columns = right.shape()[1];
+    let mut data = Vec::with_capacity(rows * (left_columns + right_columns));
+    for row in 0..rows {
+        data.extend_from_slice(&left.data()[row * left_columns..(row + 1) * left_columns]);
+        data.extend_from_slice(&right.data()[row * right_columns..(row + 1) * right_columns]);
+    }
+    Tensor::new(vec![rows, left_columns + right_columns], data)
+}
+
 fn linear_named(
     input: &Tensor,
     weights: &TinyAsrWeights,
@@ -419,6 +605,17 @@ fn sigmoid(value: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn positions_match_reference() {
+        let positions = positions(9, 48).unwrap();
+        let expected = [
+            0.820701, -0.571358, 0.347100, -0.937828, -0.250971, -0.967995, -0.759043, -0.651040,
+        ];
+        for (actual, expected) in positions.data()[..8].iter().zip(expected) {
+            assert!((actual - expected).abs() <= 0.00001);
+        }
+    }
 
     #[test]
     fn matmul_supports_transpose() {
