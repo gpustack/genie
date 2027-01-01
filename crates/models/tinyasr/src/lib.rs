@@ -17,6 +17,6 @@ pub use config::{
 };
 pub use tokenizer::{TinyAsrTokenizer, TinyAsrTokenizerError};
 pub use weights::{
-    discover_weight_file, Dtype, ShardAlignmentSummary, TensorMeta, TinyAsrWeights,
+    discover_weight_file, Dtype, ShardAlignmentSummary, TensorData, TensorMeta, TinyAsrWeights,
     TinyAsrWeightsError, WEIGHT_BUFFER_ALIGNMENT,
 };

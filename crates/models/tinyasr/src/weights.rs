@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -75,6 +75,8 @@ pub enum TinyAsrWeightsError {
     InvalidFile { path: String, reason: String },
     #[error("no TinyASR weight file found in '{dir}'")]
     MissingWeightFile { dir: String },
+    #[error("unsupported tensor dtype '{dtype}' in '{path}'")]
+    UnsupportedDtype { path: String, dtype: String },
 }
 
 #[derive(Debug, Deserialize)]
@@ -106,11 +108,62 @@ struct ParsedShardHeader {
     tensors: Vec<TensorMeta>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum TensorData {
+    F16(Vec<u16>),
+    F32(Vec<f32>),
+    U32(Vec<u32>),
+}
+
+impl TensorData {
+    pub fn dtype(&self) -> Dtype {
+        match self {
+            Self::F16(_) => Dtype::F16,
+            Self::F32(_) => Dtype::F32,
+            Self::U32(_) => Dtype::U32,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::F16(values) => values.len(),
+            Self::F32(values) => values.len(),
+            Self::U32(values) => values.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn as_f16(&self) -> Option<&[u16]> {
+        match self {
+            Self::F16(values) => Some(values),
+            _ => None,
+        }
+    }
+
+    pub fn as_f32(&self) -> Option<&[f32]> {
+        match self {
+            Self::F32(values) => Some(values),
+            _ => None,
+        }
+    }
+
+    pub fn as_u32(&self) -> Option<&[u32]> {
+        match self {
+            Self::U32(values) => Some(values),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct TinyAsrWeights {
     shard_path: PathBuf,
     alignment: ShardAlignmentSummary,
     tensors: BTreeMap<String, TensorMeta>,
+    data: Option<BTreeMap<String, TensorData>>,
 }
 
 pub fn discover_weight_file(dir: &Path) -> Result<PathBuf, TinyAsrWeightsError> {
@@ -148,7 +201,71 @@ impl TinyAsrWeights {
             shard_path,
             alignment,
             tensors,
+            data: None,
         })
+    }
+
+    pub fn open(dir: &Path) -> Result<Self, TinyAsrWeightsError> {
+        let mut weights = Self::inspect_headers(dir)?;
+        let bytes = fs::read(&weights.shard_path).map_err(|source| TinyAsrWeightsError::Io {
+            path: weights.shard_path.display().to_string(),
+            source,
+        })?;
+        let mut data = BTreeMap::new();
+        for (name, meta) in &weights.tensors {
+            let start = usize::try_from(meta.file_offset).map_err(|_| {
+                TinyAsrWeightsError::InvalidFile {
+                    path: weights.shard_path.display().to_string(),
+                    reason: format!("tensor '{name}' offset does not fit in memory"),
+                }
+            })?;
+            let end = start.checked_add(meta.byte_len).ok_or_else(|| {
+                TinyAsrWeightsError::InvalidFile {
+                    path: weights.shard_path.display().to_string(),
+                    reason: format!("tensor '{name}' byte length overflow"),
+                }
+            })?;
+            let payload =
+                bytes
+                    .get(start..end)
+                    .ok_or_else(|| TinyAsrWeightsError::InvalidFile {
+                        path: weights.shard_path.display().to_string(),
+                        reason: format!("tensor '{name}' payload is truncated"),
+                    })?;
+            let tensor = match meta.dtype {
+                Dtype::F16 => TensorData::F16(
+                    payload
+                        .chunks(2)
+                        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+                        .collect(),
+                ),
+                Dtype::F32 => TensorData::F32(
+                    payload
+                        .chunks(4)
+                        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                        .collect(),
+                ),
+                Dtype::U32 => TensorData::U32(
+                    payload
+                        .chunks(4)
+                        .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                        .collect(),
+                ),
+                other => {
+                    return Err(TinyAsrWeightsError::UnsupportedDtype {
+                        path: weights.shard_path.display().to_string(),
+                        dtype: format!("{other:?}"),
+                    })
+                }
+            };
+            data.insert(name.clone(), tensor);
+        }
+        weights.data = Some(data);
+        Ok(weights)
+    }
+
+    pub fn tensor_data(&self, name: &str) -> Option<&TensorData> {
+        self.data.as_ref()?.get(name)
     }
 
     pub fn tensor(&self, name: &str) -> Option<&TensorMeta> {
@@ -373,6 +490,38 @@ mod tests {
         write_shard(dir.path(), "weights.safetensors", header, 4);
         let weights = TinyAsrWeights::inspect_headers(dir.path()).unwrap();
         assert_eq!(weights.tensor("weight").unwrap().dtype, Dtype::U32);
+    }
+
+    #[test]
+    fn loads_typed_tensor_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = serde_json::json!({
+            "f32": { "dtype": "F32", "shape": [2], "data_offsets": [0, 8] },
+            "f16": { "dtype": "F16", "shape": [1], "data_offsets": [8, 10] },
+            "u32": { "dtype": "U32", "shape": [1], "data_offsets": [10, 14] }
+        });
+        let header = serde_json::to_vec(&header).unwrap();
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(&header);
+        bytes.extend_from_slice(&1.0_f32.to_le_bytes());
+        bytes.extend_from_slice(&2.0_f32.to_le_bytes());
+        bytes.extend_from_slice(&0x3c00_u16.to_le_bytes());
+        bytes.extend_from_slice(&0x0102_0304_u32.to_le_bytes());
+        fs::write(dir.path().join("model.safetensors"), bytes).unwrap();
+
+        let weights = TinyAsrWeights::open(dir.path()).unwrap();
+        assert_eq!(
+            weights.tensor_data("f32").unwrap().as_f32().unwrap(),
+            &[1.0, 2.0]
+        );
+        assert_eq!(
+            weights.tensor_data("f16").unwrap().as_f16().unwrap(),
+            &[0x3c00]
+        );
+        assert_eq!(
+            weights.tensor_data("u32").unwrap().as_u32().unwrap(),
+            &[0x0102_0304]
+        );
     }
 
     #[test]
