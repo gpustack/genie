@@ -154,7 +154,10 @@ pub fn positions(frames: usize, dimensions: usize) -> Result<Tensor, TensorError
     Tensor::new(vec![rows, dimensions], data)
 }
 
-fn runtime_usize(config: &crate::config::TinyAsrConfig, key: &str) -> Result<usize, TensorError> {
+pub(crate) fn runtime_usize(
+    config: &crate::config::TinyAsrConfig,
+    key: &str,
+) -> Result<usize, TensorError> {
     let value = config
         .runtime_config
         .get(key)
@@ -474,7 +477,11 @@ fn scale_channels(input: &Tensor, scale: &Tensor) -> Result<Tensor, TensorError>
     Tensor::new(vec![rows, columns], output)
 }
 
-fn select_columns(input: &Tensor, start: usize, width: usize) -> Result<Tensor, TensorError> {
+pub(crate) fn select_columns(
+    input: &Tensor,
+    start: usize,
+    width: usize,
+) -> Result<Tensor, TensorError> {
     if input.shape().len() != 2 || start + width > input.shape()[1] {
         return Err(TensorError::Invalid(format!(
             "column selection start={start} width={width} exceeds shape {:?}",
@@ -491,7 +498,11 @@ fn select_columns(input: &Tensor, start: usize, width: usize) -> Result<Tensor, 
     Tensor::new(vec![rows, width], output)
 }
 
-fn matmul(left: &Tensor, right: &Tensor, transpose_right: bool) -> Result<Tensor, TensorError> {
+pub(crate) fn matmul(
+    left: &Tensor,
+    right: &Tensor,
+    transpose_right: bool,
+) -> Result<Tensor, TensorError> {
     if left.shape().len() != 2 || right.shape().len() != 2 {
         return Err(TensorError::Invalid("matmul expects matrices".to_owned()));
     }
@@ -548,7 +559,7 @@ fn softmax(input: &Tensor) -> Result<Tensor, TensorError> {
     Tensor::new(vec![rows, columns], output)
 }
 
-fn add(left: &Tensor, right: &Tensor) -> Result<Tensor, TensorError> {
+pub(crate) fn add(left: &Tensor, right: &Tensor) -> Result<Tensor, TensorError> {
     if left.shape() != right.shape() {
         return Err(TensorError::Invalid("tensor shapes differ".to_owned()));
     }
@@ -574,14 +585,14 @@ fn subtract(left: &Tensor, right: &Tensor) -> Result<Tensor, TensorError> {
     Tensor::new(left.shape().to_vec(), data)
 }
 
-fn map(input: &Tensor, function: impl Fn(f32) -> f32) -> Result<Tensor, TensorError> {
+pub(crate) fn map(input: &Tensor, function: impl Fn(f32) -> f32) -> Result<Tensor, TensorError> {
     Tensor::new(
         input.shape().to_vec(),
         input.data().iter().copied().map(function).collect(),
     )
 }
 
-fn map2(
+pub(crate) fn map2(
     left: &Tensor,
     right: &Tensor,
     function: impl Fn(f32, f32) -> f32,
@@ -598,7 +609,7 @@ fn map2(
     Tensor::new(left.shape().to_vec(), data)
 }
 
-fn sigmoid(value: f32) -> f32 {
+pub(crate) fn sigmoid(value: f32) -> f32 {
     1.0 / (1.0 + (-value).exp())
 }
 

@@ -100,6 +100,7 @@ crates/models/tinyasr/
   src/audio.rs
   src/config.rs
   src/encoder.rs
+  src/encoder/decoder.rs
   src/encoder/layer.rs
   src/tensor.rs
   src/tokenizer.rs

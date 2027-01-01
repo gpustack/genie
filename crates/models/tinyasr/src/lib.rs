@@ -18,6 +18,7 @@ pub use config::{
     TinyAsrQuantizationConfig, MODEL_TYPE,
 };
 pub use encoder::{
+    decoder::{decode, transcribe},
     encoder_embed,
     layer::{encode, positions, zip_layer},
 };

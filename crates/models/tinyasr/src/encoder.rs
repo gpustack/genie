@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod decoder;
 pub mod layer;
 
 use crate::audio::TinyAsrFeatures;
