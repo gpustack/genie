@@ -21,6 +21,7 @@ members = [
     "crates/models/qwen4",
     "crates/models/clover",
     "crates/models/cohere_asr_v2",
+    "crates/models/tinyasr",
     "crates/models/muse_glimmer",
     "crates/models/deepseek_v4_flash",
     "crates/models/mistral_large5",

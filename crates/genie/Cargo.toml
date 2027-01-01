@@ -12,6 +12,7 @@ device-tests = []
 default = ["device-tests"]
 
 [dependencies]
+audio = { path = "../audio" }
 blocks = { path = "../models/blocks" }
 engine = { path = "../engine", default-features = false }
 # The version surface reports the digest of the kernel library this binary
@@ -24,6 +25,7 @@ hy4_flash = { path = "../models/hy4_flash", default-features = false }
 minicpm5 = { path = "../models/minicpm5", default-features = false }
 clover = { path = "../models/clover", default-features = false }
 cohere_asr_v2 = { path = "../models/cohere_asr_v2", default-features = false }
+tinyasr = { path = "../models/tinyasr" }
 deepseek_v4_flash = { path = "../models/deepseek_v4_flash", default-features = false }
 muse_glimmer = { path = "../models/muse_glimmer", default-features = false }
 mistral_large5 = { path = "../models/mistral_large5", default-features = false }

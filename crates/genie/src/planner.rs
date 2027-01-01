@@ -401,6 +401,7 @@ pub enum ModelArchitecture {
     MiniCpm5Moe,
     CloverMoe,
     CohereAsrV2,
+    TinyAsr,
     MuseGlimmer,
     DeepSeekV4Flash,
     MistralLarge5,
@@ -416,6 +417,7 @@ impl ModelArchitecture {
             Self::MiniCpm5Moe => "minicpm5_moe",
             Self::CloverMoe => "clover_moe",
             Self::CohereAsrV2 => "cohere_asr_v2",
+            Self::TinyAsr => "tinyasr",
             Self::MuseGlimmer => "muse_glimmer",
             Self::DeepSeekV4Flash => deepseek_v4_flash::ARCHITECTURE,
             Self::MistralLarge5 => "mistral_large5",
@@ -425,7 +427,7 @@ impl ModelArchitecture {
     pub fn supports_int8_kv(self) -> bool {
         !matches!(
             self,
-            Self::Hy4Flash | Self::CohereAsrV2 | Self::DeepSeekV4Flash
+            Self::Hy4Flash | Self::CohereAsrV2 | Self::TinyAsr | Self::DeepSeekV4Flash
         )
     }
 
@@ -1862,7 +1864,10 @@ impl ModelProfile {
         let arch = detect_architecture(&parsed)?;
         let quant_label = detect_quant_label(&parsed);
 
-        let (kind, joint_head_weight_bytes) = if arch == ModelArchitecture::CohereAsrV2 {
+        let (kind, joint_head_weight_bytes) = if matches!(
+            arch,
+            ModelArchitecture::CohereAsrV2 | ModelArchitecture::TinyAsr
+        ) {
             (ModelKind::Transcription, 0u64)
         } else {
             match detect_joint_head(model_dir) {
@@ -2066,6 +2071,7 @@ impl ModelProfile {
                     }
                 }
             }
+            ModelArchitecture::TinyAsr => {}
             ModelArchitecture::CohereAsrV2 => {
                 let planning = cohere_asr_v2::planning_bytes(model_dir)
                     .map_err(|err| format!("cannot inspect cohere_asr_v2 weights: {err}"))?;
@@ -2242,7 +2248,10 @@ impl ModelProfile {
             }
         }
 
-        let (kind, joint_head_weight_bytes) = if arch == ModelArchitecture::CohereAsrV2 {
+        let (kind, joint_head_weight_bytes) = if matches!(
+            arch,
+            ModelArchitecture::CohereAsrV2 | ModelArchitecture::TinyAsr
+        ) {
             (ModelKind::Transcription, 0u64)
         } else {
             match (has_joint_head_config, joint_head_file_bytes) {
@@ -2362,6 +2371,7 @@ impl ModelProfile {
                     moe_shared_staging_bytes = 0;
                 }
             }
+            ModelArchitecture::TinyAsr => {}
             ModelArchitecture::CohereAsrV2 => {
                 let cfg = cohere_asr_v2::CohereAsrV2Config::from_json_str(
                     &meta.config_json,
@@ -5781,6 +5791,9 @@ fn detect_architecture(config: &Value) -> Result<ModelArchitecture, String> {
     if top_type == cohere_asr_v2::MODEL_TYPE || archs.contains(&cohere_asr_v2::ARCHITECTURE) {
         return Ok(ModelArchitecture::CohereAsrV2);
     }
+    if top_type == tinyasr::MODEL_TYPE || archs.contains(&"TinyASRForConditionalGeneration") {
+        return Ok(ModelArchitecture::TinyAsr);
+    }
     if top_type == "clover_moe" || text_type == "clover_moe" || archs.contains(&"CloverMoeModelLM")
     {
         return Ok(ModelArchitecture::CloverMoe);
@@ -6317,6 +6330,44 @@ fn build_profile_from_config(
                 is_zero_copy_gguf: false,
             })
         }
+        ModelArchitecture::TinyAsr => Ok(ModelProfile {
+            source_label,
+            is_remote,
+            kind,
+            architecture,
+            supports_vision: false,
+            supports_video: false,
+            quant_label,
+            max_position_embeddings: cohere_asr_v2::DEFAULT_MAX_LENGTH,
+            full_attention_layers: 0,
+            kv_heads: 0,
+            head_dim: 0,
+            fixed_kv_bytes_per_token: Some(0),
+            extra_kv_bytes_per_token: 0,
+            lazy_vision_weight_bytes: 0,
+            gdn_layers: 0,
+            gdn_conv_bytes_per_layer: 0,
+            gdn_state_bytes_per_layer_bf16: 0,
+            gdn_state_bytes_per_layer_int8: 0,
+            self_spec_staging_bytes_per_lane: 0,
+            resident_weight_bytes,
+            joint_head_weight_bytes: 0,
+            disk_backed_weight_bytes: 0,
+            disk_backed_label: None,
+            non_expert_weight_bytes: None,
+            routed_expert_weight_bytes: None,
+            moe_layer_specs: Vec::new(),
+            moe_shared_staging_bytes: 0,
+            bundled_speculator_bytes: 0,
+            bundled_speculator_label: None,
+            bundled_speculator_is_native_mtp: false,
+            native_mtp_fallback_bytes: 0,
+            native_mtp_fallback_label: None,
+            total_download_bytes,
+            asr_per_chunk_workspace_bytes,
+            asr_per_stream_decoder_bytes,
+            is_zero_copy_gguf: false,
+        }),
         ModelArchitecture::DeepSeekV4Flash => Err(
             "DeepSeek-V4.1-Flash GGUF checkpoints are inspected directly from GGUF metadata, not config.json"
                 .to_string(),
