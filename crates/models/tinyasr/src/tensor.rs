@@ -64,6 +64,10 @@ impl Tensor {
         &self.data
     }
 
+    pub fn data_mut(&mut self) -> &mut [f32] {
+        &mut self.data
+    }
+
     pub fn truncate_cols(&self, columns: usize) -> Result<Self, TensorError> {
         if self.shape.len() != 2 || columns > self.shape[1] {
             return Err(TensorError::Invalid(format!(
