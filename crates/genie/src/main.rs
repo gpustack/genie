@@ -8207,6 +8207,14 @@ fn transcribe_command(arguments: &[String]) -> Result<(), String> {
         (ModelSource::HfRepo(_), Some(path)) => path,
         (ModelSource::HfRepo(_), None) => unreachable!("HF model spec must resolve to a path"),
     };
+    if tinyasr::is_tinyasr_directory(&model_dir) {
+        let rendered = transcribe_tinyasr(&options, &model_dir, audio_bytes, filename)?;
+        let mut stdout = std::io::stdout().lock();
+        stdout
+            .write_all(rendered.as_bytes())
+            .map_err(|err| format!("failed to write stdout: {err}"))?;
+        return Ok(());
+    }
     if !cohere_asr_v2::is_cohere_asr_v2_directory(&model_dir) {
         return Err(format!(
             "'{}' is not a cohere_asr_v2 ASR model directory",
@@ -8303,6 +8311,79 @@ fn transcribe_command(arguments: &[String]) -> Result<(), String> {
         .write_all(rendered.as_bytes())
         .map_err(|err| format!("failed to write stdout: {err}"))?;
     Ok(())
+}
+
+fn transcribe_tinyasr(
+    options: &CliTranscribeOptions,
+    model_dir: &Path,
+    audio_bytes: Vec<u8>,
+    filename: Option<String>,
+) -> Result<String, String> {
+    if options.align_text.is_some()
+        || options.timestamps != CliTimestamps::None
+        || options.transcript_mode != engine::TranscriptMode::Verbatim
+    {
+        return Err(
+            "TinyASR currently supports only verbatim transcription without timestamps or alignment"
+                .to_owned(),
+        );
+    }
+    let config = tinyasr::TinyAsrConfig::from_dir(model_dir).map_err(|err| err.to_string())?;
+    let tokenizer =
+        tinyasr::TinyAsrTokenizer::from_dir(model_dir, &config).map_err(|err| err.to_string())?;
+    let weights = tinyasr::TinyAsrWeights::open(model_dir).map_err(|err| err.to_string())?;
+    let decoded = audio::decode_audio_owned_with_hint(
+        audio_bytes,
+        filename.as_deref(),
+        &audio::DecodeOptions::default(),
+    )
+    .map_err(|err| err.to_string())?;
+    let features = tinyasr::TinyAsrFeatureExtractor::new()
+        .extract(&decoded.samples)
+        .map_err(|err| err.to_string())?;
+    let language = tiny_asr_language(&config, options.language.as_deref())?;
+    let text = tinyasr::transcribe(&weights, &config, &features, language, tokenizer.pieces())
+        .map_err(|err| err.to_string())?;
+    match options.response_format {
+        server::audio::AudioResponseFormat::Text => Ok(format!("{text}\n")),
+        server::audio::AudioResponseFormat::Json => {
+            Ok(format!("{}\n", serde_json::json!({ "text": text })))
+        }
+        _ => Err("TinyASR currently supports only text and JSON responses".to_owned()),
+    }
+}
+
+fn tiny_asr_language(
+    config: &tinyasr::TinyAsrConfig,
+    requested: Option<&str>,
+) -> Result<usize, String> {
+    let count = config.language_count().map_err(|err| err.to_string())?;
+    if let Some(requested) = requested {
+        for index in 0..count {
+            if config
+                .text_config
+                .get(&format!("lang.{index}"))
+                .map(String::as_str)
+                == Some(requested)
+            {
+                return Ok(index);
+            }
+        }
+        return Err(format!(
+            "language '{requested}' is not available in this TinyASR pack"
+        ));
+    }
+    for index in 0..count {
+        if config
+            .text_config
+            .get(&format!("lang.{index}"))
+            .map(String::as_str)
+            == Some("en")
+        {
+            return Ok(index);
+        }
+    }
+    Ok(0)
 }
 
 fn detect_model_output_format(directory: &Path) -> server::parsers::OutputFormat {

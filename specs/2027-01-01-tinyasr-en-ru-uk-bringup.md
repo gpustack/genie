@@ -58,6 +58,7 @@ As a Genie user, I want to inspect and eventually transcribe with the `en-ru-uk`
 - TinyASR uses 80-bin Kaldi-style features, not Cohere's 128-bin frontend.
 - The pack uses `model.safetensors`; other TinyASR conversions may use `weights.safetensors`.
 - Model weights and audio fixtures must not be committed to the repository.
+- The initial CLI path supports text and JSON responses only; timestamps, alignment, and other response formats are rejected.
 
 ### Boundaries
 
@@ -96,6 +97,9 @@ python3 hack/lib/verify-specs.py specs/2027-01-01-tinyasr-en-ru-uk-bringup.md
 ### Project Structure
 
 ```text
+crates/genie/
+  Cargo.toml
+  src/main.rs
 crates/models/tinyasr/
   src/audio.rs
   src/config.rs
