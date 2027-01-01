@@ -3175,6 +3175,7 @@ dependencies = [
 name = "tinyasr"
 version = "0.0.0"
 dependencies = [
+ "metal",
  "serde",
  "serde_json",
  "tempfile",

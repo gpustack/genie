@@ -1,11 +1,11 @@
 # Spec: TinyASR en-ru-uk Genie Bring-Up
 
-Status: Planned
+Status: Building
 Type: Feature
 
 ## Summary
 
-Add native Genie support for the `en-ru-uk` pack from `joeynyc/TinyASR-MLX-8bit`. The first increment validates the pack configuration, token table, and safetensors metadata. Later increments add audio features, the Zipformer encoder, TDT decoding, and Genie serving integration.
+Add native Genie support for the `en-ru-uk` pack from `joeynyc/TinyASR-MLX-8bit`. The crate includes the pack configuration, token table, safetensors metadata, audio features, Zipformer encoder, TDT decoder, and Genie serving integration. It provides a CPU reference path and a Metal GPU path.
 
 ## Motivation
 
@@ -13,7 +13,7 @@ Genie supports Cohere ASR but has no TinyASR runtime. TinyASR uses a different e
 
 ## Proposal
 
-Create a `tinyasr` model crate and integrate it with Genie after each increment passes metadata, CPU parity, and device tests. Use the Telegram checkpoint and the dkaraush Rust implementation as references, with the MLX runner as a numerical oracle.
+Use the `tinyasr` model crate for architecture-specific execution and `crates/metal` for generic audio operators. Keep the CPU implementation as the numerical reference and use the MLX runner as an independent oracle. The Metal path caches FP32 weights on device buffers and executes the encoder and decoder through Genie's Metal runtime.
 
 ### Goals
 
@@ -21,6 +21,7 @@ Create a `tinyasr` model crate and integrate it with Genie after each increment 
 - Inspect safetensors tensor names, shapes, dtypes, offsets, and shard alignment.
 - Use aligned memory loading when the shard cannot be mapped directly.
 - Build an exact greedy inference path before optimization.
+- Execute the Zipformer encoder and TDT decoder on Metal with CPU parity checks.
 - Expose transcription through Genie's existing audio API after inference works.
 
 ### Non-Goals
@@ -48,9 +49,9 @@ As a Genie user, I want to inspect and eventually transcribe with the `en-ru-uk`
    - Report shard alignment and require aligned loading when necessary.
 
 3. **Inference readiness**
-   - Add the audio frontend, Zipformer encoder, TDT joiner, and greedy decoder in separate tested increments.
+   - Provide the audio frontend, Zipformer encoder, TDT joiner, and greedy decoder with CPU and Metal execution paths.
    - Match the MLX runner's token output on deterministic audio before adding batched or fused execution.
-   - Integrate model detection, planning, registry, and audio serving only after inference passes.
+   - Keep model detection, planning, registry, and audio serving behind the same inference contract.
 
 ### Notes / Constraints / Caveats
 
@@ -58,7 +59,10 @@ As a Genie user, I want to inspect and eventually transcribe with the `en-ru-uk`
 - TinyASR uses 80-bin Kaldi-style features, not Cohere's 128-bin frontend.
 - The pack uses `model.safetensors`; other TinyASR conversions may use `weights.safetensors`.
 - Model weights and audio fixtures must not be committed to the repository.
-- The initial CLI path supports text and JSON responses only; timestamps, alignment, and other response formats are rejected.
+- The CLI path supports text and JSON responses only; timestamps, alignment, and other response formats are rejected.
+- The Metal path currently uses FP32 dequantized weights cached on device buffers and a shape-generic FP32 matmul kernel. It does not use quantized TensorOps kernels yet.
+- The CPU path is the fallback only when no Metal device is available. Metal execution errors are returned rather than silently switching to CPU.
+- Metal fast-math `tanh` is clamped outside the precise range so large finite activations do not produce NaNs.
 
 ### Boundaries
 
@@ -102,12 +106,17 @@ crates/genie/
   src/adapter.rs
   src/main.rs
   src/planner.rs
+crates/metal/kernels/
+  nn_audio.family
+  nn_audio.metal
 crates/models/tinyasr/
   src/audio.rs
   src/config.rs
   src/encoder.rs
   src/encoder/decoder.rs
   src/encoder/layer.rs
+  src/gpu.rs
+  src/gpu/decoder.rs
   src/tensor.rs
   src/tokenizer.rs
   src/weights.rs
@@ -121,16 +130,19 @@ Follow the repository's Rust naming, error handling, formatting, and unsafe-code
 
 ### Implementation Plan
 
-1. Add configuration, token, and weight-header parsing with unit tests.
-2. Add the TinyASR audio frontend and compare features with the MLX runner.
-3. Add the Zipformer encoder and compare hidden states.
-4. Add TDT greedy decoding and compare tokens.
-5. Integrate planning, registry, CLI, and audio serving.
-6. Benchmark and expand to other packs only after parity passes.
+1. Keep configuration, token, and weight-header parsing covered by unit tests.
+2. Keep the TinyASR audio frontend aligned with the MLX reference.
+3. Keep CPU and Metal hidden states aligned at operator and layer checkpoints.
+4. Keep TDT greedy tokens aligned between CPU and Metal.
+5. Preserve planning, registry, CLI, and audio serving contracts.
+6. Add quantized Metal kernels and expand to other packs after parity and benchmarks pass.
 
 ### Test Plan
 
 - Unit-test valid and invalid pack configs and token tables.
 - Unit-test safetensors headers, offsets, dtypes, and alignment.
 - Run metadata inspection against the real `en-ru-uk` pack without committing weights.
-- Add CPU and Metal parity tests as inference components land.
+- Run `cargo test -p tinyasr` for CPU and device-backed operator parity tests.
+- Run `cargo clippy -p tinyasr --all-targets -- -D warnings`.
+- Run `make build metallib` and the Metal verification gates.
+- Compare CPU and Metal greedy transcripts on the same deterministic audio fixture.

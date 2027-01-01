@@ -162,6 +162,9 @@ pub fn transcribe(
     language: usize,
     tokens: &[String],
 ) -> Result<String, TensorError> {
+    if let Some(text) = crate::gpu::transcribe(weights, config, features, language, tokens)? {
+        return Ok(text);
+    }
     let encoded = super::layer::encode(weights, config, features, language)?;
     decode(weights, config, &encoded, language, tokens)
 }
@@ -235,7 +238,7 @@ pub fn decode(
     Ok(text.trim().to_owned())
 }
 
-fn allowed_token_ids(
+pub(crate) fn allowed_token_ids(
     config: &crate::config::TinyAsrConfig,
     tokens: &[String],
     language: usize,
@@ -378,7 +381,7 @@ fn scale_tensor(input: &Tensor, scale: f32) -> Result<Tensor, TensorError> {
     map(input, |value| value * scale)
 }
 
-fn argmax(values: &[f32]) -> usize {
+pub(crate) fn argmax(values: &[f32]) -> usize {
     let mut best = 0;
     for index in 1..values.len() {
         if values[index] > values[best] {

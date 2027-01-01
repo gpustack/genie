@@ -5,6 +5,7 @@
 pub mod audio;
 pub mod config;
 pub mod encoder;
+mod gpu;
 pub mod tensor;
 pub mod tokenizer;
 pub mod weights;

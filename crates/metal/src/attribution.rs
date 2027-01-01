@@ -806,6 +806,10 @@ impl KernelFamily {
             // of the projection's cost, so the census attributes it there.
             | "f32_to_f16"
             | "conv2d_pw_k1s1_f32"
+            | "audio_matmul_f32"
+            | "audio_conv2d_f32"
+            | "audio_depthwise_conv1d_f32"
+            | "audio_grouped_decoder_conv_f32"
             | "swiglu_bias_to_f16"
             | "conv1d_dilated_dense_f32"
             | "ggml_q8_0_dequant_f16_tiled"
@@ -1150,6 +1154,7 @@ impl KernelFamily {
             | "moe_gemm_w2_q3_g64_tensor_m32"
             | "moe_gemm_w2_q3_g64_tensor_m16" => Self::Matmul,
             "attention"
+            | "audio_relative_gather_f32"
             | "attention_gqa"
             | "attention_split"
             | "attention_split_online"

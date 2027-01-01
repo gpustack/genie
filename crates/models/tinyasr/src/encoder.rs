@@ -116,7 +116,7 @@ pub fn encoder_embed(
     Ok(output)
 }
 
-fn load_tensor(weights: &TinyAsrWeights, name: &str) -> Result<Tensor, TensorError> {
+pub(crate) fn load_tensor(weights: &TinyAsrWeights, name: &str) -> Result<Tensor, TensorError> {
     let meta = weights
         .tensor(name)
         .ok_or_else(|| TensorError::MissingTensor(name.to_owned()))?;

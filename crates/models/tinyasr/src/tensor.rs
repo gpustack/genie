@@ -18,6 +18,8 @@ pub enum TensorError {
     UnsupportedDtype(String),
     #[error("invalid tensor operation: {0}")]
     Invalid(String),
+    #[error("Metal GPU error: {0}")]
+    Gpu(#[from] metal::nn::GpuError),
 }
 
 impl Tensor {
