@@ -232,10 +232,12 @@ impl ResidentTinyAsrEngine {
                 kind: EngineErrorKind::InvalidRequest,
                 message: err.to_string(),
             })?;
-        let text = tinyasr::transcribe(
+        let text = tinyasr::transcribe_pcm(
+            &decoded.samples,
+            &features,
+            &self.extractor,
             &self.weights,
             &self.config,
-            &features,
             language,
             self.tokenizer.pieces(),
         )

@@ -1281,6 +1281,48 @@ fn encode(
     downsample_with_bias(encoder, &x, bias)
 }
 
+pub struct GpuRuntime {
+    device: Device,
+    weights: GpuWeights,
+}
+
+impl GpuRuntime {
+    pub fn open(weights: &TinyAsrWeights) -> Result<Option<Self>, TensorError> {
+        let device = match Device::open(KERNELS) {
+            Ok(device) => device,
+            Err(GpuError::NoDevice) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let weights = GpuWeights::load(&device, weights)?;
+        Ok(Some(Self { device, weights }))
+    }
+
+    pub fn transcribe(
+        &self,
+        config: &TinyAsrConfig,
+        features: &TinyAsrFeatures,
+        language: usize,
+        tokens: &[String],
+    ) -> Result<String, TensorError> {
+        let image = GpuTensor::new(
+            &self.device,
+            vec![features.num_frames(), TINYASR_BINS, 1],
+            features.data(),
+        )?;
+        let encoder = self.device.encode()?;
+        let encoded = encode(&encoder, &self.weights, config, &image, language)?;
+        encoder.finish()?;
+        decoder::decode(
+            &self.device,
+            &self.weights,
+            config,
+            &encoded,
+            language,
+            tokens,
+        )
+    }
+}
+
 pub fn transcribe(
     weights: &TinyAsrWeights,
     config: &TinyAsrConfig,
@@ -1288,22 +1330,12 @@ pub fn transcribe(
     language: usize,
     tokens: &[String],
 ) -> Result<Option<String>, TensorError> {
-    let device = match Device::open(KERNELS) {
-        Ok(device) => device,
-        Err(GpuError::NoDevice) => return Ok(None),
-        Err(error) => return Err(error.into()),
+    let Some(runtime) = GpuRuntime::open(weights)? else {
+        return Ok(None);
     };
-    let gpu_weights = GpuWeights::load(&device, weights)?;
-    let image = GpuTensor::new(
-        &device,
-        vec![features.num_frames(), TINYASR_BINS, 1],
-        features.data(),
-    )?;
-    let encoder = device.encode()?;
-    let encoded = encode(&encoder, &gpu_weights, config, &image, language)?;
-    encoder.finish()?;
-    let text = decoder::decode(&device, &gpu_weights, config, &encoded, language, tokens)?;
-    Ok(Some(text))
+    runtime
+        .transcribe(config, features, language, tokens)
+        .map(Some)
 }
 
 #[cfg(test)]

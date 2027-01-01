@@ -169,6 +169,26 @@ pub fn transcribe(
     decode(weights, config, &encoded, language, tokens)
 }
 
+pub fn transcribe_pcm(
+    pcm: &[f32],
+    features: &crate::audio::TinyAsrFeatures,
+    extractor: &crate::audio::TinyAsrFeatureExtractor,
+    weights: &TinyAsrWeights,
+    config: &crate::config::TinyAsrConfig,
+    language: usize,
+    tokens: &[String],
+) -> Result<String, TensorError> {
+    if let Some(runtime) = crate::gpu::GpuRuntime::open(weights)? {
+        return crate::long_form::transcribe(pcm, features, extractor, |chunk_features| {
+            runtime.transcribe(config, chunk_features, language, tokens)
+        });
+    }
+    crate::long_form::transcribe(pcm, features, extractor, |chunk_features| {
+        let encoded = super::layer::encode(weights, config, chunk_features, language)?;
+        decode(weights, config, &encoded, language, tokens)
+    })
+}
+
 pub fn decode(
     weights: &TinyAsrWeights,
     config: &crate::config::TinyAsrConfig,

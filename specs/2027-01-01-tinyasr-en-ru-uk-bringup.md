@@ -22,6 +22,7 @@ Use the `tinyasr` model crate for architecture-specific execution and `crates/me
 - Use aligned memory loading when the shard cannot be mapped directly.
 - Build an exact greedy inference path before optimization.
 - Execute the Zipformer encoder and TDT decoder on Metal with CPU parity checks.
+- Transcribe long recordings in bounded chunks with low-energy boundaries, left overlap, and normalized transcript stitching.
 - Expose transcription through Genie's existing audio API after inference works.
 
 ### Non-Goals
@@ -63,6 +64,9 @@ As a Genie user, I want to inspect and eventually transcribe with the `en-ru-uk`
 - The Metal path currently uses FP32 dequantized weights cached on device buffers and a shape-generic FP32 matmul kernel. It does not use quantized TensorOps kernels yet.
 - The CPU path is the fallback only when no Metal device is available. Metal execution errors are returned rather than silently switching to CPU.
 - Metal fast-math `tanh` is clamped outside the precise range so large finite activations do not produce NaNs.
+- `transcribe_pcm` accepts the decoded samples and feature extractor for long-form input. Chunks have at most 24 seconds of core audio plus 1 second of left overlap.
+- Long-form chunks are decoded independently. Boundary words can be lost or duplicated, and stitched text uses normalized whitespace. Review names, numbers, and punctuation before relying on the transcript.
+- The existing `transcribe` function remains the single-chunk compatibility path. Use `transcribe_pcm` for long recordings.
 
 ### Boundaries
 
@@ -117,6 +121,7 @@ crates/models/tinyasr/
   src/encoder/layer.rs
   src/gpu.rs
   src/gpu/decoder.rs
+  src/long_form.rs
   src/tensor.rs
   src/tokenizer.rs
   src/weights.rs
@@ -146,3 +151,5 @@ Follow the repository's Rust naming, error handling, formatting, and unsafe-code
 - Run `cargo clippy -p tinyasr --all-targets -- -D warnings`.
 - Run `make build metallib` and the Metal verification gates.
 - Compare CPU and Metal greedy transcripts on the same deterministic audio fixture.
+- Test chunk planning, overlap bounds, silence handling, and normalized stitching with synthetic inputs.
+- Run a full long-form recording through the CLI and audio service and inspect the beginning, end, and chunk boundaries.

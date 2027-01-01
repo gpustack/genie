@@ -5,7 +5,8 @@
 pub mod audio;
 pub mod config;
 pub mod encoder;
-mod gpu;
+pub(crate) mod gpu;
+pub(crate) mod long_form;
 pub mod tensor;
 pub mod tokenizer;
 pub mod weights;
@@ -19,7 +20,7 @@ pub use config::{
     TinyAsrQuantizationConfig, MODEL_TYPE,
 };
 pub use encoder::{
-    decoder::{decode, transcribe},
+    decoder::{decode, transcribe, transcribe_pcm},
     encoder_embed,
     layer::{encode, positions, zip_layer},
 };

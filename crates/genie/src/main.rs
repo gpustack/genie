@@ -8340,12 +8340,21 @@ fn transcribe_tinyasr(
         &audio::DecodeOptions::default(),
     )
     .map_err(|err| err.to_string())?;
-    let features = tinyasr::TinyAsrFeatureExtractor::new()
+    let extractor = tinyasr::TinyAsrFeatureExtractor::new();
+    let features = extractor
         .extract(&decoded.samples)
         .map_err(|err| err.to_string())?;
     let language = tiny_asr_language(&config, options.language.as_deref())?;
-    let text = tinyasr::transcribe(&weights, &config, &features, language, tokenizer.pieces())
-        .map_err(|err| err.to_string())?;
+    let text = tinyasr::transcribe_pcm(
+        &decoded.samples,
+        &features,
+        &extractor,
+        &weights,
+        &config,
+        language,
+        tokenizer.pieces(),
+    )
+    .map_err(|err| err.to_string())?;
     match options.response_format {
         server::audio::AudioResponseFormat::Text => Ok(format!("{text}\n")),
         server::audio::AudioResponseFormat::Json => {
