@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod layer;
+
 use crate::audio::TinyAsrFeatures;
 use crate::tensor::{dequantize_u32, linear, Tensor, TensorError};
 use crate::weights::{Dtype, TinyAsrWeights};

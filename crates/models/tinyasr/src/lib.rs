@@ -17,7 +17,7 @@ pub use config::{
     is_tinyasr_directory, TinyAsrArchitecture, TinyAsrConfig, TinyAsrConfigError,
     TinyAsrQuantizationConfig, MODEL_TYPE,
 };
-pub use encoder::encoder_embed;
+pub use encoder::{encoder_embed, layer::zip_layer};
 pub use tensor::{dequantize_u32, f16_to_f32, f32_to_f16, linear, Tensor, TensorError};
 pub use tokenizer::{TinyAsrTokenizer, TinyAsrTokenizerError};
 pub use weights::{
