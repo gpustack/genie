@@ -3126,9 +3126,9 @@ fn dfly2_1_rank128_logit_correction_and_biased_confidence_contract() {
         .iter()
         .map(|hf_row| matvec_f64(&fx.target_lm_head, hf_row, v, h))
         .collect();
-    for j in 0..n_draft {
+    for (j, base) in batched_base.iter().enumerate().take(n_draft) {
         let corr_delta = matvec_f64(&cpu_ref.corr_out, &out.deltas[j], v, rlc);
-        let recomposed: Vec<f64> = batched_base[j]
+        let recomposed: Vec<f64> = base
             .iter()
             .zip(corr_delta.iter())
             .map(|(&b, &d)| b + d)
